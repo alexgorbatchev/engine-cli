@@ -1,13 +1,16 @@
 package track
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -246,5 +249,253 @@ func TestReadEmbeddedTagsNormalizesYearAndPropagatesErrors(t *testing.T) {
 		return nil, errors.New("probe failed")
 	}, "song.mp3"); err == nil {
 		t.Fatal("accepted failed probe")
+	}
+}
+
+func TestTagEditsThreeTitlesPreserveOtherEmbeddedTagsInRealFiles(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe", "tag-track"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available on PATH: %v", tool, err)
+		}
+	}
+	d, lib, _ := createTestDB(t)
+	ctx := context.Background()
+
+	type sample struct {
+		name     string
+		codec    []string
+		before   acquire.Inspection
+		newTitle string
+		curated  string
+	}
+	samples := []sample{
+		{
+			name:     "one.mp3",
+			codec:    []string{"-c:a", "libmp3lame", "-b:a", "192k"},
+			before:   acquire.Inspection{Title: "Old One", Artist: "Amélie & Co.", Album: "Night Sessions", Genre: "Deep House", Date: "2021", Comment: "promo vinyl"},
+			newTitle: "New One (Club Mix)",
+			curated:  "Curated One",
+		},
+		{
+			name:     "two.flac",
+			codec:    []string{"-c:a", "flac"},
+			before:   acquire.Inspection{Title: "Old Two", Artist: "DJ Kölsch", Album: "1989", Genre: "Melodic Techno", Date: "2017-09-22", Comment: "club edit"},
+			newTitle: "New Two (Extended)",
+			curated:  "Curated Two",
+		},
+		{
+			name:     "three.m4a",
+			codec:    []string{"-c:a", "aac", "-b:a", "192k"},
+			before:   acquire.Inspection{Title: "Old Three", Artist: "Björk", Album: "Homogenic", Genre: "Electronic", Date: "1997-09-22", Comment: "master"},
+			newTitle: "New Three (Dub)",
+			curated:  "Curated Three",
+		},
+	}
+
+	originalsDir := t.TempDir()
+	type snapshot struct {
+		path      string
+		origCopy  string
+		mode      os.FileMode
+		modTime   int64
+		size      int64
+		inspected acquire.Inspection
+		probed    map[string]string
+	}
+	snapshots := make([]snapshot, len(samples))
+
+	realRunner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).Output()
+	}
+
+	var updateCalls [][]string
+	recordingRunner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "tag-track" && slices.Contains(args, "update") {
+			updateCalls = append(updateCalls, slices.Clone(args))
+		}
+		return exec.CommandContext(ctx, name, args...).Output()
+	}
+
+	inspect := func(path string) acquire.Inspection {
+		t.Helper()
+		res, err := (acquire.Client{Runner: realRunner}).Tags(ctx, "inspect", path, "", acquire.TagOptions{})
+		if err != nil || len(res.Results) != 1 || res.Results[0].Inspection == nil {
+			t.Fatalf("inspect %s: %+v %v", path, res, err)
+		}
+		return *res.Results[0].Inspection
+	}
+
+	edits := make([]TagEdit, len(samples))
+	for i, s := range samples {
+		path := filepath.Join(lib, s.name)
+		args := []string{
+			"-v", "error", "-y",
+			"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		}
+		args = append(args, s.codec...)
+		args = append(args,
+			"-metadata", "title="+s.before.Title,
+			"-metadata", "artist="+s.before.Artist,
+			"-metadata", "album="+s.before.Album,
+			"-metadata", "genre="+s.before.Genre,
+			"-metadata", "date="+s.before.Date,
+			"-metadata", "comment="+s.before.Comment,
+			path,
+		)
+		if out, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg %s: %v: %s", s.name, err, out)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origCopy := filepath.Join(originalsDir, s.name)
+		if err := os.WriteFile(origCopy, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeInspected := inspect(path)
+		beforeProbed, err := ReadEmbeddedTags(ctx, realRunner, path)
+		if err != nil {
+			t.Fatalf("ffprobe %s: %v", s.name, err)
+		}
+		for _, field := range []string{"artist", "album", "genre", "date"} {
+			if beforeProbed[field] == "" {
+				t.Fatalf("%s missing initial %s in ffprobe: %+v", s.name, field, beforeProbed)
+			}
+		}
+		if beforeInspected.Artist == "" || beforeInspected.Album == "" || beforeInspected.Genre == "" || beforeInspected.Date == "" {
+			t.Fatalf("%s missing initial fields in tag-track inspect: %+v", s.name, beforeInspected)
+		}
+		if _, err := d.Exec(`INSERT INTO Track(id,title,artist,path,fileBytes) VALUES(?,?,?,?,?)`, i+1, s.curated, "Curated Artist", s.name, info.Size()); err != nil {
+			t.Fatal(err)
+		}
+		snapshots[i] = snapshot{
+			path:      path,
+			origCopy:  origCopy,
+			mode:      info.Mode().Perm(),
+			modTime:   info.ModTime().UnixNano(),
+			size:      info.Size(),
+			inspected: beforeInspected,
+			probed:    beforeProbed,
+		}
+		edits[i] = TagEdit{Identifier: strconv.Itoa(i + 1), Title: text(s.newTitle)}
+	}
+
+	opts := TagEditOptions{Library: lib, Runner: recordingRunner}
+	plan, err := PreviewTagEdits(ctx, d, edits, opts)
+	if err != nil {
+		t.Fatalf("PreviewTagEdits: %v", err)
+	}
+	if plan.ChangedFiles != 3 || plan.ChangedFields != 3 || plan.ClearedFields != 0 || plan.ChangedTracks != 0 || !plan.CanApply || plan.PlanToken == "" {
+		t.Fatalf("plan=%+v", plan)
+	}
+	if len(updateCalls) != 0 {
+		t.Fatalf("review invoked update: %v", updateCalls)
+	}
+	for i, file := range plan.Files {
+		want := TagChange{Field: "title", Before: snapshots[i].inspected.Title, After: samples[i].newTitle}
+		if len(file.Changes) != 1 || file.Changes[0] != want || len(file.TrackChanges) != 0 {
+			t.Fatalf("plan file %d=%+v want single title change %+v", i, file, want)
+		}
+		info, err := os.Stat(snapshots[i].path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.ModTime().UnixNano() != snapshots[i].modTime || info.Size() != snapshots[i].size {
+			t.Fatalf("review modified %s", samples[i].name)
+		}
+	}
+
+	result, err := ApplyTagEdits(ctx, d, edits, plan.PlanToken, opts)
+	if err != nil || result.Status != "success" || result.Succeeded != 3 || result.Failed != 0 || result.UpdatedTracks != 0 {
+		t.Fatalf("ApplyTagEdits result=%+v err=%v", result, err)
+	}
+	if len(updateCalls) != 3 {
+		t.Fatalf("expected 3 tag-track update calls, got %d: %v", len(updateCalls), updateCalls)
+	}
+	for i, args := range updateCalls {
+		if !slices.Contains(args, "--no-lookup") || !slices.Contains(args, "--title") {
+			t.Fatalf("update %d missing --no-lookup or --title: %v", i, args)
+		}
+		for _, forbidden := range []string{"--artist", "--album", "--genre", "--date", "--comment"} {
+			if slices.Contains(args, forbidden) {
+				t.Fatalf("update %d unexpectedly passed %s: %v", i, forbidden, args)
+			}
+		}
+	}
+
+	for i, s := range samples {
+		snap := snapshots[i]
+		info, err := os.Stat(snap.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != snap.mode {
+			t.Fatalf("%s mode changed from %o to %o", s.name, snap.mode, info.Mode().Perm())
+		}
+		if err := VerifyAudioPreserved(ctx, realRunner, snap.origCopy, snap.path); err != nil {
+			t.Fatalf("%s audio stream changed: %v", s.name, err)
+		}
+		afterInspected := inspect(snap.path)
+		if afterInspected.Title != s.newTitle {
+			t.Fatalf("%s inspected title=%q want %q", s.name, afterInspected.Title, s.newTitle)
+		}
+		for _, pair := range []struct {
+			field         string
+			before, after string
+		}{
+			{"artist", snap.inspected.Artist, afterInspected.Artist},
+			{"album", snap.inspected.Album, afterInspected.Album},
+			{"genre", snap.inspected.Genre, afterInspected.Genre},
+			{"date", snap.inspected.Date, afterInspected.Date},
+			{"comment", snap.inspected.Comment, afterInspected.Comment},
+		} {
+			if !bytes.Equal([]byte(pair.before), []byte(pair.after)) {
+				t.Fatalf("%s tag-track %s bytes changed: before=%x (%q) after=%x (%q)", s.name, pair.field, pair.before, pair.before, pair.after, pair.after)
+			}
+		}
+
+		afterProbed, err := ReadEmbeddedTags(ctx, realRunner, snap.path)
+		if err != nil {
+			t.Fatalf("ffprobe after %s: %v", s.name, err)
+		}
+		if afterProbed["title"] != s.newTitle {
+			t.Fatalf("%s ffprobe title=%q want %q", s.name, afterProbed["title"], s.newTitle)
+		}
+		for _, field := range []string{"artist", "album", "genre", "date", "comment"} {
+			if !bytes.Equal([]byte(snap.probed[field]), []byte(afterProbed[field])) {
+				t.Fatalf("%s ffprobe %s bytes changed: before=%x (%q) after=%x (%q)", s.name, field, snap.probed[field], snap.probed[field], afterProbed[field], afterProbed[field])
+			}
+		}
+
+		var dbTitle string
+		if err := d.QueryRow(`SELECT title FROM Track WHERE id=?`, i+1).Scan(&dbTitle); err != nil {
+			t.Fatal(err)
+		}
+		if dbTitle != s.curated {
+			t.Fatalf("%s Track.title=%q want curated %q", s.name, dbTitle, s.curated)
+		}
+	}
+
+	entries, err := os.ReadDir(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var audioFiles []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			audioFiles = append(audioFiles, entry.Name())
+		}
+	}
+	slices.Sort(audioFiles)
+	if !slices.Equal(audioFiles, []string{"one.mp3", "three.m4a", "two.flac"}) {
+		t.Fatalf("unexpected audio files in library: %v", audioFiles)
 	}
 }
