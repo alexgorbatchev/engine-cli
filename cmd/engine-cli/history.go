@@ -10,6 +10,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/intakelease"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
+	"github.com/alexgorbatchev/engine-cli/internal/track"
 	"github.com/spf13/cobra"
 )
 
@@ -85,7 +86,15 @@ func newUndoCommand() *cobra.Command {
 				if planToken != "" {
 					return fmt.Errorf("--plan-token applies a reviewed undo; --dry-run returns a new one")
 				}
-				review, err := history.ReviewUndo(c.Context(), libDirFlag, history.UndoRequest{IDs: args, Exclude: exclude, KeepLater: keepLater, Force: force})
+				review, err := history.ReviewUndo(c.Context(), libDirFlag, history.UndoRequest{
+					IDs:       args,
+					Exclude:   exclude,
+					KeepLater: keepLater,
+					Force:     force,
+					ReadFileTags: func(ctx context.Context, path string) (map[string]string, error) {
+						return track.ReadEmbeddedTags(ctx, nil, path)
+					},
+				})
 				if err != nil {
 					return err
 				}

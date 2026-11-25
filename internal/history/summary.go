@@ -197,7 +197,16 @@ func summarize(ctx context.Context, e *Entry) (*Summary, error) {
 	}
 	tracks, lists := sortedIDs(tally.tracks), sortedIDs(tally.playlists)
 	summary.Tracks, summary.Playlists = len(tracks), len(lists)+len(tally.smartlists)
-	summary.TrackIDs = tracks
+	trackIDSet := make(map[int64]bool, len(tally.tracks)+len(e.FileChanges))
+	for id := range tally.tracks {
+		trackIDSet[id] = true
+	}
+	for _, fc := range e.FileChanges {
+		if fc.TrackID != 0 {
+			trackIDSet[fc.TrackID] = true
+		}
+	}
+	summary.TrackIDs = sortedIDs(trackIDSet)
 	summary.AddedTracks, summary.RemovedTracks = tally.addedTracks, tally.removedTracks
 	summary.AddedPlaylists, summary.RemovedPlaylists = tally.addedLists, tally.removedLists
 	summary.Memberships = tally.memberships
@@ -225,6 +234,20 @@ func summarize(ctx context.Context, e *Entry) (*Summary, error) {
 				break
 			}
 			summary.PlaylistNames = append(summary.PlaylistNames, title)
+		}
+	}
+	if len(summary.TrackNames) == 0 && len(e.FileChanges) > 0 {
+		seenNames := make(map[string]bool, len(e.FileChanges))
+		for _, fc := range e.FileChanges {
+			name := strings.TrimSpace(fc.Title)
+			if name == "" || seenNames[name] {
+				continue
+			}
+			seenNames[name] = true
+			summary.TrackNames = append(summary.TrackNames, name)
+			if len(summary.TrackNames) == summaryNameLimit {
+				break
+			}
 		}
 	}
 	return summary, nil

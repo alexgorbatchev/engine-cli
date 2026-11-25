@@ -128,6 +128,9 @@ func TestAPIUndoReviewNamesLaterEditsAndKeepsThem(t *testing.T) {
 	if len(conflict.Fields) != 1 || conflict.Fields[0].Field != "genre" || conflict.Fields[0].From != "House" || conflict.Fields[0].To != "Deep House" {
 		t.Fatalf("conflict fields=%+v", conflict.Fields)
 	}
+	if len(conflict.Restores) != 1 || conflict.Restores[0].Field != "genre" || conflict.Restores[0].From != "Deep House" || conflict.Restores[0].To != "Techno" {
+		t.Fatalf("conflict restores=%+v", conflict.Restores)
+	}
 	if len(review.Changes) != 1 || review.Changes[0].TrackID != 1 {
 		t.Fatalf("kept changes=%+v", review.Changes)
 	}

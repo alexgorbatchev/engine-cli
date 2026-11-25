@@ -15,6 +15,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 
 	"zombiezen.com/go/sqlite"
+	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 // UndoPlanStaleCode is the stable code of a reviewed undo whose library or
@@ -32,6 +33,9 @@ type UndoRequest struct {
 	// refusing the undo; Force overwrites them.
 	KeepLater bool
 	Force     bool
+	// ReadFileTags optionally reads embedded tag fields from an audio file
+	// when a file conflict involves bytes written outside recorded tag history.
+	ReadFileTags func(ctx context.Context, path string) (map[string]string, error) `json:"-"`
 }
 
 // ReviewRecord names one record an undo reverses, or the later change a
@@ -62,6 +66,8 @@ type ReviewChange struct {
 
 // ReviewConflict is a later change an undo meets. Fields go from the value the
 // undone record wrote (From) to the later value now in the library (To).
+// Restores go from the later value now in the library or file (From) to the
+// pre-change value a forced undo restores (To).
 // Kind is "row", "file", "move" or "database"; a blocking conflict cannot be
 // kept and needs Undo anyway.
 type ReviewConflict struct {
@@ -74,6 +80,7 @@ type ReviewConflict struct {
 	Title      string        `json:"title,omitempty"`
 	Path       string        `json:"path,omitempty"`
 	Fields     []FieldChange `json:"fields,omitempty"`
+	Restores   []FieldChange `json:"restores,omitempty"`
 	Later      *ReviewRecord `json:"later,omitempty"`
 	Blocking   bool          `json:"blocking,omitempty"`
 }
@@ -87,8 +94,11 @@ type ReviewCounts struct {
 
 // ReviewFile is a library file an undo restores or removes.
 type ReviewFile struct {
-	Path   string `json:"path"`
-	Action string `json:"action"`
+	Path    string        `json:"path"`
+	Action  string        `json:"action"`
+	TrackID int64         `json:"track_id,omitempty"`
+	Title   string        `json:"title,omitempty"`
+	Fields  []FieldChange `json:"fields,omitempty"`
 }
 
 // ReviewMove is a file an undo moves back.
@@ -226,6 +236,9 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 			for path, state := range plan.files {
 				merged.files[path] = state
 			}
+			for path, fc := range plan.fileChanges {
+				merged.fileChanges[path] = fc
+			}
 			for path, state := range plan.expectedFiles {
 				if _, ok := merged.expectedFiles[path]; !ok {
 					merged.expectedFiles[path] = state
@@ -321,7 +334,7 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := describePlan(ctx, abs, chain.plan, review); err != nil {
 		return nil, err
 	}
-	if err := describeConflicts(ctx, abs, all, chain.conflicts, review); err != nil {
+	if err := describeConflicts(ctx, abs, dir, all, chain.conflicts, req.ReadFileTags, review); err != nil {
 		return nil, err
 	}
 	review.Coverage = ReviewCoverage{Redo: true, Changes: len(review.Changes) + len(review.Files) + len(review.Moves)}
@@ -377,7 +390,22 @@ func describePlan(ctx context.Context, lib string, plan *undoPlan, review *UndoR
 		if plan.files[path].Hash == "" {
 			action = "remove"
 		}
-		review.Files = append(review.Files, ReviewFile{Path: path, Action: action})
+		rf := ReviewFile{Path: path, Action: action}
+		if fc, ok := plan.fileChanges[path]; ok {
+			rf.TrackID = fc.TrackID
+			rf.Title = fc.Title
+			rf.Fields = fc.Fields
+		}
+		if rf.Title == "" || rf.TrackID == 0 {
+			id, title := trackForFile(ctx, lib, path)
+			if rf.TrackID == 0 {
+				rf.TrackID = id
+			}
+			if rf.Title == "" {
+				rf.Title = title
+			}
+		}
+		review.Files = append(review.Files, rf)
 	}
 	for _, m := range plan.moves {
 		review.Moves = append(review.Moves, ReviewMove{From: m.From, To: m.To})
@@ -482,9 +510,10 @@ func describeRows(ctx context.Context, current, image string, changes []rowChang
 	return nil
 }
 
-// describeConflicts names each later change an undo met: the row, its fields
-// with the value the record wrote and the later value, and the later record.
-func describeConflicts(ctx context.Context, lib string, all []Entry, found []planConflict, review *UndoReview) error {
+// describeConflicts names each later change an undo met: the row or file, its
+// fields with the value the record wrote and the later value, the later value
+// and pre-change value a forced undo restores, and the later record.
+func describeConflicts(ctx context.Context, lib, dir string, all []Entry, found []planConflict, readTags func(context.Context, string) (map[string]string, error), review *UndoReview) error {
 	engine := filepath.Join(lib, "Database2", "m.db")
 	seen := make(map[string]bool)
 	// A moved file's conflict is the move's; its path is not a second conflict.
@@ -506,7 +535,9 @@ func describeConflicts(ctx context.Context, lib string, all []Entry, found []pla
 			conflict.Kind, conflict.Path, conflict.Blocking = "move", pc.file, true
 		case pc.file != "":
 			conflict.Kind, conflict.Path = "file", pc.file
-			conflict.Later = laterFileChange(all, pc.record, pc.file)
+			if err := describeFileConflict(ctx, lib, dir, all, pc, readTags, &conflict); err != nil {
+				return err
+			}
 		case pc.image.wide:
 			conflict.Kind, conflict.Blocking = "database", true
 			conflict.Path = pc.database
@@ -515,8 +546,12 @@ func describeConflicts(ctx context.Context, lib string, all []Entry, found []pla
 			}
 		default:
 			conflict.Table, conflict.Entity = pc.image.table, selector(pc.image.table, pc.image.key)
-			if err := describeRowConflict(ctx, lib, all, pc, &conflict); err != nil {
+			visible, err := describeRowConflict(ctx, lib, all, pc, &conflict)
+			if err != nil {
 				return err
+			}
+			if !visible {
+				continue
 			}
 		}
 		key := conflict.Record + "\x00" + conflict.Kind + "\x00" + conflict.Entity + "\x00" + conflict.Path
@@ -532,41 +567,68 @@ func describeConflicts(ctx context.Context, lib string, all []Entry, found []pla
 	return nil
 }
 
-func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planConflict, conflict *ReviewConflict) error {
+func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planConflict, conflict *ReviewConflict) (bool, error) {
+	before := pc.record.Before.Databases[pc.database].Path
 	after := pc.record.After.Databases[pc.database].Path
 	c, err := open(ctx, pc.current, sqlite.OpenReadOnly)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer c.Close()
 	if err := execAttach(c, after); err != nil {
-		return err
+		return false, err
+	}
+	hasOriginal := before != ""
+	if hasOriginal {
+		if err := sqlitex.ExecuteTransient(c, "ATTACH ? AS original", &sqlitex.ExecOptions{Args: []any{before}}); err != nil {
+			return false, err
+		}
 	}
 	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info(?) ORDER BY cid", pc.image.table)
 	if err != nil {
-		return err
+		return false, err
 	}
 	keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk", pc.image.table)
 	if err != nil {
-		return err
+		return false, err
+	}
+	var orig map[string]any
+	var origBinary map[string]bool
+	if hasOriginal {
+		orig, origBinary, err = readRow(c, "original", pc.image.table, cols, keyCols, pc.image.key)
+		if err != nil {
+			return false, err
+		}
 	}
 	written, writtenBinary, err := readRow(c, "previous", pc.image.table, cols, keyCols, pc.image.key)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now, nowBinary, err := readRow(c, "main", pc.image.table, cols, keyCols, pc.image.key)
 	if err != nil {
-		return err
+		return false, err
 	}
+	bothPresent := orig != nil && written != nil && now != nil
 	for _, col := range cols {
 		if bookkeepingColumns[pc.image.table][col] || sameCell(written[col], now[col]) {
 			continue
 		}
+		if bothPresent && sameCell(orig[col], written[col]) {
+			continue
+		}
 		field := FieldChange{Field: col, From: written[col], To: now[col]}
-		if writtenBinary[col] || nowBinary[col] {
+		restore := FieldChange{Field: col, From: now[col], To: orig[col]}
+		if writtenBinary[col] || nowBinary[col] || origBinary[col] {
 			field = FieldChange{Field: col, Binary: true}
+			restore = FieldChange{Field: col, Binary: true}
 		}
 		conflict.Fields = append(conflict.Fields, field)
+		if hasOriginal {
+			conflict.Restores = append(conflict.Restores, restore)
+		}
+	}
+	if bothPresent && len(conflict.Fields) == 0 {
+		return false, nil
 	}
 	row := now
 	if row == nil {
@@ -588,22 +650,230 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 	if conflict.TrackID != 0 {
 		names, err := titles(ctx, "Track", "title", []int64{conflict.TrackID}, pc.current, after)
 		if err != nil {
-			return err
+			return false, err
 		}
 		conflict.Title = names[conflict.TrackID]
 	} else if conflict.PlaylistID != 0 {
 		names, err := titles(ctx, "Playlist", "title", []int64{conflict.PlaylistID}, pc.current, after)
 		if err != nil {
-			return err
+			return false, err
 		}
 		conflict.Title = names[conflict.PlaylistID]
 	}
 	entity, err := entityID(ctx, pc.record, pc.database, pc.current, pc.image)
 	if err != nil {
-		return err
+		return false, err
 	}
 	conflict.Later = laterEntityChange(all, pc.record, entity)
+	return true, nil
+}
+
+var fileTagFieldOrder = []string{"title", "artist", "album", "genre", "date", "comment"}
+
+func entryFileChange(e *Entry, path string) (FileChange, bool) {
+	for _, fc := range e.FileChanges {
+		if fc.Path == path {
+			return fc, true
+		}
+	}
+	return FileChange{}, false
+}
+
+func invertFileChange(fc FileChange) FileChange {
+	inverted := FileChange{Path: fc.Path, TrackID: fc.TrackID, Title: fc.Title, Fields: make([]FieldChange, len(fc.Fields))}
+	for i, field := range fc.Fields {
+		inverted.Fields[i] = FieldChange{Field: field.Field, From: field.To, To: field.From, Binary: field.Binary}
+	}
+	return inverted
+}
+
+func trackForFile(ctx context.Context, lib, path string) (int64, string) {
+	engine := filepath.Join(lib, "Database2", "m.db")
+	if _, err := os.Stat(engine); err != nil {
+		return 0, ""
+	}
+	c, err := open(ctx, engine, sqlite.OpenReadOnly)
+	if err != nil {
+		return 0, ""
+	}
+	defer c.Close()
+	rel, relErr := filepath.Rel(lib, path)
+	stored := path
+	if relErr == nil && filepath.IsLocal(rel) {
+		stored = filepath.ToSlash(rel)
+	}
+	var id int64
+	var title string
+	_ = sqlitex.ExecuteTransient(c, "SELECT id, COALESCE(title, '') FROM Track WHERE path = ? OR path = ? LIMIT 1", &sqlitex.ExecOptions{
+		Args: []any{stored, path},
+		ResultFunc: func(s *sqlite.Stmt) error {
+			id = s.ColumnInt64(0)
+			title = s.ColumnText(1)
+			return nil
+		},
+	})
+	return id, title
+}
+
+func describeFileConflict(ctx context.Context, lib, dir string, all []Entry, pc planConflict, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) error {
+	current, err := fileHash(pc.file)
+	if err != nil {
+		return err
+	}
+	later := laterFileEntries(all, pc.record, pc.file)
+	if len(later) > 0 && later[len(later)-1].After.Files[pc.file] == current {
+		r := reviewRecord(later[len(later)-1])
+		conflict.Later = &r
+	}
+	baseChange, hasBase := entryFileChange(pc.record, pc.file)
+	if hasBase {
+		conflict.TrackID, conflict.Title = baseChange.TrackID, baseChange.Title
+	}
+	for i := len(later) - 1; i >= 0 && (conflict.TrackID == 0 || conflict.Title == ""); i-- {
+		if fc, ok := entryFileChange(later[i], pc.file); ok {
+			if conflict.TrackID == 0 {
+				conflict.TrackID = fc.TrackID
+			}
+			if conflict.Title == "" {
+				conflict.Title = fc.Title
+			}
+		}
+	}
+	if conflict.TrackID == 0 || conflict.Title == "" {
+		id, title := trackForFile(ctx, lib, pc.file)
+		if conflict.TrackID == 0 {
+			conflict.TrackID = id
+		}
+		if conflict.Title == "" {
+			conflict.Title = title
+		}
+	}
+	if conflict.Title == "" {
+		conflict.Title = filepath.Base(pc.file)
+	}
+	if conflict.Later != nil && hasBase && describeFileConflictFromHistory(baseChange, later, pc.file, conflict) {
+		return nil
+	}
+	if readTags != nil {
+		describeFileConflictFromDisk(ctx, dir, pc, baseChange, hasBase, current, readTags, conflict)
+	}
 	return nil
+}
+
+func laterFileEntries(all []Entry, record *Entry, path string) []*Entry {
+	var result []*Entry
+	for i := range all {
+		e := &all[i]
+		if e.ID == record.ID || !e.Created.After(record.Created) || e.After == nil || e.State != "complete" {
+			continue
+		}
+		if e.Before.Files[path] != e.After.Files[path] {
+			result = append(result, e)
+		}
+	}
+	sort.SliceStable(result, func(i, j int) bool { return result[i].Created.Before(result[j].Created) })
+	return result
+}
+
+func describeFileConflictFromHistory(base FileChange, later []*Entry, path string, conflict *ReviewConflict) bool {
+	laterChanges := make([]FileChange, 0, len(later))
+	for _, entry := range later {
+		fc, ok := entryFileChange(entry, path)
+		if !ok {
+			return false
+		}
+		laterChanges = append(laterChanges, fc)
+	}
+	if len(laterChanges) == 0 {
+		return false
+	}
+	beforeVals := make(map[string]any)
+	writtenVals := make(map[string]any)
+	nowVals := make(map[string]any)
+	seen := make(map[string]bool)
+	var extra []string
+	recordField := func(name string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		for _, known := range fileTagFieldOrder {
+			if known == name {
+				return
+			}
+		}
+		extra = append(extra, name)
+	}
+	for _, f := range base.Fields {
+		recordField(f.Field)
+		beforeVals[f.Field] = f.From
+		writtenVals[f.Field] = f.To
+		nowVals[f.Field] = f.To
+	}
+	for _, fc := range laterChanges {
+		for _, f := range fc.Fields {
+			recordField(f.Field)
+			if _, ok := beforeVals[f.Field]; !ok {
+				beforeVals[f.Field] = f.From
+				writtenVals[f.Field] = f.From
+			}
+			nowVals[f.Field] = f.To
+		}
+	}
+	order := append(append([]string(nil), fileTagFieldOrder...), extra...)
+	for _, name := range order {
+		if !seen[name] {
+			continue
+		}
+		if !sameCell(writtenVals[name], nowVals[name]) {
+			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, From: writtenVals[name], To: nowVals[name]})
+		}
+		if !sameCell(nowVals[name], beforeVals[name]) {
+			conflict.Restores = append(conflict.Restores, FieldChange{Field: name, From: nowVals[name], To: beforeVals[name]})
+		}
+	}
+	return true
+}
+
+func describeFileConflictFromDisk(ctx context.Context, dir string, pc planConflict, base FileChange, hasBase bool, current fileState, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) {
+	beforeTags := map[string]string{}
+	if beforeState := pc.record.Before.Files[pc.file]; beforeState.Hash != "" {
+		tags, err := readTags(ctx, filepath.Join(dir, "objects", beforeState.Hash))
+		if err != nil {
+			return
+		}
+		beforeTags = tags
+	}
+	nowTags := map[string]string{}
+	if current.Hash != "" {
+		tags, err := readTags(ctx, pc.file)
+		if err != nil {
+			return
+		}
+		nowTags = tags
+	}
+	writtenOverrides := map[string]string{}
+	if hasBase {
+		for _, f := range base.Fields {
+			if s, ok := f.To.(string); ok {
+				writtenOverrides[f.Field] = s
+			}
+		}
+	}
+	for _, name := range fileTagFieldOrder {
+		beforeVal := beforeTags[name]
+		nowVal := nowTags[name]
+		writtenVal := beforeVal
+		if override, ok := writtenOverrides[name]; ok {
+			writtenVal = override
+		}
+		if writtenVal != nowVal {
+			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, From: writtenVal, To: nowVal})
+		}
+		if nowVal != beforeVal {
+			conflict.Restores = append(conflict.Restores, FieldChange{Field: name, From: nowVal, To: beforeVal})
+		}
+	}
 }
 
 // entityID names a row the way history entries record their entities.
@@ -639,21 +909,6 @@ func laterEntityChange(all []Entry, record *Entry, entity string) *ReviewRecord 
 				r := reviewRecord(e)
 				return &r
 			}
-		}
-	}
-	return nil
-}
-
-// laterFileChange is the newest change after record that changed path.
-func laterFileChange(all []Entry, record *Entry, path string) *ReviewRecord {
-	for i := range all {
-		e := &all[i]
-		if e.ID == record.ID || !e.Created.After(record.Created) || e.After == nil {
-			continue
-		}
-		if e.Before.Files[path] != e.After.Files[path] {
-			r := reviewRecord(e)
-			return &r
 		}
 	}
 	return nil

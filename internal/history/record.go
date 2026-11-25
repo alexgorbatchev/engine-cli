@@ -147,3 +147,27 @@ func Created(ctx context.Context, path string) error {
 	r.entry.Before.Files[abs] = fileState{}
 	return writeEntry(r.dir, r.entry)
 }
+
+// RecordFileChange records the embedded tag values written into one file on the
+// active history entry so later undo reviews can compare and report them.
+func RecordFileChange(ctx context.Context, change FileChange) error {
+	r, _ := ctx.Value(recorderKey{}).(*recorder)
+	if r == nil {
+		return ctx.Err()
+	}
+	abs, err := filepath.Abs(change.Path)
+	if err != nil {
+		return err
+	}
+	change.Path = abs
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.entry.FileChanges {
+		if r.entry.FileChanges[i].Path == abs {
+			r.entry.FileChanges[i] = change
+			return writeEntry(r.dir, r.entry)
+		}
+	}
+	r.entry.FileChanges = append(r.entry.FileChanges, change)
+	return writeEntry(r.dir, r.entry)
+}

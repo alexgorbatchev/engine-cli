@@ -230,3 +230,21 @@ func TestTagEditsValidateBeforeReadingFiles(t *testing.T) {
 		t.Fatalf("missing tool %v", err)
 	}
 }
+
+func TestReadEmbeddedTagsNormalizesYearAndPropagatesErrors(t *testing.T) {
+	ctx := context.Background()
+	tags, err := ReadEmbeddedTags(ctx, func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		if name != "ffprobe" {
+			t.Fatalf("unexpected tool %s", name)
+		}
+		return []byte(`{"format":{"tags":{"TITLE":"Track","YEAR":"2023"}},"streams":[{"codec_type":"audio","codec_name":"mp3","tags":{"GENRE":"House"}}]}`), nil
+	}, "song.mp3")
+	if err != nil || tags["title"] != "Track" || tags["genre"] != "House" || tags["date"] != "2023" {
+		t.Fatalf("tags=%+v err=%v", tags, err)
+	}
+	if _, err := ReadEmbeddedTags(ctx, func(context.Context, string, ...string) ([]byte, error) {
+		return nil, errors.New("probe failed")
+	}, "song.mp3"); err == nil {
+		t.Fatal("accepted failed probe")
+	}
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
@@ -397,11 +398,23 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 			}
 		}
 		itemCtx := progress.Range(ctx, 10+85*float64(done)/float64(changed), 10+85*float64(done+1)/float64(changed))
-		_, err := UpdateFileTags(itemCtx, d, opts.Library, file.Identifier, FileTagOptions{Options: options, Runner: opts.Runner})
+		updated, err := UpdateFileTags(itemCtx, d, opts.Library, file.Identifier, FileTagOptions{Options: options, KeepTrackInfo: true, Runner: opts.Runner})
 		if err != nil {
 			file.Error, file.ErrorCode = err.Error(), progress.ErrorCode(err)
 			result.Failed++
 		} else {
+			fields := make([]history.FieldChange, 0, len(file.Changes))
+			for _, change := range file.Changes {
+				fields = append(fields, history.FieldChange{Field: change.Field, From: change.Before, To: change.After})
+			}
+			if recordErr := history.RecordFileChange(ctx, history.FileChange{
+				Path:    updated.OriginalPath,
+				TrackID: file.TrackID,
+				Title:   file.Title,
+				Fields:  fields,
+			}); recordErr != nil {
+				return result, recordErr
+			}
 			result.Succeeded++
 			result.TrackIDs = append(result.TrackIDs, file.TrackID)
 		}
