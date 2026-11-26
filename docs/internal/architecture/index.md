@@ -30,7 +30,7 @@ The collection-write page includes exact ordinary-playlist positioning among sav
 
 The overview specification cites committed engine-cli `6f724a545fa0944deef7d8e260d0d403549d2d42`, retaining its original `b85be4d87dc1045eca6133f6868e0b13f7bceb62` evidence in a separate card; the HTTP job lifecycle cites `c012308d842940a41e2aad703d31f08c14e02d03`. The collection-write topology cites repair commit `9c73c219e66a760ef38d79ce606e3c233bce9079`. Source links and claims describe those committed revisions and the separately pinned supplements below. Uncommitted integration changes are outside this evidence. The overview groups cooperating packages; it is not a complete package inventory. The collection-write drawing identifies its specialized sync, creation, undo, and preview exclusions explicitly.
 
-The five historical diagram definitions use [Archify](https://github.com/alexgorbatchev/archify) `3.2.1-dev.4` under Node `26.12.0`. Their embedded software notices preserve the Apache 2.0 license and historical MIT grants.
+The diagrams are rendered with [Archify](https://github.com/alexgorbatchev/archify) `3.3.1` under Node `22.22.0`. Their embedded software notices preserve the Apache 2.0 license and historical MIT grants.
 
 ## Viewing
 
@@ -74,7 +74,7 @@ The overview and collection-write capitalization cards cite separately reviewed 
 
 1. Review the diagrams when changing CLI/API ownership, scheduling, mutation safeguards, tool execution, or persistence. Trace affected calls to their actual execution or write sites. Inspect committed bytes before advancing a specification's `meta.repository.revision` or source ranges; do not label working-tree changes as evidence for a commit.
 2. Keep JSON specifications and generated HTML together here and update the table above when adding or removing diagrams. The recipe processes each top-level JSON specification except delivery receipts; extend it when adding diagrams in subdirectories. Preserve the generated HTML bytes rather than formatting renderer output.
-3. Set `ARCHIFY_CLI` to an installed Archify 3.2.1-dev.4 `bin/archify.mjs`, ensure Node is available, then run `just architecture`. Set `ARCHIFY_CHROME` to a supported Chrome/Chromium executable if browser discovery needs help. An unset renderer path, invalid evidence, failed artifact check, or failed/skipped browser gate fails regeneration.
+3. Set `ARCHIFY_CLI` to an installed Archify 3.3.1 `bin/archify.mjs`, ensure Node is available, then run `just architecture`. Set `ARCHIFY_CHROME` to a supported Chrome/Chromium executable if browser discovery needs help. An unset renderer path, invalid evidence, failed artifact check, or failed/skipped browser gate fails regeneration.
 4. Inspect changed drawings before claiming visual review. Automated browser checks validate browser behavior and geometry; they do not establish perceptual quality. Run `just architecture-serve` and verify each changed page's exact URL before delivering it.
 
 Each regeneration run writes its validation and browser receipts into a separate `.tmp/architecture-review/run.*` directory; delivery receipts beside the HTML are ignored. `.archify/` is scratch space. Keep browser captures, renderer installation paths, and verification receipts out of commits.
