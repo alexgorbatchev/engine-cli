@@ -176,7 +176,7 @@ func (t metadataTransform) plan(ctx context.Context, q db.Executor, root string,
 		for i := range e.Values {
 			args = append(args, &e.Values[i])
 		}
-		if err := q.QueryRowContext(ctx, "SELECT originTrackId,originDatabaseUuid,path,filename,lastEditTime,title,artist,album,genre,comment,label,composer,remixer FROM Track WHERE id=?", id).Scan(args...); err != nil {
+		if err := q.QueryRowContext(ctx, "SELECT originTrackId,originDatabaseUuid,path,filename,CAST(lastEditTime AS TEXT),title,artist,album,genre,comment,label,composer,remixer FROM Track WHERE id=?", id).Scan(args...); err != nil {
 			return nil, err
 		}
 		evidence = append(evidence, e)

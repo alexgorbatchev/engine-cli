@@ -163,7 +163,7 @@ func readBatchTrack(ctx context.Context, q db.Executor, id int64, edits []fieldE
 	for i := range text {
 		args = append(args, &text[i])
 	}
-	query := "SELECT originTrackId,originDatabaseUuid,path,lastEditTime,filename,year,rating,key," + strings.Join(transformFields, ",") + " FROM Track WHERE id=?"
+	query := "SELECT originTrackId,originDatabaseUuid,path,CAST(lastEditTime AS TEXT),filename,year,rating,key," + strings.Join(transformFields, ",") + " FROM Track WHERE id=?"
 	if err := q.QueryRowContext(ctx, query, id).Scan(args...); err != nil {
 		return e, "", err
 	}

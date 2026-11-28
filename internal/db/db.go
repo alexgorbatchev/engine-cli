@@ -163,7 +163,7 @@ func getTracks(ctx context.Context, database *sql.DB, where string, args []any) 
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
 		       composer, remixer, key, rating, albumArt, fileType, isAnalyzed, isAvailable,
-		       lastEditTime, albumArtSourceHash
+		       CAST(lastEditTime AS TEXT), albumArtSourceHash
 		FROM Track
  ` + where + `
 		ORDER BY id ASC;
@@ -202,7 +202,7 @@ func GetTrackByID(ctx context.Context, database *sql.DB, id int64) (*Track, erro
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
 		       composer, remixer, key, rating, albumArt, fileType, isAnalyzed, isAvailable,
-		       lastEditTime, albumArtSourceHash
+		       CAST(lastEditTime AS TEXT), albumArtSourceHash
 		FROM Track
 		WHERE id = ?;
 	`
@@ -289,7 +289,7 @@ func GetPlaylistTracks(ctx context.Context, database *sql.DB, listID int64) ([]T
 		SELECT pe.id, pe.nextEntityId, t.id, t.playOrder, t.length, t.bpm, t.year, t.path, t.filename, t.bitrate, t.bpmAnalyzed,
 		       t.albumArtId, t.fileBytes, t.title, t.artist, t.album, t.genre, t.comment, t.label,
 		       t.composer, t.remixer, t.key, t.rating, t.albumArt, t.fileType, t.isAnalyzed, t.isAvailable,
-		       t.lastEditTime, t.albumArtSourceHash
+		       CAST(t.lastEditTime AS TEXT), t.albumArtSourceHash
 		FROM PlaylistEntity pe
 		LEFT JOIN Track t ON t.originTrackId = pe.trackId AND t.originDatabaseUuid = pe.databaseUuid
 		WHERE pe.listId = ?;
@@ -813,7 +813,7 @@ func FindTrack(ctx context.Context, database *sql.DB, idOrPath string) (*Track, 
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
 		       composer, remixer, key, rating, albumArt, fileType, isAnalyzed, isAvailable,
-		       lastEditTime, albumArtSourceHash
+		       CAST(lastEditTime AS TEXT), albumArtSourceHash
 		FROM Track
 		WHERE path = ?;
 	`

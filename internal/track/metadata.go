@@ -160,9 +160,12 @@ type metadataUpdate struct {
 	Values  []any
 }
 
+// metadataEditClock stamps lastEditTime on metadata saves; tests pin it to reproduce a stored time.
+var metadataEditClock = time.Now
+
 func saveMetadata(ctx context.Context, tx *sql.Tx, update metadataUpdate) error {
 	columns := append(update.Columns, "lastEditTime = ?")
-	values := append(update.Values, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), update.ID)
+	values := append(update.Values, metadataEditClock().UTC().Format("2006-01-02T15:04:05.000Z"), update.ID)
 	result, err := tx.ExecContext(ctx, "UPDATE Track SET "+strings.Join(columns, ", ")+" WHERE id = ?", values...)
 	if err != nil {
 		return fmt.Errorf("saving track information: %w", err)
