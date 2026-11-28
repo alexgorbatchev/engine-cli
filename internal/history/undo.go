@@ -58,23 +58,6 @@ type prepareOptions struct {
 	undone map[string]bool
 }
 
-// laterDatabaseImages lists the images of database path before and after each
-// change recorded after e, other than the records this undo also takes back.
-func (o prepareOptions) laterDatabaseImages(e *Entry, path string) []laterImages {
-	var result []laterImages
-	for _, later := range o.history {
-		if later.ID == e.ID || o.undone[later.ID] || later.After == nil || !later.Created.After(e.Created) {
-			continue
-		}
-		before, after := later.Before.Databases[path], later.After.Databases[path]
-		if before.Path == "" || after.Path == "" || before.Hash == after.Hash {
-			continue
-		}
-		result = append(result, laterImages{before: before.Path, after: after.Path})
-	}
-	return result
-}
-
 // planConflict is one later change an undo plan met, in one record.
 type planConflict struct {
 	record   *Entry
@@ -261,7 +244,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			if path == filepath.Join(lib, "Database2", "m.db") {
 				imageOpts.exclusions = opts.exclusions
 				imageOpts.keepLaterTrackInfo = e.Operation == fileTagsOperation
-				imageOpts.later = opts.laterDatabaseImages(e, path)
+				imageOpts.provenance = newTrackProvenance(e, path, opts.history, opts.undone)
 			}
 			err = restoreImageWith(ctx, source, before.Path, after.Path, image, imageOpts)
 			for _, c := range found {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -622,7 +623,10 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 	}
 	bothPresent := orig != nil && written != nil && now != nil
 	for _, col := range cols {
-		if bookkeepingColumns[pc.image.table][col] || sameCell(written[col], now[col]) {
+		// History cannot say which change set an unresolved column, so it is
+		// listed as a later edit even when its value is the one the record wrote.
+		unresolved := slices.Contains(pc.image.fields, col)
+		if bookkeepingColumns[pc.image.table][col] || (!unresolved && sameCell(written[col], now[col])) {
 			continue
 		}
 		if bothPresent && sameCell(orig[col], written[col]) {

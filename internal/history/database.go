@@ -210,6 +210,9 @@ type imageConflict struct {
 	key   []any
 	// wide reports a database-wide change, which has no rows to keep.
 	wide bool
+	// fields names columns a later change may have set although their values
+	// match, because history cannot say which change set them.
+	fields []string
 }
 
 // imageOptions shape one restoration image beyond the policy itself.
@@ -220,19 +223,13 @@ type imageOptions struct {
 	// review plans a database-wide conflict as Undo anyway would, so a review
 	// can report it instead of failing.
 	review bool
-	// keepLaterTrackInfo keeps every Track column a later change set, whatever
-	// the policy, and reports no conflict for it: undoing a file tags write
-	// never takes back a later track info edit.
+	// keepLaterTrackInfo decides every Track row the record updated by
+	// provenance, whatever the policy and whether or not SQLite reports a
+	// conflict, and reports no conflict for the columns it keeps: undoing a
+	// file tags write never takes back a later track info edit.
 	keepLaterTrackInfo bool
-	// later lists the database images of every change recorded after the
-	// undone one that the same undo does not also take back, so a Track column
-	// a later change set is kept even when it set the value the record wrote.
-	later []laterImages
-}
-
-// laterImages are one later change's database images, before and after it.
-type laterImages struct {
-	before, after string
+	// provenance says which change set each Track column's current value.
+	provenance *trackProvenance
 }
 
 func (o imageOptions) record(c imageConflict) {
@@ -338,8 +335,9 @@ func withoutTriggers(c *sqlite.Conn, fn func() error) error {
 // applyInverse applies the inverse of delta to the image open on c, which
 // started as a copy of current, under the image options' conflict policy.
 // A Track row a later change also updated is restored column by column when
-// the policy keeps later changes, or always for keepLaterTrackInfo: columns the
-// later change set keep its values and every other column is restored.
+// the policy keeps later changes, and every Track row the record updated is
+// for keepLaterTrackInfo: columns a later change or an outside edit set, by
+// provenance, keep their values and every other column is restored.
 func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, after string, opts imageOptions) error {
 	force := opts.policy == overwriteConflicts
 	var conflict error
@@ -362,9 +360,6 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, af
 			return sqlite.ChangesetAbort
 		}
 		if op.TableName == "Track" && op.Type == sqlite.OpUpdate && kind == sqlite.ChangesetData && (opts.keepLaterTrackInfo || opts.policy == keepConflicts) {
-			if !opts.keepLaterTrackInfo {
-				opts.record(imageConflict{table: op.TableName, key: key})
-			}
 			merged = append(merged, key)
 			conflict = nil
 			return sqlite.ChangesetReplace
@@ -402,9 +397,45 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, af
 	if err != nil {
 		return errors.Join(conflict, err)
 	}
-	keep, err := laterTrackColumns(ctx, current, after, merged, opts.later)
+	rows := merged
+	if opts.keepLaterTrackInfo {
+		if rows, err = updatedTrackRows(delta); err != nil {
+			return err
+		}
+	}
+	decisions, err := opts.provenance.decide(ctx, current, rows)
 	if err != nil {
 		return err
+	}
+	unresolved := make(map[string][]string, len(decisions))
+	var keep []exclusion
+	for _, d := range decisions {
+		cols := d.keep
+		if len(d.unresolved) > 0 {
+			unresolved[keyIdentity(d.key)] = d.unresolved
+			switch opts.policy {
+			case refuseConflicts:
+				return undoConflict("undo conflict in Track: history cannot say which change set %v; inspect history before using --force", d.unresolved)
+			case keepConflicts:
+				cols = append(cols, d.unresolved...)
+			}
+		}
+		for _, col := range cols {
+			keep = append(keep, exclusion{table: "Track", key: d.key, field: col})
+		}
+	}
+	// A kept later edit is no conflict when undoing a file tags write; columns
+	// history cannot account for are, so a review lists them.
+	if opts.keepLaterTrackInfo {
+		for _, d := range decisions {
+			if len(d.unresolved) > 0 {
+				opts.record(imageConflict{table: "Track", key: d.key, fields: d.unresolved})
+			}
+		}
+	} else {
+		for _, key := range merged {
+			opts.record(imageConflict{table: "Track", key: key, fields: unresolved[keyIdentity(key)]})
+		}
 	}
 	if keep = append(keep, opts.exclusions...); len(keep) > 0 {
 		return keepExcluded(c, current, keep)
@@ -412,100 +443,32 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, af
 	return nil
 }
 
-// laterTrackColumns lists, for each Track row, the columns a later change set:
-// every column a later recorded change changed on that row, even back to the
-// value the undone record wrote, and every column whose value now differs from
-// that value, which also covers changes made outside Engine.
-func laterTrackColumns(ctx context.Context, current, after string, keys [][]any, later []laterImages) ([]exclusion, error) {
-	if len(keys) == 0 {
-		return nil, nil
+// updatedTrackRows lists the key of every Track row delta updates.
+func updatedTrackRows(delta []byte) ([][]any, error) {
+	it, err := sqlite.NewChangesetIterator(bytes.NewReader(delta))
+	if err != nil {
+		return nil, err
 	}
-	set := make([]map[string]bool, len(keys))
-	for i := range set {
-		set[i] = make(map[string]bool)
-	}
-	for _, images := range later {
-		if err := changedTrackColumns(ctx, images, keys, set); err != nil {
-			return nil, err
+	defer it.Close()
+	var keys [][]any
+	for {
+		more, err := it.Next()
+		if err != nil || !more {
+			return keys, err
 		}
-	}
-	c, err := open(ctx, current, sqlite.OpenReadOnly)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	if err := execAttach(c, after); err != nil {
-		return nil, err
-	}
-	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') ORDER BY cid")
-	if err != nil {
-		return nil, err
-	}
-	keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk>0 ORDER BY pk")
-	if err != nil {
-		return nil, err
-	}
-	primary := make(map[string]bool, len(keyCols))
-	for _, col := range keyCols {
-		primary[col] = true
-	}
-	var result []exclusion
-	for i, key := range keys {
-		now, _, err := readRow(c, "main", "Track", cols, keyCols, key)
+		op, err := it.Operation()
 		if err != nil {
 			return nil, err
 		}
-		written, _, err := readRow(c, "previous", "Track", cols, keyCols, key)
-		if err != nil {
-			return nil, err
-		}
-		for _, col := range cols {
-			if !primary[col] && (set[i][col] || !sameCell(now[col], written[col])) {
-				result = append(result, exclusion{table: "Track", key: key, field: col})
-			}
-		}
-	}
-	return result, nil
-}
-
-// changedTrackColumns adds to set, for each Track row in keys, the columns one
-// later change changed on it.
-func changedTrackColumns(ctx context.Context, images laterImages, keys [][]any, set []map[string]bool) error {
-	c, err := open(ctx, images.after, sqlite.OpenReadOnly)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	if err := execAttach(c, images.before); err != nil {
-		return err
-	}
-	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') ORDER BY cid")
-	if err != nil {
-		return err
-	}
-	keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk>0 ORDER BY pk")
-	if err != nil || len(keyCols) == 0 {
-		return err
-	}
-	for i, key := range keys {
-		before, _, err := readRow(c, "previous", "Track", cols, keyCols, key)
-		if err != nil {
-			return err
-		}
-		after, _, err := readRow(c, "main", "Track", cols, keyCols, key)
-		if err != nil {
-			return err
-		}
-		if before == nil || after == nil {
+		if op.TableName != "Track" || op.Type != sqlite.OpUpdate {
 			continue
 		}
-		for _, col := range cols {
-			if !sameCell(before[col], after[col]) {
-				set[i][col] = true
-			}
+		key, err := changeKey(it, op)
+		if err != nil {
+			return nil, err
 		}
+		keys = append(keys, key)
 	}
-	return nil
 }
 
 func restoreMissing(c *sqlite.Conn, it *sqlite.ChangesetIterator, op *sqlite.ChangesetOperation) error {
