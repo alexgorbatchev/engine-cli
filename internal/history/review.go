@@ -223,8 +223,12 @@ func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*
 			cleanup()
 		}
 	}
+	undone := make(map[string]bool, len(targets))
+	for _, target := range targets {
+		undone[target.ID] = true
+	}
 	for i, target := range targets {
-		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current, history: all, readTags: req.ReadFileTags}
+		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current, history: all, readTags: req.ReadFileTags, undone: undone}
 		if review {
 			opts.conflicts = &chain.conflicts
 		}

@@ -242,6 +242,31 @@ func TestUndoSetsFileBytesToTheFileItLeaves(t *testing.T) {
 			t.Fatalf("file %d bytes, track fileBytes %d", info.Size(), size)
 		}
 	})
+	t.Run("Undo anyway with the token of the review that kept the later file", func(t *testing.T) {
+		ctx := t.Context()
+		lib, d, file := fileBytesFixture(t)
+		first := tagWrite(t, lib, file, map[string]string{"title": "B"}, 100, FieldChange{Field: "title", From: "A", To: "B"})
+		_, err := Run(ctx, lib, fileTagsOperation, ScopeCollection, []string{file}, func(ctx context.Context) error {
+			writeJSONTags(t, file, map[string]string{"title": "B", "comment": "Long"}, 160)
+			if _, err := d.Exec("UPDATE Track SET fileBytes=160 WHERE id=1"); err != nil {
+				return err
+			}
+			return RecordFileChange(ctx, FileChange{Path: file, TrackID: 1, Fields: []FieldChange{{Field: "comment", From: "", To: "Long"}}})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		review, err := ReviewUndo(ctx, lib, UndoRequest{IDs: []string{first.ID}, ReadFileTags: readJSONTags})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Undo(ctx, lib, first.ID, UndoOptions{Force: true, PlanToken: review.PlanToken, ReadFileTags: readJSONTags}); err != nil {
+			t.Fatal(err)
+		}
+		if size, _, _, _ := trackRow(t, d); size != 100 {
+			t.Fatalf("fileBytes %d", size)
+		}
+	})
 	t.Run("an embedded-only write that changed the size", func(t *testing.T) {
 		ctx := t.Context()
 		lib, d, file := fileBytesFixture(t)
@@ -359,6 +384,83 @@ func TestUndoOfFileTagsKeepsLaterTrackInfoAndRestoresTakenValues(t *testing.T) {
 				t.Fatalf("artist %q album %q fileBytes %d file %d", artist, album, size, info.Size())
 			}
 		})
+	}
+}
+
+// trackUpdate records one Track info save.
+func trackUpdate(t *testing.T, lib string, d *sql.DB, set string) *Entry {
+	t.Helper()
+	e, err := Run(t.Context(), lib, "track.update", ScopeCollection, nil, func(context.Context) error {
+		_, err := d.Exec("UPDATE Track SET " + set + " WHERE id=1")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestUndoOfFileTagsKeepsALaterSaveOfTheTakenValue(t *testing.T) {
+	ctx := t.Context()
+	lib, d, file := fileBytesFixture(t)
+	// Take writes Artist B and Album; Track info sets Artist C, then B again.
+	first, err := Run(ctx, lib, fileTagsOperation, ScopeCollection, []string{file}, func(ctx context.Context) error {
+		writeJSONTags(t, file, map[string]string{"title": "A", "genre": "House"}, 100)
+		if _, err := d.Exec("UPDATE Track SET artist='B', album='Taken album', lastEditTime='t1' WHERE id=1"); err != nil {
+			return err
+		}
+		return RecordFileChange(ctx, FileChange{Path: file, TrackID: 1, Fields: []FieldChange{{Field: "genre", From: "", To: "House"}}})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trackUpdate(t, lib, d, "artist='C', lastEditTime='t2'")
+	trackUpdate(t, lib, d, "artist='B', lastEditTime='t3'")
+	review, err := ReviewUndo(ctx, lib, UndoRequest{IDs: []string{first.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(review.Conflicts) != 0 || len(review.Changes) != 1 || !slices.Equal(review.Changes[0].Fields, []FieldChange{{Field: "album", From: "Taken album", To: "Album0"}}) {
+		t.Fatalf("conflicts=%+v changes=%+v", review.Conflicts, review.Changes)
+	}
+	if _, err := Undo(ctx, lib, first.ID, UndoOptions{PlanToken: review.PlanToken}); err != nil {
+		t.Fatal(err)
+	}
+	var lastEdit string
+	if err := d.QueryRow("SELECT lastEditTime FROM Track WHERE id=1").Scan(&lastEdit); err != nil {
+		t.Fatal(err)
+	}
+	if _, artist, album, _ := trackRow(t, d); artist != "B" || album != "Album0" || lastEdit != "t3" {
+		t.Fatalf("artist %q album %q lastEditTime %q", artist, album, lastEdit)
+	}
+}
+
+func TestUndoOfSeveralRecordsDoesNotKeepColumnsOneOfThemSet(t *testing.T) {
+	ctx := t.Context()
+	lib, d, file := fileBytesFixture(t)
+	first, err := Run(ctx, lib, fileTagsOperation, ScopeCollection, []string{file}, func(ctx context.Context) error {
+		writeJSONTags(t, file, map[string]string{"title": "A", "genre": "House"}, 100)
+		if _, err := d.Exec("UPDATE Track SET artist='B', lastEditTime='t1' WHERE id=1"); err != nil {
+			return err
+		}
+		return RecordFileChange(ctx, FileChange{Path: file, TrackID: 1, Fields: []FieldChange{{Field: "genre", From: "", To: "House"}}})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := trackUpdate(t, lib, d, "artist='C', lastEditTime='t2'")
+	trackUpdate(t, lib, d, "comment='Later', lastEditTime='t3'")
+	// Undoing the first two records together takes back the second one's
+	// Artist too; only the third record's Comment is a later change to keep.
+	review, err := ReviewUndo(ctx, lib, UndoRequest{IDs: []string{first.ID, second.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Undo(ctx, lib, "", UndoOptions{IDs: []string{first.ID, second.ID}, PlanToken: review.PlanToken}); err != nil {
+		t.Fatal(err)
+	}
+	if _, artist, _, comment := trackRow(t, d); artist != "Artist0" || comment != "Later" {
+		t.Fatalf("artist %q comment %q", artist, comment)
 	}
 }
 

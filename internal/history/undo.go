@@ -53,6 +53,26 @@ type prepareOptions struct {
 	// writes after the record; readTags reads them when history cannot.
 	history  []Entry
 	readTags FileTagReader
+	// undone names every record this undo takes back, so a record undone with
+	// it never counts as a later change to keep.
+	undone map[string]bool
+}
+
+// laterDatabaseImages lists the images of database path before and after each
+// change recorded after e, other than the records this undo also takes back.
+func (o prepareOptions) laterDatabaseImages(e *Entry, path string) []laterImages {
+	var result []laterImages
+	for _, later := range o.history {
+		if later.ID == e.ID || o.undone[later.ID] || later.After == nil || !later.Created.After(e.Created) {
+			continue
+		}
+		before, after := later.Before.Databases[path], later.After.Databases[path]
+		if before.Path == "" || after.Path == "" || before.Hash == after.Hash {
+			continue
+		}
+		result = append(result, laterImages{before: before.Path, after: after.Path})
+	}
+	return result
 }
 
 // planConflict is one later change an undo plan met, in one record.
@@ -241,6 +261,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			if path == filepath.Join(lib, "Database2", "m.db") {
 				imageOpts.exclusions = opts.exclusions
 				imageOpts.keepLaterTrackInfo = e.Operation == fileTagsOperation
+				imageOpts.later = opts.laterDatabaseImages(e, path)
 			}
 			err = restoreImageWith(ctx, source, before.Path, after.Path, image, imageOpts)
 			for _, c := range found {
@@ -252,7 +273,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		}
 		p.databases[path] = image
 	}
-	if e.Scope.capturesDatabases() && len(sizes) > 0 {
+	if e.Scope.capturesDatabases() && len(changedKeys(e.Before.Files, e.After.Files)) > 0 {
 		if err := p.matchFileBytes(ctx, work, opts.current, sizes); err != nil {
 			return fail(err)
 		}
@@ -264,6 +285,10 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 // file has once the plan applies: the restored bytes, or the file as it stays
 // when the plan keeps a later change. The record's own database change cannot
 // do this when the record left the size alone but a later write changed it.
+//
+// The plan always expects the collection database it reads the sizes from, so
+// a reviewed plan's token binds the same database state whether the apply
+// keeps a later file, needing no size change, or restores the saved file.
 func (p *undoPlan) matchFileBytes(ctx context.Context, work string, current map[string]string, sizes map[string]int64) error {
 	engine := filepath.Join(p.library, "Database2", "m.db")
 	image, planned := p.databases[engine]
@@ -281,16 +306,19 @@ func (p *undoPlan) matchFileBytes(ctx context.Context, work string, current map[
 			}
 			return err
 		}
-		updates, err := fileBytesUpdates(ctx, source, p.library, sizes)
-		if err != nil || len(updates) == 0 {
-			return err
-		}
 		if !chained {
 			digest, err := fingerprint(ctx, source)
 			if err != nil {
 				return err
 			}
 			p.expectedDB[engine] = digest
+		}
+		if len(sizes) == 0 {
+			return nil
+		}
+		updates, err := fileBytesUpdates(ctx, source, p.library, sizes)
+		if err != nil || len(updates) == 0 {
+			return err
 		}
 		image = filepath.Join(work, hashText(engine)+".db")
 		if err := copyDatabase(ctx, source, image); err != nil {

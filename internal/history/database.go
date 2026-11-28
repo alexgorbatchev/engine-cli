@@ -224,6 +224,15 @@ type imageOptions struct {
 	// the policy, and reports no conflict for it: undoing a file tags write
 	// never takes back a later track info edit.
 	keepLaterTrackInfo bool
+	// later lists the database images of every change recorded after the
+	// undone one that the same undo does not also take back, so a Track column
+	// a later change set is kept even when it set the value the record wrote.
+	later []laterImages
+}
+
+// laterImages are one later change's database images, before and after it.
+type laterImages struct {
+	before, after string
 }
 
 func (o imageOptions) record(c imageConflict) {
@@ -393,7 +402,7 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, af
 	if err != nil {
 		return errors.Join(conflict, err)
 	}
-	keep, err := laterTrackColumns(ctx, current, after, merged)
+	keep, err := laterTrackColumns(ctx, current, after, merged, opts.later)
 	if err != nil {
 		return err
 	}
@@ -403,11 +412,22 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, af
 	return nil
 }
 
-// laterTrackColumns lists, for each Track row, the columns whose value now
-// differs from the value the undone record left: the columns a later change set.
-func laterTrackColumns(ctx context.Context, current, after string, keys [][]any) ([]exclusion, error) {
+// laterTrackColumns lists, for each Track row, the columns a later change set:
+// every column a later recorded change changed on that row, even back to the
+// value the undone record wrote, and every column whose value now differs from
+// that value, which also covers changes made outside Engine.
+func laterTrackColumns(ctx context.Context, current, after string, keys [][]any, later []laterImages) ([]exclusion, error) {
 	if len(keys) == 0 {
 		return nil, nil
+	}
+	set := make([]map[string]bool, len(keys))
+	for i := range set {
+		set[i] = make(map[string]bool)
+	}
+	for _, images := range later {
+		if err := changedTrackColumns(ctx, images, keys, set); err != nil {
+			return nil, err
+		}
 	}
 	c, err := open(ctx, current, sqlite.OpenReadOnly)
 	if err != nil {
@@ -430,7 +450,7 @@ func laterTrackColumns(ctx context.Context, current, after string, keys [][]any)
 		primary[col] = true
 	}
 	var result []exclusion
-	for _, key := range keys {
+	for i, key := range keys {
 		now, _, err := readRow(c, "main", "Track", cols, keyCols, key)
 		if err != nil {
 			return nil, err
@@ -440,12 +460,52 @@ func laterTrackColumns(ctx context.Context, current, after string, keys [][]any)
 			return nil, err
 		}
 		for _, col := range cols {
-			if !primary[col] && !sameCell(now[col], written[col]) {
+			if !primary[col] && (set[i][col] || !sameCell(now[col], written[col])) {
 				result = append(result, exclusion{table: "Track", key: key, field: col})
 			}
 		}
 	}
 	return result, nil
+}
+
+// changedTrackColumns adds to set, for each Track row in keys, the columns one
+// later change changed on it.
+func changedTrackColumns(ctx context.Context, images laterImages, keys [][]any, set []map[string]bool) error {
+	c, err := open(ctx, images.after, sqlite.OpenReadOnly)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if err := execAttach(c, images.before); err != nil {
+		return err
+	}
+	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') ORDER BY cid")
+	if err != nil {
+		return err
+	}
+	keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk>0 ORDER BY pk")
+	if err != nil || len(keyCols) == 0 {
+		return err
+	}
+	for i, key := range keys {
+		before, _, err := readRow(c, "previous", "Track", cols, keyCols, key)
+		if err != nil {
+			return err
+		}
+		after, _, err := readRow(c, "main", "Track", cols, keyCols, key)
+		if err != nil {
+			return err
+		}
+		if before == nil || after == nil {
+			continue
+		}
+		for _, col := range cols {
+			if !sameCell(before[col], after[col]) {
+				set[i][col] = true
+			}
+		}
+	}
+	return nil
 }
 
 func restoreMissing(c *sqlite.Conn, it *sqlite.ChangesetIterator, op *sqlite.ChangesetOperation) error {
