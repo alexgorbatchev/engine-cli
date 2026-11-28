@@ -94,11 +94,15 @@ type TagEditPlan struct {
 
 // TagEditResult reports an applied edit per file from the plan it applied.
 type TagEditResult struct {
-	Status    string        `json:"status"`
-	Succeeded int           `json:"succeeded"`
-	Failed    int           `json:"failed"`
-	TrackIDs  []int64       `json:"track_ids"`
-	Files     []TagEditFile `json:"files"`
+	Status    string  `json:"status"`
+	Succeeded int     `json:"succeeded"`
+	Failed    int     `json:"failed"`
+	TrackIDs  []int64 `json:"track_ids"`
+	// Files lists each file the write reached: every file whose tags it wrote
+	// or failed to write, and every file whose track info took values. A
+	// file's TrackChanges are only the track info values the write saved, so
+	// they are empty when the file failed or the job stopped before saving them.
+	Files []TagEditFile `json:"files"`
 	// UpdatedTracks counts the tracks whose own info took file values.
 	UpdatedTracks int `json:"updated_tracks"`
 }
@@ -405,6 +409,8 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 			result.Succeeded++
 			result.TrackIDs = append(result.TrackIDs, file.TrackID)
 		}
+		// Track info values are reported once their transaction saves them.
+		file.TrackChanges = []TagChange{}
 		result.Files = append(result.Files, file)
 		done++
 		progress.Item(ctx, "track.tags.edit", done, changed)
@@ -423,6 +429,8 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 
 // takeTrackValues writes the reviewed track info values taken from files, in
 // one transaction after the file writes, skipping files whose write failed.
+// Only after the transaction commits does the result report them: each file's
+// saved TrackChanges, a file that only took values, and UpdatedTracks.
 func takeTrackValues(ctx context.Context, d *sql.DB, plan *TagEditPlan, result *TagEditResult) error {
 	failed := map[string]bool{}
 	for _, file := range result.Files {
@@ -435,6 +443,7 @@ func takeTrackValues(ctx context.Context, d *sql.DB, plan *TagEditPlan, result *
 		return err
 	}
 	defer tx.Rollback()
+	saved := []TagEditFile{}
 	for _, file := range plan.Files {
 		if len(file.TrackChanges) == 0 || failed[file.Identifier] {
 			continue
@@ -455,10 +464,23 @@ func takeTrackValues(ctx context.Context, d *sql.DB, plan *TagEditPlan, result *
 		if err := saveMetadata(ctx, tx, update); err != nil {
 			return err
 		}
+		saved = append(saved, file)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, file := range saved {
 		result.UpdatedTracks++
 		if !slices.Contains(result.TrackIDs, file.TrackID) {
 			result.TrackIDs = append(result.TrackIDs, file.TrackID)
 		}
+		if i := slices.IndexFunc(result.Files, func(reached TagEditFile) bool {
+			return reached.Identifier == file.Identifier
+		}); i >= 0 {
+			result.Files[i].TrackChanges = file.TrackChanges
+			continue
+		}
+		result.Files = append(result.Files, file)
 	}
-	return tx.Commit()
+	return nil
 }

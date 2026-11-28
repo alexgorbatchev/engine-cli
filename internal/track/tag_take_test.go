@@ -72,6 +72,66 @@ func TestTagEditsTakeFileValuesIntoTrackInfo(t *testing.T) {
 	}
 }
 
+func TestTagEditsReportOnlyTheTrackInfoTheySaved(t *testing.T) {
+	f := newTagEditFixture(t)
+	ctx := context.Background()
+	edits := []TagEdit{
+		// A writes its file and takes its artist.
+		{Identifier: "1", Genre: text("Techno"), Take: []string{"artist"}},
+		// B's file write fails, so nothing it carried is saved.
+		{Identifier: "2", Genre: text("Techno"), Take: []string{"artist"}},
+		// C only takes its genre, so it has no file write to report it.
+		{Identifier: "3", Take: []string{"genre"}},
+	}
+	plan, err := PreviewTagEdits(ctx, f.d, edits, f.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.fail = "b.mp3"
+	result, err := ApplyTagEdits(ctx, f.d, edits, plan.PlanToken, f.options())
+	if err != nil || result.Status != "partial" || result.UpdatedTracks != 2 || len(result.Files) != 3 {
+		t.Fatalf("result %+v %v", result, err)
+	}
+	took := map[string][]TagChange{}
+	for _, file := range result.Files {
+		took[file.Identifier] = file.TrackChanges
+	}
+	if want := []TagChange{{Field: "artist", Before: "", After: "Artist"}}; !slices.Equal(took["1"], want) {
+		t.Fatalf("A took %+v", took["1"])
+	}
+	if took["2"] == nil || len(took["2"]) != 0 || result.Files[1].Error == "" {
+		t.Fatalf("failed B reports %+v", result.Files[1])
+	}
+	if want := []TagChange{{Field: "genre", Before: "", After: "House"}}; !slices.Equal(took["3"], want) || result.Files[2].Changes == nil {
+		t.Fatalf("C took %+v", result.Files[2])
+	}
+
+	// Stopping after the last file's write and before track info saves reports no track info.
+	stopped := newTagEditFixture(t)
+	only := []TagEdit{{Identifier: "1", Genre: text("Techno"), Take: []string{"artist"}}}
+	plan, err = PreviewTagEdits(ctx, stopped.d, only, stopped.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	options := stopped.options()
+	options.Runner = func(runCtx context.Context, name string, args ...string) ([]byte, error) {
+		output, err := stopped.run(runCtx, name, args...)
+		if name == "tag-track" && !slices.Contains(args, "inspect") {
+			stop()
+		}
+		return output, err
+	}
+	result, err = ApplyTagEdits(stopCtx, stopped.d, only, plan.PlanToken, options)
+	if err == nil || result.UpdatedTracks != 0 || len(result.Files) != 1 || result.Files[0].TrackChanges == nil || len(result.Files[0].TrackChanges) != 0 {
+		t.Fatalf("stopped result %+v %v", result, err)
+	}
+	if artist, _, _ := trackInfo(t, stopped.d, 1); artist != "" {
+		t.Fatalf("a stopped write took artist %q", artist)
+	}
+}
+
 func TestTagEditsTakeRefusesBadRequestsAndDates(t *testing.T) {
 	f := newTagEditFixture(t)
 	for _, edit := range []TagEdit{
