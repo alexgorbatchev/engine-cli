@@ -3,8 +3,15 @@ package track
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
 // trackInfo reads a track's own artist, genre and year.
@@ -106,29 +113,53 @@ func TestTagEditsReportOnlyTheTrackInfoTheySaved(t *testing.T) {
 		t.Fatalf("C took %+v", result.Files[2])
 	}
 
-	// Stopping after the last file's write and before track info saves reports no track info.
+}
+
+func TestTagEditsStoppedAfterTheLastFileKeepItAndReportNoTakenValues(t *testing.T) {
+	ctx := context.Background()
+	// Stopping once the last file is published, at its progress event and before the track info transaction, keeps
+	// the written file and the track columns its own transaction updated with it, saves no taken value and reports none.
 	stopped := newTagEditFixture(t)
 	only := []TagEdit{{Identifier: "1", Genre: text("Techno"), Take: []string{"artist"}}}
-	plan, err = PreviewTagEdits(ctx, stopped.d, only, stopped.options())
+	plan, err := PreviewTagEdits(ctx, stopped.d, only, stopped.options())
 	if err != nil {
 		t.Fatal(err)
 	}
 	stopCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	options := stopped.options()
-	options.Runner = func(runCtx context.Context, name string, args ...string) ([]byte, error) {
-		output, err := stopped.run(runCtx, name, args...)
-		if name == "tag-track" && !slices.Contains(args, "inspect") {
+	stopCtx = progress.WithReporter(stopCtx, func(event progress.Event) {
+		data, _ := os.ReadFile(filepath.Join(stopped.lib, "a.mp3"))
+		if event.Phase == "track.tags.edit" && event.Processed != nil && string(data) == "tagged" {
 			stop()
 		}
-		return output, err
+	})
+	options := stopped.options()
+	options.Runner = func(runCtx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "ffprobe" {
+			return []byte(`{"format":{"tags":{"title":"Old a.mp3","genre":"Techno"}},"streams":[{"codec_type":"audio","codec_name":"mp3"}]}`), nil
+		}
+		// With progress observed, tag-track reports to a stream; this one closes without events.
+		if target, ok := strings.CutPrefix(strings.Join(args[:min(2, len(args))], " "), "--progress-target tcp://"); ok {
+			conn, err := net.Dial("tcp", target)
+			if err != nil {
+				return nil, err
+			}
+			_ = conn.Close()
+		}
+		return stopped.run(runCtx, name, args...)
 	}
-	result, err = ApplyTagEdits(stopCtx, stopped.d, only, plan.PlanToken, options)
-	if err == nil || result.UpdatedTracks != 0 || len(result.Files) != 1 || result.Files[0].TrackChanges == nil || len(result.Files[0].TrackChanges) != 0 {
+	result, err := ApplyTagEdits(stopCtx, stopped.d, only, plan.PlanToken, options)
+	if !errors.Is(err, context.Canceled) || result.Status != "cancelled" || result.Succeeded != 1 || result.Failed != 0 || result.UpdatedTracks != 0 {
 		t.Fatalf("stopped result %+v %v", result, err)
 	}
-	if artist, _, _ := trackInfo(t, stopped.d, 1); artist != "" {
-		t.Fatalf("a stopped write took artist %q", artist)
+	if len(result.Files) != 1 || result.Files[0].Error != "" || result.Files[0].TrackChanges == nil || len(result.Files[0].TrackChanges) != 0 {
+		t.Fatalf("stopped files %+v", result.Files)
+	}
+	if data, err := os.ReadFile(filepath.Join(stopped.lib, "a.mp3")); err != nil || string(data) != "tagged" {
+		t.Fatalf("the written file was not kept: %q %v", data, err)
+	}
+	if artist, genre, _ := trackInfo(t, stopped.d, 1); artist != "" || genre != "Techno" {
+		t.Fatalf("a stopped write left artist %q and genre %q", artist, genre)
 	}
 }
 

@@ -416,6 +416,10 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 		progress.Item(ctx, "track.tags.edit", done, changed)
 	}
 	if err := takeTrackValues(ctx, d, plan, result); err != nil {
+		// A stop after the last file keeps the written files and saves no taken values.
+		if ctx.Err() != nil {
+			result.Status = "cancelled"
+		}
 		return result, err
 	}
 	if result.Failed > 0 {
