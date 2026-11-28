@@ -23,7 +23,7 @@ type FieldChange struct {
 
 // bookkeepingColumns change with every edit and say nothing about what changed.
 var bookkeepingColumns = map[string]map[string]bool{
-	"Track":          {"lastEditTime": true, "fileBytes": true, "isMetadataOfPackedTrackChanged": true, "isPerfomanceDataOfPackedTrackChanged": true, "albumArtSourceHash": true},
+	"Track":          {"lastEditTime": true, "isMetadataOfPackedTrackChanged": true, "isPerfomanceDataOfPackedTrackChanged": true, "albumArtSourceHash": true},
 	"Playlist":       {"lastEditTime": true, "nextListId": true},
 	"PlaylistEntity": {"nextEntityId": true, "membershipReference": true},
 	"Smartlist":      {"lastEditTime": true, "nextListUuid": true, "nextPlaylistPath": true},

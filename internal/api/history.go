@@ -8,7 +8,6 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/backup"
 	"github.com/alexgorbatchev/engine-cli/internal/duplicate"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
-	"github.com/alexgorbatchev/engine-cli/internal/track"
 )
 
 type undoParams struct {
@@ -79,9 +78,6 @@ func (s *Server) historyOperations() []operation {
 			lib := library(p.Library)
 			req := p.request()
 			if p.DryRun {
-				req.ReadFileTags = func(ctx context.Context, path string) (map[string]string, error) {
-					return track.ReadEmbeddedTags(ctx, s.config.ToolRunner, path)
-				}
 				return history.ReviewUndo(ctx, lib, req)
 			}
 			entry, err := history.Undo(ctx, lib, "", history.UndoOptions{

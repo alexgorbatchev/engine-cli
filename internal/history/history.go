@@ -44,23 +44,12 @@ type Entry struct {
 	GroupID string `json:"group_id,omitempty"`
 	// UndoOfIDs lists every record an undo of several records reversed;
 	// PlanToken is the reviewed plan it applied, for Check again.
-	UndoOfIDs   []string     `json:"undo_of_ids,omitempty"`
-	PlanToken   string       `json:"plan_token,omitempty"`
-	Entities    []Entity     `json:"entities,omitempty"`
-	Moves       []fileMove   `json:"moves,omitempty"`
-	FileChanges []FileChange `json:"file_changes,omitempty"`
-	Before      *snapshot    `json:"before"`
-	After       *snapshot    `json:"after,omitempty"`
-}
-
-// FileChange records the embedded tag values an operation wrote into one file,
-// so undo reviews and forced-undo confirmations can name the values they
-// overwrite and restore.
-type FileChange struct {
-	Path    string        `json:"path"`
-	TrackID int64         `json:"track_id,omitempty"`
-	Title   string        `json:"title,omitempty"`
-	Fields  []FieldChange `json:"fields,omitempty"`
+	UndoOfIDs []string   `json:"undo_of_ids,omitempty"`
+	PlanToken string     `json:"plan_token,omitempty"`
+	Entities  []Entity   `json:"entities,omitempty"`
+	Moves     []fileMove `json:"moves,omitempty"`
+	Before    *snapshot  `json:"before"`
+	After     *snapshot  `json:"after,omitempty"`
 }
 
 // Entry IDs are random, hex encoded, and name the entry and its work directory.

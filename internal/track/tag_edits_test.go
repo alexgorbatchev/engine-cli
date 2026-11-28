@@ -234,24 +234,6 @@ func TestTagEditsValidateBeforeReadingFiles(t *testing.T) {
 	}
 }
 
-func TestReadEmbeddedTagsNormalizesYearAndPropagatesErrors(t *testing.T) {
-	ctx := context.Background()
-	tags, err := ReadEmbeddedTags(ctx, func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		if name != "ffprobe" {
-			t.Fatalf("unexpected tool %s", name)
-		}
-		return []byte(`{"format":{"tags":{"TITLE":"Track","YEAR":"2023"}},"streams":[{"codec_type":"audio","codec_name":"mp3","tags":{"GENRE":"House"}}]}`), nil
-	}, "song.mp3")
-	if err != nil || tags["title"] != "Track" || tags["genre"] != "House" || tags["date"] != "2023" {
-		t.Fatalf("tags=%+v err=%v", tags, err)
-	}
-	if _, err := ReadEmbeddedTags(ctx, func(context.Context, string, ...string) ([]byte, error) {
-		return nil, errors.New("probe failed")
-	}, "song.mp3"); err == nil {
-		t.Fatal("accepted failed probe")
-	}
-}
-
 func TestTagEditsThreeTitlesPreserveOtherEmbeddedTagsInRealFiles(t *testing.T) {
 	for _, tool := range []string{"ffmpeg", "ffprobe", "tag-track"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -361,7 +343,7 @@ func TestTagEditsThreeTitlesPreserveOtherEmbeddedTagsInRealFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		beforeInspected := inspect(path)
-		beforeProbed, err := ReadEmbeddedTags(ctx, realRunner, path)
+		beforeProbed, err := probeEmbeddedTags(ctx, realRunner, path)
 		if err != nil {
 			t.Fatalf("ffprobe %s: %v", s.name, err)
 		}
@@ -462,7 +444,7 @@ func TestTagEditsThreeTitlesPreserveOtherEmbeddedTagsInRealFiles(t *testing.T) {
 			}
 		}
 
-		afterProbed, err := ReadEmbeddedTags(ctx, realRunner, snap.path)
+		afterProbed, err := probeEmbeddedTags(ctx, realRunner, snap.path)
 		if err != nil {
 			t.Fatalf("ffprobe after %s: %v", s.name, err)
 		}
@@ -479,8 +461,9 @@ func TestTagEditsThreeTitlesPreserveOtherEmbeddedTagsInRealFiles(t *testing.T) {
 		if err := d.QueryRow(`SELECT title FROM Track WHERE id=?`, i+1).Scan(&dbTitle); err != nil {
 			t.Fatal(err)
 		}
-		if dbTitle != s.curated {
-			t.Fatalf("%s Track.title=%q want curated %q", s.name, dbTitle, s.curated)
+		// A file tag write refreshes the edited track info fields from the file.
+		if dbTitle != s.newTitle {
+			t.Fatalf("%s Track.title=%q want written %q", s.name, dbTitle, s.newTitle)
 		}
 	}
 
@@ -498,4 +481,24 @@ func TestTagEditsThreeTitlesPreserveOtherEmbeddedTagsInRealFiles(t *testing.T) {
 	if !slices.Equal(audioFiles, []string{"one.mp3", "three.m4a", "two.flac"}) {
 		t.Fatalf("unexpected audio files in library: %v", audioFiles)
 	}
+}
+
+// probeEmbeddedTags reads a file's embedded tags with ffprobe, independently of
+// tag-track, as lowercase keys with the year standing in for a missing date.
+func probeEmbeddedTags(ctx context.Context, runner func(context.Context, string, ...string) ([]byte, error), path string) (map[string]string, error) {
+	probe, err := probeUpgrade(ctx, runner, path)
+	if err != nil {
+		return nil, err
+	}
+	tags := map[string]string{}
+	for _, stream := range probe.Streams {
+		if stream.CodecType == "audio" {
+			mergeUpgradeTags(tags, stream.Tags)
+		}
+	}
+	mergeUpgradeTags(tags, probe.Format.Tags)
+	if tags["date"] == "" && tags["year"] != "" {
+		tags["date"] = tags["year"]
+	}
+	return tags, nil
 }

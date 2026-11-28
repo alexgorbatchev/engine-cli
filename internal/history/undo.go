@@ -27,7 +27,6 @@ type undoPlan struct {
 	moves         []fileMove
 	databases     map[string]string
 	files         map[string]fileState
-	fileChanges   map[string]FileChange
 	expectedDB    map[string]string
 	expectedFiles map[string]fileState
 }
@@ -73,7 +72,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		return nil, nil, err
 	}
 	cleanup := func() { os.RemoveAll(work) }
-	p := &undoPlan{library: lib, databases: make(map[string]string), files: make(map[string]fileState), fileChanges: make(map[string]FileChange), expectedDB: make(map[string]string), expectedFiles: make(map[string]fileState)}
+	p := &undoPlan{library: lib, databases: make(map[string]string), files: make(map[string]fileState), expectedDB: make(map[string]string), expectedFiles: make(map[string]fileState)}
 	fail := func(err error) (*undoPlan, func(), error) { cleanup(); return nil, nil, err }
 	moveForce := force
 	if opts.conflicts != nil {
@@ -111,9 +110,6 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			}
 		}
 		p.files[path] = e.Before.Files[path]
-		if fc, ok := entryFileChange(e, path); ok {
-			p.fileChanges[path] = invertFileChange(fc)
-		}
 		if state := p.files[path]; state.Hash != "" {
 			saved, err := fileHash(filepath.Join(dir, "objects", state.Hash))
 			if err != nil || saved.Hash != state.Hash {
@@ -299,11 +295,6 @@ func (p *undoPlan) applyHeld(ctx context.Context, objects string) (err error) {
 		}
 		if err := restoreAffected(ctx, path, objects, state); err != nil {
 			return err
-		}
-		if fc, ok := p.fileChanges[path]; ok {
-			if err := RecordFileChange(ctx, fc); err != nil {
-				return err
-			}
 		}
 	}
 	for path, image := range p.databases {

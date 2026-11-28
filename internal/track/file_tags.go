@@ -21,11 +21,7 @@ import (
 type FileTagOptions struct {
 	Options     acquire.TagOptions
 	ArtworkOnly bool
-	// KeepTrackInfo updates only fileBytes in the collection database, leaving
-	// track metadata columns and lastEditTime untouched so file tag writes stay
-	// independent of Edit track info.
-	KeepTrackInfo bool
-	Runner        enginesync.CommandRunner
+	Runner      enginesync.CommandRunner
 }
 type FileTagResult struct {
 	TrackID int64 `json:"track_id"`
@@ -118,13 +114,9 @@ func UpdateFileTags(ctx context.Context, d *sql.DB, lib, identifier string, opts
 		return report, err
 	}
 	defer tx.Rollback()
-	columns := []string{"fileBytes=?"}
-	values := []any{info.Size()}
-	if !opts.KeepTrackInfo {
-		columns = append(columns, "lastEditTime=?")
-		values = append(values, time.Now().UTC().Format(time.RFC3339Nano))
-	}
-	if !opts.ArtworkOnly && !opts.KeepTrackInfo {
+	columns := []string{"fileBytes=?", "lastEditTime=?"}
+	values := []any{info.Size(), time.Now().UTC().Format(time.RFC3339Nano)}
+	if !opts.ArtworkOnly {
 		tags := map[string]string{}
 		for _, stream := range probe.Streams {
 			if stream.CodecType == "audio" {
@@ -218,27 +210,4 @@ func taggedArtwork(ctx context.Context, runner enginesync.CommandRunner, path st
 		return nil, fmt.Errorf("reading tagged artwork: %w", err)
 	}
 	return artwork.Prepare(ctx, data, artwork.CommandRunner(runner))
-}
-
-// ReadEmbeddedTags probes an audio file with ffprobe and returns normalized
-// lowercase embedded tag values for undo conflict reviews.
-func ReadEmbeddedTags(ctx context.Context, runner enginesync.CommandRunner, path string) (map[string]string, error) {
-	if runner == nil {
-		runner = defaultUpgradeRunner
-	}
-	probe, err := probeUpgrade(ctx, runner, path)
-	if err != nil {
-		return nil, err
-	}
-	tags := map[string]string{}
-	for _, stream := range probe.Streams {
-		if stream.CodecType == "audio" {
-			mergeUpgradeTags(tags, stream.Tags)
-		}
-	}
-	mergeUpgradeTags(tags, probe.Format.Tags)
-	if tags["date"] == "" && tags["year"] != "" {
-		tags["date"] = tags["year"]
-	}
-	return tags, nil
 }
