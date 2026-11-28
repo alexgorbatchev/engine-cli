@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -237,14 +238,19 @@ func keepsLaterTrackInfo(record *Entry) bool {
 
 // laterTrackColumns selects, per Track column, the rows whose value the undone
 // record wrote (written differs from original) and a later change replaced
-// (later differs from written). fileBytes is left out: it changes only with
-// the file, whose own conflict decides it.
+// (later differs from written).
 const laterTrackColumns = `SELECT w.%[2]s FROM written.Track w JOIN original.Track o ON o.%[2]s IS w.%[2]s JOIN later.Track l ON l.%[2]s IS w.%[2]s WHERE w.%[1]s IS NOT o.%[1]s AND l.%[1]s IS NOT w.%[1]s`
 
 // laterTrackInfo plans the image with each later-edited Track column set back
 // to the value the record wrote, so the inverse change meets no conflict there,
 // and returns the restore that puts the later values back once it is applied.
-func laterTrackInfo(c *sqlite.Conn, current, after string) (func() error, error) {
+// fileBytes follows the file rather than track info: a later write to the file
+// changes its size, and the file's own conflict decides whether the undo keeps
+// that write or restores the pre-change bytes. restoresFile reports the latter,
+// so the inverse change restores the pre-change size; otherwise the later size
+// stays. Either way the rest of the row, such as a taken value nothing changed
+// since, is restored rather than skipped along with the size.
+func laterTrackInfo(c *sqlite.Conn, current, after string, restoresFile bool) (func() error, error) {
 	tables, err := queryStrings(c, "SELECT name FROM sqlite_schema WHERE type='table' AND name='Track'")
 	if err != nil || len(tables) == 0 {
 		return func() error { return nil }, err
@@ -253,9 +259,13 @@ func laterTrackInfo(c *sqlite.Conn, current, after string) (func() error, error)
 	if err != nil || len(keys) != 1 {
 		return func() error { return nil }, err
 	}
-	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk=0 AND name<>'fileBytes' ORDER BY cid")
+	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk=0 ORDER BY cid")
 	if err != nil {
 		return nil, err
+	}
+	kept := cols
+	if restoresFile {
+		kept = slices.DeleteFunc(slices.Clone(cols), func(col string) bool { return col == "fileBytes" })
 	}
 	for name, path := range map[string]string{"written": after, "later": current} {
 		if err := sqlitex.ExecuteTransient(c, "ATTACH ? AS "+name, &sqlitex.ExecOptions{Args: []any{path}}); err != nil {
@@ -263,7 +273,7 @@ func laterTrackInfo(c *sqlite.Conn, current, after string) (func() error, error)
 		}
 	}
 	key := quote(keys[0])
-	set := func(source string) error {
+	set := func(source string, cols []string) error {
 		for _, col := range cols {
 			column := quote(col)
 			q := "UPDATE main.Track SET " + column + "=(SELECT s." + column + " FROM " + source + ".Track s WHERE s." + key + " IS main.Track." + key + ") WHERE " + key + " IN (" + fmt.Sprintf(laterTrackColumns, column, key) + ")"
@@ -273,11 +283,11 @@ func laterTrackInfo(c *sqlite.Conn, current, after string) (func() error, error)
 		}
 		return nil
 	}
-	if err := set("written"); err != nil {
+	if err := set("written", cols); err != nil {
 		return nil, err
 	}
 	return func() error {
-		err := set("later")
+		err := set("later", kept)
 		for _, name := range []string{"written", "later"} {
 			err = errors.Join(err, sqlitex.ExecuteTransient(c, "DETACH "+name, nil))
 		}
@@ -367,7 +377,7 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 	}
 	restoreLater := func() error { return nil }
 	if opts.keepLaterTrackInfo {
-		if restoreLater, err = laterTrackInfo(c, current, after); err != nil {
+		if restoreLater, err = laterTrackInfo(c, current, after, force); err != nil {
 			return err
 		}
 	}
