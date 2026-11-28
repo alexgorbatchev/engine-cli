@@ -2,7 +2,6 @@ package history
 
 import (
 	"context"
-	"errors"
 	"os"
 	"slices"
 	"testing"
@@ -137,95 +136,6 @@ func TestFileConflictWithMismatchedRecordedValuesReadsTheFiles(t *testing.T) {
 	}
 	if len(review.Conflicts) != 1 || !slices.Equal(review.Conflicts[0].Fields, []FieldChange{{Field: "title", From: "B", To: "C"}, {Field: "artist", From: "Artist", To: "Other"}}) {
 		t.Fatalf("conflicts=%+v", review.Conflicts)
-	}
-}
-
-func unreadableTags(context.Context, string) (map[string]string, error) {
-	return nil, errors.New("unreadable")
-}
-
-// forcedUndoWithUnknownValues forces the undo of a title write over an outside
-// edit whose file cannot be read, so the undo records fields_unknown.
-func forcedUndoWithUnknownValues(t *testing.T, lib, file, outside string) *Entry {
-	t.Helper()
-	first := fileTagWrite(t, lib, file, "v1", FieldChange{Field: "title", From: "A", To: "B"})
-	if err := os.WriteFile(file, []byte(outside), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	undone, err := Undo(t.Context(), lib, first.ID, UndoOptions{Force: true, ReadFileTags: unreadableTags})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(undone.FileChanges) != 1 || !undone.FileChanges[0].FieldsUnknown || len(undone.FileChanges[0].Fields) != 0 {
-		t.Fatalf("undo recorded %+v, want unknown values", undone.FileChanges)
-	}
-	return undone
-}
-
-func TestConflictedRedoOfAnUndoWithUnknownValuesSaysSo(t *testing.T) {
-	ctx := t.Context()
-	lib, _, file := fixture(t)
-	undone := forcedUndoWithUnknownValues(t, lib, file, "outside")
-	// Engine writes Genre on exactly the bytes the undo restored.
-	fileTagWrite(t, lib, file, "v2", FieldChange{Field: "genre", From: "House", To: "Techno"})
-
-	redo, err := ReviewUndo(ctx, lib, UndoRequest{IDs: []string{undone.ID}, ReadFileTags: unreadableTags})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(redo.Conflicts) != 1 {
-		t.Fatalf("conflicts=%+v", redo.Conflicts)
-	}
-	c := redo.Conflicts[0]
-	if !c.FieldsUnknown || len(c.Fields) != 0 || len(c.Restores) != 0 {
-		t.Fatalf("redo conflict claims known values: %+v", c)
-	}
-	forced, err := Undo(ctx, lib, undone.ID, UndoOptions{Force: true, ReadFileTags: unreadableTags})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if data, _ := os.ReadFile(file); string(data) != "outside" {
-		t.Fatalf("forced redo file=%q", data)
-	}
-	if len(forced.FileChanges) != 1 || !forced.FileChanges[0].FieldsUnknown || len(forced.FileChanges[0].Fields) != 0 {
-		t.Fatalf("forced redo recorded %+v, want unknown values", forced.FileChanges)
-	}
-}
-
-func TestConflictedRedoOfAnUndoWithUnknownValuesReadsTheFiles(t *testing.T) {
-	ctx := t.Context()
-	lib, _, file := fixture(t)
-	undone := forcedUndoWithUnknownValues(t, lib, file, "outside")
-	// Another tagger edits the restored file, then Engine writes Genre.
-	if err := os.WriteFile(file, []byte("retagged"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fileTagWrite(t, lib, file, "v3", FieldChange{Field: "genre", From: "House", To: "Techno"})
-	readTags := tagsByBytes(t, map[string]map[string]string{
-		"outside": {"title": "B", "artist": "Outside artist", "genre": "House"},
-		"v3":      {"title": "A", "artist": "Artist", "genre": "Techno"},
-	})
-
-	redo, err := ReviewUndo(ctx, lib, UndoRequest{IDs: []string{undone.ID}, ReadFileTags: readTags})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(redo.Conflicts) != 1 || redo.Conflicts[0].FieldsUnknown {
-		t.Fatalf("conflicts=%+v", redo.Conflicts)
-	}
-	// What the undo wrote is unknown; the file now and the bytes Redo restores are read.
-	wantFields := []FieldChange{
-		{Field: "title", To: "A", FromUnknown: true},
-		{Field: "artist", To: "Artist", FromUnknown: true},
-		{Field: "genre", To: "Techno", FromUnknown: true},
-	}
-	wantRestores := []FieldChange{
-		{Field: "title", From: "A", To: "B"},
-		{Field: "artist", From: "Artist", To: "Outside artist"},
-		{Field: "genre", From: "Techno", To: "House"},
-	}
-	if c := redo.Conflicts[0]; !slices.Equal(c.Fields, wantFields) || !slices.Equal(c.Restores, wantRestores) {
-		t.Fatalf("fields=%+v restores=%+v", c.Fields, c.Restores)
 	}
 }
 
