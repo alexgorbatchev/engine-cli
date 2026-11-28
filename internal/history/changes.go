@@ -14,11 +14,15 @@ import (
 
 // FieldChange is one column a change moves from one value to another. Binary
 // columns, such as beat grids and cues, report the field without values.
+// FromUnknown reports that history cannot tell the starting value, such as the
+// value an operation that predates recorded file tag values wrote into a file;
+// From is then null.
 type FieldChange struct {
-	Field  string `json:"field"`
-	From   any    `json:"from"`
-	To     any    `json:"to"`
-	Binary bool   `json:"binary,omitempty"`
+	Field       string `json:"field"`
+	From        any    `json:"from"`
+	To          any    `json:"to"`
+	Binary      bool   `json:"binary,omitempty"`
+	FromUnknown bool   `json:"from_unknown,omitempty"`
 }
 
 // bookkeepingColumns change with every edit and say nothing about what changed.

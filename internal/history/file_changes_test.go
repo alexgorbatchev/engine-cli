@@ -130,13 +130,21 @@ func TestFileChangesArePortableAndDescribeUndoConflicts(t *testing.T) {
 		t.Fatalf("diskReview=%+v", diskReview.Conflicts)
 	}
 
-	// Forced undo restores the original bytes and records inverted FileChanges on the undo entry.
+	// A forced undo over an outside edit, with no way to read the file's tags,
+	// records its values as unknown instead of the inverse of the undone write.
 	undone, err := Undo(ctx, moved, first.ID, UndoOptions{Force: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(undone.FileChanges) != 1 || undone.FileChanges[0].Fields[0] != (FieldChange{Field: "title", From: "First", To: "Before"}) {
+	if len(undone.FileChanges) != 1 || !undone.FileChanges[0].FieldsUnknown || len(undone.FileChanges[0].Fields) != 0 {
 		t.Fatalf("undone.FileChanges=%+v", undone.FileChanges)
+	}
+	redo, err := ReviewUndo(ctx, moved, UndoRequest{IDs: []string{undone.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(redo.Files) != 1 || !redo.Files[0].FieldsUnknown || len(redo.Files[0].Fields) != 0 {
+		t.Fatalf("redo.Files=%+v", redo.Files)
 	}
 
 	// External edits with unreadable files still report the conflict cleanly without failing the review.

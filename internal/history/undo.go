@@ -199,6 +199,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			imageOpts := imageOptions{policy: opts.policy, conflicts: &found, review: opts.conflicts != nil}
 			if path == filepath.Join(lib, "Database2", "m.db") {
 				imageOpts.exclusions = opts.exclusions
+				imageOpts.keepLaterTrackInfo = keepsLaterTrackInfo(e)
 			}
 			err = restoreImageWith(ctx, source, before.Path, after.Path, image, imageOpts)
 			for _, c := range found {
@@ -211,6 +212,39 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		p.databases[path] = image
 	}
 	return p, cleanup, nil
+}
+
+// recordForcedFileValues replaces the tag values a forced undo records for each
+// file it restores over a later edit. Such an undo moves the file from its
+// values now to its pre-change values, not back along the record it reverses,
+// so its own history entry, and the Redo reviewed from it, must state exactly
+// those values. Values it cannot establish are recorded as unknown.
+func recordForcedFileValues(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, plan *undoPlan, readTags func(context.Context, string) (map[string]string, error)) error {
+	for _, target := range targets {
+		for _, path := range changedKeys(target.Before.Files, target.After.Files) {
+			if _, restored := plan.files[path]; !restored {
+				continue
+			}
+			current, err := fileHash(path)
+			if err != nil {
+				return err
+			}
+			if current == target.After.Files[path] {
+				continue
+			}
+			var conflict ReviewConflict
+			known, err := describeFileConflict(ctx, lib, dir, all, planConflict{record: target, file: path}, readTags, &conflict)
+			if err != nil {
+				return err
+			}
+			change := FileChange{Path: path, TrackID: conflict.TrackID, Title: conflict.Title, FieldsUnknown: !known}
+			if known {
+				change.Fields = conflict.Restores
+			}
+			plan.fileChanges[path] = change
+		}
+	}
+	return nil
 }
 
 func (p *undoPlan) apply(ctx context.Context, objects string) error {

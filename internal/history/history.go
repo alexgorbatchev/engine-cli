@@ -55,12 +55,15 @@ type Entry struct {
 
 // FileChange records the embedded tag values an operation wrote into one file,
 // so undo reviews and forced-undo confirmations can name the values they
-// overwrite and restore.
+// overwrite and restore. FieldsUnknown reports a change whose values could not
+// be read, such as a forced undo over a file Engine could not inspect; Fields
+// is then empty.
 type FileChange struct {
-	Path    string        `json:"path"`
-	TrackID int64         `json:"track_id,omitempty"`
-	Title   string        `json:"title,omitempty"`
-	Fields  []FieldChange `json:"fields,omitempty"`
+	Path          string        `json:"path"`
+	TrackID       int64         `json:"track_id,omitempty"`
+	Title         string        `json:"title,omitempty"`
+	Fields        []FieldChange `json:"fields,omitempty"`
+	FieldsUnknown bool          `json:"fields_unknown,omitempty"`
 }
 
 // Entry IDs are random, hex encoded, and name the entry and its work directory.
@@ -373,6 +376,11 @@ type UndoOptions struct {
 	PlanToken string
 	// Prepare runs under the history owner after validation, before Undo captures its snapshot.
 	Prepare func(context.Context) error
+	// ReadFileTags reads embedded tag fields from an audio file. A forced undo
+	// uses it to record the tag values it actually restores over a file a later
+	// change edited outside recorded history; without it, or when it fails, the
+	// undo records those values as unknown.
+	ReadFileTags func(ctx context.Context, path string) (map[string]string, error)
 }
 
 type undoDetailsKey struct{}
@@ -455,6 +463,11 @@ func Undo(ctx context.Context, lib, id string, opts UndoOptions) (result *Entry,
 		}
 		if token != opts.PlanToken {
 			return nil, &progress.Error{Code: UndoPlanStaleCode, Cause: errors.New("the library or its history changed after this undo was reviewed; review it again")}
+		}
+	}
+	if req.Force {
+		if err := recordForcedFileValues(ctx, abs, dir, all, targets, chain.plan, opts.ReadFileTags); err != nil {
+			return nil, err
 		}
 	}
 	if opts.Prepare != nil {

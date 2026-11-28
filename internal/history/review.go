@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -92,13 +93,16 @@ type ReviewCounts struct {
 	Memberships int `json:"memberships"`
 }
 
-// ReviewFile is a library file an undo restores or removes.
+// ReviewFile is a library file an undo restores or removes. Fields go from the
+// file's current tag value (From) to the value the undo restores (To);
+// FieldsUnknown reports that history does not know which values change.
 type ReviewFile struct {
-	Path    string        `json:"path"`
-	Action  string        `json:"action"`
-	TrackID int64         `json:"track_id,omitempty"`
-	Title   string        `json:"title,omitempty"`
-	Fields  []FieldChange `json:"fields,omitempty"`
+	Path          string        `json:"path"`
+	Action        string        `json:"action"`
+	TrackID       int64         `json:"track_id,omitempty"`
+	Title         string        `json:"title,omitempty"`
+	Fields        []FieldChange `json:"fields,omitempty"`
+	FieldsUnknown bool          `json:"fields_unknown,omitempty"`
 }
 
 // ReviewMove is a file an undo moves back.
@@ -395,6 +399,7 @@ func describePlan(ctx context.Context, lib string, plan *undoPlan, review *UndoR
 			rf.TrackID = fc.TrackID
 			rf.Title = fc.Title
 			rf.Fields = fc.Fields
+			rf.FieldsUnknown = fc.FieldsUnknown
 		}
 		if rf.Title == "" || rf.TrackID == 0 {
 			id, title := trackForFile(ctx, lib, path)
@@ -535,7 +540,7 @@ func describeConflicts(ctx context.Context, lib, dir string, all []Entry, found 
 			conflict.Kind, conflict.Path, conflict.Blocking = "move", pc.file, true
 		case pc.file != "":
 			conflict.Kind, conflict.Path = "file", pc.file
-			if err := describeFileConflict(ctx, lib, dir, all, pc, readTags, &conflict); err != nil {
+			if _, err := describeFileConflict(ctx, lib, dir, all, pc, readTags, &conflict); err != nil {
 				return err
 			}
 		case pc.image.wide:
@@ -609,8 +614,11 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 		return false, err
 	}
 	bothPresent := orig != nil && written != nil && now != nil
+	// The undo keeps later Track info of a file tags write, so none of it is
+	// overwritten; only the file's own conflict remains.
+	keptTrackInfo := bothPresent && pc.image.table == "Track" && keepsLaterTrackInfo(pc.record)
 	for _, col := range cols {
-		if bookkeepingColumns[pc.image.table][col] || sameCell(written[col], now[col]) {
+		if keptTrackInfo || bookkeepingColumns[pc.image.table][col] || sameCell(written[col], now[col]) {
 			continue
 		}
 		if bothPresent && sameCell(orig[col], written[col]) {
@@ -680,7 +688,7 @@ func entryFileChange(e *Entry, path string) (FileChange, bool) {
 }
 
 func invertFileChange(fc FileChange) FileChange {
-	inverted := FileChange{Path: fc.Path, TrackID: fc.TrackID, Title: fc.Title, Fields: make([]FieldChange, len(fc.Fields))}
+	inverted := FileChange{Path: fc.Path, TrackID: fc.TrackID, Title: fc.Title, FieldsUnknown: fc.FieldsUnknown, Fields: make([]FieldChange, len(fc.Fields))}
 	for i, field := range fc.Fields {
 		inverted.Fields[i] = FieldChange{Field: field.Field, From: field.To, To: field.From, Binary: field.Binary}
 	}
@@ -715,10 +723,14 @@ func trackForFile(ctx context.Context, lib, path string) (int64, string) {
 	return id, title
 }
 
-func describeFileConflict(ctx context.Context, lib, dir string, all []Entry, pc planConflict, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) error {
+// describeFileConflict names a file a later change touched: its track, the
+// later record when recorded history explains the file as it is now, and the
+// tag values from either that history or the files themselves. It reports
+// whether it knows the file's current and restored values.
+func describeFileConflict(ctx context.Context, lib, dir string, all []Entry, pc planConflict, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) (bool, error) {
 	current, err := fileHash(pc.file)
 	if err != nil {
-		return err
+		return false, err
 	}
 	later := laterFileEntries(all, pc.record, pc.file)
 	if len(later) > 0 && later[len(later)-1].After.Files[pc.file] == current {
@@ -751,13 +763,13 @@ func describeFileConflict(ctx context.Context, lib, dir string, all []Entry, pc 
 	if conflict.Title == "" {
 		conflict.Title = filepath.Base(pc.file)
 	}
-	if conflict.Later != nil && hasBase && describeFileConflictFromHistory(baseChange, later, pc.file, conflict) {
-		return nil
+	if conflict.Later != nil && hasBase && describeFileConflictFromHistory(pc.record, baseChange, later, pc.file, conflict) {
+		return true, nil
 	}
 	if readTags != nil {
-		describeFileConflictFromDisk(ctx, dir, pc, baseChange, hasBase, current, readTags, conflict)
+		return describeFileConflictFromDisk(ctx, dir, pc, baseChange, hasBase, current, readTags, conflict), nil
 	}
-	return nil
+	return false, nil
 }
 
 func laterFileEntries(all []Entry, record *Entry, path string) []*Entry {
@@ -775,11 +787,21 @@ func laterFileEntries(all []Entry, record *Entry, path string) []*Entry {
 	return result
 }
 
-func describeFileConflictFromHistory(base FileChange, later []*Entry, path string, conflict *ReviewConflict) bool {
+// describeFileConflictFromHistory describes a file conflict from the tag values
+// recorded history wrote, but only when that history accounts for every change
+// to the file: each later record must start from the bytes, and the values, the
+// previous one left. A gap means something outside Engine edited the file in
+// between, and only the files themselves can tell what a forced undo erases.
+func describeFileConflictFromHistory(record *Entry, base FileChange, later []*Entry, path string, conflict *ReviewConflict) bool {
 	laterChanges := make([]FileChange, 0, len(later))
+	previous := record.After.Files[path]
 	for _, entry := range later {
+		if entry.Before.Files[path] != previous {
+			return false
+		}
+		previous = entry.After.Files[path]
 		fc, ok := entryFileChange(entry, path)
-		if !ok {
+		if !ok || fc.FieldsUnknown {
 			return false
 		}
 		laterChanges = append(laterChanges, fc)
@@ -797,14 +819,14 @@ func describeFileConflictFromHistory(base FileChange, later []*Entry, path strin
 			return
 		}
 		seen[name] = true
-		for _, known := range fileTagFieldOrder {
-			if known == name {
-				return
-			}
+		if !slices.Contains(fileTagFieldOrder, name) {
+			extra = append(extra, name)
 		}
-		extra = append(extra, name)
 	}
 	for _, f := range base.Fields {
+		if f.FromUnknown {
+			return false
+		}
 		recordField(f.Field)
 		beforeVals[f.Field] = f.From
 		writtenVals[f.Field] = f.To
@@ -812,6 +834,12 @@ func describeFileConflictFromHistory(base FileChange, later []*Entry, path strin
 	}
 	for _, fc := range laterChanges {
 		for _, f := range fc.Fields {
+			if f.FromUnknown {
+				return false
+			}
+			if value, ok := nowVals[f.Field]; ok && !sameCell(value, f.From) {
+				return false
+			}
 			recordField(f.Field)
 			if _, ok := beforeVals[f.Field]; !ok {
 				beforeVals[f.Field] = f.From
@@ -835,12 +863,17 @@ func describeFileConflictFromHistory(base FileChange, later []*Entry, path strin
 	return true
 }
 
-func describeFileConflictFromDisk(ctx context.Context, dir string, pc planConflict, base FileChange, hasBase bool, current fileState, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) {
+// describeFileConflictFromDisk compares the file's saved pre-change bytes with
+// the file as it is now. The value the undone record wrote comes from its
+// recorded file change; a field it did not write kept its pre-change value. A
+// record without recorded file changes cannot say what it wrote, so each field
+// that differs from its pre-change value reports an unknown written value.
+func describeFileConflictFromDisk(ctx context.Context, dir string, pc planConflict, base FileChange, hasBase bool, current fileState, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) bool {
 	beforeTags := map[string]string{}
 	if beforeState := pc.record.Before.Files[pc.file]; beforeState.Hash != "" {
 		tags, err := readTags(ctx, filepath.Join(dir, "objects", beforeState.Hash))
 		if err != nil {
-			return
+			return false
 		}
 		beforeTags = tags
 	}
@@ -848,7 +881,7 @@ func describeFileConflictFromDisk(ctx context.Context, dir string, pc planConfli
 	if current.Hash != "" {
 		tags, err := readTags(ctx, pc.file)
 		if err != nil {
-			return
+			return false
 		}
 		nowTags = tags
 	}
@@ -863,17 +896,19 @@ func describeFileConflictFromDisk(ctx context.Context, dir string, pc planConfli
 	for _, name := range fileTagFieldOrder {
 		beforeVal := beforeTags[name]
 		nowVal := nowTags[name]
-		writtenVal := beforeVal
-		if override, ok := writtenOverrides[name]; ok {
-			writtenVal = override
-		}
-		if writtenVal != nowVal {
-			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, From: writtenVal, To: nowVal})
+		switch override, ok := writtenOverrides[name]; {
+		case ok && override != nowVal:
+			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, From: override, To: nowVal})
+		case !ok && hasBase && beforeVal != nowVal:
+			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, From: beforeVal, To: nowVal})
+		case !hasBase && beforeVal != nowVal:
+			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, To: nowVal, FromUnknown: true})
 		}
 		if nowVal != beforeVal {
 			conflict.Restores = append(conflict.Restores, FieldChange{Field: name, From: nowVal, To: beforeVal})
 		}
 	}
+	return true
 }
 
 // entityID names a row the way history entries record their entities.

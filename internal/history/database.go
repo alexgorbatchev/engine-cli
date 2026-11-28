@@ -220,6 +220,69 @@ type imageOptions struct {
 	// review plans a database-wide conflict as Undo anyway would, so a review
 	// can report it instead of failing.
 	review bool
+	// keepLaterTrackInfo keeps every Track column a later change edited after
+	// the undone record wrote it, without a conflict; see keepsLaterTrackInfo.
+	keepLaterTrackInfo bool
+}
+
+// keepsLaterTrackInfo reports whether undoing record keeps later Track info.
+// A file tags write changes the file; the Track info values it took from the
+// file are library fields that a later Edit track info change owns, so undoing
+// the write restores them only where nothing changed them since and never
+// conflicts with such a change. A later write to the same file still conflicts
+// through the file itself.
+func keepsLaterTrackInfo(record *Entry) bool {
+	return record.Operation == "track.tags.edit"
+}
+
+// laterTrackColumns selects, per Track column, the rows whose value the undone
+// record wrote (written differs from original) and a later change replaced
+// (later differs from written). fileBytes is left out: it changes only with
+// the file, whose own conflict decides it.
+const laterTrackColumns = `SELECT w.%[2]s FROM written.Track w JOIN original.Track o ON o.%[2]s IS w.%[2]s JOIN later.Track l ON l.%[2]s IS w.%[2]s WHERE w.%[1]s IS NOT o.%[1]s AND l.%[1]s IS NOT w.%[1]s`
+
+// laterTrackInfo plans the image with each later-edited Track column set back
+// to the value the record wrote, so the inverse change meets no conflict there,
+// and returns the restore that puts the later values back once it is applied.
+func laterTrackInfo(c *sqlite.Conn, current, after string) (func() error, error) {
+	tables, err := queryStrings(c, "SELECT name FROM sqlite_schema WHERE type='table' AND name='Track'")
+	if err != nil || len(tables) == 0 {
+		return func() error { return nil }, err
+	}
+	keys, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk>0")
+	if err != nil || len(keys) != 1 {
+		return func() error { return nil }, err
+	}
+	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk=0 AND name<>'fileBytes' ORDER BY cid")
+	if err != nil {
+		return nil, err
+	}
+	for name, path := range map[string]string{"written": after, "later": current} {
+		if err := sqlitex.ExecuteTransient(c, "ATTACH ? AS "+name, &sqlitex.ExecOptions{Args: []any{path}}); err != nil {
+			return nil, err
+		}
+	}
+	key := quote(keys[0])
+	set := func(source string) error {
+		for _, col := range cols {
+			column := quote(col)
+			q := "UPDATE main.Track SET " + column + "=(SELECT s." + column + " FROM " + source + ".Track s WHERE s." + key + " IS main.Track." + key + ") WHERE " + key + " IN (" + fmt.Sprintf(laterTrackColumns, column, key) + ")"
+			if err := sqlitex.ExecuteTransient(c, q, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := set("written"); err != nil {
+		return nil, err
+	}
+	return func() error {
+		err := set("later")
+		for _, name := range []string{"written", "later"} {
+			err = errors.Join(err, sqlitex.ExecuteTransient(c, "DETACH "+name, nil))
+		}
+		return err
+	}, nil
 }
 
 func (o imageOptions) record(c imageConflict) {
@@ -302,6 +365,12 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 			return err
 		}
 	}
+	restoreLater := func() error { return nil }
+	if opts.keepLaterTrackInfo {
+		if restoreLater, err = laterTrackInfo(c, current, after); err != nil {
+			return err
+		}
+	}
 	var conflict error
 	var inverse bytes.Buffer
 	// v1.4.2 ApplyInverseChangeset reads its own pipe instead of its input and
@@ -352,6 +421,9 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 	})
 	if err != nil {
 		return errors.Join(conflict, err)
+	}
+	if err = restoreLater(); err != nil {
+		return err
 	}
 	if len(opts.exclusions) > 0 {
 		if err = keepExcluded(c, current, opts.exclusions); err != nil {
