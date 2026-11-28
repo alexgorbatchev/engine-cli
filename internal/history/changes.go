@@ -163,7 +163,9 @@ func rowChanges(ctx context.Context, from, to string) ([]rowChange, error) {
 		return nil, err
 	}
 	defer it.Close()
-	var result []rowChange
+	// Rows that change only bookkeeping columns leave an empty, not a nil, list:
+	// nil means a database-wide change.
+	result := []rowChange{}
 	for {
 		more, err := it.Next()
 		if err != nil {

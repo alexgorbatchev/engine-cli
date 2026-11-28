@@ -34,8 +34,9 @@ type UndoRequest struct {
 	KeepLater bool
 	Force     bool
 	// ReadFileTags optionally reads embedded tag fields from an audio file
-	// when a file conflict involves bytes written outside recorded tag history.
-	ReadFileTags func(ctx context.Context, path string) (map[string]string, error) `json:"-"`
+	// when recorded tag history cannot say which values an undone file write
+	// leaves or restores.
+	ReadFileTags FileTagReader `json:"-"`
 }
 
 // ReviewRecord names one record an undo reverses, or the later change a
@@ -67,7 +68,8 @@ type ReviewChange struct {
 // ReviewConflict is a later change an undo meets. Fields go from the value the
 // undone record wrote (From) to the later value now in the library (To).
 // Restores go from the later value now in the library or file (From) to the
-// pre-change value a forced undo restores (To).
+// pre-change value a forced undo restores (To). FieldsUnknown marks a file
+// whose tag values Engine could not determine; it then lists neither.
 // Kind is "row", "file", "move" or "database"; a blocking conflict cannot be
 // kept and needs Undo anyway.
 type ReviewConflict struct {
@@ -81,8 +83,10 @@ type ReviewConflict struct {
 	Path       string        `json:"path,omitempty"`
 	Fields     []FieldChange `json:"fields,omitempty"`
 	Restores   []FieldChange `json:"restores,omitempty"`
-	Later      *ReviewRecord `json:"later,omitempty"`
-	Blocking   bool          `json:"blocking,omitempty"`
+	// FieldsUnknown reports that Engine could not determine the file's tag values.
+	FieldsUnknown bool          `json:"fields_unknown,omitempty"`
+	Later         *ReviewRecord `json:"later,omitempty"`
+	Blocking      bool          `json:"blocking,omitempty"`
 }
 
 // ReviewCounts counts tracks, playlists and memberships.
@@ -92,13 +96,16 @@ type ReviewCounts struct {
 	Memberships int `json:"memberships"`
 }
 
-// ReviewFile is a library file an undo restores or removes.
+// ReviewFile is a library file an undo restores or removes. Fields go from the
+// current embedded tag value to the restored one; FieldsUnknown reports that
+// Engine could not determine them.
 type ReviewFile struct {
-	Path    string        `json:"path"`
-	Action  string        `json:"action"`
-	TrackID int64         `json:"track_id,omitempty"`
-	Title   string        `json:"title,omitempty"`
-	Fields  []FieldChange `json:"fields,omitempty"`
+	Path          string        `json:"path"`
+	Action        string        `json:"action"`
+	TrackID       int64         `json:"track_id,omitempty"`
+	Title         string        `json:"title,omitempty"`
+	Fields        []FieldChange `json:"fields,omitempty"`
+	FieldsUnknown bool          `json:"fields_unknown,omitempty"`
 }
 
 // ReviewMove is a file an undo moves back.
@@ -196,7 +203,7 @@ type chainedPlan struct {
 	cleanup   func()
 }
 
-func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req UndoRequest, review bool) (*chainedPlan, error) {
+func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, req UndoRequest, review bool) (*chainedPlan, error) {
 	exclusions, err := parseExclusions(req.Exclude)
 	if err != nil {
 		return nil, &progress.Error{Code: "invalid_parameters", Cause: err}
@@ -217,7 +224,7 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 		}
 	}
 	for i, target := range targets {
-		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current}
+		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current, history: all, readTags: req.ReadFileTags}
 		if review {
 			opts.conflicts = &chain.conflicts
 		}
@@ -322,7 +329,7 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 		targets = []*Entry{target}
 		req.Force = true
 	}
-	chain, err := prepareChain(ctx, abs, dir, targets, req, true)
+	chain, err := prepareChain(ctx, abs, dir, all, targets, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +341,7 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := describePlan(ctx, abs, chain.plan, review); err != nil {
 		return nil, err
 	}
-	if err := describeConflicts(ctx, abs, dir, all, chain.conflicts, req.ReadFileTags, review); err != nil {
+	if err := describeConflicts(ctx, abs, all, chain.conflicts, review); err != nil {
 		return nil, err
 	}
 	review.Coverage = ReviewCoverage{Redo: true, Changes: len(review.Changes) + len(review.Files) + len(review.Moves)}
@@ -395,6 +402,7 @@ func describePlan(ctx context.Context, lib string, plan *undoPlan, review *UndoR
 			rf.TrackID = fc.TrackID
 			rf.Title = fc.Title
 			rf.Fields = fc.Fields
+			rf.FieldsUnknown = fc.FieldsUnknown
 		}
 		if rf.Title == "" || rf.TrackID == 0 {
 			id, title := trackForFile(ctx, lib, path)
@@ -513,7 +521,7 @@ func describeRows(ctx context.Context, current, image string, changes []rowChang
 // describeConflicts names each later change an undo met: the row or file, its
 // fields with the value the record wrote and the later value, the later value
 // and pre-change value a forced undo restores, and the later record.
-func describeConflicts(ctx context.Context, lib, dir string, all []Entry, found []planConflict, readTags func(context.Context, string) (map[string]string, error), review *UndoReview) error {
+func describeConflicts(ctx context.Context, lib string, all []Entry, found []planConflict, review *UndoReview) error {
 	engine := filepath.Join(lib, "Database2", "m.db")
 	seen := make(map[string]bool)
 	// A moved file's conflict is the move's; its path is not a second conflict.
@@ -535,7 +543,7 @@ func describeConflicts(ctx context.Context, lib, dir string, all []Entry, found 
 			conflict.Kind, conflict.Path, conflict.Blocking = "move", pc.file, true
 		case pc.file != "":
 			conflict.Kind, conflict.Path = "file", pc.file
-			if err := describeFileConflict(ctx, lib, dir, all, pc, readTags, &conflict); err != nil {
+			if err := describeFileConflict(ctx, lib, all, pc, &conflict); err != nil {
 				return err
 			}
 		case pc.image.wide:
@@ -668,8 +676,6 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 	return true, nil
 }
 
-var fileTagFieldOrder = []string{"title", "artist", "album", "genre", "date", "comment"}
-
 func entryFileChange(e *Entry, path string) (FileChange, bool) {
 	for _, fc := range e.FileChanges {
 		if fc.Path == path {
@@ -677,14 +683,6 @@ func entryFileChange(e *Entry, path string) (FileChange, bool) {
 		}
 	}
 	return FileChange{}, false
-}
-
-func invertFileChange(fc FileChange) FileChange {
-	inverted := FileChange{Path: fc.Path, TrackID: fc.TrackID, Title: fc.Title, Fields: make([]FieldChange, len(fc.Fields))}
-	for i, field := range fc.Fields {
-		inverted.Fields[i] = FieldChange{Field: field.Field, From: field.To, To: field.From, Binary: field.Binary}
-	}
-	return inverted
 }
 
 func trackForFile(ctx context.Context, lib, path string) (int64, string) {
@@ -715,7 +713,7 @@ func trackForFile(ctx context.Context, lib, path string) (int64, string) {
 	return id, title
 }
 
-func describeFileConflict(ctx context.Context, lib, dir string, all []Entry, pc planConflict, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) error {
+func describeFileConflict(ctx context.Context, lib string, all []Entry, pc planConflict, conflict *ReviewConflict) error {
 	current, err := fileHash(pc.file)
 	if err != nil {
 		return err
@@ -725,37 +723,14 @@ func describeFileConflict(ctx context.Context, lib, dir string, all []Entry, pc 
 		r := reviewRecord(later[len(later)-1])
 		conflict.Later = &r
 	}
-	baseChange, hasBase := entryFileChange(pc.record, pc.file)
-	if hasBase {
-		conflict.TrackID, conflict.Title = baseChange.TrackID, baseChange.Title
-	}
-	for i := len(later) - 1; i >= 0 && (conflict.TrackID == 0 || conflict.Title == ""); i-- {
-		if fc, ok := entryFileChange(later[i], pc.file); ok {
-			if conflict.TrackID == 0 {
-				conflict.TrackID = fc.TrackID
-			}
-			if conflict.Title == "" {
-				conflict.Title = fc.Title
-			}
-		}
-	}
-	if conflict.TrackID == 0 || conflict.Title == "" {
-		id, title := trackForFile(ctx, lib, pc.file)
-		if conflict.TrackID == 0 {
-			conflict.TrackID = id
-		}
-		if conflict.Title == "" {
-			conflict.Title = title
-		}
-	}
+	conflict.TrackID, conflict.Title = fileTrack(ctx, lib, all, pc.record, pc.file)
 	if conflict.Title == "" {
 		conflict.Title = filepath.Base(pc.file)
 	}
-	if conflict.Later != nil && hasBase && describeFileConflictFromHistory(baseChange, later, pc.file, conflict) {
-		return nil
-	}
-	if readTags != nil {
-		describeFileConflictFromDisk(ctx, dir, pc, baseChange, hasBase, current, readTags, conflict)
+	if pc.values != nil {
+		conflict.Fields = pc.values.laterFields()
+		conflict.Restores = pc.values.restores()
+		conflict.FieldsUnknown = pc.values.unknown
 	}
 	return nil
 }
@@ -773,107 +748,6 @@ func laterFileEntries(all []Entry, record *Entry, path string) []*Entry {
 	}
 	sort.SliceStable(result, func(i, j int) bool { return result[i].Created.Before(result[j].Created) })
 	return result
-}
-
-func describeFileConflictFromHistory(base FileChange, later []*Entry, path string, conflict *ReviewConflict) bool {
-	laterChanges := make([]FileChange, 0, len(later))
-	for _, entry := range later {
-		fc, ok := entryFileChange(entry, path)
-		if !ok {
-			return false
-		}
-		laterChanges = append(laterChanges, fc)
-	}
-	if len(laterChanges) == 0 {
-		return false
-	}
-	beforeVals := make(map[string]any)
-	writtenVals := make(map[string]any)
-	nowVals := make(map[string]any)
-	seen := make(map[string]bool)
-	var extra []string
-	recordField := func(name string) {
-		if seen[name] {
-			return
-		}
-		seen[name] = true
-		for _, known := range fileTagFieldOrder {
-			if known == name {
-				return
-			}
-		}
-		extra = append(extra, name)
-	}
-	for _, f := range base.Fields {
-		recordField(f.Field)
-		beforeVals[f.Field] = f.From
-		writtenVals[f.Field] = f.To
-		nowVals[f.Field] = f.To
-	}
-	for _, fc := range laterChanges {
-		for _, f := range fc.Fields {
-			recordField(f.Field)
-			if _, ok := beforeVals[f.Field]; !ok {
-				beforeVals[f.Field] = f.From
-				writtenVals[f.Field] = f.From
-			}
-			nowVals[f.Field] = f.To
-		}
-	}
-	order := append(append([]string(nil), fileTagFieldOrder...), extra...)
-	for _, name := range order {
-		if !seen[name] {
-			continue
-		}
-		if !sameCell(writtenVals[name], nowVals[name]) {
-			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, From: writtenVals[name], To: nowVals[name]})
-		}
-		if !sameCell(nowVals[name], beforeVals[name]) {
-			conflict.Restores = append(conflict.Restores, FieldChange{Field: name, From: nowVals[name], To: beforeVals[name]})
-		}
-	}
-	return true
-}
-
-func describeFileConflictFromDisk(ctx context.Context, dir string, pc planConflict, base FileChange, hasBase bool, current fileState, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) {
-	beforeTags := map[string]string{}
-	if beforeState := pc.record.Before.Files[pc.file]; beforeState.Hash != "" {
-		tags, err := readTags(ctx, filepath.Join(dir, "objects", beforeState.Hash))
-		if err != nil {
-			return
-		}
-		beforeTags = tags
-	}
-	nowTags := map[string]string{}
-	if current.Hash != "" {
-		tags, err := readTags(ctx, pc.file)
-		if err != nil {
-			return
-		}
-		nowTags = tags
-	}
-	writtenOverrides := map[string]string{}
-	if hasBase {
-		for _, f := range base.Fields {
-			if s, ok := f.To.(string); ok {
-				writtenOverrides[f.Field] = s
-			}
-		}
-	}
-	for _, name := range fileTagFieldOrder {
-		beforeVal := beforeTags[name]
-		nowVal := nowTags[name]
-		writtenVal := beforeVal
-		if override, ok := writtenOverrides[name]; ok {
-			writtenVal = override
-		}
-		if writtenVal != nowVal {
-			conflict.Fields = append(conflict.Fields, FieldChange{Field: name, From: writtenVal, To: nowVal})
-		}
-		if nowVal != beforeVal {
-			conflict.Restores = append(conflict.Restores, FieldChange{Field: name, From: nowVal, To: beforeVal})
-		}
-	}
 }
 
 // entityID names a row the way history entries record their entities.

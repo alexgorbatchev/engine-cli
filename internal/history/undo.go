@@ -19,6 +19,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/watchcontrol"
 
 	"zombiezen.com/go/sqlite"
+	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 type undoPlan struct {
@@ -48,6 +49,10 @@ type prepareOptions struct {
 	exclusions []exclusion
 	current    map[string]string
 	conflicts  *[]planConflict
+	// history lists every entry, so file tag values can be traced through the
+	// writes after the record; readTags reads them when history cannot.
+	history  []Entry
+	readTags FileTagReader
 }
 
 // planConflict is one later change an undo plan met, in one record.
@@ -58,7 +63,13 @@ type planConflict struct {
 	image    imageConflict
 	file     string
 	move     bool
+	// values are a file conflict's tag values, worked out for reviews.
+	values *fileValues
 }
+
+// fileTagsOperation writes embedded tags and only the track info values taken
+// from the files, so undoing it never takes back a later track info edit.
+const fileTagsOperation = "track.tags.edit"
 
 func (o prepareOptions) record(c planConflict) {
 	if o.conflicts != nil {
@@ -93,6 +104,9 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 	if err = p.prepareMoves(e, moveForce); err != nil {
 		return fail(err)
 	}
+	// sizes holds the size each changed file has once the plan applies, so the
+	// tracks that use it can record the size of the file they will point at.
+	sizes := make(map[string]int64)
 	for _, path := range changedKeys(e.Before.Files, e.After.Files) {
 		current, err := fileHash(path)
 		if err != nil {
@@ -101,9 +115,27 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		// Expect every affected file's current state, kept or not, so a plan
 		// token binds the same state whatever the apply does with conflicts.
 		p.expectedFiles[path] = current
+		var values *fileValues
+		resolve := func() fileValues {
+			if values == nil {
+				v := resolveFileValues(ctx, lib, dir, opts.history, e, path, current, opts.readTags)
+				values = &v
+			}
+			return *values
+		}
 		if current != e.After.Files[path] {
-			opts.record(planConflict{record: e, file: path})
+			conflict := planConflict{record: e, file: path}
+			if opts.conflicts != nil {
+				resolve()
+				conflict.values = values
+			}
+			opts.record(conflict)
 			if opts.policy == keepConflicts {
+				if current.Hash != "" {
+					if info, err := os.Stat(path); err == nil {
+						sizes[path] = info.Size()
+					}
+				}
 				continue
 			}
 			if !force {
@@ -111,14 +143,23 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			}
 		}
 		p.files[path] = e.Before.Files[path]
-		if fc, ok := entryFileChange(e, path); ok {
-			p.fileChanges[path] = invertFileChange(fc)
+		if v := resolve(); !v.untracked {
+			id, title := fileTrack(ctx, lib, opts.history, e, path)
+			if fc, ok := v.restoreChange(path, id, title); ok {
+				p.fileChanges[path] = fc
+			}
 		}
 		if state := p.files[path]; state.Hash != "" {
-			saved, err := fileHash(filepath.Join(dir, "objects", state.Hash))
+			object := filepath.Join(dir, "objects", state.Hash)
+			saved, err := fileHash(object)
 			if err != nil || saved.Hash != state.Hash {
 				return fail(fmt.Errorf("saved file %s is missing or damaged", state.Hash))
 			}
+			info, err := os.Stat(object)
+			if err != nil {
+				return fail(err)
+			}
+			sizes[path] = info.Size()
 		}
 	}
 	paths := make(map[string]bool)
@@ -199,6 +240,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			imageOpts := imageOptions{policy: opts.policy, conflicts: &found, review: opts.conflicts != nil}
 			if path == filepath.Join(lib, "Database2", "m.db") {
 				imageOpts.exclusions = opts.exclusions
+				imageOpts.keepLaterTrackInfo = e.Operation == fileTagsOperation
 			}
 			err = restoreImageWith(ctx, source, before.Path, after.Path, image, imageOpts)
 			for _, c := range found {
@@ -210,7 +252,100 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		}
 		p.databases[path] = image
 	}
+	if e.Scope.capturesDatabases() && len(sizes) > 0 {
+		if err := p.matchFileBytes(ctx, work, opts.current, sizes); err != nil {
+			return fail(err)
+		}
+	}
 	return p, cleanup, nil
+}
+
+// matchFileBytes makes each track that uses a changed file record the size the
+// file has once the plan applies: the restored bytes, or the file as it stays
+// when the plan keeps a later change. The record's own database change cannot
+// do this when the record left the size alone but a later write changed it.
+func (p *undoPlan) matchFileBytes(ctx context.Context, work string, current map[string]string, sizes map[string]int64) error {
+	engine := filepath.Join(p.library, "Database2", "m.db")
+	image, planned := p.databases[engine]
+	if planned && image == "" {
+		return nil
+	}
+	if !planned {
+		source, chained := current[engine]
+		if !chained {
+			source = engine
+		}
+		if _, err := os.Stat(source); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		updates, err := fileBytesUpdates(ctx, source, p.library, sizes)
+		if err != nil || len(updates) == 0 {
+			return err
+		}
+		if !chained {
+			digest, err := fingerprint(ctx, source)
+			if err != nil {
+				return err
+			}
+			p.expectedDB[engine] = digest
+		}
+		image = filepath.Join(work, hashText(engine)+".db")
+		if err := copyDatabase(ctx, source, image); err != nil {
+			return err
+		}
+		p.databases[engine] = image
+	}
+	updates, err := fileBytesUpdates(ctx, image, p.library, sizes)
+	if err != nil || len(updates) == 0 {
+		return err
+	}
+	c, err := open(ctx, image, sqlite.OpenReadWrite)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return withoutTriggers(c, func() error {
+		for id, size := range updates {
+			if err := sqlitex.ExecuteTransient(c, "UPDATE Track SET fileBytes=? WHERE id=?", &sqlitex.ExecOptions{Args: []any{size, id}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// fileBytesUpdates lists the tracks in database whose file is one of sizes and
+// whose fileBytes differs from that size.
+func fileBytesUpdates(ctx context.Context, database, lib string, sizes map[string]int64) (map[int64]int64, error) {
+	c, err := open(ctx, database, sqlite.OpenReadOnly)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE name IN ('path','fileBytes')")
+	if err != nil || len(cols) != 2 {
+		return nil, err
+	}
+	updates := make(map[int64]int64)
+	err = sqlitex.ExecuteTransient(c, "SELECT id, path, fileBytes FROM Track WHERE path IS NOT NULL AND path <> ''", &sqlitex.ExecOptions{ResultFunc: func(s *sqlite.Stmt) error {
+		path := filepath.FromSlash(s.ColumnText(1))
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(lib, path)
+		}
+		size, ok := sizes[filepath.Clean(path)]
+		if !ok {
+			return nil
+		}
+		if s.ColumnType(2) == sqlite.TypeInteger && s.ColumnInt64(2) == size {
+			return nil
+		}
+		updates[s.ColumnInt64(0)] = size
+		return nil
+	}})
+	return updates, err
 }
 
 func (p *undoPlan) apply(ctx context.Context, objects string) error {

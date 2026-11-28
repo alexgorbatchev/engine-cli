@@ -232,6 +232,19 @@ func TestTagEditUndoReviewReportsFileTagValuesAndIgnoresLaterTrackInfo(t *testin
 		t.Fatalf("forced undo track row=%q %q %d", dbTitle, dbGenre, dbBytes)
 	}
 
+	// The forced Undo recorded the values it restored, so the Redo review names
+	// the later values Redo puts back, not the first write's.
+	redoReview := undoReview(t, runAPIJob(t, s, "library.undo", reviewRequest(t, map[string]any{"id": undoneID, "dry_run": true})))
+	wantRedo := []history.FieldChange{
+		{Field: "title", From: "Before", To: "Second"},
+		{Field: "genre", From: "House", To: "Acid"},
+		{Field: "date", From: "2020", To: "2021"},
+		{Field: "comment", From: "", To: "peak"},
+	}
+	if len(redoReview.Files) != 1 || !slices.Equal(redoReview.Files[0].Fields, wantRedo) || redoReview.Files[0].FieldsUnknown {
+		t.Fatalf("redo review files=%+v want %+v", redoReview.Files, wantRedo)
+	}
+
 	// Redo puts the overwritten file bytes back while still keeping Edit track info.
 	runAPIJob(t, s, "library.undo", reviewRequest(t, map[string]any{"id": undoneID}))
 	if data, _ := os.ReadFile(path); string(data) != "tagged-second-v2-longer" {

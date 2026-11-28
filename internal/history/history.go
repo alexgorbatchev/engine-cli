@@ -53,14 +53,17 @@ type Entry struct {
 	After       *snapshot    `json:"after,omitempty"`
 }
 
-// FileChange records the embedded tag values an operation wrote into one file,
+// FileChange records the embedded tag values an operation changed in one file,
 // so undo reviews and forced-undo confirmations can name the values they
-// overwrite and restore.
+// overwrite and restore. An undo records the values it actually restored;
+// FieldsUnknown marks a restore whose values Engine could not read, so Fields
+// is not a complete account of the change.
 type FileChange struct {
-	Path    string        `json:"path"`
-	TrackID int64         `json:"track_id,omitempty"`
-	Title   string        `json:"title,omitempty"`
-	Fields  []FieldChange `json:"fields,omitempty"`
+	Path          string        `json:"path"`
+	TrackID       int64         `json:"track_id,omitempty"`
+	Title         string        `json:"title,omitempty"`
+	Fields        []FieldChange `json:"fields,omitempty"`
+	FieldsUnknown bool          `json:"fields_unknown,omitempty"`
 }
 
 // Entry IDs are random, hex encoded, and name the entry and its work directory.
@@ -373,6 +376,9 @@ type UndoOptions struct {
 	PlanToken string
 	// Prepare runs under the history owner after validation, before Undo captures its snapshot.
 	Prepare func(context.Context) error
+	// ReadFileTags reads embedded tags when history cannot say which values an
+	// undone file write leaves; without it those values are recorded as unknown.
+	ReadFileTags FileTagReader
 }
 
 type undoDetailsKey struct{}
@@ -442,8 +448,8 @@ func Undo(ctx context.Context, lib, id string, opts UndoOptions) (result *Entry,
 			return nil, err
 		}
 	}
-	req := UndoRequest{IDs: ids, Exclude: opts.Exclude, KeepLater: opts.KeepLater || opts.PlanToken != "", Force: opts.Force}
-	chain, err := prepareChain(ctx, abs, dir, targets, req, false)
+	req := UndoRequest{IDs: ids, Exclude: opts.Exclude, KeepLater: opts.KeepLater || opts.PlanToken != "", Force: opts.Force, ReadFileTags: opts.ReadFileTags}
+	chain, err := prepareChain(ctx, abs, dir, all, targets, req, false)
 	if err != nil {
 		return nil, err
 	}

@@ -130,12 +130,13 @@ func TestFileChangesArePortableAndDescribeUndoConflicts(t *testing.T) {
 		t.Fatalf("diskReview=%+v", diskReview.Conflicts)
 	}
 
-	// Forced undo restores the original bytes and records inverted FileChanges on the undo entry.
+	// Forced undo restores the original bytes. Without a tag reader it cannot
+	// tell what the outside edit left, so it records the values as unknown.
 	undone, err := Undo(ctx, moved, first.ID, UndoOptions{Force: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(undone.FileChanges) != 1 || undone.FileChanges[0].Fields[0] != (FieldChange{Field: "title", From: "First", To: "Before"}) {
+	if len(undone.FileChanges) != 1 || !undone.FileChanges[0].FieldsUnknown || len(undone.FileChanges[0].Fields) != 0 {
 		t.Fatalf("undone.FileChanges=%+v", undone.FileChanges)
 	}
 
