@@ -68,25 +68,22 @@ type ReviewChange struct {
 // ReviewConflict is a later change an undo meets. Fields go from the value the
 // undone record wrote (From) to the later value now in the library (To).
 // Restores go from the later value now in the library or file (From) to the
-// pre-change value a forced undo restores (To). FieldsUnknown reports a file
-// conflict whose values neither history nor the files can establish, so a
-// forced undo restores the pre-change file without a known list of values.
+// pre-change value a forced undo restores (To).
 // Kind is "row", "file", "move" or "database"; a blocking conflict cannot be
 // kept and needs Undo anyway.
 type ReviewConflict struct {
-	Kind          string        `json:"kind"`
-	Record        string        `json:"record"`
-	Entity        string        `json:"entity,omitempty"`
-	Table         string        `json:"table,omitempty"`
-	TrackID       int64         `json:"track_id,omitempty"`
-	PlaylistID    int64         `json:"playlist_id,omitempty"`
-	Title         string        `json:"title,omitempty"`
-	Path          string        `json:"path,omitempty"`
-	Fields        []FieldChange `json:"fields,omitempty"`
-	Restores      []FieldChange `json:"restores,omitempty"`
-	FieldsUnknown bool          `json:"fields_unknown,omitempty"`
-	Later         *ReviewRecord `json:"later,omitempty"`
-	Blocking      bool          `json:"blocking,omitempty"`
+	Kind       string        `json:"kind"`
+	Record     string        `json:"record"`
+	Entity     string        `json:"entity,omitempty"`
+	Table      string        `json:"table,omitempty"`
+	TrackID    int64         `json:"track_id,omitempty"`
+	PlaylistID int64         `json:"playlist_id,omitempty"`
+	Title      string        `json:"title,omitempty"`
+	Path       string        `json:"path,omitempty"`
+	Fields     []FieldChange `json:"fields,omitempty"`
+	Restores   []FieldChange `json:"restores,omitempty"`
+	Later      *ReviewRecord `json:"later,omitempty"`
+	Blocking   bool          `json:"blocking,omitempty"`
 }
 
 // ReviewCounts counts tracks, playlists and memberships.
@@ -543,11 +540,9 @@ func describeConflicts(ctx context.Context, lib, dir string, all []Entry, found 
 			conflict.Kind, conflict.Path, conflict.Blocking = "move", pc.file, true
 		case pc.file != "":
 			conflict.Kind, conflict.Path = "file", pc.file
-			known, err := describeFileConflict(ctx, lib, dir, all, pc, readTags, &conflict)
-			if err != nil {
+			if _, err := describeFileConflict(ctx, lib, dir, all, pc, readTags, &conflict); err != nil {
 				return err
 			}
-			conflict.FieldsUnknown = !known
 		case pc.image.wide:
 			conflict.Kind, conflict.Blocking = "database", true
 			conflict.Path = pc.database
@@ -797,13 +792,7 @@ func laterFileEntries(all []Entry, record *Entry, path string) []*Entry {
 // to the file: each later record must start from the bytes, and the values, the
 // previous one left. A gap means something outside Engine edited the file in
 // between, and only the files themselves can tell what a forced undo erases.
-// The undone record's own values must be known too: a record marked
-// FieldsUnknown, such as a forced undo that could not read the file it
-// restored over, says nothing about which values it changed.
 func describeFileConflictFromHistory(record *Entry, base FileChange, later []*Entry, path string, conflict *ReviewConflict) bool {
-	if base.FieldsUnknown {
-		return false
-	}
 	laterChanges := make([]FileChange, 0, len(later))
 	previous := record.After.Files[path]
 	for _, entry := range later {
@@ -877,11 +866,9 @@ func describeFileConflictFromHistory(record *Entry, base FileChange, later []*En
 // describeFileConflictFromDisk compares the file's saved pre-change bytes with
 // the file as it is now. The value the undone record wrote comes from its
 // recorded file change; a field it did not write kept its pre-change value. A
-// record without recorded file changes, or whose recorded values are marked
-// unknown, cannot say what it wrote, so each field that differs from its
-// pre-change value reports an unknown written value.
+// record without recorded file changes cannot say what it wrote, so each field
+// that differs from its pre-change value reports an unknown written value.
 func describeFileConflictFromDisk(ctx context.Context, dir string, pc planConflict, base FileChange, hasBase bool, current fileState, readTags func(context.Context, string) (map[string]string, error), conflict *ReviewConflict) bool {
-	hasBase = hasBase && !base.FieldsUnknown
 	beforeTags := map[string]string{}
 	if beforeState := pc.record.Before.Files[pc.file]; beforeState.Hash != "" {
 		tags, err := readTags(ctx, filepath.Join(dir, "objects", beforeState.Hash))
