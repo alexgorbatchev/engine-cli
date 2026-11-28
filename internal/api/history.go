@@ -78,11 +78,10 @@ func (s *Server) historyOperations() []operation {
 		define("library.undo", true, nil, func(ctx context.Context, p undoParams) (any, error) {
 			lib := library(p.Library)
 			req := p.request()
-			readTags := func(ctx context.Context, path string) (map[string]string, error) {
-				return track.ReadEmbeddedTags(ctx, s.config.ToolRunner, path)
-			}
 			if p.DryRun {
-				req.ReadFileTags = readTags
+				req.ReadFileTags = func(ctx context.Context, path string) (map[string]string, error) {
+					return track.ReadEmbeddedTags(ctx, s.config.ToolRunner, path)
+				}
 				return history.ReviewUndo(ctx, lib, req)
 			}
 			entry, err := history.Undo(ctx, lib, "", history.UndoOptions{
@@ -91,7 +90,6 @@ func (s *Server) historyOperations() []operation {
 					_, err := backup.AutoBackupIfNeeded(ctx, lib, s.config.NoBackup)
 					return err
 				},
-				ReadFileTags: readTags,
 			})
 			if err == nil && entry != nil {
 				err = s.state.RecordUndo(ctx, entry)
