@@ -2,82 +2,413 @@ package history
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"zombiezen.com/go/sqlite"
+	"zombiezen.com/go/sqlite/sqlitex"
 )
 
-// Owners that are not history entries. beforeRecord owns a column's value from
-// before the undone record; outsideEdit owns a value no recorded change wrote,
-// such as an edit made in Engine DJ Desktop; unknownOwner stands for a later
-// change whose database images are missing, so what it changed cannot be read.
-const (
-	beforeRecord = "\x00before"
-	outsideEdit  = "\x00outside"
-	unknownOwner = "\x00unknown"
-)
-
-// trackProvenance decides, for the Track columns an undone record changed,
-// which history entry set each column's current value. It replays the
-// collection database images of every change recorded after the record:
+// trackProvenance decides, for every Track column a record in an undo
+// changed, which change set the column's current value: its owner. One
+// provenance serves the whole undo, every record in it, under every policy.
 //
-//   - a write takes ownership of every column it changes;
-//   - a completed undo returns each column it actually changed to the owner it
-//     had before the undone entry took it, so a column the undo left in place
-//     (an excluded field, a kept later edit) keeps its owner, and a redo, which
-//     undoes the undo, hands the column back to the redone entry;
-//   - a value that differs from the one the previous recorded change left, or
-//     a live value that differs from the last one, is an outside edit.
+// It replays the collection database images of the history once, oldest
+// first, from the oldest record the undo takes back:
 //
-// Entries the same undo also takes back are not later changes: a column one of
-// them owns resolves to the owner it had before that entry.
+//   - a write that changes a column owns it; each record the undo takes back
+//     counts as a write, even one that is itself an undo;
+//   - an undo that changes a column gives it back to the owner it had before
+//     the entry it undid changed it. It follows the undone entries newest first
+//     while each still owns the column, which is what an undo that kept later
+//     edits does, and takes the owner before the oldest of them when the value
+//     shows the undo overwrote a later edit instead. When neither matches the
+//     value it wrote, the undo owns the column itself;
+//   - a value that differs from the one the previous recorded change left is an
+//     outside edit, such as one made in Engine DJ Desktop, which owns it;
+//   - a change whose saved images are missing makes every column of the rows it
+//     may have changed unknown.
+//
+// As the undo plans its records, newest first, each record's actual effect on
+// the plan's database image is replayed as an undo of that record, so an
+// older record sees the owners the newer ones leave: a column a newer record
+// handed back to an unselected change keeps belonging to it.
+//
+// A record's undo restores a column only while the record owns it.
 type trackProvenance struct {
-	record   string
-	original string
-	written  string
-	live     string
-	steps    []provenanceStep
-	request  map[string]bool
+	path    string
+	history []Entry
+	targets []*Entry
+	// position orders the replayed entries, and the plan's own steps after them.
+	position map[string]int
+	rows     map[string]*provenanceRow
+	order    []*provenanceRow
+	replayed bool
+	err      error
+	// opened counts the snapshot pairs the replay read, and walked the owners an
+	// undo step looked up, so tests can bound the work of a long history.
+	opened, walked int
 }
 
-// provenanceStep is one later change to the collection database. before and
-// after are empty when its saved images cannot be read.
+type ownerKind uint8
+
+const (
+	entryOwner ownerKind = iota
+	// baseOwner holds a value from before the oldest record the undo takes back.
+	baseOwner
+	outsideOwner
+	unknownOwner
+)
+
+// owner is one setter of a column value. entry names the entry that wrote it,
+// or whose images are missing; value is what it wrote when known.
+type owner struct {
+	kind  ownerKind
+	entry string
+	value any
+	known bool
+}
+
+// columnState is one Track column's replay state. prev and result index, by
+// entry, the owners the column had before and after that entry changed it.
+type columnState struct {
+	owner        *owner
+	value        any
+	known        bool
+	prev, result map[string]*owner
+}
+
+func (s *columnState) step(entry string, next *owner) {
+	if s.prev == nil {
+		s.prev, s.result = map[string]*owner{}, map[string]*owner{}
+	}
+	s.prev[entry], s.result[entry] = s.owner, next
+	s.owner = next
+}
+
+// provenanceRow is one Track row the undo changes. entities names it the way
+// history entries record their changed entities.
+type provenanceRow struct {
+	key      []any
+	columns  map[string]*columnState
+	entities map[string]bool
+}
+
+func (r *provenanceRow) column(name string) *columnState {
+	s, ok := r.columns[name]
+	if !ok {
+		s = &columnState{owner: &owner{kind: baseOwner}}
+		r.columns[name] = s
+	}
+	return s
+}
+
+// provenanceStep is one change to the collection database: a history entry, or
+// the plan's undo of a record. Its images are empty when they cannot be read.
 type provenanceStep struct {
 	id     string
 	undoes []string
+	write  bool
 	before string
 	after  string
 }
 
-// newTrackProvenance lists the later changes to the database at path, oldest
-// first, for undoing e together with the records in request.
-func newTrackProvenance(e *Entry, path string, history []Entry, request map[string]bool) *trackProvenance {
-	p := &trackProvenance{record: e.ID, original: e.Before.Databases[path].Path, written: e.After.Databases[path].Path, live: path, request: request}
-	later := make([]*Entry, 0)
-	for i := range history {
-		l := &history[i]
-		if l.ID == e.ID || l.After == nil || !l.Created.After(e.Created) {
+func newTrackProvenance(path string, history []Entry, targets []*Entry) *trackProvenance {
+	return &trackProvenance{path: path, history: history, targets: targets, position: map[string]int{}, rows: map[string]*provenanceRow{}}
+}
+
+// columnDecision lists, for one Track row, the columns a record changed whose
+// current value a later change or an outside edit set (later), and those whose
+// owner history cannot determine (unresolved). The record owns the rest.
+type columnDecision struct {
+	key        []any
+	later      []string
+	unresolved []string
+}
+
+// decide says who owns each column record changed on the Track rows in keys,
+// in the database source the undo plans against: the live one, or the image
+// the newer records of the same undo produced.
+func (p *trackProvenance) decide(ctx context.Context, record string, source string, keys [][]any) ([]columnDecision, error) {
+	if p == nil || len(keys) == 0 {
+		return nil, nil
+	}
+	if err := p.replay(ctx); err != nil {
+		return nil, err
+	}
+	c, err := open(ctx, source, sqlite.OpenReadOnly)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	cols, keyCols, err := trackColumns(c, "main")
+	if err != nil {
+		return nil, err
+	}
+	var result []columnDecision
+	for _, key := range keys {
+		row := p.rows[keyIdentity(key)]
+		if row == nil {
 			continue
 		}
-		later = append(later, l)
+		values, _, err := readRow(c, "main", "Track", cols, keyCols, key)
+		if err != nil {
+			return nil, err
+		}
+		if values == nil {
+			continue
+		}
+		decision := columnDecision{key: key}
+		for _, col := range cols {
+			s := row.columns[col]
+			if s == nil || s.result[record] == nil {
+				continue
+			}
+			s.observe(values[col])
+			switch {
+			case s.owner.kind == entryOwner && s.owner.entry == record:
+			case s.owner.kind == unknownOwner:
+				decision.unresolved = append(decision.unresolved, col)
+			default:
+				decision.later = append(decision.later, col)
+			}
+		}
+		if len(decision.later) > 0 || len(decision.unresolved) > 0 {
+			result = append(result, decision)
+		}
+	}
+	return result, nil
+}
+
+// planned replays the plan's undo of record, which turned the database at
+// source into image, so the records the undo plans next see its effect.
+func (p *trackProvenance) planned(ctx context.Context, record, source, image string) error {
+	if p == nil {
+		return nil
+	}
+	if err := p.replay(ctx); err != nil || len(p.order) == 0 {
+		return err
+	}
+	step := provenanceStep{id: "\x00plan\x00" + record, undoes: []string{record}}
+	if _, err := os.Stat(source); err == nil && image != "" {
+		step.before, step.after = source, image
+	}
+	p.position[step.id] = len(p.position)
+	return p.apply(ctx, step, p.order)
+}
+
+// observe compares a column's value with the one the replay expects; a
+// different value is an outside edit.
+func (s *columnState) observe(value any) {
+	if s.known && !sameCell(value, s.value) {
+		s.owner = &owner{kind: outsideOwner, value: value, known: true}
+	}
+	if s.owner.kind == baseOwner && !s.owner.known {
+		s.owner.value, s.owner.known = value, true
+	}
+	s.value, s.known = value, true
+}
+
+// replay reads the history once, on the first decision of the undo.
+func (p *trackProvenance) replay(ctx context.Context) error {
+	if p.replayed {
+		return p.err
+	}
+	p.replayed = true
+	p.err = p.replayHistory(ctx)
+	return p.err
+}
+
+func (p *trackProvenance) replayHistory(ctx context.Context) error {
+	if len(p.targets) == 0 {
+		return nil
+	}
+	oldest := p.targets[0]
+	targets := make(map[string]bool, len(p.targets))
+	for _, t := range p.targets {
+		targets[t.ID] = true
+		if t.Created.Before(oldest.Created) {
+			oldest = t
+		}
+	}
+	for _, t := range p.targets {
+		if err := p.track(ctx, t); err != nil {
+			return err
+		}
+	}
+	if len(p.order) == 0 {
+		return nil
+	}
+	if err := p.identify(ctx); err != nil {
+		return err
+	}
+	// The records undone come from the request, which holds a recovered
+	// record's state after it; the other entries from the history.
+	later := slices.Clone(p.targets)
+	for i := range p.history {
+		e := &p.history[i]
+		if e.After == nil || targets[e.ID] || !e.Created.After(oldest.Created) {
+			continue
+		}
+		later = append(later, e)
 	}
 	slices.SortStableFunc(later, func(a, b *Entry) int { return a.Created.Compare(b.Created) })
-	for _, l := range later {
-		before, after := l.Before.Databases[path], l.After.Databases[path]
+	for _, e := range later {
+		p.position[e.ID] = len(p.position)
+		before, after := e.Before.Databases[p.path], e.After.Databases[p.path]
 		if before.Hash == after.Hash {
 			continue
 		}
-		step := provenanceStep{id: l.ID}
-		if l.State == "complete" && l.UndoOf != "" {
-			step.undoes = append([]string{l.UndoOf}, l.UndoOfIDs...)
+		rows := p.touched(e)
+		if len(rows) == 0 {
+			continue
+		}
+		step := provenanceStep{id: e.ID, write: targets[e.ID] || e.State != "complete" || e.UndoOf == ""}
+		if !step.write {
+			step.undoes = append([]string{e.UndoOf}, e.UndoOfIDs...)
 		}
 		if readable(before) && readable(after) {
 			step.before, step.after = before.Path, after.Path
 		}
-		p.steps = append(p.steps, step)
+		if err := p.apply(ctx, step, rows); err != nil {
+			return err
+		}
 	}
-	return p
+	return nil
+}
+
+// track adds the Track rows record updated in the collection database.
+func (p *trackProvenance) track(ctx context.Context, record *Entry) error {
+	before, after := record.Before.Databases[p.path], record.After.Databases[p.path]
+	if before.Path == "" || after.Path == "" || before.Hash == after.Hash {
+		return nil
+	}
+	delta, err := changeset(ctx, before.Path, after.Path)
+	if err != nil || len(delta) == 0 {
+		return err
+	}
+	keys, err := updatedTrackRows(delta)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		id := keyIdentity(key)
+		if p.rows[id] == nil {
+			row := &provenanceRow{key: key, columns: map[string]*columnState{}, entities: map[string]bool{id: true}}
+			p.rows[id] = row
+			p.order = append(p.order, row)
+		}
+	}
+	return nil
+}
+
+// identify names each tracked row as history entries record it: by its primary
+// key, or by its persistent identity as the records and the library know it.
+// It also starts every row's columns, so a change whose images are missing
+// makes each of them unknown.
+func (p *trackProvenance) identify(ctx context.Context) error {
+	sources := []string{p.path}
+	for _, t := range p.targets {
+		sources = append(sources, t.Before.Databases[p.path].Path, t.After.Databases[p.path].Path)
+	}
+	started := false
+	for _, source := range sources {
+		if source == "" {
+			continue
+		}
+		if _, err := os.Stat(source); err != nil {
+			continue
+		}
+		c, err := open(ctx, source, sqlite.OpenReadOnly)
+		if err != nil {
+			return err
+		}
+		err = p.identifyIn(c, !started)
+		started = true
+		if closeErr := c.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *trackProvenance) identifyIn(c *sqlite.Conn, start bool) error {
+	cols, keyCols, err := trackColumns(c, "main")
+	if err != nil {
+		return err
+	}
+	if start {
+		for _, row := range p.order {
+			for _, col := range cols {
+				if !slices.Contains(keyCols, col) {
+					row.column(col)
+				}
+			}
+		}
+	}
+	if !slices.Contains(cols, "originDatabaseUuid") || !slices.Contains(cols, "originTrackId") {
+		return nil
+	}
+	for _, row := range p.order {
+		id, ok := row.key[0].(int64)
+		if len(row.key) != 1 || !ok {
+			continue
+		}
+		err := sqlitex.Execute(c, "SELECT CASE WHEN originDatabaseUuid<>'' AND originTrackId>0 THEN json_array(originDatabaseUuid,originTrackId) ELSE '' END FROM Track WHERE id=?", &sqlitex.ExecOptions{
+			Args: []any{id},
+			ResultFunc: func(s *sqlite.Stmt) error {
+				if natural := s.ColumnText(0); natural != "" {
+					row.entities[natural] = true
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// touched lists the tracked rows entry may have changed. An entry whose
+// recorded entities show it changed collection rows names every one it
+// changed, so the rows it does not name are left out without reading its
+// images; an entry without them may have changed any row.
+func (p *trackProvenance) touched(e *Entry) []*provenanceRow {
+	rel, err := filepath.Rel(e.Library, p.path)
+	if err != nil {
+		return p.order
+	}
+	prefix := e.LibraryID + "\x00" + rel + "\x00"
+	recorded := false
+	changed := make(map[string]bool)
+	for _, entity := range e.Entities {
+		if hashText(prefix+entity.Table+"\x00"+entity.Key) != entity.ID {
+			continue
+		}
+		recorded = true
+		if entity.Table == "Track" {
+			changed[entity.Key] = true
+		}
+	}
+	if !recorded {
+		return p.order
+	}
+	var rows []*provenanceRow
+	for _, row := range p.order {
+		for identity := range row.entities {
+			if changed[identity] {
+				rows = append(rows, row)
+				break
+			}
+		}
+	}
+	return rows
 }
 
 func readable(s databaseState) bool {
@@ -88,145 +419,27 @@ func readable(s databaseState) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-// columnDecision lists, for one Track row, the columns the undone record
-// changed that a later change or an outside edit owns, which the undo keeps,
-// and the columns whose owner cannot be determined.
-type columnDecision struct {
-	key        []any
-	keep       []string
-	unresolved []string
+// trackColumns reads the Track columns and primary key of one schema.
+func trackColumns(c *sqlite.Conn, schema string) (cols, keyCols []string, err error) {
+	if cols, err = queryStrings(c, "SELECT name FROM pragma_table_info('Track', ?) ORDER BY cid", schema); err != nil {
+		return nil, nil, err
+	}
+	keyCols, err = queryStrings(c, "SELECT name FROM pragma_table_info('Track', ?) WHERE pk>0 ORDER BY pk", schema)
+	return cols, keyCols, err
 }
 
-// rowProvenance is one row's replay state.
-type rowProvenance struct {
-	key     []any
-	columns []string
-	owner   map[string]string
-	value   map[string]any
-	known   map[string]bool
-	// previous[entry][column] is the owner column had before entry took it.
-	previous map[string]map[string]string
-	// took lists the entries that took a column, oldest first.
-	took []string
-}
-
-// decide replays the later changes for each Track row in keys. source is the
-// database the undo plans against: the live one, or the image the records
-// undone before this one in the same undo produced.
-func (p *trackProvenance) decide(ctx context.Context, source string, keys [][]any) ([]columnDecision, error) {
-	if p == nil || len(keys) == 0 {
-		return nil, nil
-	}
-	cols, keyCols, rows, err := p.start(ctx, keys)
-	if err != nil || len(rows) == 0 {
-		return nil, err
-	}
-	for _, step := range p.steps {
-		if err := p.replay(ctx, step, cols, keyCols, rows); err != nil {
-			return nil, err
-		}
-	}
-	c, err := open(ctx, p.live, sqlite.OpenReadOnly)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	if err := execAttach(c, source); err != nil {
-		return nil, err
-	}
-	var result []columnDecision
-	for _, row := range rows {
-		live, _, err := readRow(c, "main", "Track", cols, keyCols, row.key)
-		if err != nil {
-			return nil, err
-		}
-		planned, _, err := readRow(c, "previous", "Track", cols, keyCols, row.key)
-		if err != nil {
-			return nil, err
-		}
-		if live == nil || planned == nil {
-			continue
-		}
-		decision := columnDecision{key: row.key}
-		for _, col := range row.columns {
-			// A record undone earlier in the same undo already took back
-			// whatever later value the column had.
-			if !sameCell(planned[col], live[col]) {
-				continue
-			}
-			if row.known[col] && !sameCell(live[col], row.value[col]) {
-				row.owner[col] = outsideEdit
-			}
-			switch p.resolve(row, col) {
-			case p.record, beforeRecord:
-			case unknownOwner:
-				decision.unresolved = append(decision.unresolved, col)
-			default:
-				decision.keep = append(decision.keep, col)
-			}
-		}
-		if len(decision.keep) > 0 || len(decision.unresolved) > 0 {
-			result = append(result, decision)
-		}
-	}
-	return result, nil
-}
-
-// start reads which columns the record changed on each row, all owned by it.
-func (p *trackProvenance) start(ctx context.Context, keys [][]any) (cols, keyCols []string, rows []*rowProvenance, err error) {
-	c, err := open(ctx, p.written, sqlite.OpenReadOnly)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer c.Close()
-	if err := execAttach(c, p.original); err != nil {
-		return nil, nil, nil, err
-	}
-	if cols, err = queryStrings(c, "SELECT name FROM pragma_table_info('Track') ORDER BY cid"); err != nil {
-		return nil, nil, nil, err
-	}
-	if keyCols, err = queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE pk>0 ORDER BY pk"); err != nil || len(keyCols) == 0 {
-		return nil, nil, nil, err
-	}
-	for _, key := range keys {
-		original, _, err := readRow(c, "previous", "Track", cols, keyCols, key)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		written, _, err := readRow(c, "main", "Track", cols, keyCols, key)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if original == nil || written == nil {
-			continue
-		}
-		row := &rowProvenance{key: key, owner: map[string]string{}, value: map[string]any{}, known: map[string]bool{}, previous: map[string]map[string]string{p.record: {}}, took: []string{p.record}}
-		for _, col := range cols {
-			if slices.Contains(keyCols, col) || sameCell(original[col], written[col]) {
-				continue
-			}
-			row.columns = append(row.columns, col)
-			row.owner[col], row.value[col], row.known[col] = p.record, written[col], true
-			row.previous[p.record][col] = beforeRecord
-		}
-		if len(row.columns) > 0 {
-			rows = append(rows, row)
-		}
-	}
-	return cols, keyCols, rows, nil
-}
-
-// replay applies one later change to every row's owners.
-func (p *trackProvenance) replay(ctx context.Context, step provenanceStep, cols, keyCols []string, rows []*rowProvenance) error {
+// apply replays one step on rows.
+func (p *trackProvenance) apply(ctx context.Context, step provenanceStep, rows []*provenanceRow) error {
 	if step.after == "" {
 		for _, row := range rows {
-			for _, col := range row.columns {
-				row.take(step.id, col, unknownOwner)
-				row.known[col] = false
+			for _, s := range row.columns {
+				s.step(step.id, &owner{kind: unknownOwner, entry: step.id})
+				s.known = false
 			}
 		}
 		return nil
 	}
+	p.opened++
 	c, err := open(ctx, step.after, sqlite.OpenReadOnly)
 	if err != nil {
 		return err
@@ -235,76 +448,89 @@ func (p *trackProvenance) replay(ctx context.Context, step provenanceStep, cols,
 	if err := execAttach(c, step.before); err != nil {
 		return err
 	}
+	beforeCols, beforeKeys, err := trackColumns(c, "previous")
+	if err != nil {
+		return err
+	}
+	afterCols, afterKeys, err := trackColumns(c, "main")
+	if err != nil {
+		return err
+	}
+	if len(beforeKeys) == 0 || len(afterKeys) == 0 {
+		return fmt.Errorf("track table without a primary key in %s", step.after)
+	}
 	for _, row := range rows {
-		before, _, err := readRow(c, "previous", "Track", cols, keyCols, row.key)
+		before, _, err := readRow(c, "previous", "Track", beforeCols, beforeKeys, row.key)
 		if err != nil {
 			return err
 		}
-		after, _, err := readRow(c, "main", "Track", cols, keyCols, row.key)
+		after, _, err := readRow(c, "main", "Track", afterCols, afterKeys, row.key)
 		if err != nil {
 			return err
 		}
-		for _, col := range row.columns {
-			if row.known[col] && !sameCell(before[col], row.value[col]) {
-				row.owner[col] = outsideEdit
-			}
-			row.value[col], row.known[col] = before[col], true
-			if (before == nil) == (after == nil) && sameCell(before[col], after[col]) {
+		for _, col := range afterCols {
+			if slices.Contains(afterKeys, col) {
 				continue
 			}
-			owner := step.id
-			if returned, ok := row.returned(step.undoes, col); ok {
-				owner = returned
-			}
-			row.take(step.id, col, owner)
-			row.value[col] = after[col]
+			p.change(step, row.column(col), before[col], after[col], (before == nil) != (after == nil))
 		}
 	}
 	return nil
 }
 
-// take records that entry changed col, which now belongs to owner.
-func (r *rowProvenance) take(entry, col, owner string) {
-	if r.previous[entry] == nil {
-		r.previous[entry] = map[string]string{}
-		r.took = append(r.took, entry)
+// change replays one step's change of one column from b to a.
+func (p *trackProvenance) change(step provenanceStep, s *columnState, b, a any, presence bool) {
+	s.observe(b)
+	if !presence && sameCell(b, a) {
+		return
 	}
-	r.previous[entry][col] = r.owner[col]
-	r.owner[col] = owner
+	s.value = a
+	if step.write {
+		s.step(step.id, &owner{kind: entryOwner, entry: step.id, value: a, known: true})
+		return
+	}
+	next := p.returned(step.undoes, s, a)
+	if next == nil {
+		next = &owner{kind: entryOwner, entry: step.id, value: a, known: true}
+	}
+	s.step(step.id, next)
 }
 
-// returned is the owner an undo of entries gives col back to: the owner it had
-// before the oldest of them took it. It reports false when none of them did.
-func (r *rowProvenance) returned(entries []string, col string) (string, bool) {
-	for _, entry := range r.took {
-		previous, ok := r.previous[entry][col]
-		if !ok || !slices.Contains(entries, entry) {
-			continue
+// returned is the owner an undo of entries, which set the column to value,
+// gives it back to, or nil when neither way of undoing them leaves that value.
+func (p *trackProvenance) returned(entries []string, s *columnState, value any) *owner {
+	var undone []string
+	for _, entry := range entries {
+		if s.result[entry] != nil && !slices.Contains(undone, entry) {
+			undone = append(undone, entry)
 		}
-		for slices.Contains(entries, previous) {
-			next, ok := r.previous[previous][col]
-			if !ok {
-				break
-			}
-			previous = next
-		}
-		return previous, true
 	}
-	return "", false
+	if len(undone) == 0 {
+		return nil
+	}
+	slices.SortFunc(undone, func(a, b string) int { return p.position[b] - p.position[a] })
+	// An undo that kept later edits: each undone entry that still owns the
+	// column hands it back to its owner before it, newest first.
+	kept := s.owner
+	for _, entry := range undone {
+		p.walked++
+		if kept == s.result[entry] {
+			kept = s.prev[entry]
+		}
+	}
+	if kept != s.owner && kept.holds(value) {
+		return kept
+	}
+	// An undo that overwrote later edits leaves the value from before the
+	// oldest undone entry.
+	if forced := s.prev[undone[len(undone)-1]]; forced.holds(value) {
+		return forced
+	}
+	return nil
 }
 
-// resolve follows col's owner back past the entries the same undo takes back.
-func (p *trackProvenance) resolve(r *rowProvenance, col string) string {
-	owner := r.owner[col]
-	for range len(r.took) {
-		if owner == p.record || !p.request[owner] {
-			return owner
-		}
-		previous, ok := r.previous[owner][col]
-		if !ok {
-			return owner
-		}
-		owner = previous
-	}
-	return owner
+// holds reports whether the owner's value can be value: it is, or it is not
+// known.
+func (o *owner) holds(value any) bool {
+	return !o.known || sameCell(o.value, value)
 }

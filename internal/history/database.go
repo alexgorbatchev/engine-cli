@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -210,9 +211,11 @@ type imageConflict struct {
 	key   []any
 	// wide reports a database-wide change, which has no rows to keep.
 	wide bool
-	// fields names columns a later change may have set although their values
-	// match, because history cannot say which change set them.
-	fields []string
+	// columns, when decided, names exactly the columns of a Track row the
+	// record changed whose value a later change set or history cannot account
+	// for: the columns Undo anyway overwrites and a reviewed undo keeps.
+	decided bool
+	columns []string
 }
 
 // imageOptions shape one restoration image beyond the policy itself.
@@ -223,13 +226,15 @@ type imageOptions struct {
 	// review plans a database-wide conflict as Undo anyway would, so a review
 	// can report it instead of failing.
 	review bool
-	// keepLaterTrackInfo decides every Track row the record updated by
-	// provenance, whatever the policy and whether or not SQLite reports a
-	// conflict, and reports no conflict for the columns it keeps: undoing a
-	// file tags write never takes back a later track info edit.
-	keepLaterTrackInfo bool
-	// provenance says which change set each Track column's current value.
+	// undone is the undone record; provenance decides every column it changed
+	// on each Track row it updated, whatever the policy and whether or not
+	// SQLite reports a conflict.
+	undone     string
 	provenance *trackProvenance
+	// keepLaterTrackInfo keeps the columns a later change set under every
+	// policy and reports no conflict for them: undoing a file tags write never
+	// takes back a later track info edit.
+	keepLaterTrackInfo bool
 }
 
 func (o imageOptions) record(c imageConflict) {
@@ -334,14 +339,16 @@ func withoutTriggers(c *sqlite.Conn, fn func() error) error {
 
 // applyInverse applies the inverse of delta to the image open on c, which
 // started as a copy of current, under the image options' conflict policy.
-// A Track row a later change also updated is restored column by column when
-// the policy keeps later changes, and every Track row the record updated is
-// for keepLaterTrackInfo: columns a later change or an outside edit set, by
-// provenance, keep their values and every other column is restored.
+//
+// With provenance, every Track row the record updated is decided column by
+// column, and nothing else decides it: a column the record owns is restored;
+// one a later change or an outside edit owns, or whose owner history cannot
+// determine, is a conflict, which the policy refuses, keeps or overwrites. A
+// file tags record keeps later-owned columns under every policy and reports no
+// conflict for them.
 func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, after string, opts imageOptions) error {
 	force := opts.policy == overwriteConflicts
 	var conflict error
-	var merged [][]any
 	var inverse bytes.Buffer
 	// v1.4.2 ApplyInverseChangeset reads its own pipe instead of its input and
 	// deadlocks. Use the separate native inversion and application APIs.
@@ -359,8 +366,8 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, af
 			conflict = e
 			return sqlite.ChangesetAbort
 		}
-		if op.TableName == "Track" && op.Type == sqlite.OpUpdate && kind == sqlite.ChangesetData && (opts.keepLaterTrackInfo || opts.policy == keepConflicts) {
-			merged = append(merged, key)
+		if opts.provenance != nil && op.TableName == "Track" && op.Type == sqlite.OpUpdate && kind == sqlite.ChangesetData {
+			// Provenance decides every column of the row once the inverse applies.
 			conflict = nil
 			return sqlite.ChangesetReplace
 		}
@@ -397,50 +404,49 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current, af
 	if err != nil {
 		return errors.Join(conflict, err)
 	}
-	rows := merged
-	if opts.keepLaterTrackInfo {
-		if rows, err = updatedTrackRows(delta); err != nil {
+	keep := slices.Clone(opts.exclusions)
+	if opts.provenance != nil {
+		rows, err := updatedTrackRows(delta)
+		if err != nil {
 			return err
 		}
-	}
-	decisions, err := opts.provenance.decide(ctx, current, rows)
-	if err != nil {
-		return err
-	}
-	unresolved := make(map[string][]string, len(decisions))
-	var keep []exclusion
-	for _, d := range decisions {
-		cols := d.keep
-		if len(d.unresolved) > 0 {
-			unresolved[keyIdentity(d.key)] = d.unresolved
-			switch opts.policy {
-			case refuseConflicts:
-				return undoConflict("undo conflict in Track: history cannot say which change set %v; inspect history before using --force", d.unresolved)
-			case keepConflicts:
-				cols = append(cols, d.unresolved...)
-			}
+		decisions, err := opts.provenance.decide(ctx, opts.undone, current, rows)
+		if err != nil {
+			return err
 		}
-		for _, col := range cols {
-			keep = append(keep, exclusion{table: "Track", key: d.key, field: col})
-		}
-	}
-	// A kept later edit is no conflict when undoing a file tags write; columns
-	// history cannot account for are, so a review lists them.
-	if opts.keepLaterTrackInfo {
 		for _, d := range decisions {
-			if len(d.unresolved) > 0 {
-				opts.record(imageConflict{table: "Track", key: d.key, fields: d.unresolved})
+			cols, conflicted := trackConflict(d, opts.keepLaterTrackInfo)
+			// A field the person chose to keep is no conflict: no policy changes it.
+			conflicted = slices.DeleteFunc(conflicted, func(col string) bool { return excluded(opts.exclusions, "Track", d.key, col) })
+			if len(conflicted) > 0 {
+				opts.record(imageConflict{table: "Track", key: d.key, decided: true, columns: conflicted})
+				switch opts.policy {
+				case refuseConflicts:
+					return undoConflict("undo conflict in Track: later changes set %v; inspect history before using --force", conflicted)
+				case keepConflicts:
+					cols = append(cols, conflicted...)
+				}
+			}
+			for _, col := range cols {
+				keep = append(keep, exclusion{table: "Track", key: d.key, field: col})
 			}
 		}
-	} else {
-		for _, key := range merged {
-			opts.record(imageConflict{table: "Track", key: key, fields: unresolved[keyIdentity(key)]})
-		}
 	}
-	if keep = append(keep, opts.exclusions...); len(keep) > 0 {
+	if len(keep) > 0 {
 		return keepExcluded(c, current, keep)
 	}
 	return nil
+}
+
+// trackConflict splits one row's decision into the columns the undo keeps
+// under every policy and the conflicting columns the policy decides. A file
+// tags record keeps the columns a later change set; for any other record they
+// conflict. Columns history cannot account for always conflict.
+func trackConflict(d columnDecision, keepLater bool) (kept, conflicted []string) {
+	if keepLater {
+		return d.later, d.unresolved
+	}
+	return nil, append(slices.Clone(d.later), d.unresolved...)
 }
 
 // updatedTrackRows lists the key of every Track row delta updates.

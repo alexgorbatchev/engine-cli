@@ -38,7 +38,12 @@ func prepareUndo(ctx context.Context, lib, dir string, e *Entry, force bool) (*u
 	if force {
 		policy = overwriteConflicts
 	}
-	return prepareUndoWith(ctx, lib, dir, e, prepareOptions{policy: policy})
+	all, err := entries(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	provenance := newTrackProvenance(filepath.Join(lib, "Database2", "m.db"), all, []*Entry{e})
+	return prepareUndoWith(ctx, lib, dir, e, prepareOptions{policy: policy, history: all, provenance: provenance})
 }
 
 // prepareOptions shape one record's undo plan. current maps a database path to
@@ -53,9 +58,8 @@ type prepareOptions struct {
 	// writes after the record; readTags reads them when history cannot.
 	history  []Entry
 	readTags FileTagReader
-	// undone names every record this undo takes back, so a record undone with
-	// it never counts as a later change to keep.
-	undone map[string]bool
+	// provenance decides the record's Track columns for the whole undo.
+	provenance *trackProvenance
 }
 
 // planConflict is one later change an undo plan met, in one record.
@@ -244,7 +248,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			if path == filepath.Join(lib, "Database2", "m.db") {
 				imageOpts.exclusions = opts.exclusions
 				imageOpts.keepLaterTrackInfo = e.Operation == fileTagsOperation
-				imageOpts.provenance = newTrackProvenance(e, path, opts.history, opts.undone)
+				imageOpts.undone, imageOpts.provenance = e.ID, opts.provenance
 			}
 			err = restoreImageWith(ctx, source, before.Path, after.Path, image, imageOpts)
 			for _, c := range found {

@@ -224,12 +224,10 @@ func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*
 			cleanup()
 		}
 	}
-	undone := make(map[string]bool, len(targets))
-	for _, target := range targets {
-		undone[target.ID] = true
-	}
+	engine := filepath.Join(lib, "Database2", "m.db")
+	provenance := newTrackProvenance(engine, all, targets)
 	for i, target := range targets {
-		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current, history: all, readTags: req.ReadFileTags, undone: undone}
+		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current, history: all, readTags: req.ReadFileTags, provenance: provenance}
 		if review {
 			opts.conflicts = &chain.conflicts
 		}
@@ -239,6 +237,18 @@ func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*
 			return nil, err
 		}
 		cleanups = append(cleanups, cleanup)
+		// Older records see what this record's undo actually did to the
+		// collection database, so they decide against the owners it leaves.
+		if image, ok := plan.databases[engine]; ok && i < len(targets)-1 {
+			source, chained := current[engine]
+			if !chained {
+				source = engine
+			}
+			if err := provenance.planned(ctx, target.ID, source, image); err != nil {
+				chain.cleanup()
+				return nil, err
+			}
+		}
 		if i == 0 {
 			chain.plan = plan
 		} else {
@@ -346,12 +356,37 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := describePlan(ctx, abs, chain.plan, review); err != nil {
 		return nil, err
 	}
-	if err := describeConflicts(ctx, abs, all, chain.conflicts, review); err != nil {
+	forced, cleanup := forcedPlan(ctx, abs, dir, all, targets, req, chain)
+	defer cleanup()
+	if err := describeConflicts(ctx, abs, all, chain.conflicts, forced, review); err != nil {
 		return nil, err
 	}
 	review.Coverage = ReviewCoverage{Redo: true, Changes: len(review.Changes) + len(review.Files) + len(review.Moves)}
 	review.PlanToken, err = planToken(targets, req, chain.plan)
 	return review, err
+}
+
+// forcedPlan is the plan Undo anyway applies with the review's records and
+// exclusions, so a review's restores name the values that plan leaves. It is
+// the reviewed plan itself when the review is already forced, and nil when no
+// row conflict needs it or Undo anyway cannot be planned.
+func forcedPlan(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, req UndoRequest, chain *chainedPlan) (*undoPlan, func()) {
+	if req.Force {
+		return chain.plan, func() {}
+	}
+	rows := false
+	for _, pc := range chain.conflicts {
+		rows = rows || (!pc.move && pc.file == "" && !pc.image.wide)
+	}
+	if !rows {
+		return nil, func() {}
+	}
+	req.Force = true
+	forced, err := prepareChain(ctx, lib, dir, all, targets, req, false)
+	if err != nil {
+		return nil, func() {}
+	}
+	return forced.plan, forced.cleanup
 }
 
 // describePlan lists what applying a plan changes, removes and restores.
@@ -524,9 +559,9 @@ func describeRows(ctx context.Context, current, image string, changes []rowChang
 }
 
 // describeConflicts names each later change an undo met: the row or file, its
-// fields with the value the record wrote and the later value, the later value
-// and pre-change value a forced undo restores, and the later record.
-func describeConflicts(ctx context.Context, lib string, all []Entry, found []planConflict, review *UndoReview) error {
+// fields with the value the record wrote and the later value, the value now in
+// the library and the value the forced plan leaves, and the later record.
+func describeConflicts(ctx context.Context, lib string, all []Entry, found []planConflict, forced *undoPlan, review *UndoReview) error {
 	engine := filepath.Join(lib, "Database2", "m.db")
 	seen := make(map[string]bool)
 	// A moved file's conflict is the move's; its path is not a second conflict.
@@ -559,7 +594,7 @@ func describeConflicts(ctx context.Context, lib string, all []Entry, found []pla
 			}
 		default:
 			conflict.Table, conflict.Entity = pc.image.table, selector(pc.image.table, pc.image.key)
-			visible, err := describeRowConflict(ctx, lib, all, pc, &conflict)
+			visible, err := describeRowConflict(ctx, lib, all, pc, forced, &conflict)
 			if err != nil {
 				return err
 			}
@@ -580,7 +615,12 @@ func describeConflicts(ctx context.Context, lib string, all []Entry, found []pla
 	return nil
 }
 
-func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planConflict, conflict *ReviewConflict) (bool, error) {
+// describeRowConflict names one row conflict. Fields go from the value the
+// record wrote to the later value the undo met; restores go from the value now
+// in the library to the value the forced plan leaves, when it can be planned.
+// A decided Track conflict lists exactly the columns the plan decided;
+// another row lists every column whose later value differs.
+func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planConflict, forced *undoPlan, conflict *ReviewConflict) (bool, error) {
 	before := pc.record.Before.Databases[pc.database].Path
 	after := pc.record.After.Databases[pc.database].Path
 	c, err := open(ctx, pc.current, sqlite.OpenReadOnly)
@@ -591,8 +631,7 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 	if err := execAttach(c, after); err != nil {
 		return false, err
 	}
-	hasOriginal := before != ""
-	if hasOriginal {
+	if before != "" {
 		if err := sqlitex.ExecuteTransient(c, "ATTACH ? AS original", &sqlitex.ExecOptions{Args: []any{before}}); err != nil {
 			return false, err
 		}
@@ -606,10 +645,8 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 		return false, err
 	}
 	var orig map[string]any
-	var origBinary map[string]bool
-	if hasOriginal {
-		orig, origBinary, err = readRow(c, "original", pc.image.table, cols, keyCols, pc.image.key)
-		if err != nil {
+	if before != "" {
+		if orig, _, err = readRow(c, "original", pc.image.table, cols, keyCols, pc.image.key); err != nil {
 			return false, err
 		}
 	}
@@ -621,25 +658,32 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 	if err != nil {
 		return false, err
 	}
+	live, final, restores, err := forcedRow(ctx, pc, forced, cols, keyCols)
+	if err != nil {
+		return false, err
+	}
 	bothPresent := orig != nil && written != nil && now != nil
 	for _, col := range cols {
-		// History cannot say which change set an unresolved column, so it is
-		// listed as a later edit even when its value is the one the record wrote.
-		unresolved := slices.Contains(pc.image.fields, col)
-		if bookkeepingColumns[pc.image.table][col] || (!unresolved && sameCell(written[col], now[col])) {
+		if bookkeepingColumns[pc.image.table][col] {
 			continue
 		}
-		if bothPresent && sameCell(orig[col], written[col]) {
+		if pc.image.decided {
+			if !slices.Contains(pc.image.columns, col) {
+				continue
+			}
+		} else if sameCell(written[col], now[col]) || (bothPresent && sameCell(orig[col], written[col])) {
 			continue
 		}
 		field := FieldChange{Field: col, From: written[col], To: now[col]}
-		restore := FieldChange{Field: col, From: now[col], To: orig[col]}
-		if writtenBinary[col] || nowBinary[col] || origBinary[col] {
+		restore := FieldChange{Field: col, From: live.values[col], To: final.values[col]}
+		if writtenBinary[col] || nowBinary[col] {
 			field = FieldChange{Field: col, Binary: true}
+		}
+		if live.binary[col] || final.binary[col] {
 			restore = FieldChange{Field: col, Binary: true}
 		}
 		conflict.Fields = append(conflict.Fields, field)
-		if hasOriginal {
+		if restores {
 			conflict.Restores = append(conflict.Restores, restore)
 		}
 	}
@@ -682,6 +726,48 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 	}
 	conflict.Later = laterEntityChange(all, pc.record, entity)
 	return true, nil
+}
+
+// conflictRow is one version of a conflicting row.
+type conflictRow struct {
+	values map[string]any
+	binary map[string]bool
+}
+
+// forcedRow reads a conflicting row as it is in the library now and as the
+// forced plan leaves it. It reports false when there is no forced plan, or the
+// record had no saved database before it, so there are no restores to name.
+func forcedRow(ctx context.Context, pc planConflict, forced *undoPlan, cols, keyCols []string) (live, final conflictRow, ok bool, err error) {
+	if forced == nil || pc.record.Before.Databases[pc.database].Path == "" {
+		return live, final, false, nil
+	}
+	read := func(path string) (conflictRow, error) {
+		if path == "" {
+			return conflictRow{}, nil
+		}
+		if _, err := os.Stat(path); err != nil {
+			if os.IsNotExist(err) {
+				return conflictRow{}, nil
+			}
+			return conflictRow{}, err
+		}
+		c, err := open(ctx, path, sqlite.OpenReadOnly)
+		if err != nil {
+			return conflictRow{}, err
+		}
+		defer c.Close()
+		values, binary, err := readRow(c, "main", pc.image.table, cols, keyCols, pc.image.key)
+		return conflictRow{values, binary}, err
+	}
+	if live, err = read(pc.database); err != nil {
+		return live, final, false, err
+	}
+	image, planned := forced.databases[pc.database]
+	if !planned {
+		return live, live, true, nil
+	}
+	final, err = read(image)
+	return live, final, err == nil, err
 }
 
 func entryFileChange(e *Entry, path string) (FileChange, bool) {

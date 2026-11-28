@@ -160,6 +160,16 @@ func keepExcluded(c *sqlite.Conn, current string, exclusions []exclusion) error 
 	return nil
 }
 
+// excluded reports whether exclusions keep field of the row at key in table.
+func excluded(exclusions []exclusion, table string, key []any, field string) bool {
+	for _, ex := range exclusions {
+		if ex.table == table && keyIdentity(ex.key) == keyIdentity(key) && (ex.field == "" || ex.field == field) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateExclusions checks exclude selectors before an undo starts.
 func ValidateExclusions(selectors []string) error {
 	_, err := parseExclusions(selectors)
