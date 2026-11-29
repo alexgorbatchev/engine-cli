@@ -139,7 +139,7 @@ func TestTagEditsReportOnlyTheTrackInfoTheySaved(t *testing.T) {
 	}
 	f.fail = "b.mp3"
 	result, err := ApplyTagEdits(ctx, f.d, edits, plan.PlanToken, f.options())
-	if err != nil || result.Status != "partial" || result.Succeeded != 1 || result.Failed != 1 || result.UpdatedTracks != 2 {
+	if err != nil || result.Status != "partial" || result.Succeeded != 1 || result.Failed != 1 || result.UpdatedTracks != 2 || !result.TrackInfoCommitted {
 		t.Fatalf("result %+v %v", result, err)
 	}
 	if got, want := savedTrackInfo(result), []string{"3 genre:House", "1 artist:Artist", "2 "}; !slices.Equal(got, want) {
@@ -182,7 +182,7 @@ func TestTagEditsReportNoTrackInfoThatRolledBack(t *testing.T) {
 				t.Fatal(err)
 			}
 			result, err := ApplyTagEdits(ctx, f.d, edits, plan.PlanToken, f.options())
-			if err == nil || result.Status != test.status || result.UpdatedTracks != 0 {
+			if err == nil || result.Status != test.status || result.UpdatedTracks != 0 || result.TrackInfoCommitted {
 				t.Fatalf("result %+v %v", result, err)
 			}
 			if got := savedTrackInfo(result); !slices.Equal(got, test.files) || !slices.Equal(result.TrackIDs, test.tracks) {
@@ -217,7 +217,7 @@ func TestTagEditsStoppedAfterAPublishedFileKeepItAndSaveNoTrackInfo(t *testing.T
 			}
 			ctx, options := stopOncePublished(t, f, "a.mp3")
 			result, err := ApplyTagEdits(ctx, f.d, test.edits, plan.PlanToken, options)
-			if !errors.Is(err, context.Canceled) || result.Status != "cancelled" || result.Succeeded != 1 || result.Failed != 0 || result.UpdatedTracks != 0 {
+			if !errors.Is(err, context.Canceled) || result.Status != "cancelled" || result.Succeeded != 1 || result.Failed != 0 || result.UpdatedTracks != 0 || result.TrackInfoCommitted {
 				t.Fatalf("result %+v %v", result, err)
 			}
 			if got := savedTrackInfo(result); !slices.Equal(got, []string{"1 "}) || result.Files[0].TrackChanges == nil || result.Files[0].ErrorCode != "" {

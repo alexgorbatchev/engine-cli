@@ -103,6 +103,10 @@ type TagEditResult struct {
 	Files []TagEditFile `json:"files"`
 	// UpdatedTracks counts the tracks whose own info saved file values.
 	UpdatedTracks int `json:"updated_tracks"`
+	// TrackInfoCommitted is true once the transaction saving the taken values
+	// committed, whatever happens to the job afterwards. TrackChanges and
+	// UpdatedTracks are filled only then.
+	TrackInfoCommitted bool `json:"track_info_committed"`
 }
 
 // Err fails the job only when every file failed, so completed files stay undoable.
@@ -470,6 +474,7 @@ func takeTrackValues(ctx context.Context, d *sql.DB, plan *TagEditPlan, result *
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	result.TrackInfoCommitted = true
 	result.reportSaved(plan, saved)
 	return nil
 }
