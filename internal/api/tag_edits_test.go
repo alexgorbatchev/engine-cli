@@ -87,9 +87,13 @@ func TestTagEditReviewsAsAReadAndWritesTheReviewOnce(t *testing.T) {
 	if plan.ChangedTracks != 1 || plan.Files[0].TrackChanges[0] != (track.TagChange{Field: "title", Before: "Curated title", After: "Before"}) {
 		t.Fatalf("take plan %+v", plan)
 	}
-	_, id, err = s.RunOperation(ctx, "track.tags.edit", json.RawMessage(`{`+takes+`,"plan_token":"`+plan.PlanToken+`"}`))
+	written, id, err := s.RunOperation(ctx, "track.tags.edit", json.RawMessage(`{`+takes+`,"plan_token":"`+plan.PlanToken+`"}`))
 	if err != nil || id == "" || title() != "Before" {
 		t.Fatalf("take %v history %q title %q", err, id, title())
+	}
+	// The write lists the track that only took its value, apart from any written file.
+	if files := written.(*track.TagEditResult).Files; len(files) != 1 || len(files[0].Changes) != 0 || !slices.Equal(files[0].TrackChanges, plan.Files[0].TrackChanges) {
+		t.Fatalf("take files %+v", files)
 	}
 	if data, _ := os.ReadFile(path); string(data) != "original" {
 		t.Fatalf("taking a value wrote the file: %q", data)
