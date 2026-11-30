@@ -244,6 +244,10 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 			current[path] = image
 		}
 	}
+	if err := chain.matchFileBytes(ctx, lib, filepath.Join(dir, "objects")); err != nil {
+		chain.cleanup()
+		return nil, err
+	}
 	return chain, nil
 }
 

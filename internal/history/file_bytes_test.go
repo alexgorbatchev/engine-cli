@@ -1,0 +1,480 @@
+package history
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// sizedLibrary is a library whose track 1 is song.mp3 (100 bytes of "a") and
+// track 2 is other.mp3 (50 bytes of "o"), each with its stored fileBytes.
+type sizedLibrary struct {
+	t           *testing.T
+	lib         string
+	d           *sql.DB
+	song, other string
+}
+
+func newSizedLibrary(t *testing.T) *sizedLibrary {
+	t.Helper()
+	lib, d, song := fixture(t)
+	l := &sizedLibrary{t: t, lib: lib, d: d, song: song, other: filepath.Join(lib, "other.mp3")}
+	l.put(l.song, "a", 100)
+	l.put(l.other, "o", 50)
+	l.exec(`ALTER TABLE Track ADD COLUMN fileBytes INTEGER; ALTER TABLE Track ADD COLUMN lastEditTime TEXT;
+		UPDATE Track SET fileBytes=100, lastEditTime='t0';
+		INSERT INTO Track VALUES(2,'Other','other.mp3','origin',8,50,'t0');
+		CREATE TRIGGER stamp AFTER UPDATE ON Track BEGIN UPDATE Track SET title=title||'!' WHERE id=NEW.id AND NEW.lastEditTime='stamp'; END`)
+	return l
+}
+
+func (l *sizedLibrary) exec(query string, args ...any) {
+	l.t.Helper()
+	if _, err := l.d.Exec(query, args...); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func (l *sizedLibrary) put(path, letter string, size int) {
+	l.t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Repeat(letter, size)), 0o600); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func (l *sizedLibrary) run(scope Scope, operation func(context.Context) error) *Entry {
+	l.t.Helper()
+	e, err := Run(l.t.Context(), l.lib, "track.tags.edit", scope, nil, operation)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return e
+}
+
+// replace preserves and rewrites the song, as a tag write does.
+func (l *sizedLibrary) replace(ctx context.Context, letter string, size int) error {
+	if err := Preserve(ctx, l.song); err != nil {
+		return err
+	}
+	l.put(l.song, letter, size)
+	return nil
+}
+
+// write rewrites the song and its row in one recorded operation.
+func (l *sizedLibrary) write(letter string, size int) *Entry {
+	l.t.Helper()
+	return l.run(ScopeCollection, func(ctx context.Context) error {
+		if err := l.replace(ctx, letter, size); err != nil {
+			return err
+		}
+		_, err := l.d.ExecContext(ctx, "UPDATE Track SET fileBytes=?, lastEditTime=? WHERE id=1", size, "t-"+letter)
+		return err
+	})
+}
+
+func (l *sizedLibrary) undo(id string, opts UndoOptions) *Entry {
+	l.t.Helper()
+	e, err := Undo(l.t.Context(), l.lib, id, opts)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return e
+}
+
+func (l *sizedLibrary) stored(id int) (size int64) {
+	l.t.Helper()
+	if err := l.d.QueryRow("SELECT fileBytes FROM Track WHERE id=?", id).Scan(&size); err != nil {
+		l.t.Fatal(err)
+	}
+	return size
+}
+
+// expect checks the song's content and that its track stores its size.
+func (l *sizedLibrary) expect(letter string, size int) {
+	l.t.Helper()
+	data, err := os.ReadFile(l.song)
+	if err != nil || string(data) != strings.Repeat(letter, size) {
+		l.t.Fatalf("song holds %d bytes of %.1q (%v), want %d of %q", len(data), data, err, size, letter)
+	}
+	if got := l.stored(1); got != int64(size) {
+		l.t.Fatalf("fileBytes %d, file %d bytes", got, size)
+	}
+	if got := l.stored(2); got != 50 {
+		l.t.Fatalf("other track's fileBytes %d, want 50", got)
+	}
+}
+
+func TestUndoLeavesTheStoredSizeOfTheFileItLeaves(t *testing.T) {
+	force, keep := UndoOptions{Force: true}, UndoOptions{KeepLater: true}
+	tests := []struct {
+		name string
+		run  func(*sizedLibrary)
+	}{
+		{"plain undo of a larger file", func(l *sizedLibrary) {
+			e := l.write("b", 130)
+			l.undo(e.ID, UndoOptions{})
+			l.expect("a", 100)
+		}},
+		{"plain undo of a smaller file, then redo", func(l *sizedLibrary) {
+			e := l.write("b", 70)
+			u := l.undo(e.ID, UndoOptions{})
+			l.expect("a", 100)
+			l.undo(u.ID, UndoOptions{})
+			l.expect("b", 70)
+		}},
+		{"plain undo of a file whose row another application resized", func(l *sizedLibrary) {
+			e := l.write("b", 100)
+			l.exec("UPDATE Track SET fileBytes=160 WHERE id=1")
+			l.undo(e.ID, UndoOptions{})
+			l.expect("a", 100)
+		}},
+		{"plain undo of a record that only replaced the file", func(l *sizedLibrary) {
+			e := l.run(ScopeCollection, func(ctx context.Context) error { return l.replace(ctx, "b", 130) })
+			l.exec("UPDATE Track SET fileBytes=130 WHERE id=1")
+			u := l.undo(e.ID, UndoOptions{})
+			l.expect("a", 100)
+			l.undo(u.ID, UndoOptions{})
+			l.expect("b", 130)
+		}},
+		{"forced undo below a larger and a smaller write", func(l *sizedLibrary) {
+			for _, later := range []int{160, 60} {
+				e := l.write("b", 100)
+				l.write("c", later)
+				u := l.undo(e.ID, force)
+				l.expect("a", 100)
+				l.undo(u.ID, UndoOptions{})
+				l.expect("c", later)
+				l.write("a", 100)
+			}
+		}},
+		{"two records undone oldest first", func(l *sizedLibrary) {
+			first, second := l.write("b", 100), l.write("c", 160)
+			l.undo(first.ID, force)
+			l.expect("a", 100)
+			l.undo(second.ID, force)
+			l.expect("b", 100)
+		}},
+		{"three sizes undone out of order", func(l *sizedLibrary) {
+			first, second, third := l.write("b", 130), l.write("c", 130), l.write("d", 90)
+			l.undo(second.ID, force)
+			l.expect("b", 130)
+			l.undo(first.ID, force)
+			l.expect("a", 100)
+			l.undo(third.ID, force)
+			l.expect("c", 130)
+		}},
+		{"later row edit kept while the file is restored", func(l *sizedLibrary) {
+			e := l.write("b", 130)
+			l.exec("UPDATE Track SET title='Later', lastEditTime='t-later' WHERE id=1")
+			l.undo(e.ID, keep)
+			l.expect("a", 100)
+			var title, edited string
+			if err := l.d.QueryRow("SELECT title, lastEditTime FROM Track WHERE id=1").Scan(&title, &edited); err != nil || title != "Later" || edited != "t-later" {
+				l.t.Fatalf("kept row: title %q lastEditTime %q (%v)", title, edited, err)
+			}
+		}},
+		{"later file kept while the row is restored", func(l *sizedLibrary) {
+			e := l.write("b", 130)
+			l.put(l.song, "c", 160)
+			l.undo(e.ID, keep)
+			l.expect("c", 160)
+		}},
+		{"excluded row and excluded size", func(l *sizedLibrary) {
+			for _, field := range []string{"", "#fileBytes"} {
+				e := l.write("b", 130)
+				l.undo(e.ID, UndoOptions{Exclude: []string{selector("Track", []any{int64(1)}) + field}})
+				l.expect("a", 100)
+			}
+		}},
+		{"later deleted file restored", func(l *sizedLibrary) {
+			e := l.write("b", 100)
+			l.exec("UPDATE Track SET fileBytes=160 WHERE id=1")
+			if err := os.Remove(l.song); err != nil {
+				l.t.Fatal(err)
+			}
+			l.undo(e.ID, force)
+			l.expect("a", 100)
+		}},
+		{"partial batch restores only the file it wrote", func(l *sizedLibrary) {
+			refused := errors.New("second write refused")
+			e, err := Run(l.t.Context(), l.lib, "track.tags.edit", ScopeCollection, nil, func(ctx context.Context) error {
+				if err := l.replace(ctx, "b", 100); err != nil {
+					return err
+				}
+				if err := Preserve(ctx, l.other); err != nil {
+					return err
+				}
+				_, err := l.d.ExecContext(ctx, "UPDATE Track SET lastEditTime='t-b' WHERE id=1")
+				return errors.Join(err, refused)
+			})
+			if !errors.Is(err, refused) || e.State != "failed" {
+				l.t.Fatalf("batch %+v %v", e, err)
+			}
+			l.write("c", 160)
+			l.undo(e.ID, force)
+			l.expect("a", 100)
+		}},
+		{"records of different files undone together", func(l *sizedLibrary) {
+			first := l.write("b", 100)
+			second := l.run(ScopeCollection, func(ctx context.Context) error {
+				if err := Preserve(ctx, l.other); err != nil {
+					return err
+				}
+				l.put(l.other, "p", 50)
+				_, err := l.d.ExecContext(ctx, "UPDATE Track SET lastEditTime='t-p' WHERE id=2")
+				return err
+			})
+			l.exec("UPDATE Track SET fileBytes=fileBytes+7")
+			l.undo("", UndoOptions{IDs: []string{first.ID, second.ID}})
+			l.expect("a", 100)
+		}},
+		{"undo of a file written outside the collection that is now a track", func(l *sizedLibrary) {
+			l.exec("UPDATE Track SET path='elsewhere.mp3' WHERE id=1")
+			e := l.run(ScopeFiles, func(ctx context.Context) error { return l.replace(ctx, "b", 130) })
+			l.exec("UPDATE Track SET path='song.mp3', fileBytes=130 WHERE id=1")
+			u := l.undo(e.ID, UndoOptions{})
+			l.expect("a", 100)
+			l.undo(u.ID, UndoOptions{})
+			l.expect("b", 130)
+		}},
+		{"absolute path through a linked folder", func(l *sizedLibrary) {
+			link := filepath.Join(l.t.TempDir(), "link")
+			if err := os.Symlink(l.lib, link); err != nil {
+				l.t.Skip(err)
+			}
+			l.exec("UPDATE Track SET path=? WHERE id=1", filepath.ToSlash(filepath.Join(link, "song.mp3")))
+			e := l.write("b", 100)
+			l.write("c", 160)
+			l.undo(e.ID, force)
+			l.expect("a", 100)
+		}},
+		{"interrupted write recovered over a row that was already wrong", func(l *sizedLibrary) {
+			l.exec("UPDATE Track SET fileBytes=160 WHERE id=1")
+			e, err := Run(l.t.Context(), l.lib, "track.tags.edit", ScopeCollection, nil, func(ctx context.Context) error {
+				return errors.Join(l.replace(ctx, "b", 130), RequireRecovery(ctx))
+			})
+			if err == nil || e.After != nil {
+				l.t.Fatalf("interrupted entry %+v %v", e, err)
+			}
+			review, err := ReviewUndo(l.t.Context(), l.lib, UndoRequest{IDs: []string{e.ID}})
+			if err != nil {
+				l.t.Fatal(err)
+			}
+			l.undo(e.ID, UndoOptions{Force: true, PlanToken: review.PlanToken})
+			l.expect("a", 100)
+		}},
+		{"interrupted undo recovered", func(l *sizedLibrary) {
+			first := l.write("b", 100)
+			l.write("c", 160)
+			dir, err := storeDir(l.lib)
+			if err != nil {
+				l.t.Fatal(err)
+			}
+			target := &Entry{}
+			all, err := entries(dir)
+			if err != nil {
+				l.t.Fatal(err)
+			}
+			for i := range all {
+				if all[i].ID == first.ID {
+					target = &all[i]
+				}
+			}
+			chain, err := prepareChain(l.t.Context(), l.lib, dir, []*Entry{target}, UndoRequest{Force: true}, false)
+			if err != nil {
+				l.t.Fatal(err)
+			}
+			defer chain.cleanup()
+			e, err := runLocked(l.t.Context(), l.lib, dir, "library.undo", first.ID, ScopeCollection, nil, func(ctx context.Context) error {
+				return errors.Join(chain.plan.apply(ctx, filepath.Join(dir, "objects")), RequireRecovery(ctx))
+			})
+			if err == nil {
+				l.t.Fatal("undo was not interrupted")
+			}
+			l.expect("a", 100)
+			l.undo(e.ID, force)
+			l.expect("c", 160)
+		}},
+		{"file of the same name in another folder", func(l *sizedLibrary) {
+			l.exec("UPDATE Track SET path='folder/song.mp3' WHERE id=2")
+			e := l.write("b", 100)
+			l.write("c", 160)
+			l.undo(e.ID, force)
+			l.expect("a", 100)
+		}},
+		{"moved file", func(l *sizedLibrary) {
+			moved := filepath.Join(l.lib, "moved.mp3")
+			e := l.run(ScopeCollection, func(ctx context.Context) error {
+				if err := MoveFile(ctx, l.song, moved); err != nil {
+					return err
+				}
+				_, err := l.d.ExecContext(ctx, "UPDATE Track SET path='moved.mp3', fileBytes=160 WHERE id=1")
+				return err
+			})
+			l.put(moved, "b", 130)
+			l.undo(e.ID, force)
+			l.expect("b", 130)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) { tt.run(newSizedLibrary(t)) })
+	}
+}
+
+// Rows without a known size, and files an undo leaves missing, have no size to
+// correct.
+func TestUndoLeavesUnknownSizesAlone(t *testing.T) {
+	for name, unknown := range map[string]any{"null": nil, "zero": 0} {
+		t.Run(name, func(t *testing.T) {
+			l := newSizedLibrary(t)
+			e := l.run(ScopeCollection, func(ctx context.Context) error {
+				if err := l.replace(ctx, "b", 130); err != nil {
+					return err
+				}
+				_, err := l.d.ExecContext(ctx, "UPDATE Track SET lastEditTime='t-b' WHERE id=1")
+				return err
+			})
+			l.exec("UPDATE Track SET fileBytes=? WHERE id=1", unknown)
+			l.undo(e.ID, UndoOptions{Force: true})
+			var got any
+			if err := l.d.QueryRow("SELECT fileBytes FROM Track WHERE id=1").Scan(&got); err != nil || (got != nil && got != int64(0)) {
+				t.Fatalf("unknown size became %v (%v)", got, err)
+			}
+		})
+	}
+	t.Run("removed file", func(t *testing.T) {
+		l := newSizedLibrary(t)
+		// History already stores objects, so a missing one cannot stand in for none.
+		l.run(ScopeCollection, func(ctx context.Context) error { return Preserve(ctx, l.other) })
+		if err := os.Remove(l.song); err != nil {
+			t.Fatal(err)
+		}
+		e := l.run(ScopeCollection, func(ctx context.Context) error { return l.replace(ctx, "b", 130) })
+		l.undo(e.ID, UndoOptions{})
+		if _, err := os.Stat(l.song); !os.IsNotExist(err) || l.stored(1) != 100 {
+			t.Fatalf("file %v fileBytes %d", err, l.stored(1))
+		}
+	})
+	t.Run("kept missing file", func(t *testing.T) {
+		l := newSizedLibrary(t)
+		e := l.write("b", 130)
+		if err := os.Remove(l.song); err != nil {
+			t.Fatal(err)
+		}
+		l.undo(e.ID, UndoOptions{KeepLater: true})
+		if _, err := os.Stat(l.song); !os.IsNotExist(err) || l.stored(1) != 100 {
+			t.Fatalf("file %v fileBytes %d", err, l.stored(1))
+		}
+	})
+}
+
+// Correcting a size is not a track edit: triggers neither fire nor get lost,
+// and a collection the undo never opened before keeps its schema.
+func TestUndoCorrectsTheSizeWithoutFiringTriggers(t *testing.T) {
+	l := newSizedLibrary(t)
+	l.exec("UPDATE Track SET lastEditTime='stamp', title='Title' WHERE id=1")
+	var before string
+	if err := l.d.QueryRow("SELECT title FROM Track WHERE id=1").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	e := l.run(ScopeCollection, func(ctx context.Context) error { return l.replace(ctx, "b", 100) })
+	l.exec("DROP TRIGGER stamp; UPDATE Track SET fileBytes=160 WHERE id=1; CREATE TRIGGER stamp AFTER UPDATE ON Track BEGIN UPDATE Track SET title=title||'!' WHERE id=NEW.id AND NEW.lastEditTime='stamp'; END")
+	l.undo(e.ID, UndoOptions{})
+	l.expect("a", 100)
+	var title string
+	var triggers int
+	if err := l.d.QueryRow("SELECT (SELECT title FROM Track WHERE id=1), (SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND name='stamp')").Scan(&title, &triggers); err != nil || title != before || triggers != 1 {
+		t.Fatalf("title %q (was %q), %d triggers, %v", title, before, triggers, err)
+	}
+}
+
+// A review plans later changes as kept. Its token must still bind Undo anyway,
+// and any later write to the track's collection must make it stale.
+func TestUndoSizeCorrectionIsBoundToItsReview(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		l := newSizedLibrary(t)
+		e := l.run(ScopeCollection, func(ctx context.Context) error { return l.replace(ctx, "b", 100) })
+		l.write("c", 160)
+		review, err := ReviewUndo(t.Context(), l.lib, UndoRequest{IDs: []string{e.ID}})
+		if err != nil || len(review.Changes) != 0 || len(review.Conflicts) != 1 || review.Conflicts[0].Path != l.song {
+			t.Fatalf("review %+v %v", review, err)
+		}
+		if stale {
+			l.exec("UPDATE Track SET title='Later' WHERE id=1")
+		}
+		_, err = Undo(t.Context(), l.lib, e.ID, UndoOptions{Force: true, PlanToken: review.PlanToken})
+		if stale {
+			if err == nil {
+				t.Fatal("applied a stale review")
+			}
+			l.expect("c", 160)
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.expect("a", 100)
+	}
+}
+
+func TestUndoReviewListsTheSizeCorrection(t *testing.T) {
+	l := newSizedLibrary(t)
+	e := l.run(ScopeCollection, func(ctx context.Context) error { return l.replace(ctx, "b", 100) })
+	l.exec("UPDATE Track SET fileBytes=160 WHERE id=1")
+	review, err := ReviewUndo(t.Context(), l.lib, UndoRequest{IDs: []string{e.ID}})
+	if err != nil || len(review.Conflicts) != 0 || len(review.Changes) != 1 || review.Changes[0].TrackID != 1 {
+		t.Fatalf("review %+v %v", review, err)
+	}
+	if got, want := review.Changes[0].Fields, (FieldChange{Field: "fileBytes", From: int64(160), To: int64(100)}); len(got) != 1 || got[0] != want {
+		t.Fatalf("fields %+v", got)
+	}
+	if l.stored(1) != 160 {
+		t.Fatal("the review wrote the library")
+	}
+}
+
+func TestUndoSizeCorrectionRefusesAnUnreadableCollection(t *testing.T) {
+	l := newSizedLibrary(t)
+	e := l.run(ScopeFiles, func(ctx context.Context) error { return l.replace(ctx, "b", 100) })
+	if err := l.d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	engine := filepath.Join(l.lib, "Database2", "m.db")
+	if err := removeDatabase(engine); err != nil {
+		t.Fatal(err)
+	}
+	l.put(engine, "not a database ", 100)
+	if _, err := Undo(t.Context(), l.lib, e.ID, UndoOptions{}); err == nil {
+		t.Fatal("undid over an unreadable collection")
+	}
+	if data, err := os.ReadFile(l.song); err != nil || string(data) != strings.Repeat("b", 100) {
+		t.Fatalf("song %q %v", data, err)
+	}
+	// Without a collection there is no track to correct.
+	if err := os.Remove(engine); err != nil {
+		t.Fatal(err)
+	}
+	l.undo(e.ID, UndoOptions{})
+	if data, err := os.ReadFile(l.song); err != nil || string(data) != strings.Repeat("a", 100) {
+		t.Fatalf("song %q %v", data, err)
+	}
+}
+
+func TestUndoSizeCorrectionRemovesItsWorkingCopy(t *testing.T) {
+	l := newSizedLibrary(t)
+	e := l.run(ScopeCollection, func(ctx context.Context) error { return l.replace(ctx, "b", 100) })
+	l.exec("UPDATE Track SET fileBytes=160 WHERE id=1")
+	temp := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, temp)
+	}
+	l.undo(e.ID, UndoOptions{})
+	l.expect("a", 100)
+	if left, err := os.ReadDir(temp); err != nil || len(left) != 0 {
+		t.Fatalf("left %v %v", left, err)
+	}
+}

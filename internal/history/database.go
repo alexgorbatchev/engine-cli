@@ -286,21 +286,11 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 	if err = sqlitex.ExecuteTransient(c, "ATTACH ? AS original", &sqlitex.ExecOptions{Args: []any{before}}); err != nil {
 		return err
 	}
-	triggers, err := queryStrings(c, `SELECT sql FROM sqlite_schema WHERE type='trigger' ORDER BY name`)
+	// Changesets already contain trigger effects; replaying triggers a second
+	// time would corrupt the restored state.
+	restoreTriggers, err := suspendTriggers(c)
 	if err != nil {
 		return err
-	}
-	names, err := queryStrings(c, `SELECT name FROM sqlite_schema WHERE type='trigger' ORDER BY name`)
-	if err != nil {
-		return err
-	}
-	// This is an offline restoration image. Changesets already contain trigger
-	// effects; replaying triggers a second time would corrupt the restored state.
-	// The published image always has the original trigger definitions restored.
-	for _, name := range names {
-		if err = sqlitex.ExecuteTransient(c, "DROP TRIGGER "+quote(name), nil); err != nil {
-			return err
-		}
 	}
 	var conflict error
 	var inverse bytes.Buffer
@@ -358,12 +348,36 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 			return err
 		}
 	}
-	for _, q := range triggers {
-		if err = sqlitex.ExecuteTransient(c, q, nil); err != nil {
-			return err
-		}
+	if err = restoreTriggers(); err != nil {
+		return err
 	}
 	return sqlitex.ExecuteTransient(c, "PRAGMA foreign_key_check", &sqlitex.ExecOptions{ResultFunc: func(s *sqlite.Stmt) error { return fmt.Errorf("undo would break a reference in %s", s.ColumnText(0)) }})
+}
+
+// suspendTriggers drops every trigger of an offline restoration image. The
+// published image always has the original definitions, which restore puts back.
+func suspendTriggers(c *sqlite.Conn) (restore func() error, err error) {
+	definitions, err := queryStrings(c, `SELECT sql FROM sqlite_schema WHERE type='trigger' ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	names, err := queryStrings(c, `SELECT name FROM sqlite_schema WHERE type='trigger' ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if err := sqlitex.ExecuteTransient(c, "DROP TRIGGER "+quote(name), nil); err != nil {
+			return nil, err
+		}
+	}
+	return func() error {
+		for _, definition := range definitions {
+			if err := sqlitex.ExecuteTransient(c, definition, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, nil
 }
 
 func restoreMissing(c *sqlite.Conn, it *sqlite.ChangesetIterator, op *sqlite.ChangesetOperation) error {
