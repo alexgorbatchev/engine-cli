@@ -380,9 +380,12 @@ made it, `blocked` (a conflict that keeping later edits cannot resolve, such as
 a moved file that changed), and `plan_token`. Pass a printed entity selector to
 `--exclude` to keep that row as it is now, or append `#<field>` to keep one
 field; the dry run must use the same exclusions as the apply. An outdated token
-fails with `undo_plan_stale` and changes nothing. Every apply sets a track's
-`fileBytes` to the size of the audio file the undo restores, moves or keeps, even
-on a row it otherwise keeps; a track without a known size keeps none.
+fails with `undo_plan_stale` and changes nothing. Undoing a collection operation
+also sets a track's known `fileBytes` to the size of the audio file the undo
+restores or moves back, or whose later edit it keeps, when the two would differ.
+This applies to a row kept for a later change and to an excluded row or
+`#fileBytes` too: exclusions keep everything else. A null or 0 `fileBytes` stays,
+and a file the undo removes or leaves missing corrects no size.
 
 Failed or cancelled operations that leave their captured state unchanged, with no
 recorded moves, relocation, or pending recovery, do not replace the latest undo

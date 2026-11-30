@@ -164,6 +164,22 @@ func TestAPIReviewedUndoThatKeepsALaterTrackEditRestoresTheFileSize(t *testing.T
 	f.expect("b", 130)
 }
 
+// An external tagger edits the file after the write. The reviewed undo keeps
+// that edit, and neither it nor its redo leaves another file's size.
+func TestAPIRedoAfterAnUndoThatKeptAnExternalEditLeavesTheFileSize(t *testing.T) {
+	f := newFileBytesAPI(t)
+	first := f.write("b", 130)
+	if err := os.WriteFile(f.song, []byte(strings.Repeat("c", 160)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	undone := f.undo(first, false)
+	f.expect("c", 160)
+	redone := f.undo(undone, false)
+	f.expect("c", 160)
+	f.undo(redone, false)
+	f.expect("c", 160)
+}
+
 // Desktop protection covers an undo that only corrects the stored size.
 func TestAPIUndoCorrectingTheFileSizeRefusesWhileDesktopRuns(t *testing.T) {
 	f := newFileBytesAPI(t)

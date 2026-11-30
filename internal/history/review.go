@@ -164,11 +164,7 @@ func selectUndoTargets(all []Entry, ids []string) ([]*Entry, error) {
 	// undo together must not touch the same file.
 	owner := make(map[string]string)
 	for _, t := range targets {
-		paths := changedKeys(t.Before.Files, t.After.Files)
-		for _, m := range t.Moves {
-			paths = append(paths, m.From, m.To)
-		}
-		for _, path := range paths {
+		for _, path := range t.affectedFiles() {
 			if previous, ok := owner[path]; ok && previous != t.ID {
 				return nil, undoConflict("undo conflict: operations %s and %s change the same file; undo them one at a time", previous, t.ID)
 			}
@@ -244,7 +240,7 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 			current[path] = image
 		}
 	}
-	if err := chain.matchFileBytes(ctx, lib, filepath.Join(dir, "objects")); err != nil {
+	if err := chain.matchFileBytes(ctx, lib, dir, targets); err != nil {
 		chain.cleanup()
 		return nil, err
 	}

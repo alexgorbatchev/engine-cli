@@ -52,6 +52,24 @@ type Entry struct {
 	After     *snapshot  `json:"after,omitempty"`
 }
 
+// affectedFiles lists every file the entry changed, and both paths of every
+// file it moved.
+func (e *Entry) affectedFiles() []string {
+	paths := changedKeys(e.Before.Files, e.After.Files)
+	for _, m := range e.Moves {
+		paths = append(paths, m.From, m.To)
+	}
+	return paths
+}
+
+// undoneIDs lists the records an undo reversed; other entries have none.
+func (e *Entry) undoneIDs() []string {
+	if len(e.UndoOfIDs) > 0 || e.UndoOf == "" {
+		return e.UndoOfIDs
+	}
+	return []string{e.UndoOf}
+}
+
 // Entry IDs are random, hex encoded, and name the entry and its work directory.
 const entryIDBytes = 16
 

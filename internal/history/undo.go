@@ -134,6 +134,14 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		before, after := e.Before.Databases[path], e.After.Databases[path]
 		paired := p.paired && (path == queue || path == watch)
 		if before.Hash == after.Hash && !paired {
+			// The record left the collection alone, but restoring its files may
+			// not. Bind the collection before any conflict is decided, so a
+			// review and Undo anyway share one plan token.
+			if path == filepath.Join(lib, "Database2", "m.db") && len(p.expectedFiles) > 0 {
+				if p.expectedDB[path], err = fingerprintIfPresent(ctx, path); err != nil {
+					return fail(err)
+				}
+			}
 			continue
 		}
 		for _, saved := range []databaseState{before, after} {
@@ -153,12 +161,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		}
 		current := ""
 		if source != "" {
-			if _, err := os.Stat(source); err == nil {
-				current, err = fingerprint(ctx, source)
-				if err != nil {
-					return fail(err)
-				}
-			} else if !os.IsNotExist(err) {
+			if current, err = fingerprintIfPresent(ctx, source); err != nil {
 				return fail(err)
 			}
 		}
@@ -231,13 +234,8 @@ func (p *undoPlan) applyHeld(ctx context.Context, objects string) (err error) {
 		}
 	}
 	for path, want := range p.expectedDB {
-		got := ""
-		if _, err := os.Stat(path); err == nil {
-			got, err = fingerprint(ctx, path)
-			if err != nil {
-				return err
-			}
-		} else if !os.IsNotExist(err) {
+		got, err := fingerprintIfPresent(ctx, path)
+		if err != nil {
 			return err
 		}
 		if got != want {
@@ -323,6 +321,16 @@ func (p *undoPlan) applyHeld(ctx context.Context, objects string) (err error) {
 		return watchcontrol.Restored(ctx, p.library, fence)
 	}
 	return nil
+}
+
+// fingerprintIfPresent is empty for a database that does not exist.
+func fingerprintIfPresent(ctx context.Context, path string) (string, error) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	return fingerprint(ctx, path)
 }
 
 func restoreAffected(ctx context.Context, path, objects string, state fileState) error {
