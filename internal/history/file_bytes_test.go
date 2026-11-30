@@ -543,12 +543,22 @@ func TestUndoCorrectsTracksThatReachTheFileThroughALink(t *testing.T) {
 				filepath.Join(l.lib, "loop.mp3"):    "loop.mp3",
 				filepath.Join(l.lib, "nothing.mp3"): "absent.mp3",
 			}
+			aliases := []string{"alias.mp3", "linked/song.mp3", "linked/folder/song.mp3"}
+			if !missing {
+				// The parent of a linked folder is its target's, not the link's.
+				if err := os.Mkdir(filepath.Join(folder, "inner"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				links[filepath.Join(l.lib, "deep")] = filepath.Join(folder, "inner")
+				links[filepath.Join(folder, "via.mp3")] = l.song
+				links[filepath.Join(l.lib, "parent.mp3")] = "deep/../via.mp3"
+				aliases = append(aliases, "parent.mp3")
+			}
 			for link, target := range links {
 				if err := os.Symlink(target, link); err != nil {
 					t.Skip(err)
 				}
 			}
-			aliases := []string{"alias.mp3", "linked/song.mp3", "linked/folder/song.mp3"}
 			others := []string{"loop.mp3", "nothing.mp3", "gone/song.mp3"}
 			for i, path := range append(aliases, others...) {
 				l.exec("INSERT INTO Track VALUES(?,'Linked',?,'origin',?,130,'t0')", 10+i, path, 20+i)
@@ -614,7 +624,9 @@ func TestRedoLeavesTheSizeOfAFileItsUndoKept(t *testing.T) {
 		if _, err := Undo(t.Context(), l.lib, undo.ID, UndoOptions{PlanToken: review.PlanToken}); progress.ErrorCode(err) != UndoPlanStaleCode {
 			t.Fatalf("applied a review of another file: %v", err)
 		}
-		apply(l, undo.ID)
+		redo, _ := apply(l, undo.ID)
+		l.expect("d", 170)
+		apply(l, redo.ID)
 		l.expect("d", 170)
 	})
 	t.Run("file replaced by a link", func(t *testing.T) {
