@@ -405,15 +405,94 @@ func TestAPIUndoSizesNoOtherRow(t *testing.T) {
 	if err := os.Symlink(f.song, filepath.Join(f.lib, "alias.mp3")); err != nil {
 		t.Fatal(err)
 	}
-	f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Link','alias.mp3',160),(3,'Case','SONG.mp3',160),(4,'Spelling',?,160)", f.song)
+	f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Link','alias.mp3',160),(3,'Case','SONG.mp3',160),(4,'Spelling',?,160),(5,'In step',?,100)", f.song, f.lib+"/./song.mp3")
 	first := f.write("1", "b", 100)
 	f.write("1", "c", 160)
 	f.undo(map[string]any{"id": first, "force": true})
 	f.expect(1, f.song, "a", 100, 100)
-	want := map[int64]sql.NullInt64{1: {Int64: 100, Valid: true}, 2: {Int64: 160, Valid: true}, 3: {Int64: 160, Valid: true}, 4: {Int64: 160, Valid: true}}
+	want := map[int64]sql.NullInt64{1: {Int64: 100, Valid: true}, 2: {Int64: 160, Valid: true}, 3: {Int64: 160, Valid: true}, 4: {Int64: 160, Valid: true}, 5: {Int64: 100, Valid: true}}
 	if got := f.stored(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("fileBytes %v, want %v", got, want)
 	}
+}
+
+// One edit writes track 1's file and copies that file's title into track 2, a
+// second row of the same file. Only the row the record identifies as written is
+// sized; when it identifies none, both rows keep main's values.
+func TestAPIUndoSizesNoRowThatOnlyTookTrackInfo(t *testing.T) {
+	tests := map[string]struct {
+		written int
+		// alias is track 2's stored size, at the edit and after it.
+		alias, aliasLater int64
+		// later replaces the written file: through Engine, outside it, or not.
+		later         string
+		force         bool
+		want, wantTwo int64
+	}{
+		"same-size write":                      {written: 100, alias: 160, aliasLater: 160, later: "engine", force: true, want: 100, wantTwo: 160},
+		"larger write":                         {written: 130, alias: 100, aliasLater: 170, later: "engine", force: true, want: 100, wantTwo: 170},
+		"plain undo":                           {written: 100, alias: 160, aliasLater: 160, want: 100, wantTwo: 160},
+		"both rows store the written size":     {written: 100, alias: 100, aliasLater: 170, later: "engine", force: true, want: 160, wantTwo: 170},
+		"the written size is not stored":       {written: 100, alias: 160, aliasLater: 160, later: "outside", force: true, want: 160, wantTwo: 160},
+		"larger write, its size is not stored": {written: 130, alias: 160, aliasLater: 170, later: "outside", force: true, want: 100, wantTwo: 170},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newSizeAPI(t)
+			f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Alias',?,?)", f.song, test.alias)
+			f.next = strings.Repeat("b", test.written)
+			edits := []map[string]any{{"identifier": "1", "title": "b"}, {"identifier": "2", "take": []string{"title"}}}
+			review, _ := f.run("track.tags.edit", map[string]any{"edits": edits, "dry_run": true})
+			result, record := f.run("track.tags.edit", map[string]any{"edits": edits, "plan_token": review.(*track.TagEditPlan).PlanToken})
+			if r := result.(*track.TagEditResult); r.Succeeded != 1 || r.UpdatedTracks != 1 || f.text("SELECT title FROM Track WHERE id=2") != "a" {
+				t.Fatalf("edit %+v", r)
+			}
+			switch test.later {
+			case "engine":
+				f.write("1", "c", 160)
+			case "outside":
+				f.put(f.song, "c", 160)
+			}
+			f.exec("UPDATE Track SET fileBytes=CASE id WHEN 1 THEN 160 ELSE ? END WHERE id IN (1,2)", test.aliasLater)
+			params := map[string]any{"id": record, "force": test.force}
+			for _, change := range f.review(params).Changes {
+				if change.TrackID == 2 && slices.ContainsFunc(change.Fields, func(field history.FieldChange) bool { return field.Field == "fileBytes" }) {
+					t.Fatalf("review plans track 2's size: %+v", change)
+				}
+			}
+			f.undo(params)
+			f.expect(1, f.song, "a", 100, test.want)
+			f.expect(2, f.song, "a", 100, test.wantTwo)
+			if title := f.text("SELECT title FROM Track WHERE id=2"); title != "Alias" {
+				t.Fatalf("track 2 title %q", title)
+			}
+		})
+	}
+}
+
+// With one changed row for the file, the record identifies it even when the
+// file was replaced outside Engine and its written size is no longer stored.
+func TestAPIForcedUndoAfterAnOutsideEditRestoresTheFileSize(t *testing.T) {
+	f := newSizeAPI(t)
+	record := f.write("1", "b", 100)
+	f.put(f.song, "c", 160)
+	f.exec("UPDATE Track SET fileBytes=160 WHERE id=1")
+	f.undo(map[string]any{"id": record, "force": true})
+	f.matches("a", 100)
+}
+
+// The other file tags operations copy no track info, so every row they changed
+// for the file was written.
+func TestAPIUndoSizesEveryRowAFileTagUpdateWrote(t *testing.T) {
+	f := newSizeAPI(t)
+	f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Alias',?,100)", f.song)
+	f.next = strings.Repeat("b", 100)
+	_, record := f.run("track.tags.update", map[string]any{"identifiers": []string{"1", "2"}, "title": "b"})
+	f.write("1", "c", 160)
+	f.exec("UPDATE Track SET fileBytes=160")
+	f.undo(map[string]any{"id": record, "force": true})
+	f.expect(2, f.song, "a", 100, 100)
+	f.matches("a", 100)
 }
 
 // Unchanged behavior: the track's audio moved after the write, so the undo

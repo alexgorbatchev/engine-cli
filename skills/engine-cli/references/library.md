@@ -380,10 +380,13 @@ made it, `blocked` (a conflict that keeping later edits cannot resolve, such as
 a moved file that changed), and `plan_token`. Pass a printed entity selector to
 `--exclude` to keep that row as it is now, or append `#<field>` to keep one
 field; the dry run must use the same exclusions as the apply. An outdated token
-fails with `undo_plan_stale` and changes nothing. When the undo
-of a file tags write restores the audio file, the track row that write changed
-also gets the restored file's size (`fileBytes`), even when the row is kept or
-excluded, unless its size is unknown or the track moved since.
+fails with `undo_plan_stale` and changes nothing. When the undo of a file tags
+write restores the audio file, the track row written for it then gets the
+restored file's size (`fileBytes`), even when the row is kept or excluded. This
+needs the planned row to store the same path and a known size; otherwise, and
+for rows that only took values from a file, the ordinary reversal decides the
+size. The dry run shows a changed size under the conflict policy it is run with
+(`--force` shows the overwrite).
 
 Failed or cancelled operations that leave their captured state unchanged, with no
 recorded moves, relocation, or pending recovery, do not replace the latest undo
