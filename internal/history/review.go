@@ -201,6 +201,7 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 	chain := &chainedPlan{cleanup: func() {}}
 	current := make(map[string]string)
 	var cleanups []func()
+	var sizes []restoredSize
 	chain.cleanup = func() {
 		for _, cleanup := range cleanups {
 			cleanup()
@@ -217,6 +218,12 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 			return nil, err
 		}
 		cleanups = append(cleanups, cleanup)
+		restored, err := restoredSizes(ctx, lib, dir, target, plan)
+		if err != nil {
+			chain.cleanup()
+			return nil, err
+		}
+		sizes = append(sizes, restored...)
 		if i == 0 {
 			chain.plan = plan
 		} else {
@@ -243,6 +250,12 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 		for path, image := range plan.databases {
 			current[path] = image
 		}
+	}
+	// The inverse of an older record may still write a size, so the sizes of
+	// restored files go into the last image.
+	if err := setRestoredSizes(ctx, chain.plan.databases[filepath.Join(lib, "Database2", "m.db")], sizes); err != nil {
+		chain.cleanup()
+		return nil, err
 	}
 	return chain, nil
 }
