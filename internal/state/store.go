@@ -21,7 +21,10 @@ type Library struct {
 	Retired bool   `json:"retired"`
 }
 
-type Store struct{ database *sql.DB }
+type Store struct {
+	database *sql.DB
+	requests requestSeams
+}
 
 const applicationID = 0x454E4753
 const schemaVersion = 1
@@ -75,6 +78,11 @@ func Open(path string) (*Store, error) {
 	}
 	_, err = tx.Exec(`CREATE TABLE IF NOT EXISTS libraries(path TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)), retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1))) STRICT`)
 	if err != nil {
+		return nil, fmt.Errorf("initialize state database: %w", errors.Join(err, tx.Rollback(), d.Close()))
+	}
+	// The request tables are additive: the schema version is unchanged, so
+	// binaries without them keep opening the store and never read them.
+	if _, err = tx.Exec(requestSchema); err != nil {
 		return nil, fmt.Errorf("initialize state database: %w", errors.Join(err, tx.Rollback(), d.Close()))
 	}
 	if _, err = tx.Exec(fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=%d", applicationID, schemaVersion)); err != nil {
