@@ -20,6 +20,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	libraryidentity "github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/importsource"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
 )
 
@@ -302,8 +303,5 @@ func stream(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
 	}
 }
 func mediaPath(base, path string) string {
-	if filepath.IsAbs(path) {
-		return filepath.Clean(path)
-	}
-	return filepath.Join(base, filepath.FromSlash(path))
+	return filepath.Clean(mediapath.Resolve(base, path))
 }

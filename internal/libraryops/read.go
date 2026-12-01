@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 )
 
 type trackPath struct {
@@ -96,9 +97,7 @@ func scan(ctx context.Context, lib string) ([]trackPath, string, error) {
 }
 
 func mediaPath(lib, path string) string {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(lib, filepath.FromSlash(path))
-	}
+	path = mediapath.Resolve(lib, path)
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		return real
 	}

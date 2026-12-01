@@ -11,6 +11,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/audiodecode"
 	"github.com/alexgorbatchev/engine-cli/internal/fileidentity"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/nateranda/djtools/engine"
 )
 
@@ -49,16 +50,9 @@ func nativeExtent(blob []byte) (float64, float64, bool) {
 	return 0, 0, false
 }
 
-func mediaPath(library, path string) string {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(library, path)
-	}
-	return path
-}
-
 // Inspection records missing media explicitly; unobservable identities cannot establish a revision.
 func inspectMedia(library, path string) (string, error) {
-	path, err := filepath.EvalSymlinks(mediaPath(library, path))
+	path, err := filepath.EvalSymlinks(mediapath.Resolve(library, path))
 	if errors.Is(err, os.ErrNotExist) {
 		return "absent", nil
 	}
@@ -93,7 +87,7 @@ func sampleExtent(ctx context.Context, library string, s snapshot) (float64, flo
 	if observed != s.Media {
 		return 0, 0, nil, stale()
 	}
-	path := mediaPath(library, s.Path)
+	path := mediapath.Resolve(library, s.Path)
 	path, err = filepath.EvalSymlinks(path)
 	if err != nil {
 		return 0, 0, nil, failure("cue_media_unavailable", err)
