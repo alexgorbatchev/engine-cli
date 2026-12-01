@@ -972,6 +972,16 @@
         "The API owns database access. The UI consumes the listing without loading track details. No new actor, cache, persistent store, write, snapshot or Undo is added.",
         "Committed CLI deebcfb055d6356bb34e1a15eaa15b346272d761: internal/api/open_libraries.go:34-99 and 214-216; internal/api/server.go:142-143; internal/api/collection_read.go:11-28; internal/api/play_history.go:84-96. Populated, empty and unavailable behavior is verified in internal/api/open_libraries_test.go:19-61."
       ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Paired companion ingress",
+      "items": [
+        "The desktop controller owns local approval over the private stdin and stdout of an opt-in Engine CLI child. The child reports its loopback address and available libraries. It issues a one-use code for one library and exchanges it only for the configured HTTPS origin.",
+        "A browser calls the user's loopback listener with a bearer grant. The listener validates the origin, grant, selected library and allowed resource before dispatch. It scopes job and PCM resources to the grant. Local revocation cancels authorized requests, and stopping the child clears its in-memory grants.",
+        "The companion exposes collection browsing, artwork, audio, and optional rating edits with reviewed Undo. Existing Engine CLI readers, scheduler, Desktop protection, snapshots and History own the operations. The hosted web server serves static assets and is outside the library data path.",
+        "Committed CLI 37feed453bec63a3b828619d9c5b3739f04e31a6: cmd/engine-cli/api_companion.go; internal/browsergrant/pairing.go; internal/api/companion_access.go; internal/api/companion_library.go; internal/api/companion_library_test.go."
+      ]
     }
   ]
 }
