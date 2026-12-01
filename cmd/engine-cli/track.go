@@ -171,7 +171,7 @@ func newTrackRmCommand() *cobra.Command {
 		Short: "Remove track(s) from your collection",
 		Long: `Remove one or more tracks from your Engine DJ collection and all playlists.
 
-Optionally deletes the physical audio file from disk with --delete-file. A file stays on disk while any track left in this library, or any other library Engine CLI knows, still uses it. When a known library cannot be read, such as one on a disconnected drive, the file stays too.
+Optionally deletes the physical audio file from disk with --delete-file. A file stays on disk while any track left in this library, or any other library Engine CLI knows, still uses it. When a known library, or the audio path of a track in one, cannot be checked, such as one on a disconnected drive, the file stays too. Tracks are removed first, so a file that cannot be saved for undo or deleted stays on disk and is reported.
 
 Automatically saves a safety backup of your library before making changes unless --no-backup is specified.`,
 		Example: `  engine-cli track rm 42
@@ -215,6 +215,7 @@ Automatically saves a safety backup of your library before making changes unless
 				}
 				removed = append(removed, removal)
 			}
+			remover.Finish(cmd.Context())
 			for _, removal := range removed {
 				printRemoval(cmd, removal)
 			}
@@ -276,12 +277,14 @@ func printRemoval(cmd *cobra.Command, removal *track.Removal) {
 	switch removal.File {
 	case track.FileDeleted:
 		cmd.Printf("     Deleted audio file from disk\n")
+	case track.FileNotDeleted:
+		cmd.Printf("     Kept audio file: could not be deleted\n")
 	case track.FileMissing:
 		cmd.Printf("     Audio file was already missing\n")
 	case track.FileShared:
 		cmd.Printf("     Kept audio file: still in use\n")
 	case track.FileUnverified:
-		cmd.Printf("     Kept audio file: could not check every known library\n")
+		cmd.Printf("     Kept audio file: could not check everything that may use it\n")
 	}
 	for _, id := range removal.SharedTracks {
 		cmd.Printf("       Used by track [id:%d]\n", id)

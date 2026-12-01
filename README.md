@@ -244,7 +244,8 @@ Human and agent text results contain `copied`, `existing`, `failed`, `unavailabl
 | `--query <text>` | `-` | `""` | Override the artist/title search in `track upgrade` |
 | `--keep-timing` | `-` | `false` | Keep saved cues, loops, and beat grids during `track upgrade` |
 | `--clear-timing` | `-` | `false` | Remove saved cues, loops, and beat grids during `track upgrade`; cannot combine with `--keep-timing` |
-| `--delete-file` | `-` | `false` | Delete physical audio file from disk in `track rm`, unless another track or known library uses it |
+| `--delete-file` | `-` | `false` | Delete physical audio file from disk in `track rm`, unless another track or known library uses it. Audio also stays when a known library, or the audio path of a track that stays, cannot be checked |
+| `--state-db <path>` | `-` | `$XDG_STATE_HOME/engine-cli/state.db` (fallback `$HOME/.local/state/engine-cli/state.db`) | Library preferences database naming the other known libraries in `track rm --delete-file`; pass the one a server uses to check the same libraries |
 | `--parent <id>` | `-p` | `""` | Parent playlist or folder in `playlist create` |
 | `--folder` | `-` | `false` | Create a folder container instead of a playlist in `playlist create` |
 | `--force` | `-f` | `false` | Recursively delete folder and nested playlists in `playlist rm` |

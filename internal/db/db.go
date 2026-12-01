@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
@@ -756,53 +755,30 @@ func InsertTrack(ctx context.Context, database Executor, t *Track) (int64, error
 	return id, nil
 }
 
-// DeleteTrack removes a track and its playlist entries in one transaction. An
-// optional beforeCommit runs once the row can be removed; its failure keeps the
-// row. The transaction takes the whole database first, so no reader can make
-// the commit fail after beforeCommit ran.
-func DeleteTrack(ctx context.Context, database *sql.DB, id int64, beforeCommit func() error) (err error) {
+// DeleteTrack deletes a track from the Track table and removes all its PlaylistEntity references.
+func DeleteTrack(ctx context.Context, database *sql.DB, id int64) error {
 	if database == nil {
 		return fmt.Errorf("database cannot be nil")
 	}
-	conn, err := database.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("deleting track %d: %w", id, err)
-	}
-	defer func() { err = errors.Join(err, conn.Close()) }()
-	if _, err := conn.ExecContext(ctx, "BEGIN EXCLUSIVE"); err != nil {
-		return fmt.Errorf("deleting track %d: %w", id, err)
-	}
-	if err := deleteTrack(ctx, conn, id, beforeCommit); err != nil {
-		_, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-		return errors.Join(err, rollbackErr)
-	}
-	// A cancellation that arrives after beforeCommit must not keep the row.
-	if _, err := conn.ExecContext(context.WithoutCancel(ctx), "COMMIT"); err != nil {
-		_, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-		return errors.Join(fmt.Errorf("deleting track %d: %w", id, err), rollbackErr)
-	}
-	return nil
-}
 
-func deleteTrack(ctx context.Context, conn *sql.Conn, id int64, beforeCommit func() error) error {
 	var exists bool
-	err := conn.QueryRowContext(ctx, "SELECT 1 FROM Track WHERE id = ?", id).Scan(&exists)
+	err := database.QueryRowContext(ctx, "SELECT 1 FROM Track WHERE id = ?", id).Scan(&exists)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("track ID %d not found", id)
 		}
 		return fmt.Errorf("checking track %d: %w", id, err)
 	}
-	if _, err := conn.ExecContext(ctx, `DELETE FROM PlaylistEntity WHERE (trackId,databaseUuid) IN
+
+	if _, err := database.ExecContext(ctx, `DELETE FROM PlaylistEntity WHERE (trackId,databaseUuid) IN
 	(SELECT originTrackId,originDatabaseUuid FROM Track WHERE id=?)`, id); err != nil {
 		return fmt.Errorf("deleting playlist entities for track %d: %w", id, err)
 	}
-	if _, err := conn.ExecContext(ctx, "DELETE FROM Track WHERE id = ?", id); err != nil {
+
+	if _, err := database.ExecContext(ctx, "DELETE FROM Track WHERE id = ?", id); err != nil {
 		return fmt.Errorf("deleting track %d: %w", id, err)
 	}
-	if beforeCommit != nil {
-		return beforeCommit()
-	}
+
 	return nil
 }
 

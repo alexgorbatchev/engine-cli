@@ -300,7 +300,7 @@ func TestDB_ClosedErrors(t *testing.T) {
 	if _, err := InsertTrack(ctx, database, &Track{}); err == nil {
 		t.Error("expected error on closed db InsertTrack")
 	}
-	if err := DeleteTrack(ctx, database, 1, nil); err == nil {
+	if err := DeleteTrack(ctx, database, 1); err == nil {
 		t.Error("expected error on closed db DeleteTrack")
 	}
 	if _, err := FindTrack(ctx, database, "track"); err == nil {
@@ -572,7 +572,7 @@ func TestTrackCRUD_FindDeleteRelocate(t *testing.T) {
 	// 3. DeleteTrack
 	pID, _ := CreatePlaylist(ctx, database, "Test PL", 0, false)
 	_, _ = AddTrackToPlaylist(ctx, database, pID, tID1)
-	err = DeleteTrack(ctx, database, tID1, nil)
+	err = DeleteTrack(ctx, database, tID1)
 	if err != nil {
 		t.Fatalf("DeleteTrack error: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestPlaylistAndTrack_ValidationErrors(t *testing.T) {
 	if _, err := InsertTrack(ctx, nil, &Track{}); err == nil {
 		t.Error("expected error for nil database in InsertTrack")
 	}
-	if err := DeleteTrack(ctx, nil, 1, nil); err == nil {
+	if err := DeleteTrack(ctx, nil, 1); err == nil {
 		t.Error("expected error for nil database in DeleteTrack")
 	}
 	if _, err := FindTrack(ctx, nil, "1"); err == nil {
@@ -651,7 +651,7 @@ func TestPlaylistAndTrack_ValidationErrors(t *testing.T) {
 	if _, err := RelocateTracks(ctx, database, "", "new"); err == nil {
 		t.Error("expected error for empty old prefix in RelocateTracks")
 	}
-	if err := DeleteTrack(ctx, database, 9999, nil); err == nil {
+	if err := DeleteTrack(ctx, database, 9999); err == nil {
 		t.Error("expected error for non-existent track in DeleteTrack")
 	}
 	if _, err := AddTrackToPlaylist(ctx, database, 9999, 1); err == nil {

@@ -3,7 +3,9 @@ package track
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,7 @@ import (
 // What a removal that deletes audio did with the track's file.
 const (
 	FileDeleted    = "deleted"
+	FileNotDeleted = "not_deleted"
 	FileShared     = "shared"
 	FileUnverified = "unverified"
 	FileMissing    = "missing"
@@ -34,6 +37,7 @@ type Removal struct {
 	// Unavailable are the known libraries that could not be read to check.
 	Unavailable []string `json:"unavailable,omitempty"`
 	Title       string   `json:"-"`
+	path        string
 }
 
 // MediaLookup reports the files every other known library references, by
@@ -44,20 +48,25 @@ type MediaLookup func(ctx context.Context) (files map[string][]string, unavailab
 type media struct {
 	retained  map[int64]bool
 	libraries []string
-	paths     []string // Left by tracks already removed in this request.
-	removals  []*Removal
+	removals  []*Removal // Removed in this request and not yet settled.
 }
 
-// Remover removes the tracks of one request. It deletes a file only with the
-// last track that refers to it, so a request that stops early never leaves a
-// retained track without its audio.
+// Remover removes the tracks of one request. It deletes a file only after the
+// removal of the last track that refers to it was committed, so neither a
+// request that stops early nor a failed deletion leaves a retained track
+// without its audio.
 type Remover struct {
 	database    *sql.DB
 	deleteFiles bool
 	paths       map[int64]string
 	media       map[int64]*media
+	removed     []*media
 	unavailable []string
-	keys        map[string]string
+	// Paths that cannot be resolved might name any file: those of this
+	// library's retained tracks, and whether another library has one.
+	unresolved      map[int64]bool
+	otherUnresolved bool
+	keys            map[string]string
 }
 
 // NewRemover reads what this library and the other known libraries refer to
@@ -66,7 +75,7 @@ func NewRemover(ctx context.Context, database *sql.DB, libDir string, deleteFile
 	if database == nil {
 		return nil, fmt.Errorf("database cannot be nil")
 	}
-	r := &Remover{database: database, deleteFiles: deleteFiles, paths: map[int64]string{}, media: map[int64]*media{}, keys: map[string]string{}}
+	r := &Remover{database: database, deleteFiles: deleteFiles, paths: map[int64]string{}, media: map[int64]*media{}, unresolved: map[int64]bool{}, keys: map[string]string{}}
 	if !deleteFiles {
 		return r, nil
 	}
@@ -87,7 +96,10 @@ func NewRemover(ctx context.Context, database *sql.DB, libDir string, deleteFile
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if m := files[r.key(path)]; m != nil && !slices.Contains(m.libraries, library) {
+			key, ok := r.key(path)
+			if !ok {
+				r.otherUnresolved = true
+			} else if m := files[key]; m != nil && !slices.Contains(m.libraries, library) {
 				m.libraries = append(m.libraries, library)
 			}
 		}
@@ -112,40 +124,50 @@ func (r *Remover) readTracks(ctx context.Context, libDir string) (map[string]*me
 			return nil, fmt.Errorf("reading audio paths: %w", err)
 		}
 		path := mediapath.Resolve(libDir, stored)
-		key := r.key(path)
+		r.paths[id] = path
+		key, ok := r.key(path)
+		if !ok {
+			r.unresolved[id] = true
+			continue
+		}
 		m := files[key]
 		if m == nil {
 			m = &media{retained: map[int64]bool{}}
 			files[key] = m
 		}
 		m.retained[id] = true
-		r.paths[id], r.media[id] = path, m
+		r.media[id] = m
 	}
 	return files, rows.Err()
 }
 
 // key names a physical file, so symbolic links, hard links and other spellings
-// of one file are equal. A file that cannot be observed is named by its path.
-func (r *Remover) key(path string) string {
-	real := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		real = resolved
+// of one file are equal. A file that does not exist is named by its path. It
+// reports false when the path cannot be resolved for any other reason.
+func (r *Remover) key(path string) (string, bool) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "path:" + filepath.Clean(path), errors.Is(err, fs.ErrNotExist)
 	}
 	if key, ok := r.keys[real]; ok {
-		return key
+		return key, true
 	}
 	key := "path:" + real
-	if info, err := os.Stat(real); err == nil {
-		if id, err := fileidentity.Identity(real, info); err == nil {
+	info, err := os.Stat(real)
+	if err == nil {
+		var id string
+		if id, err = fileidentity.Identity(real, info); err == nil {
 			key = "file:" + id
 		}
 	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", false
+	}
 	r.keys[real] = key
-	return key
+	return key, true
 }
 
-// Remove removes one track. Later removals of the same Remover update the
-// returned outcome until the request ends.
+// Remove removes one track. Its file outcome is final once Finish returned.
 func (r *Remover) Remove(ctx context.Context, identifier string) (*Removal, error) {
 	t, err := db.FindTrack(ctx, r.database, identifier)
 	if err != nil {
@@ -154,73 +176,92 @@ func (r *Remover) Remove(ctx context.Context, identifier string) (*Removal, erro
 	if t == nil {
 		return nil, fmt.Errorf("track %q not found in collection", identifier)
 	}
-	removal := &Removal{TrackID: t.ID, Title: t.Title.String}
+	removal := &Removal{TrackID: t.ID, Title: t.Title.String, path: r.paths[t.ID]}
 	if removal.Title == "" {
 		removal.Title = t.Filename.String
 	}
-	if !r.deleteFiles {
-		return removal, db.DeleteTrack(ctx, r.database, t.ID, nil)
-	}
-	m, path := r.media[t.ID], r.paths[t.ID]
-	if m == nil {
-		removal.File = FileMissing
-		return removal, db.DeleteTrack(ctx, r.database, t.ID, nil)
-	}
-	if _, err := os.Lstat(path); os.IsNotExist(err) {
-		removal.File = FileMissing
-	}
-	// The removed track is the last use of the file, under any of its names.
-	last := len(m.retained) == 1 && len(m.libraries) == 0 && len(r.unavailable) == 0
-	var doomed []string
-	if last {
-		doomed = filesToDelete(m.paths, path)
-		if err := history.Preserve(ctx, doomed...); err != nil {
-			return nil, err
-		}
-	}
-	if err := db.DeleteTrack(ctx, r.database, t.ID, func() error { return deleteAudio(doomed) }); err != nil {
+	if err := db.DeleteTrack(ctx, r.database, t.ID); err != nil {
 		return nil, err
 	}
+	if !r.deleteFiles {
+		return removal, nil
+	}
+	if r.unresolved[t.ID] {
+		delete(r.unresolved, t.ID)
+		removal.File, removal.Unavailable = FileUnverified, r.unavailable
+		return removal, nil
+	}
+	m := r.media[t.ID]
+	if m == nil {
+		removal.File = FileMissing
+		return removal, nil
+	}
 	delete(m.retained, t.ID)
-	if removal.File != FileMissing {
-		m.paths = append(m.paths, path)
+	if _, err := os.Lstat(removal.path); os.IsNotExist(err) {
+		removal.File = FileMissing
+	} else {
 		m.removals = append(m.removals, removal)
 	}
-	r.settle(m, last)
+	if r.unused(m) && r.verified() {
+		r.settle(ctx, m)
+	} else {
+		r.removed = append(r.removed, m)
+	}
 	return removal, nil
 }
 
-// settle reports the same outcome for every removed track of one file.
-func (r *Remover) settle(m *media, deleted bool) {
-	tracks := make([]int64, 0, len(m.retained))
+// Finish settles the files the request's removals left undecided. Call it once
+// after the last removal, also when the request failed or was cancelled.
+func (r *Remover) Finish(ctx context.Context) {
+	for _, m := range r.removed {
+		r.settle(ctx, m)
+	}
+	r.removed = nil
+}
+
+// unused reports whether no known reference to the file remains.
+func (r *Remover) unused(m *media) bool { return len(m.retained) == 0 && len(m.libraries) == 0 }
+
+// verified reports whether every remaining reference could be resolved.
+func (r *Remover) verified() bool {
+	return len(r.unavailable) == 0 && len(r.unresolved) == 0 && !r.otherUnresolved
+}
+
+// settle decides a file once for all its removed tracks, deleting it when
+// nothing left may use it.
+func (r *Remover) settle(ctx context.Context, m *media) {
+	removals := m.removals
+	if len(removals) == 0 {
+		return
+	}
+	m.removals = nil
+	if r.unused(m) && r.verified() {
+		// Once per name, so history never records one as absent because
+		// another spelling of it was just deleted.
+		deleted := map[string]bool{}
+		for _, removal := range removals {
+			entry := directoryEntry(removal.path)
+			if _, tried := deleted[entry]; !tried {
+				deleted[entry] = deleteAudio(ctx, removal.path)
+			}
+			removal.File = FileNotDeleted
+			if deleted[entry] {
+				removal.File = FileDeleted
+			}
+		}
+		return
+	}
+	outcome, tracks := FileUnverified, make([]int64, 0, len(m.retained))
+	if !r.unused(m) {
+		outcome = FileShared
+	}
 	for id := range m.retained {
 		tracks = append(tracks, id)
 	}
 	slices.Sort(tracks)
-	for _, removal := range m.removals {
-		removal.File, removal.SharedTracks, removal.SharedWith, removal.Unavailable = FileDeleted, nil, nil, nil
-		if deleted {
-			continue
-		}
-		removal.File, removal.SharedTracks, removal.SharedWith, removal.Unavailable = FileShared, tracks, m.libraries, r.unavailable
-		if len(tracks) == 0 && len(m.libraries) == 0 {
-			removal.File = FileUnverified
-		}
+	for _, removal := range removals {
+		removal.File, removal.SharedTracks, removal.SharedWith, removal.Unavailable = outcome, tracks, m.libraries, r.unavailable
 	}
-}
-
-// filesToDelete lists the distinct names a file leaves, the track's own last:
-// deleting another name can then fail without harming the track it belongs to.
-func filesToDelete(others []string, own string) []string {
-	names := []string{}
-	seen := map[string]bool{directoryEntry(own): true}
-	for _, path := range others {
-		if entry := directoryEntry(path); !seen[entry] {
-			seen[entry] = true
-			names = append(names, path)
-		}
-	}
-	return append(names, own)
 }
 
 // directoryEntry resolves a path's folder but not its last name, which is what
@@ -232,11 +273,13 @@ func directoryEntry(path string) string {
 	return filepath.Clean(path)
 }
 
-func deleteAudio(paths []string) error {
-	for _, path := range paths {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("deleting audio file %q: %w", path, err)
-		}
+// deleteAudio deletes one name of a file and reports whether it is gone. The
+// track already left the collection, so a name that history cannot preserve, or
+// that cannot be deleted, stays on disk.
+func deleteAudio(ctx context.Context, path string) bool {
+	if history.Preserve(ctx, path) != nil {
+		return false
 	}
-	return nil
+	err := os.Remove(path)
+	return err == nil || os.IsNotExist(err)
 }

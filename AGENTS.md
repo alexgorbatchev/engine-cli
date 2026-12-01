@@ -1,6 +1,6 @@
 ---
 created_on: 2026-08-23 22:20
-last_modified: 2026-12-01 08:50
+last_modified: 2026-12-01 15:08
 status: current
 ---
 
@@ -68,7 +68,7 @@ The test for everything this CLI writes: close the app, open the library in Engi
 - **Move Track Between Playlists:** `bin/engine-cli playlist track move <src-id> <dst-id> <id|path...>`
 - **Add Track to Library:** `bin/engine-cli track add <path...> [--to-playlist <id>] [--move]`
 - **Upgrade Track Audio:** `bin/engine-cli track upgrade <id|path> [--query <text>] [--keep-timing | --clear-timing]`
-- **Remove Track from Library:** `bin/engine-cli track rm <id|path...> [--delete-file]`; HTTP `track.rm` with `delete_file`. Both delete a file only with the last reference to its physical identity: never while a retained track, another known library, or an unreadable known library may use it, and only in the row's own transaction (`track.Remover`). Report each file as `deleted`, `shared`, `unverified`, or `missing`.
+- **Remove Track from Library:** `bin/engine-cli track rm <id|path...> [--delete-file] [--state-db <path>]`; HTTP `track.rm` with `delete_file`. Both delete a file only with the last reference to its physical identity: never while a retained track or another known library uses it, or an unreadable library or unresolvable retained path might. Commit rows first and delete files after (`track.Remover`); a file that cannot be preserved or deleted stays and never fails the item. Report each file as `deleted`, `not_deleted`, `shared`, `unverified`, or `missing`.
 - **Move Track File on Disk:** `bin/engine-cli track move <id|path> <dest-path>`
 - **Relocate Track Paths:** `bin/engine-cli track relocate --from <path> --to <path>`
 - **Normalize Artwork to 1:1 Square:** `bin/engine-cli track artwork normalize`

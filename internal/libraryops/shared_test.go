@@ -16,7 +16,8 @@ func TestSharedWithFindsOtherLibrariesUsingAFile(t *testing.T) {
 	if err := os.WriteFile(media, []byte("audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	self, peer, other := fixture(t, media), fixture(t, media), fixture(t, filepath.Join(t.TempDir(), "other.mp3"))
+	unrelated := filepath.Join(t.TempDir(), "other.mp3")
+	self, peer, other := fixture(t, media), fixture(t, media), fixture(t, unrelated)
 	broken := t.TempDir()
 	known := []Library{{Path: self}, {Path: peer, Name: "Peer"}, {Path: other}, {Path: broken}, {Path: peer}}
 	shared, unavailable, err := SharedWith(ctx, media, self, known)
@@ -24,7 +25,7 @@ func TestSharedWithFindsOtherLibrariesUsingAFile(t *testing.T) {
 		t.Fatalf("shared=%+v unavailable=%+v err=%v", shared, unavailable, err)
 	}
 	files, unread, err := MediaByLibrary(ctx, self, known)
-	want := map[string][]string{mediaPath("", peer): {media}, mediaPath("", other): {filepath.Join(filepath.Dir(files[mediaPath("", other)][0]), "other.mp3")}}
+	want := map[string][]string{mediaPath("", peer): {media}, mediaPath("", other): {unrelated}}
 	if err != nil || !reflect.DeepEqual(files, want) || !reflect.DeepEqual(unread, []string{mediaPath("", broken)}) {
 		t.Fatalf("files=%v unread=%v err=%v", files, unread, err)
 	}

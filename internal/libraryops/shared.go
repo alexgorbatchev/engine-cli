@@ -2,9 +2,12 @@ package libraryops
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
 )
 
@@ -31,20 +34,20 @@ func SharedWith(ctx context.Context, file, self string, known []Library) (shared
 	}
 	shared = []Library{}
 	for _, lib := range media {
-		if slices.Contains(lib.files, file) {
+		if slices.ContainsFunc(lib.tracks, func(t trackPath) bool { return t.path == file }) {
 			shared = append(shared, lib.Library)
 		}
 	}
 	return shared, unavailable, nil
 }
 
-// libraryMedia is a known library and the audio files its collection references.
+// libraryMedia is a known library and the tracks with audio in its collection.
 type libraryMedia struct {
 	Library
-	files []string
+	tracks []trackPath
 }
 
-// referencedMedia reads the files that each known library other than self
+// referencedMedia reads the tracks that each known library other than self
 // references, and reports the known libraries it could not read. Both follow
 // library path order.
 func referencedMedia(ctx context.Context, self string, known []Library) (media []libraryMedia, unavailable []Library, err error) {
@@ -64,30 +67,37 @@ func referencedMedia(ctx context.Context, self string, known []Library) (media [
 			unavailable = append(unavailable, lib)
 			continue
 		}
-		found := libraryMedia{Library: lib, files: make([]string, len(tracks))}
-		for i, t := range tracks {
-			found.files[i] = t.path
-		}
-		media = append(media, found)
+		media = append(media, libraryMedia{Library: lib, tracks: tracks})
 	}
 	sort.Slice(media, func(i, j int) bool { return media[i].Path < media[j].Path })
 	sort.Slice(unavailable, func(i, j int) bool { return unavailable[i].Path < unavailable[j].Path })
 	return media, unavailable, nil
 }
 
-// MediaByLibrary reports, by library path, the files every known library other
-// than self references, and the known libraries it could not read.
+// MediaByLibrary reports, by library path, the audio paths every known library
+// other than self references, with their symbolic links, and the known libraries
+// it could not read. Another root of self's own database is self.
 func MediaByLibrary(ctx context.Context, self string, known []Library) (files map[string][]string, unavailable []string, err error) {
+	if own, err := os.Stat(databasePath(self)); err == nil {
+		known = slices.DeleteFunc(slices.Clone(known), func(lib Library) bool {
+			other, err := os.Stat(databasePath(lib.Path))
+			return err == nil && os.SameFile(own, other)
+		})
+	}
 	media, unread, err := referencedMedia(ctx, self, known)
 	if err != nil {
 		return nil, nil, err
 	}
 	files = make(map[string][]string, len(media))
 	for _, lib := range media {
-		files[lib.Path] = lib.files
+		for _, t := range lib.tracks {
+			files[lib.Path] = append(files[lib.Path], mediapath.Resolve(lib.Path, t.stored))
+		}
 	}
 	for _, lib := range unread {
 		unavailable = append(unavailable, lib.Path)
 	}
 	return files, unavailable, nil
 }
+
+func databasePath(lib string) string { return filepath.Join(lib, "Database2", "m.db") }

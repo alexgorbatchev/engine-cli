@@ -542,7 +542,7 @@ Usage: `engine-cli track rm <id|path...> [flags]`.
 
 Remove one or more tracks from your Engine DJ collection and all playlists.
 
-Optionally deletes the physical audio file from disk with --delete-file. A file stays on disk while any track left in this library, or any other library Engine CLI knows, still uses it. When a known library cannot be read, such as one on a disconnected drive, the file stays too.
+Optionally deletes the physical audio file from disk with --delete-file. A file stays on disk while any track left in this library, or any other library Engine CLI knows, still uses it. When a known library, or the audio path of a track in one, cannot be checked, such as one on a disconnected drive, the file stays too. Tracks are removed first, so a file that cannot be saved for undo or deleted stays on disk and is reported.
 
 Automatically saves a safety backup of your library before making changes unless --no-backup is specified.
 
@@ -552,11 +552,13 @@ Deletes Track and cascading PlaylistEntity records from Database2/m.db, optional
 - `--help, -h` (bool; default `false`): help for rm.
 - `--state-db` (string; default ``): Library preferences database naming the other known libraries (default: XDG state directory).
 
-With `--delete-file`, every removed track reports what happened to its file: `deleted`, `shared`
-(kept; the tracks and libraries using it are listed), `unverified` (kept; the listed known
-libraries could not be read) or `missing`. Agent output prints `deleted_file`, `file`, and one
-`shared_track_id`, `shared_with` or `unavailable` line per reason. Connect the drive of an
-unreadable library before removing the track to have its file deleted.
+With `--delete-file`, every removed track reports what happened to its file: `deleted`,
+`not_deleted` (kept; it could not be saved for undo or deleted, or the command was cancelled),
+`shared` (kept; the tracks and libraries using it are listed), `unverified` (kept; a listed known
+library could not be read or, with none listed, an audio path could not be resolved) or `missing`.
+Agent output prints `deleted_file`, `file`, and one `shared_track_id`, `shared_with` or
+`unavailable` line per reason. Connect the drive of an unreadable library, or restore access to the
+folders of its audio, before removing the track to have its file deleted.
 
 ## `engine-cli track suggest`
 

@@ -20,7 +20,9 @@ func removeTrack(ctx context.Context, database *sql.DB, libDir, identifier strin
 	if err != nil {
 		return nil, err
 	}
-	return remover.Remove(ctx, identifier)
+	removal, err := remover.Remove(ctx, identifier)
+	remover.Finish(ctx)
+	return removal, err
 }
 
 // removalFixture stores each path as a track, numbered from 1.
@@ -82,9 +84,9 @@ func TestRemoveKeepsAFileARetainedTrackReachesByAnotherName(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				want := &Removal{TrackID: 1, Title: "Song", File: FileShared, SharedTracks: []int64{2}}
+				want := &Removal{TrackID: 1, Title: "Song", File: FileShared, SharedTracks: []int64{2}, path: song}
 				if removed == "2" {
-					want.TrackID, want.SharedTracks = 2, []int64{1}
+					want.TrackID, want.SharedTracks, want.path = 2, []int64{1}, other
 				}
 				if !reflect.DeepEqual(removal, want) || !exists(song) || !exists(other) {
 					t.Fatalf("removal %+v, song kept %v, other name kept %v", removal, exists(song), exists(other))
@@ -113,10 +115,14 @@ func TestRemoveDeletesEveryNameOnlyWithTheLastTrack(t *testing.T) {
 				return err
 			}
 			removals = append(removals, removal)
-			if id != "3" && (removals[0].File != FileShared || !exists(a) || !exists(b)) {
-				t.Errorf("after track %s: %+v", id, removals[0])
+			if id != "3" && (!exists(a) || !exists(b)) {
+				t.Errorf("deleted with track %s", id)
 			}
 		}
+		if exists(a) || exists(b) {
+			t.Error("waited for the request to end")
+		}
+		remover.Finish(ctx)
 		return nil
 	})
 	if err != nil {
@@ -130,25 +136,15 @@ func TestRemoveDeletesEveryNameOnlyWithTheLastTrack(t *testing.T) {
 	if exists(a) || exists(b) {
 		t.Fatal("removed audio remains")
 	}
+	// The second spelling of a.mp3 must not be recorded as an absent file.
+	if len(entry.Before.Files) != 2 {
+		t.Fatalf("preserved %v", entry.Before.Files)
+	}
 	if _, err := history.Undo(t.Context(), lib, entry.ID, history.UndoOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if !exists(a) || !exists(b) || trackCount(t, d, 1)+trackCount(t, d, 2)+trackCount(t, d, 3) != 3 {
 		t.Fatal("undo left removed audio or tracks")
-	}
-}
-
-// The removed track's own name goes last and once, so failing on another name
-// leaves the track's audio where it was.
-func TestFilesToDeleteOrdersNames(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Symlink(dir, filepath.Join(dir, "Linked")); err != nil {
-		t.Skipf("symbolic links unavailable: %v", err)
-	}
-	own, hard := filepath.Join(dir, "own.mp3"), filepath.Join(dir, "hard.mp3")
-	got := filesToDelete([]string{filepath.Join(dir, "Linked", "own.mp3"), hard, filepath.Join(dir, "Linked", "hard.mp3"), own}, own)
-	if want := []string{hard, own}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("names %v, want %v", got, want)
 	}
 }
 
@@ -167,12 +163,15 @@ func TestRemoveChecksOtherLibrariesByPhysicalFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	paths := map[int64]string{1: song, 2: own, 3: filepath.Join(lib, "gone.mp3")}
 	for _, want := range []*Removal{
 		{TrackID: 1, Title: "Song", File: FileShared, SharedTracks: []int64{}, SharedWith: []string{"/b", "/z"}},
 		{TrackID: 2, Title: "Song", File: FileDeleted},
 		{TrackID: 3, Title: "Song", File: FileMissing},
 	} {
 		got, err := remover.Remove(t.Context(), string(rune('0'+want.TrackID)))
+		remover.Finish(t.Context())
+		want.path = paths[want.TrackID]
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("removal %+v, want %+v, %v", got, want, err)
 		}
@@ -182,7 +181,7 @@ func TestRemoveChecksOtherLibrariesByPhysicalFile(t *testing.T) {
 	}
 }
 
-func TestRemoveKeepsTheRowAndEveryFileWhenItCannotFinish(t *testing.T) {
+func TestRemoveKeepsTheFileWhenItsRowStays(t *testing.T) {
 	t.Run("row cannot be removed", func(t *testing.T) {
 		d, lib := removalFixture(t, "song.mp3")
 		song := filepath.Join(lib, "song.mp3")
@@ -194,7 +193,52 @@ func TestRemoveKeepsTheRowAndEveryFileWhenItCannotFinish(t *testing.T) {
 			t.Fatalf("error %v, audio kept %v", err, exists(song))
 		}
 	})
-	t.Run("file cannot be deleted", func(t *testing.T) {
+	t.Run("row deletion cannot be committed", func(t *testing.T) {
+		d, lib := removalFixture(t, "song.mp3")
+		song := filepath.Join(lib, "song.mp3")
+		writeRemovalAudio(t, song)
+		d.SetMaxOpenConns(1)
+		if _, err := d.Exec(`PRAGMA foreign_keys=ON; CREATE TABLE Hold(id REFERENCES Track(id) DEFERRABLE INITIALLY DEFERRED); INSERT INTO Hold VALUES(1)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := removeTrack(t.Context(), d, lib, "1", true); err == nil || !exists(song) || trackCount(t, d, 1) != 1 {
+			t.Fatalf("error %v, audio kept %v, rows %d", err, exists(song), trackCount(t, d, 1))
+		}
+	})
+}
+
+// The track left the collection before its file, so a file that cannot follow
+// stays and is reported.
+func TestRemoveReportsAFileItCannotDelete(t *testing.T) {
+	// remove runs track.rm for each track and cancels it before it finishes.
+	remove := func(t *testing.T, d *sql.DB, lib string, cancelled bool, tracks ...string) (removals []*Removal) {
+		t.Helper()
+		_, err := history.Run(t.Context(), lib, "track.rm", history.ScopeCollection, nil, func(ctx context.Context) error {
+			remover, err := NewRemover(ctx, d, lib, true, noOtherLibraries)
+			if err != nil {
+				return err
+			}
+			for _, id := range tracks {
+				removal, err := remover.Remove(ctx, id)
+				if err != nil {
+					return err
+				}
+				removals = append(removals, removal)
+			}
+			if cancelled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			remover.Finish(ctx)
+			return ctx.Err()
+		})
+		if cancelled != errors.Is(err, context.Canceled) || (err != nil && !cancelled) {
+			t.Fatal(err)
+		}
+		return removals
+	}
+	t.Run("folder refuses deletion", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 			t.Skip("folder permissions do not refuse deletion here")
 		}
@@ -205,24 +249,63 @@ func TestRemoveKeepsTheRowAndEveryFileWhenItCannotFinish(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(filepath.Dir(song), 0o755) })
-		if _, err := removeTrack(t.Context(), d, lib, "1", true); err == nil || !exists(song) || trackCount(t, d, 1) != 1 {
-			t.Fatalf("error %v, audio kept %v, rows %d", err, exists(song), trackCount(t, d, 1))
+		got := remove(t, d, lib, false, "1")
+		if got[0].File != FileNotDeleted || !exists(song) || trackCount(t, d, 1) != 0 {
+			t.Fatalf("removal %+v, audio kept %v, rows %d", got[0], exists(song), trackCount(t, d, 1))
 		}
 	})
-	t.Run("file cannot be preserved for undo", func(t *testing.T) {
+	t.Run("history cannot preserve it", func(t *testing.T) {
 		d, lib := removalFixture(t, "link.mp3")
 		link := filepath.Join(lib, "link.mp3")
 		if err := os.Symlink(filepath.Join(lib, "absent.mp3"), link); err != nil {
 			t.Skipf("symbolic links unavailable: %v", err)
 		}
-		_, err := history.Run(t.Context(), lib, "track.rm", history.ScopeCollection, nil, func(ctx context.Context) error {
-			_, err := removeTrack(ctx, d, lib, "1", true)
-			return err
-		})
-		if err == nil || !exists(link) || trackCount(t, d, 1) != 1 {
-			t.Fatalf("error %v, link kept %v", err, exists(link))
+		got := remove(t, d, lib, false, "1")
+		if got[0].File != FileNotDeleted || !exists(link) || trackCount(t, d, 1) != 0 {
+			t.Fatalf("removal %+v, link kept %v, rows %d", got[0], exists(link), trackCount(t, d, 1))
 		}
 	})
+	t.Run("cancelled after the rows", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("folder permissions do not restrict access here")
+		}
+		// The unresolved path of track 2 leaves song.mp3 to the end of the request.
+		d, lib := removalFixture(t, "song.mp3", "Locked/other.mp3")
+		song, locked := filepath.Join(lib, "song.mp3"), filepath.Join(lib, "Locked")
+		writeRemovalAudio(t, song)
+		if err := os.Mkdir(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		got := remove(t, d, lib, true, "1", "2")
+		if got[0].File != FileNotDeleted || got[1].File != FileUnverified || !exists(song) || trackCount(t, d, 1)+trackCount(t, d, 2) != 0 {
+			t.Fatalf("removals %+v %+v, audio kept %v", got[0], got[1], exists(song))
+		}
+	})
+}
+
+// A request that stops settles what it already removed.
+func TestFinishSettlesEachFileOnce(t *testing.T) {
+	d, lib := removalFixture(t, "song.mp3", "song.mp3", "song.mp3")
+	writeRemovalAudio(t, filepath.Join(lib, "song.mp3"))
+	remover, err := NewRemover(t.Context(), d, lib, true, noOtherLibraries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var removals []*Removal
+	for _, id := range []string{"1", "2"} {
+		removal, err := remover.Remove(t.Context(), id)
+		if err != nil || removal.File != "" {
+			t.Fatalf("settled early: %+v %v", removal, err)
+		}
+		removals = append(removals, removal)
+	}
+	remover.Finish(t.Context())
+	for i, removal := range removals {
+		if removal.File != FileShared || !reflect.DeepEqual(removal.SharedTracks, []int64{3}) {
+			t.Errorf("removal %d = %+v", i, removal)
+		}
+	}
 }
 
 func TestRemoverRefusesToDeleteWithoutTheCompleteCheck(t *testing.T) {

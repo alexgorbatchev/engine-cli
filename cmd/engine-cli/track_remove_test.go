@@ -117,6 +117,37 @@ func TestTrackRmKeepsAudioOtherKnownLibrariesMayUse(t *testing.T) {
 	}
 }
 
+// Undo history saves no symbolic links, so the link stays on disk.
+func TestTrackRmReportsAFileItCouldNotDelete(t *testing.T) {
+	lib, song, statePath := sharedRemovalLibrary(t)
+	links := []string{filepath.Join(lib, "link1.mp3"), filepath.Join(lib, "link2.mp3")}
+	for i, link := range links {
+		if err := os.Symlink(filepath.Join(lib, "absent.mp3"), link); err != nil {
+			t.Skipf("symbolic links unavailable: %v", err)
+		}
+		storeSharedSong(t, lib, link, 201+i)
+	}
+	remove := func(ids ...string) string {
+		t.Helper()
+		out, err := executeCommand(append([]string{"-l", lib, "track", "rm", "--delete-file", "--state-db", statePath}, ids...)...)
+		if err != nil {
+			t.Fatalf("track rm: %v\n%s", err, out)
+		}
+		return out
+	}
+	requireOutput(t, remove("201", "101", "102", "103"), `Removed track "Shared" [id:201]`, "Kept audio file: could not be deleted", "Deleted audio file from disk")
+	t.Setenv("AGENT", "1")
+	requireOutput(t, remove("202"), "deleted_track_id: 202", "deleted_file: false", "file: not_deleted")
+	if _, err := os.Stat(song); !os.IsNotExist(err) {
+		t.Fatalf("kept unused audio: %v", err)
+	}
+	for _, link := range links {
+		if _, err := os.Lstat(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestTrackRmStopsAndReportsCompletedRemovals(t *testing.T) {
 	lib, song, statePath := sharedRemovalLibrary(t)
 	t.Setenv("AGENT", "1")

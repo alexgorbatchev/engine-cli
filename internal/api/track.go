@@ -169,7 +169,9 @@ func (s *Server) trackOperations() []operation {
 				if err != nil {
 					return nil, err
 				}
-				return batch(ctx, "track.rm", p.Tracks, remover.Remove)
+				removed, err := batch(ctx, "track.rm", p.Tracks, remover.Remove)
+				remover.Finish(ctx)
+				return removed, err
 			})
 		}),
 		defineChecked("track.move", "collection", []string{"identifier", "destination"}, s.checkMove, func(ctx context.Context, p moveTrackParams) (any, error) {

@@ -989,15 +989,18 @@ To upgrade from a reviewed source, first call `track.candidates`, then supply it
 
 ### Removing tracks with their audio
 
-`track.rm` with `delete_file:true` deletes a track's audio file only when nothing left uses it: no track of this library that stays after the request, and no other known library (the shared-file check of `library.delete` and `library.media.aggregate`, hidden libraries included). Symbolic links, hard links and other spellings of one file count as the same file. Every removed track leaves the collection either way. A known library that cannot be read, such as one on a disconnected drive, might use the file, so the file stays. When several removed tracks share a file, it is deleted, under each name those tracks stored, with the last of them; a request that stops before that track keeps the file. A track whose row cannot be removed, or whose file cannot be deleted, stays in the collection and ends the request.
+`track.rm` with `delete_file:true` deletes a track's audio file only when nothing left uses it: no track of this library that stays after the request, and no other known library (the shared-file check of `library.delete` and `library.media.aggregate`, hidden libraries included). Symbolic links, hard links and other spellings of one file count as the same file. Every removed track leaves the collection either way. A known library that cannot be read, such as one on a disconnected drive, might use the file, so the file stays. So does it while the audio path of a track that stays, here or in another known library, cannot be resolved for any reason other than that nothing exists there, such as a folder without access. Another folder holding this library's own `m.db` is this library. When several removed tracks share a file, it is deleted, under each name those tracks stored, once the last of them left; a request that stops before that track keeps the file.
+
+The track leaves the collection first and its file is deleted after that is committed. A track whose row cannot be removed keeps its file and ends the request. A file that cannot be saved for Undo or deleted stays on disk, the removal succeeds and the request continues; a request cancelled in between leaves the file too.
 
 Each result entry reports `file`:
 
 | `file` | Meaning |
 | --- | --- |
-| `deleted` | The file was deleted. Undo restores it with the track. |
+| `deleted` | The name this track stored was deleted. Undo restores it with the track. |
+| `not_deleted` | Nothing else uses the file, but the name this track stored stayed on disk: it could not be saved for Undo or deleted (Undo history saves no symbolic links), or the request was cancelled first. |
 | `shared` | The file stayed. `shared_tracks` lists the track IDs of this library that use it and `shared_with` the paths of the other known libraries that use it. |
-| `unverified` | The file stayed because the known libraries in `unavailable` could not be read to check whether they use it. |
+| `unverified` | The file stayed because something might use it: the known libraries in `unavailable` could not be read, or an audio path could not be resolved. `unavailable` lists libraries only and is omitted when a path alone is the reason; then it is the path of this track, of another track of this library, or of a track in a known library. |
 | `missing` | The track had no audio file on disk. |
 
 Empty lists are omitted; a `shared` entry also lists `unavailable` libraries. When the list of known libraries itself cannot be read, the request fails before it removes anything. Without `delete_file`, entries carry only `track_id` and no other library is read.
