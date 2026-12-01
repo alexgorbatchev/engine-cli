@@ -190,7 +190,7 @@ var techCatalog = cobrahelptree.TechCatalog{
 	},
 	"engine-cli track rm": {
 		Summary:     "Remove track(s) from collection and all playlists",
-		Description: "Deletes Track and cascading PlaylistEntity records from Database2/m.db, optionally deleting audio file on disk.",
+		Description: "Deletes Track and cascading PlaylistEntity records from Database2/m.db, optionally deleting audio that no retained track or other known library uses.",
 		Args:        []cobrahelptree.ArgSpec{{Name: "<id|path...>"}},
 		MutatesDB:   true,
 		AutoBackup:  true,

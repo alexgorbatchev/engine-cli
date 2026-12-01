@@ -272,43 +272,6 @@ func AddTrack(
 	return result, nil
 }
 
-// RemoveTrack removes a track from the database and optionally deletes its file from disk.
-func RemoveTrack(ctx context.Context, database *sql.DB, libDir string, identifier string, deleteFile bool) (*db.Track, error) {
-	if database == nil {
-		return nil, fmt.Errorf("database cannot be nil")
-	}
-
-	t, err := db.FindTrack(ctx, database, identifier)
-	if err != nil {
-		return nil, fmt.Errorf("finding track %q: %w", identifier, err)
-	}
-	if t == nil {
-		return nil, fmt.Errorf("track %q not found in collection", identifier)
-	}
-
-	if deleteFile {
-		pathStr := t.PathString()
-		if pathStr != "" {
-			fullPath := pathStr
-			if !filepath.IsAbs(fullPath) {
-				fullPath = filepath.Join(libDir, fullPath)
-			}
-			if err := history.Preserve(ctx, fullPath); err != nil {
-				return nil, err
-			}
-			if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
-				return nil, fmt.Errorf("deleting audio file %q: %w", fullPath, err)
-			}
-		}
-	}
-
-	if err := db.DeleteTrack(ctx, database, t.ID); err != nil {
-		return nil, err
-	}
-
-	return t, nil
-}
-
 // MoveTrackFile moves an audio file on disk and updates its path in the database.
 func MoveTrackFile(ctx context.Context, database *sql.DB, libDir string, identifier string, destPath string) (*db.Track, error) {
 	if database == nil {

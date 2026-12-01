@@ -987,6 +987,21 @@ Mutation results contain `status` (`success`, `partial`, or `error`) and `receip
 
 To upgrade from a reviewed source, first call `track.candidates`, then supply its `selection_token`, a listed `candidate_url`, and the exact original `query` and acquisition options to `track.upgrade`, together with the collection `identifier` and timing choice. Tokens bind the original request and permitted candidate URLs; an arbitrary URL without a matching token is rejected before acquisition. The equivalent CLI supports `track upgrade <id|path> --query <query> --selection-token <token> --candidate-url <url>` and the corresponding hyphenated acquisition flags. `--json` writes the same upgrade result as the API to stdout: `track_id`, the replacement `path`, `original_path`, `timing_cleared`, and `reanalysis_required`. A refusal that compared both files writes that comparison instead and exits unsuccessfully. Progress and the undo operation ID go to stderr in JSON mode.
 
+### Removing tracks with their audio
+
+`track.rm` with `delete_file:true` deletes a track's audio file only when nothing left uses it: no track of this library that stays after the request, and no other known library (the shared-file check of `library.delete` and `library.media.aggregate`, hidden libraries included). Symbolic links, hard links and other spellings of one file count as the same file. Every removed track leaves the collection either way. A known library that cannot be read, such as one on a disconnected drive, might use the file, so the file stays. When several removed tracks share a file, it is deleted, under each name those tracks stored, with the last of them; a request that stops before that track keeps the file. A track whose row cannot be removed, or whose file cannot be deleted, stays in the collection and ends the request.
+
+Each result entry reports `file`:
+
+| `file` | Meaning |
+| --- | --- |
+| `deleted` | The file was deleted. Undo restores it with the track. |
+| `shared` | The file stayed. `shared_tracks` lists the track IDs of this library that use it and `shared_with` the paths of the other known libraries that use it. |
+| `unverified` | The file stayed because the known libraries in `unavailable` could not be read to check whether they use it. |
+| `missing` | The track had no audio file on disk. |
+
+Empty lists are omitted; a `shared` entry also lists `unavailable` libraries. When the list of known libraries itself cannot be read, the request fails before it removes anything. Without `delete_file`, entries carry only `track_id` and no other library is read.
+
 ### Collection editing and artwork
 
 `track.update` accepts `identifier` plus any supplied `title`, `artist`, `album`, `genre`, `comment`, `label`, `composer`, `remixer`, `year`, `rating_stars`, and `key`. At least one editable field is required. Omitted fields remain unchanged. Optional text can be cleared with an empty string; titles must contain text. Year is an integer from 0 to 9999, with 0 clearing the year. Rating is an integer from 0 (unrated) to 5 stars. Key is Engine's musical-key index from 0 to 23, with -1 clearing the key: even indexes walk the circle of fifths from C major (0, Camelot 8B, Open Key 1d), and each odd index is the preceding major's relative minor (1 is A minor, 8A, 1m; 23 is D minor, 7A, 12m). Track responses report the same index as `key`, which is `null` without a key; analyzed tracks without a detected key can also report -1. Editing the key changes the collection's key and leaves the analysis saved in `PerformanceData` untouched. Track responses include `ratingStars`; the stored `rating` field uses Engine's 0–100 scale. These edits change collection metadata, leave audio files and saved timing untouched, and support ordinary snapshots and undo. JSON null does not clear a field.
@@ -1115,7 +1130,7 @@ Mutation results report what the operation changed, not the changed tracks. Engi
 | `track.analyze` | `{"tracks":[{"track_id":5,"before":{"bpm":null,"key":null,"grid_bpm":null},"bpm":{"status":"written","bpm":124.0065}}]}`; see track analysis above |
 | `track.batch.update` | `{"track_ids":[5],"changed_fields":1,"tracks":[{"track_id":5,"title":"Night Drive","changes":[{"field":"artist","before":"DJ","after":"Various artists"}]}]}`; see collection editing above |
 | `track.add` | `[{"track_id":7,"path":"Music/song.mp3","playlist_id":2,"moved":true}]`; `path` is the stored path, `playlist_id` is omitted without `to_playlist`, and `analysis` reports `analyze:true` per track |
-| `track.rm` | `[{"track_id":5}]` |
+| `track.rm` | `[{"track_id":5}]`; with `delete_file:true` each entry adds `file` and the reason a file stayed; see removing tracks with their audio above |
 | `track.move` | `{"track_id":5,"path":"moved/song.mp3"}` with the stored path |
 | `track.upgrade` | `{"track_id":5,"path":"…","original_path":"…","timing_cleared":false,"reanalysis_required":true}` |
 | `track.tags.update`, `track.artwork.embed` | Each file report carries `track_id`, `original_path`, and the tool `result`; `path` is the stored path the collection points to, unchanged by the in-place write |
@@ -1239,7 +1254,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `track.list` | `{}` |
 | `track.update` | `identifier`, plus at least one metadata field; see collection editing above |
 | `track.batch.update` | `identifiers` (1–500), plus at least one scalar metadata field; see collection editing above |
-| `track.rm` | `tracks` array, `delete_file?` |
+| `track.rm` | `tracks` array, `delete_file?`; see removing tracks with their audio above |
 | `track.move` | `identifier`, `destination`, `dry_run?`, `plan_token?`; see reviewed track moves below |
 | `library.folders` | `path?`; the folders a track's audio may move into |
 | `track.artwork.import` | `identifiers` (1–200), `dry_run?`, `plan_token?`; library covers from each file's embedded art |

@@ -30,7 +30,7 @@ func TestTrackFileHistory(t *testing.T) {
 			entry, err := history.Run(ctx, lib, operation, history.ScopeCollection, nil, func(ctx context.Context) error {
 				switch operation {
 				case "remove record", "delete audio":
-					_, err := RemoveTrack(ctx, d, lib, "1", operation == "delete audio")
+					_, err := removeTrack(ctx, d, lib, "1", operation == "delete audio")
 					return err
 				case "move":
 					_, err := MoveTrackFile(ctx, d, lib, "1", dest)

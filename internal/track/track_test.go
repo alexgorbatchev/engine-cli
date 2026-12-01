@@ -190,12 +190,12 @@ func TestRemoveTrack(t *testing.T) {
 	}
 
 	// Remove with deleteFile = true
-	rmTrack, err := RemoveTrack(ctx, database, libDir, "Music/delete_me.mp3", true)
+	rmTrack, err := removeTrack(ctx, database, libDir, "Music/delete_me.mp3", true)
 	if err != nil {
 		t.Fatalf("RemoveTrack error: %v", err)
 	}
-	if rmTrack.Filename.String != "delete_me.mp3" {
-		t.Errorf("expected filename delete_me.mp3, got %q", rmTrack.Filename.String)
+	if rmTrack.File != FileDeleted || rmTrack.Title != "delete_me" {
+		t.Errorf("removal = %+v", rmTrack)
 	}
 
 	// Verify file deleted from disk
@@ -248,7 +248,7 @@ func TestTrack_ClosedDBErrors(t *testing.T) {
 	if _, err := AddTrack(ctx, database, libDir, audioPath, "", false, nil); err == nil {
 		t.Error("expected error on closed db AddTrack")
 	}
-	if _, err := RemoveTrack(ctx, database, libDir, "1", false); err == nil {
+	if _, err := removeTrack(ctx, database, libDir, "1", false); err == nil {
 		t.Error("expected error on closed db RemoveTrack")
 	}
 	if _, err := MoveTrackFile(ctx, database, libDir, "1", "new_path"); err == nil {
@@ -264,7 +264,7 @@ func TestTrack_ValidationAndErrors(t *testing.T) {
 	if _, err := AddTrack(ctx, nil, libDir, "a.mp3", "", false); err == nil {
 		t.Error("expected error for nil db in AddTrack")
 	}
-	if _, err := RemoveTrack(ctx, nil, libDir, "1", false); err == nil {
+	if _, err := removeTrack(ctx, nil, libDir, "1", false); err == nil {
 		t.Error("expected error for nil db in RemoveTrack")
 	}
 	if _, err := MoveTrackFile(ctx, nil, libDir, "1", "dest"); err == nil {
@@ -281,7 +281,7 @@ func TestTrack_ValidationAndErrors(t *testing.T) {
 	if _, err := AddTrack(ctx, database, libDir, libDir, "", false); err == nil {
 		t.Error("expected error for directory in AddTrack")
 	}
-	if _, err := RemoveTrack(ctx, database, libDir, "nonexistent", false); err == nil {
+	if _, err := removeTrack(ctx, database, libDir, "nonexistent", false); err == nil {
 		t.Error("expected error removing non-existent track")
 	}
 	if _, err := MoveTrackFile(ctx, database, libDir, "1", ""); err == nil {
@@ -372,7 +372,7 @@ func TestRemoveTrack_KeepFile(t *testing.T) {
 	_, _ = AddTrack(ctx, database, libDir, audioPath, "", false, nil)
 
 	// Remove with deleteFile = false
-	_, err := RemoveTrack(ctx, database, libDir, "Music/keep_me.mp3", false)
+	_, err := removeTrack(ctx, database, libDir, "Music/keep_me.mp3", false)
 	if err != nil {
 		t.Fatalf("RemoveTrack error: %v", err)
 	}
@@ -388,7 +388,7 @@ func TestRemoveTrack_KeepFile(t *testing.T) {
 		Filename: sql.NullString{String: "keep_me.mp3", Valid: true},
 	}
 	absID, _ := db.InsertTrack(ctx, database, absTrack)
-	if _, err := RemoveTrack(ctx, database, libDir, strconv.FormatInt(absID, 10), true); err != nil {
+	if _, err := removeTrack(ctx, database, libDir, strconv.FormatInt(absID, 10), true); err != nil {
 		t.Fatalf("RemoveTrack absolute path error: %v", err)
 	}
 
@@ -396,7 +396,7 @@ func TestRemoveTrack_KeepFile(t *testing.T) {
 		Filename: sql.NullString{String: "null_path.mp3", Valid: true},
 	}
 	nullID, _ := db.InsertTrack(ctx, database, nullTrack)
-	if _, err := RemoveTrack(ctx, database, libDir, strconv.FormatInt(nullID, 10), true); err != nil {
+	if _, err := removeTrack(ctx, database, libDir, strconv.FormatInt(nullID, 10), true); err != nil {
 		t.Fatalf("RemoveTrack null path error: %v", err)
 	}
 }

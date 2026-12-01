@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/backup"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/libraryops"
+	"github.com/alexgorbatchev/engine-cli/internal/state"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
 	"github.com/spf13/cobra"
@@ -161,13 +164,14 @@ Automatically saves a safety backup of your library before making changes unless
 
 func newTrackRmCommand() *cobra.Command {
 	var deleteFileFlag bool
+	var statePath string
 
 	cmd := &cobra.Command{
 		Use:   "rm <id|path...>",
 		Short: "Remove track(s) from your collection",
 		Long: `Remove one or more tracks from your Engine DJ collection and all playlists.
 
-Optionally deletes the physical audio file from disk with --delete-file.
+Optionally deletes the physical audio file from disk with --delete-file. A file stays on disk while any track left in this library, or any other library Engine CLI knows, still uses it. When a known library cannot be read, such as one on a disconnected drive, the file stays too.
 
 Automatically saves a safety backup of your library before making changes unless --no-backup is specified.`,
 		Example: `  engine-cli track rm 42
@@ -194,37 +198,100 @@ Automatically saves a safety backup of your library before making changes unless
 			}
 			defer database.Close()
 
-			for _, ident := range args {
-				t, err := track.RemoveTrack(cmd.Context(), database, libDirFlag, ident, deleteFileFlag)
-				if err != nil {
-					return err
-				}
-
-				title := t.Title.String
-				if title == "" {
-					title = t.Filename.String
-				}
-
-				if agent.IsAgentMode() {
-					cmd.Println("status: ok")
-					cmd.Printf("deleted_track_id: %d\n", t.ID)
-					cmd.Printf("title: %s\n", title)
-					cmd.Printf("deleted_file: %t\n", deleteFileFlag)
-				} else {
-					cmd.Printf("[OK] Removed track %q [id:%d] from collection\n", title, t.ID)
-					if deleteFileFlag {
-						cmd.Printf("     Deleted audio file from disk\n")
-					}
-				}
+			remover, err := track.NewRemover(cmd.Context(), database, libDirFlag, deleteFileFlag, func(ctx context.Context) (map[string][]string, []string, error) {
+				return knownMedia(ctx, statePath)
+			})
+			if err != nil {
+				return err
 			}
-
-			return nil
+			// Report at the end: a later removal can decide an earlier track's file.
+			var removed []*track.Removal
+			var removeErr error
+			for _, ident := range args {
+				removal, err := remover.Remove(cmd.Context(), ident)
+				if err != nil {
+					removeErr = err
+					break
+				}
+				removed = append(removed, removal)
+			}
+			for _, removal := range removed {
+				printRemoval(cmd, removal)
+			}
+			return removeErr
 		},
 	}
 
+	cmd.Flags().StringVar(&statePath, "state-db", "", "Library preferences database naming the other known libraries (default: XDG state directory)")
 	cmd.Flags().BoolVar(&deleteFileFlag, "delete-file", false, "Also delete the physical audio file from disk")
 
 	return cmd
+}
+
+// knownMedia reads every file the other known libraries use.
+func knownMedia(ctx context.Context, statePath string) (files map[string][]string, unavailable []string, err error) {
+	if statePath == "" {
+		if statePath, err = state.DefaultPath(); err != nil {
+			return nil, nil, err
+		}
+	}
+	store, err := state.Open(statePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { err = errors.Join(err, store.Close()) }()
+	entries, err := store.List(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Known libraries are absolute, so the selected one is recognized only as one.
+	self, err := filepath.Abs(libDirFlag)
+	if err != nil {
+		return nil, nil, err
+	}
+	return libraryops.MediaByLibrary(ctx, self, libraryops.Known(entries))
+}
+
+func printRemoval(cmd *cobra.Command, removal *track.Removal) {
+	if agent.IsAgentMode() {
+		cmd.Println("status: ok")
+		cmd.Printf("deleted_track_id: %d\n", removal.TrackID)
+		cmd.Printf("title: %s\n", removal.Title)
+		cmd.Printf("deleted_file: %t\n", removal.File == track.FileDeleted)
+		if removal.File != "" {
+			cmd.Printf("file: %s\n", removal.File)
+		}
+		for _, id := range removal.SharedTracks {
+			cmd.Printf("shared_track_id: %d\n", id)
+		}
+		for _, library := range removal.SharedWith {
+			cmd.Printf("shared_with: %s\n", displayPath(library))
+		}
+		for _, library := range removal.Unavailable {
+			cmd.Printf("unavailable: %s\n", displayPath(library))
+		}
+		return
+	}
+	cmd.Printf("[OK] Removed track %q [id:%d] from collection\n", removal.Title, removal.TrackID)
+	switch removal.File {
+	case track.FileDeleted:
+		cmd.Printf("     Deleted audio file from disk\n")
+	case track.FileMissing:
+		cmd.Printf("     Audio file was already missing\n")
+	case track.FileShared:
+		cmd.Printf("     Kept audio file: still in use\n")
+	case track.FileUnverified:
+		cmd.Printf("     Kept audio file: could not check every known library\n")
+	}
+	for _, id := range removal.SharedTracks {
+		cmd.Printf("       Used by track [id:%d]\n", id)
+	}
+	for _, library := range removal.SharedWith {
+		cmd.Printf("       Used by library %s\n", displayPath(library))
+	}
+	for _, library := range removal.Unavailable {
+		cmd.Printf("       Could not read library %s\n", displayPath(library))
+	}
 }
 
 func newTrackMoveCommand() *cobra.Command {

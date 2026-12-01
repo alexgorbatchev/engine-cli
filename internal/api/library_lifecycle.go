@@ -20,14 +20,7 @@ func (s *Server) knownLibraries(ctx context.Context) ([]libraryops.Library, erro
 	if err != nil {
 		return nil, err
 	}
-	result := make([]libraryops.Library, 0, len(entries))
-	for _, lib := range entries {
-		if lib.Retired {
-			continue
-		}
-		result = append(result, libraryops.Library{Path: lib.Path, Name: lib.Name})
-	}
-	return result, nil
+	return libraryops.Known(entries), nil
 }
 
 func (s *Server) libraryLifecycleOperations() []operation {

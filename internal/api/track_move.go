@@ -37,6 +37,16 @@ func (s *Server) sharedLookup(ctx context.Context, file string) ([]string, []str
 	return libraryPaths(shared), libraryPaths(unavailable), nil
 }
 
+// knownMedia reads every file the other known libraries use, for removals that
+// also delete audio.
+func (s *Server) knownMedia(ctx context.Context) (map[string][]string, []string, error) {
+	known, err := s.knownLibraries(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return libraryops.MediaByLibrary(ctx, s.config.LibraryDir, known)
+}
+
 func libraryPaths(libraries []libraryops.Library) []string {
 	paths := make([]string, len(libraries))
 	for i, lib := range libraries {

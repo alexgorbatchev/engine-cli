@@ -165,13 +165,11 @@ func (s *Server) trackOperations() []operation {
 		}),
 		define("track.rm", true, []string{"tracks"}, func(ctx context.Context, p removeTrackParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
-				return batch(ctx, "track.rm", p.Tracks, func(ctx context.Context, id string) (changedTrack, error) {
-					t, err := track.RemoveTrack(ctx, d, s.config.LibraryDir, id, p.DeleteFile)
-					if err != nil {
-						return changedTrack{}, err
-					}
-					return changedTrack{TrackID: t.ID}, nil
-				})
+				remover, err := track.NewRemover(ctx, d, s.config.LibraryDir, p.DeleteFile, s.knownMedia)
+				if err != nil {
+					return nil, err
+				}
+				return batch(ctx, "track.rm", p.Tracks, remover.Remove)
 			})
 		}),
 		defineChecked("track.move", "collection", []string{"identifier", "destination"}, s.checkMove, func(ctx context.Context, p moveTrackParams) (any, error) {

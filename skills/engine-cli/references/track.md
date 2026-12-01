@@ -542,14 +542,21 @@ Usage: `engine-cli track rm <id|path...> [flags]`.
 
 Remove one or more tracks from your Engine DJ collection and all playlists.
 
-Optionally deletes the physical audio file from disk with --delete-file.
+Optionally deletes the physical audio file from disk with --delete-file. A file stays on disk while any track left in this library, or any other library Engine CLI knows, still uses it. When a known library cannot be read, such as one on a disconnected drive, the file stays too.
 
 Automatically saves a safety backup of your library before making changes unless --no-backup is specified.
 
-Deletes Track and cascading PlaylistEntity records from Database2/m.db, optionally deleting audio file on disk.
+Deletes Track and cascading PlaylistEntity records from Database2/m.db, optionally deleting audio that no retained track or other known library uses.
 
 - `--delete-file` (bool; default `false`): Also delete the physical audio file from disk.
 - `--help, -h` (bool; default `false`): help for rm.
+- `--state-db` (string; default ``): Library preferences database naming the other known libraries (default: XDG state directory).
+
+With `--delete-file`, every removed track reports what happened to its file: `deleted`, `shared`
+(kept; the tracks and libraries using it are listed), `unverified` (kept; the listed known
+libraries could not be read) or `missing`. Agent output prints `deleted_file`, `file`, and one
+`shared_track_id`, `shared_with` or `unavailable` line per reason. Connect the drive of an
+unreadable library before removing the track to have its file deleted.
 
 ## `engine-cli track suggest`
 

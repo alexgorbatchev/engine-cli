@@ -244,7 +244,7 @@ Human and agent text results contain `copied`, `existing`, `failed`, `unavailabl
 | `--query <text>` | `-` | `""` | Override the artist/title search in `track upgrade` |
 | `--keep-timing` | `-` | `false` | Keep saved cues, loops, and beat grids during `track upgrade` |
 | `--clear-timing` | `-` | `false` | Remove saved cues, loops, and beat grids during `track upgrade`; cannot combine with `--keep-timing` |
-| `--delete-file` | `-` | `false` | Delete physical audio file from disk in `track rm` |
+| `--delete-file` | `-` | `false` | Delete physical audio file from disk in `track rm`, unless another track or known library uses it |
 | `--parent <id>` | `-p` | `""` | Parent playlist or folder in `playlist create` |
 | `--folder` | `-` | `false` | Create a folder container instead of a playlist in `playlist create` |
 | `--force` | `-f` | `false` | Recursively delete folder and nested playlists in `playlist rm` |
