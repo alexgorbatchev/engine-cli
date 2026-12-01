@@ -906,12 +906,12 @@ func TestNewTrackCommands_E2E(t *testing.T) {
 		t.Errorf("unexpected relocate output: %s", outRelocate)
 	}
 
-	// 4. Track rm with --delete-file
+	// 4. Track rm with --delete-file; relocating changed only the stored path, so no file is there
 	outRm, err := executeCommand("-l", libDir, "track", "rm", "2", "--delete-file")
 	if err != nil {
 		t.Fatalf("track rm failed: %v", err)
 	}
-	if !strings.Contains(outRm, `[OK] Removed track "incoming"`) || !strings.Contains(outRm, "Deleted audio file from disk") {
+	if !strings.Contains(outRm, `[OK] Removed track "incoming"`) || !strings.Contains(outRm, "Audio file was already missing") {
 		t.Errorf("unexpected track rm output: %s", outRm)
 	}
 }

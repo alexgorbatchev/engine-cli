@@ -91,8 +91,8 @@ func TestTrackRmKeepsAudioOtherKnownLibrariesMayUse(t *testing.T) {
 		name, library, file string
 		human, agent        string
 	}{
-		{"used", peer, "shared", "Used by library " + peer, "shared_with: " + peer},
-		{"unreadable", offline, "unverified", "Could not read library " + offline, "unavailable: " + offline},
+		{"used", peer, "shared", "Used by library " + displayPath(peer), "shared_with: " + displayPath(peer)},
+		{"unreadable", offline, "unverified", "Could not read library " + displayPath(offline), "unavailable: " + displayPath(offline)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			lib, song, statePath := sharedRemovalLibrary(t, tt.library)
