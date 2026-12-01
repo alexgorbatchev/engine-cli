@@ -980,6 +980,7 @@
         "The desktop controller owns local approval over the private stdin and stdout of an opt-in Engine CLI child. The child reports its loopback address and available libraries. It issues a one-use code for one library and exchanges it only for the configured HTTPS origin.",
         "A browser calls the user's loopback listener with a bearer grant. The listener validates the origin, grant, selected library and allowed resource before dispatch. It scopes job and PCM resources to the grant. Local revocation cancels authorized requests, and stopping the child clears its in-memory grants.",
         "The companion exposes collection browsing, artwork, audio, and optional rating edits with reviewed Undo. Existing Engine CLI readers, scheduler, Desktop protection, snapshots and History own the operations. The hosted web server serves static assets and is outside the library data path.",
+        "The child starts without resuming standalone folder watchers or recording selected libraries in standalone discovery preferences. Startup isolation is verified at committed CLI a44588d41e91d1d0e6dd125cb8711b173a6ada81 in internal/api/server.go, internal/api/open_libraries.go and internal/api/companion_library_test.go.",
         "Committed CLI 37feed453bec63a3b828619d9c5b3739f04e31a6: cmd/engine-cli/api_companion.go; internal/browsergrant/pairing.go; internal/api/companion_access.go; internal/api/companion_library.go; internal/api/companion_library_test.go."
       ]
     }
