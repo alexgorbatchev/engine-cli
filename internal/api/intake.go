@@ -33,6 +33,13 @@ type intakeImport struct {
 	PlanToken  string `json:"plan_token"`
 }
 
+type intakeApply struct {
+	intakeImport
+	importAnalysis
+}
+
+func (p intakeApply) validate() error { return p.importAnalysis.validate() }
+
 func (s *Server) intakeOperations() []operation {
 	ops := []operation{
 		define("intake.list", false, nil, func(ctx context.Context, _ emptyParams) (any, error) {
@@ -82,8 +89,20 @@ func (s *Server) intakeOperations() []operation {
 		define("intake.import.review", false, []string{"id"}, func(ctx context.Context, p intakeImport) (any, error) {
 			return s.intakeImport(ctx, p, false)
 		}),
-		define("intake.import", true, []string{"id", "plan_token"}, func(ctx context.Context, p intakeImport) (any, error) {
-			return s.intakeImport(ctx, p, true)
+		define("intake.import", true, []string{"id", "plan_token"}, func(ctx context.Context, p intakeApply) (any, error) {
+			result, err := s.intakeImport(ctx, p.intakeImport, true)
+			receipt, ok := result.(*intake.ImportReceipt)
+			if err != nil || !ok || !p.Analyze {
+				return result, err
+			}
+			_, analysisErr := s.database(ctx, func(d *sql.DB) (any, error) {
+				analyzed, err := s.analyzeImports(ctx, d, []int64{receipt.TrackID}, p.BPMRange)
+				if outcome, ok := analyzed[receipt.TrackID]; ok {
+					receipt.Analysis = &outcome
+				}
+				return nil, err
+			})
+			return receipt, stopAfterHistory(ctx, analysisErr)
 		}),
 	}
 	return append(ops, s.intakeWatchOperations()...)

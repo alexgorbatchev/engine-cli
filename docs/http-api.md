@@ -448,7 +448,7 @@ Tracks appear in request order after aliases are deduplicated, with the display 
 
 `track.add` and `staging.import` require native FFprobe to decode an audio frame before moving or installing the source or adding its collection record. A stream declaration alone is insufficient; empty, malformed, unreadable, and non-audio files are refused with `track_not_audio`. Valid silent audio is accepted. An unavailable FFprobe returns `tool_unavailable`; cancellation remains cancellation. Refused staged items retain their source and remain available for review or removal. The admission probe reads the first second relative to the selected audio's initial timestamp, not the entire recording; it does not certify that every later frame is intact.
 
-These operations accept `analyze:true` and an optional `bpm_range` to analyze BPM, key, and beat grid of the tracks they add, in the second half of the job's progress. File-tag BPMs are replaced so the stored tempo matches the grid. Analysis failures are reported per track as `analysis` on each added or imported entry and never undo the import; Desktop starting during analysis fails the job, keeping the imports, their undo record, and the result entries for every import.
+These operations accept `analyze:true` and an optional `bpm_range` to analyze BPM, key, and beat grid of the tracks they add, in the second half of the job's progress. File-tag BPMs are replaced so the stored tempo matches the grid. Analysis failures are reported per track as `analysis` on each added or imported entry and never undo the import; Desktop starting during analysis fails the job, keeping the imports, their undo record, and the result entries for every import. `intake.import` accepts the same options for its one track and reports `analysis` on its receipt; its history entry is `complete` even when analysis stops early, so the queue item still becomes `imported`.
 
 ## Beat-grid edits
 
@@ -544,7 +544,7 @@ Stable phase IDs, with the operations that report them. Phases marked with count
 | Phase ID | Operation | Counts |
 | --- | --- | --- |
 | The operation name, such as `track.add`, `track.rm`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move`, `track.tags.inspect`, `track.tags.update`, `track.tags.edit`, `track.artwork.embed`, `staging.import`, `track.suggest`, `track.duplicate.inspect`, `library.media.aggregate` | That operation's items: tracks, files, staged items, suggestion batches (`processed` tracks), compared tracks, or media files | Yes |
-| `analyze` | `track.analyze`, and `track.add` and `staging.import` with `analyze:true` | Yes |
+| `analyze` | `track.analyze`, and `track.add`, `staging.import` and `intake.import` with `analyze:true` | Yes |
 | `fingerprint`, `duplicate.compare` | `track.duplicate.scan`, audio duplicate listing | Yes |
 | `verify`, `verify.tracks`, `verify.memberships`, `verify.playlists` | `library.verify` | `verify.tracks`, `verify.playlists` |
 | `refresh`, `refresh.tracks`, `refresh.scan` | `library.refresh` | `refresh.tracks` |
@@ -845,7 +845,7 @@ The `intake.*` jobs use the selected library endpoint and server-local source pa
 | `intake.cancel`, `intake.retry` | required positive integer `id` | updated item |
 | `intake.pause`, `intake.resume` | none | durable control state |
 | `intake.import.review` | required positive integer `id`; optional `to_playlist` selector | staged import review |
-| `intake.import` | required positive integer `id` and `plan_token`; same optional `to_playlist` | `{item_id,history_id,track_id}` |
+| `intake.import` | required positive integer `id` and `plan_token`; same optional `to_playlist`; optional `analyze` and `bpm_range` as described under track analysis | `{item_id,history_id,track_id}`, with `analysis` when `analyze:true` |
 
 List and import review are read operations. Enqueue, process, cancel, retry, pause and resume have `system` effects and create no collection snapshot or Undo entry. Import has a `collection` effect with fresh Desktop protection, automatic backup unless disabled, and ordinary collection History/Undo. Inspect the live operation catalog for parameter metadata.
 
@@ -1110,7 +1110,7 @@ Mutation results report what the operation changed, not the changed tracks. Engi
 | `playlist.import` (apply) | `{"playlist_id":3,"track_ids":[5,6],"imported_count":2,"duplicate_count":1,"skipped_count":0}` |
 | `playlist.export` (apply) | `{"playlist_id":3,"path":"/Music/set.m3u8","encoding":"utf-8","path_mode":"absolute","exported_count":2,"skipped_count":0}` |
 | `staging.import` | `{"imported":[{"id":"…","track_id":7}],"failed":[]}`; each imported entry carries `analysis` with `analyze:true` |
-| `intake.import` | `{"item_id":3,"history_id":"…","track_id":7}`; retained with its History ID if later cleanup fails |
+| `intake.import` | `{"item_id":3,"history_id":"…","track_id":7}`, with `analysis` for `analyze:true`; retained with its History ID if analysis stops early or later cleanup fails |
 
 Audio requests accept only positive numeric database IDs. Engine resolves the file path from that track's database record; clients cannot supply arbitrary filesystem paths. Missing tracks/files return `404`, unsupported audio file types return `415`, and unavailable libraries return `503`, using structured API errors. These endpoints read the library and stream the original file without changing or re-encoding it. Browser codec support determines which files can play. The normal loopback-host and allowed-origin checks apply to metadata and audio requests.
 

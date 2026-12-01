@@ -29,6 +29,8 @@ type ImportReceipt struct {
 	ItemID    int64  `json:"item_id"`
 	HistoryID string `json:"history_id"`
 	TrackID   int64  `json:"track_id"`
+	// Analysis reports the import's optional BPM, key, and beat-grid analysis of its track.
+	Analysis *track.AnalyzedTrack `json:"analysis,omitempty"`
 }
 
 func (s *Store) ReviewImport(ctx context.Context, d *sql.DB, opts ImportOptions) (*staging.ImportReview, error) {
