@@ -39,6 +39,7 @@ type operation struct {
 }
 
 type boundOperation struct {
+	companionSession   string
 	parameters         map[string]json.RawMessage
 	before             func(context.Context) error
 	run                func(context.Context) (any, error)

@@ -1,0 +1,174 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/netip"
+	"path"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/alexgorbatchev/engine-cli/internal/browsergrant"
+)
+
+type companionSessionKey struct{}
+
+type CompanionLibrary struct {
+	Key  string `json:"key"`
+	Path string `json:"path"`
+}
+
+// CompanionLibraries supplies the native controller with its local selection.
+func (s *Server) CompanionLibraries() []CompanionLibrary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	libraries := make([]CompanionLibrary, 0, len(s.libraries))
+	for _, lib := range s.libraries {
+		libraries = append(libraries, CompanionLibrary{Key: lib.Key, Path: lib.Path})
+	}
+	sort.Slice(libraries, func(i, j int) bool { return libraries[i].Path < libraries[j].Path })
+	return libraries
+}
+
+func companionSessionID(ctx context.Context) string {
+	return companionSession(ctx).ID
+}
+
+func companionSession(ctx context.Context) browsergrant.Session {
+	session, _ := ctx.Value(companionSessionKey{}).(browsergrant.Session)
+	return session
+}
+
+// CompanionHandler shares the standalone server's library and write barriers
+// while exposing only the collection routes covered by a browser grant.
+func (s *Server) CompanionHandler(addr netip.AddrPort, origin string) (*CompanionAccess, error) {
+	access, err := NewCompanionAccess(addr, origin, s.companionLibraryRequest)
+	if err == nil {
+		access.libraryOpen = func(key string) bool { return s.companionLibrary(key).server != nil }
+	}
+	return access, err
+}
+
+func (s *Server) companionLibrary(key string) openedLibrary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, open := range s.libraries {
+		if open.Key == key && !s.closed {
+			return open
+		}
+	}
+	return openedLibrary{}
+}
+
+func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request, session browsergrant.Session) {
+	if r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
+		writeError(w, http.StatusNotFound, "unknown_resource", "resource is unavailable to this grant")
+		return
+	}
+	lib := s.companionLibrary(session.Access.LibraryKey)
+	if lib.server == nil {
+		writeError(w, http.StatusNotFound, "unknown_library", "the approved library is not open")
+		return
+	}
+	if r.Method == http.MethodGet {
+		switch r.URL.Path {
+		case "/v1/libraries":
+			s.collectionRead(func(w http.ResponseWriter, r *http.Request) {
+				s.writeLibraries(w, r, []openedLibrary{lib})
+			})(w, r)
+			return
+		case "/v1/operations":
+			lib.server.companionCatalog(w, session.Access.AllowEdits)
+			return
+		}
+	}
+	resource, ok := strings.CutPrefix(r.URL.Path, lib.URL+"/")
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown_resource", "resource is unavailable to this grant")
+		return
+	}
+	request := r.Clone(r.Context())
+	request.URL.Path = "/v1/" + resource
+	_, pattern := lib.server.mux.Handler(request)
+	switch pattern {
+	case "GET /v1/tracks", "GET /v1/playlists", "GET /v1/tracks/overviews",
+		"GET /v1/tracks/{id}", "GET /v1/tracks/{id}/audio", "GET /v1/tracks/{id}/artwork",
+		"GET /v1/tracks/{id}/beatgrid", "GET /v1/tracks/{id}/performance",
+		"POST /v1/tracks/{id}/pcm", "GET /v1/pcm/{generation}", "GET /v1/pcm/{generation}/windows", "DELETE /v1/pcm/{generation}",
+		"GET /v1/jobs/{id}", "POST /v1/jobs/{id}/cancel", "GET /v1/jobs/{id}/events", "POST /v1/operations/{operation}":
+		lib.server.mux.ServeHTTP(libraryResponse{ResponseWriter: w, prefix: lib.URL}, request)
+	default:
+		writeError(w, http.StatusNotFound, "unknown_resource", "resource is unavailable to this grant")
+	}
+}
+
+func (s *Server) companionCatalog(w http.ResponseWriter, allowEdits bool) {
+	ops := make([]operation, 0)
+	for _, op := range s.operations {
+		if allowed, fields := companionOperation(op.Name, allowEdits); allowed {
+			if fields != nil {
+				params := make(map[string]string, len(fields))
+				for _, field := range fields {
+					params[field] = op.Parameters[field]
+				}
+				op.Parameters = params
+				op.HistoryParameters = nil
+			}
+			ops = append(ops, op)
+		}
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i].Name < ops[j].Name })
+	writeJSON(w, http.StatusOK, ops)
+}
+
+func companionOperation(name string, allowEdits bool) (bool, []string) {
+	switch name {
+	case "track.list", "playlist.list", "playlist.tree":
+		return true, nil
+	case "track.update":
+		return allowEdits, []string{"identifier", "rating_stars"}
+	case "library.undo":
+		return allowEdits, []string{"id", "plan_token", "dry_run"}
+	default:
+		return false, nil
+	}
+}
+
+func (s *Server) validateCompanionOperation(name string, fields []string, raw json.RawMessage, sessionID string) (int, string) {
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &params); err != nil || params == nil {
+		return http.StatusBadRequest, "provide a JSON object"
+	}
+	for field := range params {
+		if !slices.Contains(fields, field) {
+			return http.StatusBadRequest, "parameter is unavailable to this grant: " + field
+		}
+	}
+	if name == "track.update" {
+		var identifier string
+		if err := json.Unmarshal(params["identifier"], &identifier); err != nil {
+			return http.StatusBadRequest, "provide a numeric track identifier"
+		}
+		id, err := strconv.ParseUint(identifier, 10, 63)
+		if err != nil || id == 0 {
+			return http.StatusBadRequest, "provide a numeric track identifier"
+		}
+		return 0, ""
+	}
+	var undo undoParams
+	if err := json.Unmarshal(raw, &undo); err != nil || undo.ID == "" || (!undo.DryRun && undo.PlanToken == "") {
+		return http.StatusBadRequest, "name a change and review its undo before applying"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, job := range s.jobs {
+		if job.companionSession == sessionID && job.view.Operation == "track.update" &&
+			job.view.State == "succeeded" && job.view.HistoryID == undo.ID {
+			return 0, ""
+		}
+	}
+	return http.StatusNotFound, "change is unavailable to this grant"
+}

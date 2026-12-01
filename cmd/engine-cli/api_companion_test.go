@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alexgorbatchev/engine-cli/internal/api"
+)
+
+func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
+	const origin = "https://music.example.com"
+	library := createTestLibrary(t)
+	controlIn, commands := io.Pipe()
+	responses, controlOut := io.Pipe()
+	t.Cleanup(func() { _ = commands.Close(); _ = responses.Close() })
+	command := newAPICommand()
+	command.SetArgs([]string{"companion", "--origin", origin, "--library", library, "--state-db", filepath.Join(t.TempDir(), "state.db")})
+	command.SetIn(controlIn)
+	command.SetOut(controlOut)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = commands.Close(); _ = responses.Close() })
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		err := command.ExecuteContext(ctx)
+		_ = controlOut.CloseWithError(err)
+		_ = controlIn.CloseWithError(err)
+		done <- err
+	}()
+	local := json.NewDecoder(responses)
+	var ready struct {
+		Event     string
+		URL       string
+		Libraries []api.CompanionLibrary
+	}
+	if err := local.Decode(&ready); err != nil || ready.Event != "ready" || !strings.HasPrefix(ready.URL, "http://127.0.0.1:") || len(ready.Libraries) != 1 {
+		t.Fatal("invalid ready message", ready, err)
+	}
+	controller := json.NewEncoder(commands)
+	client := &http.Client{Timeout: 5 * time.Second}
+	call := func(path, method, body, token string, status int, target any) {
+		t.Helper()
+		r, err := http.NewRequestWithContext(ctx, method, ready.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Origin", origin)
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		response, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != status {
+			t.Fatalf("%s %s returned %d, want %d", method, path, response.StatusCode, status)
+		}
+		if target != nil {
+			if err := json.NewDecoder(response.Body).Decode(target); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ctl := func(request companionControlRequest, result any) {
+		t.Helper()
+		if err := controller.Encode(request); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.Decode(result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call("/v1/libraries", http.MethodGet, "", "", http.StatusUnauthorized, nil)
+	var errorResult map[string]string
+	ctl(companionControlRequest{Action: "approve", LibraryKey: "unregistered"}, &errorResult)
+	if errorResult["error"] != "approval_unavailable" {
+		t.Fatal("unregistered library was approved", errorResult)
+	}
+	ctl(companionControlRequest{Action: "anything"}, &errorResult)
+	if errorResult["error"] != "unknown_action" {
+		t.Fatal("unknown action was accepted", errorResult)
+	}
+	var code map[string]string
+	ctl(companionControlRequest{Action: "approve", LibraryKey: ready.Libraries[0].Key}, &code)
+	var paired map[string]any
+	call("/v1/companion/pair", http.MethodPost, `{"code":"`+code["code"]+`"}`, "", http.StatusOK, &paired)
+	token, _ := paired["token"].(string)
+	call("/v1/libraries", http.MethodGet, "", token, http.StatusOK, nil)
+	var active struct{ Sessions []companionControlSession }
+	ctl(companionControlRequest{Action: "sessions"}, &active)
+	if len(active.Sessions) != 1 || active.Sessions[0].LibraryKey != ready.Libraries[0].Key {
+		t.Fatal("unexpected session listing", active)
+	}
+	var revoked map[string]bool
+	ctl(companionControlRequest{Action: "revoke", SessionID: active.Sessions[0].ID}, &revoked)
+	if !revoked["revoked"] {
+		t.Fatal("active session could not be revoked")
+	}
+	call("/v1/libraries", http.MethodGet, "", token, http.StatusUnauthorized, nil)
+	if err := commands.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("closing the control pipe did not stop the command")
+	}
+	if response, err := client.Get(ready.URL + "/v1/libraries"); err == nil {
+		response.Body.Close()
+		t.Fatal("companion continued serving after its parent disconnected")
+	}
+}

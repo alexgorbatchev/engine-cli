@@ -35,3 +35,17 @@ GET /v1/operations lists accepted parameters. POST /v1/operations/{name} starts 
 - `--library` (stringArray; default `[]`): Open an existing library; repeat for multiple paths (overrides semicolon-separated ENGINE_LIBRARY_PATHS).
 - `--port` (int; default `8787`): Local HTTP port (0 selects an available port).
 - `--state-db` (string; default ``): Persistent library preferences database (default: XDG state directory).
+
+## `engine-cli api companion`
+
+Start the paired local API for a hosted browser.
+
+Usage: `engine-cli api companion --origin <https-origin> --library <path> [flags]`.
+
+Launch as a desktop child process and keep its stdin and stdout private. Read the bound loopback URL and available library keys from the `ready` event. Issue a one-use code after local approval of a library and its access level. Codes last five minutes and browser grants last twelve hours. Revoke a grant through stdin. Closing stdin shuts down the listener and invalidates all grants. Use the [companion pairing contract](https://github.com/alexgorbatchev/engine-cli/blob/main/docs/companion-pairing.md) for control messages, browser headers, allowed operations, and error codes.
+
+- `--help, -h` (bool; default `false`) shows command help.
+- `--library` (stringArray; default `[]`) opens an existing library. Required and repeatable.
+- `--origin` (string; default ``) sets the exact HTTPS origin of the hosted UI. Required.
+- `--port` (int; default `0`) selects the loopback port. Zero requests an available port.
+- `--state-db` (string; default ``) overrides the persistent library preferences database in the XDG state directory.

@@ -52,7 +52,7 @@ func newAPICommand() *cobra.Command {
 	serve.Flags().StringVar(&statePath, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
 	serve.Flags().StringArrayVar(&libraries, "library", nil, "Open an existing library; repeat for multiple paths (overrides semicolon-separated ENGINE_LIBRARY_PATHS)")
 	serve.Flags().StringSliceVar(&origins, "allow-origin", nil, "Exact browser origins permitted to access the API, such as http://localhost:3000")
-	group.AddCommand(serve)
+	group.AddCommand(serve, newCompanionCommand())
 	return group
 }
 

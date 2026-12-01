@@ -112,7 +112,7 @@ func (s *Server) createPCM(w http.ResponseWriter, r *http.Request, open func(htt
 	if file == nil {
 		return
 	}
-	metadata, err := s.pcm.Create(r.Context(), s.config.LibraryDir, file, request.SampleRate)
+	metadata, err := s.pcm.Create(r.Context(), s.pcmOwner(r.Context()), file, request.SampleRate)
 	if err != nil {
 		writePCMError(w, err)
 		return
@@ -122,7 +122,7 @@ func (s *Server) createPCM(w http.ResponseWriter, r *http.Request, open func(htt
 }
 
 func (s *Server) pcmMetadata(w http.ResponseWriter, r *http.Request) {
-	metadata, err := s.pcm.Metadata(r.Context(), s.config.LibraryDir, r.PathValue("generation"))
+	metadata, err := s.pcm.Metadata(r.Context(), s.pcmOwner(r.Context()), r.PathValue("generation"))
 	if err != nil {
 		writePCMError(w, err)
 		return
@@ -138,7 +138,7 @@ func (s *Server) pcmWindow(w http.ResponseWriter, r *http.Request) {
 		writePCMError(w, pcm.ErrInvalid)
 		return
 	}
-	window, err := s.pcm.Read(r.Context(), s.config.LibraryDir, r.PathValue("generation"), start, count)
+	window, err := s.pcm.Read(r.Context(), s.pcmOwner(r.Context()), r.PathValue("generation"), start, count)
 	if err != nil {
 		writePCMError(w, err)
 		return
@@ -159,11 +159,18 @@ func (s *Server) pcmWindow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) releasePCM(w http.ResponseWriter, r *http.Request) {
-	if err := s.pcm.Release(s.config.LibraryDir, r.PathValue("generation")); err != nil {
+	if err := s.pcm.Release(s.pcmOwner(r.Context()), r.PathValue("generation")); err != nil {
 		writePCMError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) pcmOwner(ctx context.Context) string {
+	if id := companionSessionID(ctx); id != "" {
+		return s.config.LibraryDir + "\x00" + id
+	}
+	return s.config.LibraryDir
 }
 
 func writePCMError(w http.ResponseWriter, err error) {

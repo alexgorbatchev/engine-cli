@@ -24,7 +24,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Lock()
-	j, ok := s.jobs[r.PathValue("id")]
+	j, ok := s.requestJob(r)
 	if !ok {
 		s.mu.Unlock()
 		writeError(w, http.StatusNotFound, "unknown_job", "job not found or expired")

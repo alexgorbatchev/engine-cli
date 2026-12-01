@@ -1,0 +1,34 @@
+# Companion pairing
+
+The hosted page serves the application over HTTPS. Its browser session makes requests directly to Engine CLI on the user's device. Engine CLI opens the selected library and streams its media from the local filesystem. The web host can serve static assets for this flow.
+
+## Local control
+
+Start the subprocess with private stdin and stdout pipes. Pass existing Engine library directories selected on the device.
+
+```sh
+engine-cli api companion --origin https://music.example.com \
+  --library "$HOME/Music/Engine Library"
+```
+
+The first stdout line contains `event: "ready"`, the loopback `url`, and `libraries`, an array of local `key` and `path` pairs. `--port` selects a fixed port when the controller needs one. By default the operating system allocates an available port. Closing stdin closes the listener and invalidates grants.
+
+Send one JSON object per stdin line and read one JSON object per stdout line. Keep these pipes private to the desktop controller.
+
+| Request | Response |
+| --- | --- |
+| `{"action":"approve","library_key":"…","allow_edits":false}` | `{"code":"…"}` for an open library |
+| `{"action":"sessions"}` | `{"sessions":[…]}` with each active session's `id`, `library_key`, `allow_edits`, and `expires_at` |
+| `{"action":"revoke","session_id":"…"}` | `{"revoked":true}` when the session was active |
+
+Approve after the user selects the library and scope. Display the resulting code in the controller. Codes work once and expire after five minutes. Pairing refusal returns an `error` field. A controller restart requires new approval.
+
+## Browser requests
+
+Use the ready message's `url` as the API base. Send `POST /v1/companion/pair` with `Content-Type: application/json` and `{"code":"…"}`. The authorized origin receives `token`, `library_key`, `allow_edits`, and `expires_at`. Use `Authorization: Bearer <token>` for subsequent requests, including PCM windows, artwork, and job event streams. The browser should keep this credential in memory for the active session. Codes and grants travel in bodies or headers. The companion requires the configured HTTPS `Origin`, its exact loopback `Host`, and a loopback connection.
+
+`GET /v1/libraries` returns the selected library with its usual Engine metadata, including its local path. `GET /v1/operations` describes the permitted operations and parameters. Use the selected library's returned URL for tracks, playlists, audio, artwork, beatgrids, saved performance, PCM, and jobs. Audio range requests use the usual partial-content response. Job and PCM identifiers are scoped to the issuing session. Browser access to local paths is limited to media referenced by the selected library.
+
+For a grant approved with editing, `track.update` accepts a numeric track ID in `identifier` and `rating_stars`. Engine Desktop protection, snapshots, and history are applied by the existing operation. Review `library.undo` with `{"id":"…","dry_run":true}` using the resulting job's `history_id`. Apply with the same `id` and the returned `plan_token`. Undo is limited to the session's own successful edits while the corresponding jobs are retained. Both preview and apply reject a library override or `force`. Tool installation, arbitrary filesystem operations, and library switching require the local API or controller as appropriate.
+
+Sessions expire after 12 hours. Revocation immediately invalidates future requests and cancels active HTTP responses. An already accepted edit retains Engine's usual recovery and history semantics. `api serve` remains the separate command for a trusted local client that needs the full API.

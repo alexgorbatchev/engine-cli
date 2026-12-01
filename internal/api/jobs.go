@@ -32,13 +32,14 @@ type Job struct {
 }
 
 type job struct {
-	view         Job
-	events       []progress.Event
-	changed      chan struct{}
-	cancel       context.CancelFunc
-	terminal     *progress.Event
-	reduceResult func(any, json.RawMessage) any
-	preview      bool
+	companionSession string
+	view             Job
+	events           []progress.Event
+	changed          chan struct{}
+	cancel           context.CancelFunc
+	terminal         *progress.Event
+	reduceResult     func(any, json.RawMessage) any
+	preview          bool
 }
 
 func terminal(state string) bool {
@@ -55,8 +56,11 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
-	op, ok := s.operations[r.PathValue("operation")]
-	if !ok {
+	name := r.PathValue("operation")
+	session := companionSession(r.Context())
+	op, ok := s.operations[name]
+	allowed, fields := companionOperation(name, session.Access.AllowEdits)
+	if !ok || (session.ID != "" && !allowed) {
 		writeError(w, http.StatusNotFound, "unknown_operation", "operation not found")
 		return
 	}
@@ -70,11 +74,18 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if session.ID != "" && fields != nil {
+		if status, message := s.validateCompanionOperation(name, fields, raw, session.ID); status != 0 {
+			writeError(w, status, "companion_operation_denied", message)
+			return
+		}
+	}
 	run, err := op.bind(raw)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, bindErrorCode(err), err.Error())
 		return
 	}
+	run.companionSession = session.ID
 	j, err := s.start(op, run)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
@@ -98,7 +109,7 @@ func (s *Server) start(op operation, run *boundOperation) (Job, error) {
 		}
 	}()
 	parameters, omitted := jobParameters(op, run.parameters)
-	j := &job{view: Job{ID: id, Operation: op.Name, State: "queued", CreatedAt: time.Now().UTC(), Parameters: parameters, ParametersOmitted: omitted}, changed: make(chan struct{}), cancel: cancel, reduceResult: op.reduceResult, preview: run.preview}
+	j := &job{view: Job{ID: id, Operation: op.Name, State: "queued", CreatedAt: time.Now().UTC(), Parameters: parameters, ParametersOmitted: omitted}, changed: make(chan struct{}), cancel: cancel, reduceResult: op.reduceResult, preview: run.preview, companionSession: run.companionSession}
 	ctx = progress.WithJobReporter(ctx, id, func(e progress.Event) { s.record(j, e) })
 	// Initialize the event stream before publishing the job to request handlers.
 	progress.Emit(ctx, progress.Event{Type: "queued", Phase: op.Name})
@@ -236,7 +247,7 @@ func (s *Server) runOperation(ctx context.Context, j *job, op operation, run *bo
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	j, ok := s.jobs[r.PathValue("id")]
+	j, ok := s.requestJob(r)
 	var view Job
 	if ok {
 		view = j.view
@@ -251,7 +262,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	j, ok := s.jobs[r.PathValue("id")]
+	j, ok := s.requestJob(r)
 	var view Job
 	if ok {
 		j.cancel()
@@ -263,6 +274,12 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, view)
+}
+
+// requestJob is called with s.mu held.
+func (s *Server) requestJob(r *http.Request) (*job, bool) {
+	j, ok := s.jobs[r.PathValue("id")]
+	return j, ok && j.companionSession == companionSessionID(r.Context())
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

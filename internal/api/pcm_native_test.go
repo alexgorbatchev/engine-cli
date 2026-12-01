@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,5 +91,47 @@ func TestNativePCMTrackStagingScopeAndRelease(t *testing.T) {
 	s.ServeHTTP(w, request)
 	if !strings.Contains(w.Header().Get("Access-Control-Allow-Methods"), "DELETE") {
 		t.Fatal("release preflight denied")
+	}
+}
+
+func TestNativePCMCompanionGrantOwnsGenerations(t *testing.T) {
+	s, lib := testAPI(t)
+	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=277:sample_rate=48000:duration=0.2", "-c:a", "pcm_s16le", "-f", "wav", filepath.Join(lib, "song.mp3"))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture: %v %s", err, output)
+	}
+	libraries, err := s.openLibraryPaths([]string{lib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := s.CompanionHandler(netip.MustParseAddrPort("127.0.0.1:8788"), companionTestOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(access.Close)
+	session, token := approveCompanionLibrary(t, access, libraries[0].Key, false)
+	_, other := approveCompanionLibrary(t, access, libraries[0].Key, false)
+	w := requestWithCompanionGrant(access, token, http.MethodPost, libraries[0].URL+"/tracks/1/pcm", `{"sample_rate":48000}`)
+	location := w.Header().Get("Location")
+	if w.Code != http.StatusCreated || !strings.HasPrefix(location, libraries[0].URL+"/pcm/") {
+		t.Fatal("grant could not create a local PCM generation", w.Code, w.Body)
+	}
+	window := location + "/windows?start_frame=0&frame_count=20"
+	w = requestWithCompanionGrant(access, token, http.MethodGet, window, "")
+	if w.Code != http.StatusOK || w.Body.Len() != 20*pcm.BytesPerFrame || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("grant could not read a bounded PCM window", w.Code, w.Header())
+	}
+	if w := requestWithCompanionGrant(access, other, http.MethodGet, window, ""); w.Code != http.StatusNotFound {
+		t.Fatal("another browser could read a foreign PCM generation", w.Code)
+	}
+	if w := requestWithCompanionGrant(access, other, http.MethodDelete, location, ""); w.Code != http.StatusNotFound {
+		t.Fatal("another browser could release a foreign PCM generation", w.Code)
+	}
+	if w := requestAPI(t, s, http.MethodGet, window, ""); w.Code != http.StatusNotFound {
+		t.Fatal("standalone API could read a browser PCM generation", w.Code)
+	}
+	access.Revoke(session.ID)
+	if w := requestWithCompanionGrant(access, token, http.MethodGet, window, ""); w.Code != http.StatusUnauthorized {
+		t.Fatal("revoked grant could read PCM", w.Code)
 	}
 }
