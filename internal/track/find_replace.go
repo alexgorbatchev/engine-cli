@@ -8,6 +8,10 @@ import (
 	"unicode/utf8"
 )
 
+// FindPatternInvalidCode refuses find text that is not a valid regular
+// expression, so clients can name the pattern as the problem.
+const FindPatternInvalidCode = "metadata_find_pattern_invalid"
+
 // FindReplaceOptions transforms selected collection text without changing audio tags.
 // Regex replacements use Go's $name/${name} capture expansion; literal mode keeps dollars literal.
 type FindReplaceOptions struct {
@@ -45,11 +49,12 @@ func (o FindReplaceOptions) matcher() (*regexp.Regexp, error) {
 		return nil, fmt.Errorf("choose literal or regex matching")
 	}
 	if !o.MatchCase {
-		pattern = "(?i:" + pattern + ")"
+		// A flag, not a group: a group would close an unopened parenthesis.
+		pattern = "(?i)" + pattern
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return nil, fmt.Errorf("supply a valid Go regular expression")
+		return nil, transformError(FindPatternInvalidCode, "supply a valid Go regular expression")
 	}
 	return re, nil
 }

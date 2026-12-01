@@ -187,7 +187,7 @@ fields; normal mutation guards, snapshots, and undo apply to that separate opera
 | `GET /v1/sessions` | Played sessions from Engine's play history, newest first; see [Play history](#play-history) |
 | `GET /v1/sessions/{id}` | One played session with its plays in recorded order |
 
-Every operation, including reads, runs as a job. Submit a JSON object with `Content-Type: application/json`; use `{}` when there are no parameters. Unknown fields and missing required parameters are rejected before the job starts. Requests are limited to 1 MiB. A list parameter longer than its catalog `limits` entry, for example 501 `identifiers` for `track.batch.update`, is refused with `400` and `batch_limit_exceeded`, so a client can split the selection into consecutive jobs; other invalid requests use `invalid_parameters`.
+Every operation, including reads, runs as a job. Submit a JSON object with `Content-Type: application/json`; use `{}` when there are no parameters. Unknown fields and missing required parameters are rejected before the job starts. Requests are limited to 1 MiB. A list parameter longer than its catalog `limits` entry, for example 501 `identifiers` for `track.batch.update`, is refused with `400` and `batch_limit_exceeded`, so a client can split the selection into consecutive jobs. A `track.batch.find-replace` whose `find` is not a valid Go regular expression is refused with `400` and `metadata_find_pattern_invalid`. Other invalid requests use `invalid_parameters`.
 
 ```sh
 curl -sS http://127.0.0.1:8787/v1/operations
@@ -346,6 +346,7 @@ Progress events, acquisition results (including per-track, tag-file, and depende
 | `llm_response_invalid` | A batch failed identity or metadata checks. Completed earlier suggestions remain available; review them before retrying unfinished work. |
 | `library_busy` | Another connection, such as Engine DJ Desktop or another write, kept an Engine database busy or locked past its busy timeout. Nothing was changed; retry when it is free. |
 | `undo_conflict` | A non-forced undo found a later change to the same data. Nothing was undone; preview the undo to see the later changes. |
+| `metadata_find_pattern_invalid` | `find` of a `track.batch.find-replace` with `mode:"regex"` is not a valid Go regular expression. Nothing started; correct the pattern, or match literal text. |
 | `metadata_edit_stale` | The tracks or the edit changed since the reviewed `track.batch.update` plan. Review again before applying; nothing was changed. |
 | `metadata_edit_unchanged` | The reviewed `track.batch.update` plan changes nothing: the tracks already have these values. Nothing was changed. |
 | `merge_nothing_selected` | A `track.duplicate.merge` names no track to remove. Nothing was changed. |

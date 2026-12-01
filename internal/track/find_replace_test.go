@@ -121,6 +121,39 @@ func TestFindReplaceValidation(t *testing.T) {
 	}
 }
 
+func TestFindReplacePatternErrorCode(t *testing.T) {
+	for _, tc := range []struct {
+		name, find, mode, code string
+		matchCase              bool
+	}{
+		{"unclosed group", `\s*\((Original Mix`, "regex", FindPatternInvalidCode, false},
+		{"unclosed group matching case", `\s*\((Original Mix`, "regex", FindPatternInvalidCode, true},
+		{"unopened group", "a)(b", "regex", FindPatternInvalidCode, false},
+		{"unopened group matching case", "a)(b", "regex", FindPatternInvalidCode, true},
+		{"literal text", `\s*\((Original Mix`, "literal", "", false},
+		{"empty", "", "regex", "operation_failed", false},
+		{"unknown mode", "old", "fuzzy", "operation_failed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := FindReplaceOptions{Identifiers: []string{"1"}, Fields: []string{"title"}, Find: tc.find, Replacement: new("new"), Mode: tc.mode, MatchCase: tc.matchCase}
+			if code := progress.ErrorCode(opts.Validate()); code != tc.code {
+				t.Fatalf("code=%q want %q", code, tc.code)
+			}
+		})
+	}
+}
+
+// Case-insensitive matching covers every alternative of a regular expression.
+func TestFindReplaceIgnoresCaseInEveryAlternative(t *testing.T) {
+	re, err := (FindReplaceOptions{Find: "mix|edit", Mode: "regex"}).matcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := re.ReplaceAllString("MIX EDIT", "x"); got != "x x" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestFindReplaceLiteralDollarsCaseNullAndOptions(t *testing.T) {
 	d, _, _ := createTestDB(t)
 	if _, err := d.Exec("INSERT INTO Track(id,title,artist,path) VALUES(1,'MIX mix','Mix Artist','one.mp3')"); err != nil {

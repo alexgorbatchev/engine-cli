@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/track"
 	"github.com/alexgorbatchev/engine-cli/internal/transfer"
 )
 
@@ -84,7 +85,8 @@ func checkLimits(values map[string]json.RawMessage, limits map[string]int) error
 // bindErrorCode keeps request validation under invalid_parameters, except for
 // refusals clients act on differently.
 func bindErrorCode(err error) string {
-	if code := progress.ErrorCode(err); code == batchLimitExceeded {
+	switch code := progress.ErrorCode(err); code {
+	case batchLimitExceeded, track.FindPatternInvalidCode:
 		return code
 	}
 	return "invalid_parameters"

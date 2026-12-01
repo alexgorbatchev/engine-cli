@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,30 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
 )
+
+func TestFindReplacePatternRefusal(t *testing.T) {
+	s, root := testAPI(t)
+	for _, tc := range []struct{ name, options, code string }{
+		{"review", `"find":"\\s*\\((Original Mix","mode":"regex","dry_run":true`, track.FindPatternInvalidCode},
+		{"apply", `"find":"(","mode":"regex","plan_token":"reviewed"`, track.FindPatternInvalidCode},
+		{"unknown mode", `"find":"(","mode":"fuzzy","dry_run":true`, "invalid_parameters"},
+		{"unknown field", `"find":"(","mode":"regex","pattern":"("`, "invalid_parameters"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := requestAPI(t, s, http.MethodPost, "/v1/operations/track.batch.find-replace", `{"identifiers":["1"],"fields":["title"],"replacement":"",`+tc.options+`}`)
+			var refusal struct {
+				Error struct{ Code string } `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &refusal); err != nil || w.Code != http.StatusBadRequest || refusal.Error.Code != tc.code {
+				t.Fatalf("%d %s, want %s", w.Code, w.Body, tc.code)
+			}
+		})
+	}
+	entries, err := history.List(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("refusals recorded history=%+v err=%v", entries, err)
+	}
+}
 
 func TestFindReplaceBudgetRejectsBeforeSafetyEnrollment(t *testing.T) {
 	s, root := testAPI(t)
