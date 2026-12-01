@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -11,10 +12,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alexgorbatchev/engine-cli/internal/analysis"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/intake"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/testaudio"
@@ -60,9 +63,14 @@ func savedGrids(t *testing.T, d *sql.DB, trackID int64) int {
 // undoIntakeImport proves that one Undo reverses the import with whatever analysis wrote.
 func undoIntakeImport(t *testing.T, s *Server, lib string, d *sql.DB, id int64, historyID string) {
 	t.Helper()
-	entries, err := history.List(lib)
-	if err != nil || len(entries) != 1 || entries[0].ID != historyID {
-		t.Fatalf("import and analysis need one undo record %q: %+v %v", historyID, entries, err)
+	// The queue may still hold History to reconcile this receipt, and List refuses to wait for it.
+	if err := history.ObserveEntries(t.Context(), lib, func(_ context.Context, entries []history.Entry) error {
+		if len(entries) != 1 || entries[0].ID != historyID || entries[0].State != "complete" {
+			t.Errorf("import and analysis need one complete undo record %q: %+v", historyID, entries)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	runAPIJob(t, s, "library.undo", string(mustJSON(t, undoParams{ID: historyID})))
 	var tracks int
@@ -160,15 +168,19 @@ func TestIntakeImportReportsItsAnalysisFailureInTheReceipt(t *testing.T) {
 // An import whose analysis stopped early is still a committed import: the job says it stopped, and the receipt, the
 // queue and Undo all keep the track.
 func TestIntakeImportSurvivesStoppedAnalysis(t *testing.T) {
-	desktopRunning := &systemcheck.Report{Checks: map[string]systemcheck.Result{systemcheck.EngineDesktop: {Status: "ok", Running: new(true)}}}
 	for name, test := range map[string]struct {
 		state, code string
-		stop        func(s *Server, jobID string) *systemcheck.Report
+		stop        func(s *Server, jobID string) (*systemcheck.Report, error)
 	}{
-		"Desktop starts": {"failed", "engine_desktop_running", func(*Server, string) *systemcheck.Report { return desktopRunning }},
-		"cancelled": {"cancelled", "cancelled", func(s *Server, jobID string) *systemcheck.Report {
+		"Desktop starts":  {"failed", "engine_desktop_running", func(*Server, string) (*systemcheck.Report, error) { return desktopRunning(), nil }},
+		"Desktop unknown": {"failed", "engine_desktop_unknown", func(*Server, string) (*systemcheck.Report, error) { return &systemcheck.Report{}, nil }},
+		// Any other failure has its own code, so clients can tell it from a History that did not finish.
+		"write refused": {"failed", "analysis_failed", func(*Server, string) (*systemcheck.Report, error) {
+			return nil, &progress.Error{Code: progress.LibraryBusyCode, Cause: errors.New("busy")}
+		}},
+		"cancelled": {"cancelled", "cancelled", func(s *Server, jobID string) (*systemcheck.Report, error) {
 			requestAPI(t, s, http.MethodPost, "/v1/jobs/"+jobID+"/cancel", "")
-			return nil
+			return desktopClosed(t.Context(), nil)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -180,9 +192,7 @@ func TestIntakeImportSurvivesStoppedAnalysis(t *testing.T) {
 			s.config.CheckSystem = func(ctx context.Context, names []string) (*systemcheck.Report, error) {
 				// The import's own check passes; the second precedes the analysis write.
 				if checks.Add(1) == 2 {
-					if report := test.stop(s, <-jobID); report != nil {
-						return report, nil
-					}
+					return test.stop(s, <-jobID)
 				}
 				return desktopClosed(ctx, names)
 			}
@@ -210,6 +220,40 @@ func TestIntakeImportSurvivesStoppedAnalysis(t *testing.T) {
 	}
 }
 
+// A stopped analysis never hides a History that did not finish: that import still needs recovery.
+func TestIntakeImportReportsUnresolvedHistoryOverStoppedAnalysis(t *testing.T) {
+	s, lib, _ := nativeAPI(t)
+	_, id, params := reviewedIntake(t, s, lib, beatFile(t))
+	params["analyze"] = true
+	var checks atomic.Int32
+	s.config.CheckSystem = func(ctx context.Context, names []string) (*systemcheck.Report, error) {
+		if checks.Add(1) != 2 {
+			return desktopClosed(ctx, names)
+		}
+		before, err := filepath.Glob(filepath.Join(lib, ".engine-cli", "history", "*", "before"))
+		if err != nil || len(before) != 1 {
+			t.Errorf("before=%v err=%v", before, err)
+			return desktopRunning(), nil
+		}
+		// The after-image needs this path as a folder.
+		if err := os.WriteFile(filepath.Join(filepath.Dir(before[0]), "after"), nil, 0o600); err != nil {
+			t.Error(err)
+		}
+		return desktopRunning(), nil
+	}
+	job := awaitAPIJob(t, s, submitAPIJob(t, s, "intake.import", string(mustJSON(t, params))))
+	if job["state"] != "failed" || job["error"].(map[string]any)["code"] != "operation_failed" {
+		t.Fatalf("job=%+v", job)
+	}
+	if receipt, ok := job["result"].(map[string]any); !ok || receipt["history_id"] != job["history_id"] {
+		t.Fatalf("unresolved import lost its receipt: %+v", job)
+	}
+	view := readAPIIntake(t, s)
+	if view.Items[0].ID != id || view.Items[0].Status != "importing" {
+		t.Fatalf("unresolved import was settled: %+v", view)
+	}
+}
+
 // A refused import is not a stopped analysis: nothing is imported and no receipt is reported.
 func TestIntakeImportRefusalNeverAnalyzes(t *testing.T) {
 	s, lib, d := nativeAPI(t)
@@ -225,6 +269,44 @@ func TestIntakeImportRefusalNeverAnalyzes(t *testing.T) {
 	}
 	if view := readAPIIntake(t, s); view.Items[0].ID != id || view.Items[0].Status != "staged" {
 		t.Fatalf("refused import changed its item: %+v", view.Items)
+	}
+}
+
+func desktopRunning() *systemcheck.Report {
+	return &systemcheck.Report{Checks: map[string]systemcheck.Result{systemcheck.EngineDesktop: {Status: "ok", Running: new(true)}}}
+}
+
+func TestIntakeImportNamesItsAnalysisWhileItRuns(t *testing.T) {
+	s, lib, _ := nativeAPI(t)
+	_, _, params := reviewedIntake(t, s, lib, beatFile(t))
+	params["analyze"] = true
+	bin, release := t.TempDir(), filepath.Join(t.TempDir(), "release")
+	script := "#!/bin/sh\nwhile [ ! -f \"$RELEASE_DECODER\" ]; do sleep 0.01; done\ncat \"$FAKE_PCM\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "ffmpeg"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RELEASE_DECODER", release)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	open := func() { _ = os.WriteFile(release, nil, 0o600) }
+	t.Cleanup(open)
+	id := submitAPIJob(t, s, "intake.import", string(mustJSON(t, params)))
+	var job Job
+	for deadline := time.Now().Add(30 * time.Second); job.Progress.Phase != "analyze"; time.Sleep(time.Millisecond) {
+		w := requestAPI(t, s, http.MethodGet, "/v1/jobs/"+id, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil {
+			t.Fatal(err)
+		}
+		if terminal(job.State) || time.Now().After(deadline) {
+			t.Fatalf("the running analysis was never named: %+v", job)
+		}
+	}
+	// The decoder is still held, so the analysis is what runs now.
+	if job.State != "running" || job.Progress.Percent != 50 {
+		t.Fatalf("job=%+v", job)
+	}
+	open()
+	if job := awaitAPIJob(t, s, id); job["state"] != "succeeded" {
+		t.Fatalf("job=%+v", job)
 	}
 }
 
@@ -244,7 +326,6 @@ func TestIntakeImportAnalysisFillsTheSecondHalfOfProgress(t *testing.T) {
 			Type    string  `json:"type"`
 			Phase   string  `json:"phase"`
 			Percent float64 `json:"percent"`
-			Total   int     `json:"total"`
 		}
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
 			t.Fatal(err)
@@ -255,12 +336,12 @@ func TestIntakeImportAnalysisFillsTheSecondHalfOfProgress(t *testing.T) {
 		last = event.Percent
 		if event.Phase == "analyze" {
 			analyses++
-			if event.Percent < 50 || event.Total != 1 {
+			if event.Percent < 50 {
 				t.Fatalf("analysis event=%+v", event)
 			}
 		}
 	}
-	if analyses != 1 || last != 100 {
+	if analyses != 2 || last != 100 {
 		t.Fatalf("analyses=%d last=%v", analyses, last)
 	}
 }

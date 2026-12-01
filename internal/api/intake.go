@@ -10,6 +10,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/intake"
 	"github.com/alexgorbatchev/engine-cli/internal/intakecontrol"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 )
 
 type IntakeView struct {
@@ -95,6 +96,7 @@ func (s *Server) intakeOperations() []operation {
 			if err != nil || !ok || !p.Analyze {
 				return result, err
 			}
+			progress.Stage(ctx, "analyze", 50)
 			_, analysisErr := s.database(ctx, func(d *sql.DB) (any, error) {
 				analyzed, err := s.analyzeImports(ctx, d, []int64{receipt.TrackID}, p.BPMRange)
 				if outcome, ok := analyzed[receipt.TrackID]; ok {
@@ -106,6 +108,28 @@ func (s *Server) intakeOperations() []operation {
 		}),
 	}
 	return append(ops, s.intakeWatchOperations()...)
+}
+
+type stoppedAnalysisKey struct{}
+
+// stopAfterHistory fails the job with an analysis that stopped after its incoming import committed, once History has
+// recorded the import. Receipt reconciliation accepts only completed History, and the import did complete.
+func stopAfterHistory(ctx context.Context, err error) error {
+	stopped, ok := ctx.Value(stoppedAnalysisKey{}).(*error)
+	if !ok || err == nil {
+		return err
+	}
+	// These codes stay apart from a failed History's, so clients know that this import was recorded.
+	code := "analysis_failed"
+	var desktop *systemcheck.Error
+	switch {
+	case ctx.Err() != nil:
+		code = "cancelled"
+	case errors.As(err, &desktop):
+		code = desktop.Code
+	}
+	*stopped = &progress.Error{Code: code, Cause: err}
+	return nil
 }
 
 // intakeList serves polling clients without spending a slot in the bounded job

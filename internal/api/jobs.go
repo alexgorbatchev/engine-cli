@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -198,28 +197,13 @@ func (s *Server) work(ctx context.Context, j *job, op operation, run *boundOpera
 	j.append(*j.terminal)
 }
 
-type stoppedAnalysisKey struct{}
-
-// stopAfterHistory fails the job with an analysis that stopped after its incoming import committed, once History has
-// recorded the import. Receipt reconciliation accepts only completed History, and the import did complete.
-func stopAfterHistory(ctx context.Context, err error) error {
-	stopped, ok := ctx.Value(stoppedAnalysisKey{}).(*error)
-	if !ok {
-		return err
-	}
-	*stopped = err
-	return nil
-}
-
 func (s *Server) runOperation(ctx context.Context, j *job, op operation, run *boundOperation) (result any, historyID string, err error) {
 	defer func() {
 		if err == nil && !run.preview {
 			s.resumeRelocatedIntake(op.Name, result)
 		}
 	}()
-	var stopped error
 	if op.Name == "intake.import" {
-		ctx = context.WithValue(ctx, stoppedAnalysisKey{}, &stopped)
 		// Final receipt reconciliation must observe completed History, after
 		// both native and API collection owners have been released.
 		defer s.intake.wake(s.config.LibraryDir)
@@ -236,9 +220,9 @@ func (s *Server) runOperation(ctx context.Context, j *job, op operation, run *bo
 				release()
 			}
 			if resume != nil {
-				return errors.Join(stopped, resume())
+				return resume()
 			}
-			return stopped
+			return nil
 		}
 		if err == nil && j != nil {
 			s.mu.Lock()
