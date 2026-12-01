@@ -361,6 +361,8 @@ func (s *Server) execute(ctx context.Context, op operation, bound *boundOperatio
 					return e
 				}
 			}
+			var stopped error
+			ctx = context.WithValue(ctx, stoppedAnalysisKey{}, &stopped)
 			entry, e := history.RunPrepared(ctx, lib, history.RunOptions{
 				Operation:        op.Name,
 				Scope:            scope,
@@ -369,6 +371,10 @@ func (s *Server) execute(ctx context.Context, op operation, bound *boundOperatio
 			}, func(ctx context.Context) error { var runErr error; result, runErr = bound.run(ctx); return runErr })
 			if entry != nil {
 				historyID = entry.ID
+			}
+			// A stopped analysis never hides a History that did not finish.
+			if e == nil {
+				e = stopped
 			}
 			return e
 		}
