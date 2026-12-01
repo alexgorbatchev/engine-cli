@@ -31,4 +31,6 @@ Use the ready message's `url` as the API base. Send `POST /v1/companion/pair` wi
 
 For a grant approved with editing, `track.update` accepts a numeric track ID in `identifier` and `rating_stars`. Engine Desktop protection, snapshots, and history are applied by the existing operation. Review `library.undo` with `{"id":"…","dry_run":true}` using the resulting job's `history_id`. Apply with the same `id` and the returned `plan_token`. Undo is limited to the session's own successful edits while the corresponding jobs are retained. Both preview and apply reject a library override or `force`. Tool installation, arbitrary filesystem operations, and library switching require the local API or controller as appropriate.
 
+An edit-enabled grant can read `GET /v1/libraries/{key}/system/check?checks=engine_desktop` to observe the current write barrier. The response omits process identifiers. Engine CLI still checks Desktop again on each write.
+
 Sessions expire after 12 hours. Revocation immediately invalidates future requests and cancels active HTTP responses. An already accepted edit retains Engine's usual recovery and history semantics. `api serve` remains the separate command for a trusted local client that needs the full API.

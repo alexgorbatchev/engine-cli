@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/browsergrant"
+	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 )
 
 type companionSessionKey struct{}
@@ -97,6 +98,11 @@ func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusNotFound, "unknown_resource", "resource is unavailable to this grant")
 		return
 	}
+	if session.Access.AllowEdits && r.Method == http.MethodGet && resource == "system/check" &&
+		r.URL.RawQuery == "checks="+systemcheck.EngineDesktop {
+		lib.server.companionDesktopStatus(w, r)
+		return
+	}
 	request := r.Clone(r.Context())
 	request.URL.Path = "/v1/" + resource
 	_, pattern := lib.server.mux.Handler(request)
@@ -110,6 +116,24 @@ func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request,
 	default:
 		writeError(w, http.StatusNotFound, "unknown_resource", "resource is unavailable to this grant")
 	}
+}
+
+func (s *Server) companionDesktopStatus(w http.ResponseWriter, r *http.Request) {
+	report, err := s.checkSystem(r.Context(), []string{systemcheck.EngineDesktop})
+	if err != nil || report == nil {
+		writeError(w, http.StatusServiceUnavailable, "check_unavailable", "Could not check Engine DJ Desktop. Retry the request.")
+		return
+	}
+	check, ok := report.Checks[systemcheck.EngineDesktop]
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "check_unavailable", "Could not check Engine DJ Desktop. Retry the request.")
+		return
+	}
+	// The browser needs the write barrier state without native process identifiers.
+	check.PIDs = []int{}
+	filtered := *report
+	filtered.Checks = map[string]systemcheck.Result{systemcheck.EngineDesktop: check}
+	writeJSON(w, http.StatusOK, &filtered)
 }
 
 func (s *Server) companionCatalog(w http.ResponseWriter, allowEdits bool) {

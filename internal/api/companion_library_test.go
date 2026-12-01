@@ -113,6 +113,7 @@ func TestCompanionLibraryGrantScopesReadsPlaybackAndJobs(t *testing.T) {
 		{http.MethodPost, "/v1/libraries", `{"paths":["/tmp"]}`},
 		{http.MethodGet, "/v1/library-preferences", ""},
 		{http.MethodGet, library + "/staging", ""},
+		{http.MethodGet, library + "/system/check?checks=engine_desktop", ""},
 		{http.MethodGet, library + "/tracks/../staging", ""},
 		{http.MethodGet, library + "/tracks%2f1", ""},
 		{http.MethodPost, library + "/operations/tools.install", `{}`},
@@ -218,11 +219,37 @@ func TestCompanionEditRequiresScopeDesktopProtectionAndReviewedUndo(t *testing.T
 	child := opened[0].server
 	check := child.config.CheckSystem
 	child.config.CheckSystem = func(context.Context, []string) (*systemcheck.Report, error) {
-		return &systemcheck.Report{Checks: map[string]systemcheck.Result{systemcheck.EngineDesktop: {Status: "ok", Running: new(true)}}}, nil
+		return &systemcheck.Report{Checks: map[string]systemcheck.Result{
+			systemcheck.EngineDesktop: {Status: "ok", Running: new(true), PIDs: []int{123}},
+		}}, nil
+	}
+	desktopURL := library + "/system/check?checks=engine_desktop"
+	w := requestWithCompanionGrant(app, token, http.MethodGet, desktopURL, "")
+	var status systemcheck.Report
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil {
+		t.Fatal("edit grant could not observe Desktop status", w.Code, w.Body)
+	}
+	if desktop := status.Checks[systemcheck.EngineDesktop]; desktop.Running == nil || !*desktop.Running || desktop.PIDs == nil || len(desktop.PIDs) != 0 {
+		t.Fatal("Desktop status did not report running with process identifiers removed", status.Checks)
+	}
+	for _, resource := range []string{
+		"/v1/system/check?checks=engine_desktop",
+		library + "/system/check",
+		desktopURL + "&checks=other",
+	} {
+		if w := requestWithCompanionGrant(app, token, http.MethodGet, resource, ""); w.Code != http.StatusNotFound {
+			t.Fatal("edit grant exposed a system check outside its scope", resource, w.Code)
+		}
 	}
 	const rating = `{"identifier":"1","rating_stars":4}`
 	if job := run("track.update", rating); job["state"] != "failed" {
 		t.Fatal("companion edit bypassed Desktop protection", job)
+	}
+	child.config.CheckSystem = func(context.Context, []string) (*systemcheck.Report, error) {
+		return nil, errors.New("test process query failed")
+	}
+	if w := requestWithCompanionGrant(app, token, http.MethodGet, desktopURL, ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatal("an unavailable Desktop check did not fail closed", w.Code)
 	}
 	child.config.CheckSystem = check
 	edit := run("track.update", rating)
