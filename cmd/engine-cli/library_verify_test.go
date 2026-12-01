@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -176,10 +177,22 @@ func TestLibraryVerifyIncompleteRead(t *testing.T) {
 	}
 }
 
+// absentVolumeFile is a file on a volume that is not mounted.
+func absentVolumeFile() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "/Volumes/engine-cli-absent-volume/a.mp3"
+	case "windows":
+		return `Z:\engine-cli-absent-volume\a.mp3`
+	default:
+		return "/run/media/engine-cli-absent-user/volume/a.mp3"
+	}
+}
+
 func TestLibraryVerifyPlainAudioCounts(t *testing.T) {
 	for mode, lines := range map[string][]string{
-		"0": {"Missing Audio Files:    0\n", "On Unmounted Volumes:   0\n", "Unreadable Audio Files: 1\n"},
-		"1": {"missing_files: 0\n", "files_on_unmounted_volumes: 0\n", "unreadable_files: 1\n"},
+		"0": {"Missing Audio Files:    4\n", "On Unmounted Volumes:   2\n", "Unreadable Audio Files: 3\n"},
+		"1": {"missing_files: 4\n", "files_on_unmounted_volumes: 2\n", "unreadable_files: 3\n"},
 	} {
 		t.Run("agent="+mode, func(t *testing.T) {
 			lib := createTestLibrary(t)
@@ -188,9 +201,16 @@ func TestLibraryVerifyPlainAudioCounts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			_, deleteErr := d.Exec(`DELETE FROM Track`)
+			insertErrs := []error{deleteErr}
 			// A folder cannot be opened as audio on any platform.
-			_, updateErr := d.Exec(`UPDATE Track SET path=?`, t.TempDir())
-			if err := errors.Join(updateErr, d.Close()); err != nil {
+			for path, count := range map[string]int{t.TempDir(): 3, absentVolumeFile(): 2, "Music/gone.mp3": 4} {
+				for range count {
+					_, insertErr := d.Exec(`INSERT INTO Track(path) VALUES(?)`, path)
+					insertErrs = append(insertErrs, insertErr)
+				}
+			}
+			if err := errors.Join(append(insertErrs, d.Close())...); err != nil {
 				t.Fatal(err)
 			}
 			output, err := executeCommand("-l", lib, "library", "verify")

@@ -2,6 +2,7 @@ package verify
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,6 +75,46 @@ func TestVerifyLibraryResolvesStoredPaths(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVerifyLibraryOfMostlyAbsolutePaths(t *testing.T) {
+	root := t.TempDir()
+	library := filepath.Join(root, "Engine Library")
+	database := libraryWithTrack(t, "Music/in-0.mp3")
+	tx, err := database.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := ""
+	for i := range 243 {
+		stored := fmt.Sprintf("Music/in-%d.mp3", i)
+		path := filepath.Join(library, filepath.FromSlash(stored))
+		if i >= 8 {
+			path = filepath.Join(root, "Music", fmt.Sprintf("beside-%d.mp3", i))
+			stored = path
+			removed = path
+		}
+		writeAudio(t, path)
+		if i > 0 {
+			if _, err := tx.Exec(`INSERT INTO Track(id,path,fileBytes) VALUES(?,?,5)`, i+1, stored); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	report, err := VerifyLibrary(t.Context(), database, library)
+	if err != nil || report.TotalTracks != 243 || report.MissingOnDiskCount != 0 || !report.IsHealthy {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	if err := os.Remove(removed); err != nil {
+		t.Fatal(err)
+	}
+	report, err = VerifyLibrary(t.Context(), database, library)
+	if err != nil || report.MissingOnDiskCount != 1 || len(report.Issues) != 1 || report.Issues[0].TrackID != 243 || report.Issues[0].Path != removed {
+		t.Fatalf("report=%+v err=%v", report, err)
 	}
 }
 
