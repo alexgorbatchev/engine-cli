@@ -101,6 +101,8 @@ Retry the check; if it still fails, inspect the library in Engine DJ before maki
 			if agent.IsAgentMode() {
 				result = fmt.Appendf(result, "total_tracks: %d\n", report.TotalTracks)
 				result = fmt.Appendf(result, "missing_files: %d\n", report.MissingOnDiskCount)
+				result = fmt.Appendf(result, "files_on_unmounted_volumes: %d\n", report.NotMountedCount)
+				result = fmt.Appendf(result, "unreadable_files: %d\n", report.UnreadableCount)
 				result = fmt.Appendf(result, "corrupt_sizes: %d\n", report.BytesMismatchCount)
 				result = fmt.Appendf(result, "broken_entities: %d\n", report.OrphanedCount)
 				result = fmt.Appendf(result, "missing_artwork: %d\n", report.MissingArtCount)
@@ -112,6 +114,8 @@ Retry the check; if it still fails, inspect the library in Engine DJ before maki
 			result = fmt.Appendln(result, "Library Verification Report")
 			result = fmt.Appendf(result, "  Total Tracks Audited:   %d\n", report.TotalTracks)
 			result = fmt.Appendf(result, "  Missing Audio Files:    %d\n", report.MissingOnDiskCount)
+			result = fmt.Appendf(result, "  On Unmounted Volumes:   %d\n", report.NotMountedCount)
+			result = fmt.Appendf(result, "  Unreadable Audio Files: %d\n", report.UnreadableCount)
 			result = fmt.Appendf(result, "  Size Mismatches:        %d\n", report.BytesMismatchCount)
 			result = fmt.Appendf(result, "  Broken Playlist Links:  %d\n", report.OrphanedCount)
 			result = fmt.Appendf(result, "  Missing Album Covers:   %d\n", report.MissingArtCount)

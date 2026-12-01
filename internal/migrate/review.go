@@ -15,6 +15,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/diskspace"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	djsync "github.com/alexgorbatchev/engine-cli/internal/migrate/sync"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/nateranda/djtools/engine"
@@ -385,10 +386,7 @@ func mediaPath(library, path string) string {
 	if path == "" {
 		return ""
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(library, filepath.FromSlash(path))
-	}
-	return filepath.Clean(path)
+	return filepath.Clean(mediapath.Resolve(library, path))
 }
 
 func isStreaming(song lib.Song) bool {

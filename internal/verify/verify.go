@@ -5,11 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"io/fs"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
 )
 
 // IssueType categorizes an integrity check failure.
@@ -17,6 +18,8 @@ type IssueType string
 
 const (
 	IssueMissingOnDisk     IssueType = "missing_on_disk"
+	IssueVolumeNotMounted  IssueType = "volume_not_mounted"
+	IssueAudioUnreadable   IssueType = "audio_unreadable"
 	IssueFileBytesMismatch IssueType = "file_bytes_mismatch"
 	IssueMissingAlbumArt   IssueType = "missing_album_art"
 	IssueOrphanedEntity    IssueType = "orphaned_entity"
@@ -34,9 +37,13 @@ type Issue struct {
 
 // VerifyReport summarizes the integrity health of an Engine DJ collection.
 type VerifyReport struct {
-	TotalTracks        int     `json:"totalTracks"`
-	TotalPlaylists     int     `json:"totalPlaylists"`
+	TotalTracks    int `json:"totalTracks"`
+	TotalPlaylists int `json:"totalPlaylists"`
+	// MissingOnDiskCount counts absent files only. Audio on a volume that is not
+	// mounted and audio that cannot be opened have their own counts.
 	MissingOnDiskCount int     `json:"missingOnDiskCount"`
+	NotMountedCount    int     `json:"volumeNotMountedCount"`
+	UnreadableCount    int     `json:"audioUnreadableCount"`
 	BytesMismatchCount int     `json:"bytesMismatchCount"`
 	MissingArtCount    int     `json:"missingArtCount"`
 	OrphanedCount      int     `json:"orphanedCount"`
@@ -80,6 +87,8 @@ func VerifyLibrary(ctx context.Context, database *sql.DB, musicBaseDir string) (
 
 	var issues []Issue
 	missingDisk := 0
+	notMounted := 0
+	unreadable := 0
 	bytesMismatch := 0
 	missingArt := 0
 
@@ -89,26 +98,27 @@ func VerifyLibrary(ctx context.Context, database *sql.DB, musicBaseDir string) (
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		pathStr := t.PathString()
-		fullPath := filepath.Join(musicBaseDir, pathStr)
-		info, statErr := os.Stat(fullPath)
-		if statErr != nil {
-			missingDisk++
-			issues = append(issues, Issue{
-				Type:        IssueMissingOnDisk,
-				TrackID:     t.ID,
-				Path:        pathStr,
-				Description: fmt.Sprintf("Track ID %d not found on disk at %s", t.ID, fullPath),
-			})
-		} else {
-			// Check fileBytes mismatch
-			if t.FileBytes.Valid && t.FileBytes.Int64 > 0 && t.FileBytes.Int64 != info.Size() {
+		// A track without a stored path, such as a streaming track, has no file to check.
+		if pathStr := t.PathString(); pathStr != "" {
+			issue, size := checkAudio(t.ID, pathStr, mediapath.Resolve(musicBaseDir, pathStr))
+			switch {
+			case issue != nil:
+				issues = append(issues, *issue)
+				switch issue.Type {
+				case IssueMissingOnDisk:
+					missingDisk++
+				case IssueVolumeNotMounted:
+					notMounted++
+				default:
+					unreadable++
+				}
+			case t.FileBytes.Valid && t.FileBytes.Int64 > 0 && t.FileBytes.Int64 != size:
 				bytesMismatch++
 				issues = append(issues, Issue{
 					Type:        IssueFileBytesMismatch,
 					TrackID:     t.ID,
 					Path:        pathStr,
-					Description: fmt.Sprintf("Track ID %d fileBytes mismatch (DB: %d, Disk: %d bytes)", t.ID, t.FileBytes.Int64, info.Size()),
+					Description: fmt.Sprintf("Track ID %d fileBytes mismatch (DB: %d, Disk: %d bytes)", t.ID, t.FileBytes.Int64, size),
 				})
 			}
 		}
@@ -159,6 +169,8 @@ func VerifyLibrary(ctx context.Context, database *sql.DB, musicBaseDir string) (
 		TotalTracks:        len(tracks),
 		TotalPlaylists:     len(playlists),
 		MissingOnDiskCount: missingDisk,
+		NotMountedCount:    notMounted,
+		UnreadableCount:    unreadable,
 		BytesMismatchCount: bytesMismatch,
 		MissingArtCount:    missingArt,
 		OrphanedCount:      len(orphans),
@@ -171,6 +183,33 @@ func VerifyLibrary(ctx context.Context, database *sql.DB, musicBaseDir string) (
 		return nil, err
 	}
 	return report, nil
+}
+
+// checkAudio opens the file exactly as audio streaming does, so both agree on
+// whether the track's audio is available, and returns its issue or its size.
+func checkAudio(trackID int64, stored, path string) (*Issue, int64) {
+	file, err := regularfile.Open(path)
+	if err == nil {
+		defer file.Close()
+		info, statErr := file.Stat()
+		if statErr == nil {
+			return nil, info.Size()
+		}
+		err = statErr
+	}
+	issue := &Issue{TrackID: trackID, Path: stored}
+	switch {
+	case !errors.Is(err, fs.ErrNotExist):
+		issue.Type = IssueAudioUnreadable
+		issue.Description = fmt.Sprintf("Track ID %d audio could not be opened at %s", trackID, path)
+	case mediapath.VolumeNotMounted(path):
+		issue.Type = IssueVolumeNotMounted
+		issue.Description = fmt.Sprintf("Track ID %d is on a volume that is not mounted: %s", trackID, path)
+	default:
+		issue.Type = IssueMissingOnDisk
+		issue.Description = fmt.Sprintf("Track ID %d not found on disk at %s", trackID, path)
+	}
+	return issue, 0
 }
 
 func incompleteVerification(err error) error {

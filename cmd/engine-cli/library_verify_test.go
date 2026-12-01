@@ -175,3 +175,33 @@ func TestLibraryVerifyIncompleteRead(t *testing.T) {
 		})
 	}
 }
+
+func TestLibraryVerifyPlainAudioCounts(t *testing.T) {
+	for mode, lines := range map[string][]string{
+		"0": {"Missing Audio Files:    0\n", "On Unmounted Volumes:   0\n", "Unreadable Audio Files: 1\n"},
+		"1": {"missing_files: 0\n", "files_on_unmounted_volumes: 0\n", "unreadable_files: 1\n"},
+	} {
+		t.Run("agent="+mode, func(t *testing.T) {
+			lib := createTestLibrary(t)
+			t.Setenv("AGENT", mode)
+			d, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A folder cannot be opened as audio on any platform.
+			_, updateErr := d.Exec(`UPDATE Track SET path=?`, t.TempDir())
+			if err := errors.Join(updateErr, d.Close()); err != nil {
+				t.Fatal(err)
+			}
+			output, err := executeCommand("-l", lib, "library", "verify")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range lines {
+				if !strings.Contains(output, line) {
+					t.Errorf("output lacks %q: %s", line, output)
+				}
+			}
+		})
+	}
+}

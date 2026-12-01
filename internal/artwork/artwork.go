@@ -16,6 +16,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
@@ -101,7 +102,7 @@ func NormalizeArtwork(ctx context.Context, database *sql.DB, musicBaseDir, artCa
 			continue
 		}
 
-		fullPath := filepath.Join(musicBaseDir, pathStr)
+		fullPath := mediapath.Resolve(musicBaseDir, pathStr)
 		if _, statErr := os.Stat(fullPath); statErr != nil {
 			report.ErrorCount++
 			continue

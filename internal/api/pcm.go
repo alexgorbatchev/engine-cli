@@ -9,10 +9,10 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/pcm"
 	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
@@ -69,9 +69,7 @@ func (s *Server) openTrackPCM(w http.ResponseWriter, r *http.Request) *os.File {
 		if path == "" {
 			return struct{}{}, &collectionReadError{http.StatusNotFound, "audio_unavailable", "This track has no local audio file."}
 		}
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(s.config.LibraryDir, path)
-		}
+		path = mediapath.Resolve(s.config.LibraryDir, path)
 		var err error
 		file, err = regularfile.Open(path)
 		if err != nil {

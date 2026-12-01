@@ -11,6 +11,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/details"
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
 )
 
@@ -57,9 +58,7 @@ func (s *Server) trackAudio(w http.ResponseWriter, r *http.Request) {
 		if path == "" {
 			return nil, &collectionReadError{http.StatusNotFound, "audio_unavailable", "This track has no local audio file."}
 		}
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(s.config.LibraryDir, path)
-		}
+		path = mediapath.Resolve(s.config.LibraryDir, path)
 		contentType := mime.TypeByExtension(strings.ToLower(filepath.Ext(path)))
 		// M4A is an MP4 audio container, not the LATM transport reported by some MIME databases.
 		if strings.EqualFold(filepath.Ext(path), ".m4a") {

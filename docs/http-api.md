@@ -833,6 +833,16 @@ options and `--plan-token <token>` to apply. Use `--color=` for explicit clearin
 
 `library.verify` audits the selected library through the collection read barrier. A completed report retains the existing health counters and `isHealthy` field. Playlist memberships resolve through both their origin database UUID and track ID; a local track row ID alone does not identify a saved membership.
 
+The audit opens each track's audio at the path audio streaming uses: a relative stored path is joined to the library directory, and an absolute stored path is used as stored. A track whose audio cannot be opened has exactly one of these issues in `issues[].type`, and `GET tracks/{id}/audio` answers 404 `audio_unavailable` for it when its file type can be played in a browser:
+
+| `type` | Counter | Meaning |
+| --- | --- | --- |
+| `missing_on_disk` | `missingOnDiskCount` | No file exists at the path. |
+| `volume_not_mounted` | `volumeNotMountedCount` | The file's attached volume is not mounted, so whether the file exists is unknown. |
+| `audio_unreadable` | `audioUnreadableCount` | The path cannot be opened as a file for another reason, such as denied access or a folder at the path. |
+
+`missingOnDiskCount` counts only `missing_on_disk`. All three make `isHealthy` false. A volume counts as not mounted when the folder or drive the system gives it is absent: `/Volumes/<name>` on macOS; `/run/media/<user>/<name>`, `/media/<user>/<name>` or `/media/<name>` on Linux; the drive or network share on Windows. Anywhere else, including `/mnt`, or when that folder is still present, an unmounted volume cannot be told from a deleted folder and its files are `missing_on_disk`. A track without a stored path, such as a streaming track, has no file to check. The stored `isAvailable` flag is not read or written.
+
 An unreadable collection table, unreadable membership row, or invalid saved playlist chain fails the job with `error.code: "library_verify_incomplete"` and no result. An incomplete audit never returns a partial healthy or unhealthy report. Cancellation and timeout retain their existing classifications. Retry the check; if the failure persists, inspect the library in Engine DJ before making changes. Verification performs no repair and creates no snapshot or Undo entry.
 
 ## Operations
