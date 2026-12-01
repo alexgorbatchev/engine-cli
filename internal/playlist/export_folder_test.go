@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -77,6 +78,59 @@ func TestFolderExportWritesOneFilePerPlaylistUnderFreeNames(t *testing.T) {
 	empty, err := PreviewFolderExport(ctx, d, root, ExportOptions{Folder: folder, Identifiers: []string{fmt.Sprint(crates + 2)}})
 	if err != nil || empty.CanApply || empty.FileCount != 1 || empty.Files[0].Name != "Empty - odd.m3u8" {
 		t.Fatalf("empty playlist=%+v err=%v", empty, err)
+	}
+}
+
+func TestFolderExportWritesOnlyTheListedPlaylists(t *testing.T) {
+	d, root, _ := exportFixture(t)
+	ctx := context.Background()
+	crates, err := db.CreatePlaylist(ctx, d, "Crates", 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, err := db.CreatePlaylist(ctx, d, "Inner", crates, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, err := db.CreatePlaylist(ctx, d, "Last", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{crates, inner, last} {
+		if _, err := db.AddTrackToPlaylist(ctx, d, id, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := map[string]int64{"Café set": 1, "Crates": crates, "Inner": inner, "Last": last}
+	for _, want := range [][]string{{"Café set"}, {"Crates"}, {"Inner"}, {"Last"}, {"Café set", "Inner"}, {"Crates", "Last"}} {
+		t.Run(strings.Join(want, "+"), func(t *testing.T) {
+			var identifiers []string
+			// The tree orders the files, not the request.
+			for i := len(want) - 1; i >= 0; i-- {
+				identifiers = append(identifiers, fmt.Sprint(ids[want[i]]))
+			}
+			plan, err := PreviewFolderExport(ctx, d, root, ExportOptions{Folder: t.TempDir(), Identifiers: identifiers})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var titles, included []string
+			for _, file := range plan.Files {
+				titles = append(titles, file.Title)
+			}
+			var walk func([]ExportTreeNode)
+			walk = func(nodes []ExportTreeNode) {
+				for _, node := range nodes {
+					if node.Included {
+						included = append(included, node.Title)
+					}
+					walk(node.Children)
+				}
+			}
+			walk(plan.Playlists)
+			if !slices.Equal(titles, want) || !slices.Equal(included, want) {
+				t.Fatalf("files=%v included=%v, want %v", titles, included, want)
+			}
+		})
 	}
 }
 

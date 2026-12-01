@@ -211,12 +211,12 @@ func folderTargets(ctx context.Context, tx *sql.Tx, in folderInput) ([]folderTar
 	var walk func([]db.TreeNode) error
 	walk = func(nodes []db.TreeNode) error {
 		for _, node := range nodes {
-			if len(wanted) == 0 || wanted[node.ID] {
+			if all || wanted[node.ID] {
 				members, err := readExportMembers(ctx, tx, node.ID)
 				if err != nil {
 					return err
 				}
-				if len(wanted) > 0 || len(members) > 0 {
+				if !all || len(members) > 0 {
 					targets = append(targets, folderTarget{id: node.ID, title: node.Title, members: members})
 					included[node.ID] = true
 				}
@@ -231,7 +231,7 @@ func folderTargets(ctx context.Context, tx *sql.Tx, in folderInput) ([]folderTar
 	if err := walk(in.tree); err != nil {
 		return nil, nil, err
 	}
-	if !all && len(wanted) > 0 {
+	if len(wanted) > 0 {
 		return nil, nil, playlistFileError("playlist_export_target", "choose existing playlists")
 	}
 	return targets, included, nil
