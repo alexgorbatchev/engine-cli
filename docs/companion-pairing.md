@@ -11,7 +11,7 @@ engine-cli api companion --origin https://music.example.com \
   --library "$HOME/Music/Engine Library"
 ```
 
-The first stdout line contains `event: "ready"`, the loopback `url`, and `libraries`, an array of local `key` and `path` pairs. `--port` selects a fixed port when the controller needs one. By default the operating system allocates an available port. Closing stdin closes the listener and invalidates grants.
+The first stdout line contains `event: "ready"`, the loopback `url`, and `libraries`, an array of local `key` and `path` pairs. `--port` selects a fixed port when the controller needs one. By default the operating system allocates an available port. Companion startup leaves intake watchers and standalone library discovery preferences alone. Closing stdin closes the listener and invalidates grants.
 
 Send one JSON object per stdin line and read one JSON object per stdout line. Keep these pipes private to the desktop controller.
 

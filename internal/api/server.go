@@ -31,6 +31,7 @@ type Config struct {
 	state          *state.Store
 	pcm            *pcm.Store
 	intake         *intakeLibraries
+	companionMode  bool
 	LibraryDir     string
 	LibraryPaths   []string
 	NoBackup       bool
@@ -184,10 +185,12 @@ func New(config Config) (*Server, error) {
 		s.Close()
 		return nil, err
 	}
-	for _, lib := range s.libraries {
-		// Queue recovery must remain inspectable without making the Engine
-		// library inaccessible. intake.list retries and exposes a safe code.
-		_, _ = s.intake.open(lib.Path, false)
+	if !config.companionMode {
+		for _, lib := range s.libraries {
+			// Queue recovery must remain inspectable without making the Engine
+			// library inaccessible. intake.list retries and exposes a safe code.
+			_, _ = s.intake.open(lib.Path, false)
+		}
 	}
 	return s, nil
 }

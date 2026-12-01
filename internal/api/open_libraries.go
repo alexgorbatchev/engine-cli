@@ -220,9 +220,11 @@ func (s *Server) openLibraryPaths(requested []string) ([]openedLibrary, error) {
 		}
 		opened = append(opened, lib)
 	}
-	for path := range pending {
-		if err := s.state.Remember(context.Background(), path); err != nil {
-			return nil, err
+	if !s.config.companionMode {
+		for path := range pending {
+			if err := s.state.Remember(context.Background(), path); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for path, lib := range pending {

@@ -21,6 +21,13 @@ type CompanionLibrary struct {
 	Path string `json:"path"`
 }
 
+// NewCompanionServer opens only the chosen libraries without resuming intake
+// or recording them in standalone discovery preferences.
+func NewCompanionServer(config Config) (*Server, error) {
+	config.companionMode = true
+	return New(config)
+}
+
 // CompanionLibraries supplies the native controller with its local selection.
 func (s *Server) CompanionLibraries() []CompanionLibrary {
 	s.mu.Lock()

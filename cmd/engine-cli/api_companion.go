@@ -72,7 +72,7 @@ func serveCompanion(ctx context.Context, config api.Config, port int, origin str
 		return fmt.Errorf("starting companion listener: %w", err)
 	}
 	defer listener.Close()
-	app, err := api.New(config)
+	app, err := api.NewCompanionServer(config)
 	if err != nil {
 		return err
 	}

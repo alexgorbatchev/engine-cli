@@ -13,8 +13,51 @@ import (
 	"testing"
 
 	"github.com/alexgorbatchev/engine-cli/internal/browsergrant"
+	"github.com/alexgorbatchev/engine-cli/internal/intake"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 )
+
+func TestCompanionStartupPreservesStandaloneIntakeAndDiscovery(t *testing.T) {
+	harness, library := testAPI(t)
+	harness.Close()
+	otherHarness, other := testAPI(t)
+	otherHarness.Close()
+	for _, path := range []string{library, other} {
+		store, err := intake.Open(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := Config{LibraryDir: library, LibraryPaths: []string{other}}
+	companion, err := NewCompanionServer(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(companion.Close)
+	if len(companion.CompanionLibraries()) != 2 || len(companion.intake.entries) != 0 {
+		t.Fatal("companion must open both selections without resuming intake")
+	}
+	known, err := companion.state.List(t.Context())
+	if err != nil || len(known) != 0 {
+		t.Fatalf("companion recorded standalone library preferences: %v, %v", known, err)
+	}
+
+	standalone, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(standalone.Close)
+	if len(standalone.intake.entries) != 2 {
+		t.Fatal("standalone API did not resume both enrolled libraries")
+	}
+	known, err = standalone.state.List(t.Context())
+	if err != nil || len(known) != 2 {
+		t.Fatalf("standalone API did not remember both libraries: %v, %v", known, err)
+	}
+}
 
 func approveCompanionLibrary(t *testing.T, app *CompanionAccess, key string, edit bool) (browsergrant.Session, string) {
 	t.Helper()
