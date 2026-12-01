@@ -64,6 +64,26 @@ func TestCollectRunsRealTestsAndPublishesOnlySuccess(t *testing.T) {
 	}
 }
 
+func TestCollectorLimitsEachPackage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("complete-suite producer runs on Linux and macOS")
+	}
+	fixtureModule(t)
+	// go test aborts a package that is still running at its deadline.
+	write(t, "value_test.go", `package fixture
+import ("testing";"time")
+func TestValue(t *testing.T) {
+ deadline,ok:=t.Deadline()
+ if left:=time.Until(deadline); !ok || left<39*time.Minute || left>40*time.Minute { t.Fatalf("package deadline in %v (set: %v)", left, ok) }
+ if Value()!=42 { t.Fatal("wrong value") }
+}
+`)
+	var out bytes.Buffer
+	if _, err := collect(t.Context(), "", &out); err != nil {
+		t.Fatalf("collect: %v\n%s", err, out.String())
+	}
+}
+
 func TestLinuxAndMacOSRunTheCompleteSuite(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		if got := testBatches(goos); !reflect.DeepEqual(got, [][]string{{"./..."}}) {

@@ -11,11 +11,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/alexgorbatchev/godeps/v2"
 )
 
 const manifestName = "manifest.json"
+
+// packageTimeout aborts a hanging package. Full-suite instrumentation on a busy
+// machine takes internal/api past go test's 10-minute default.
+const packageTimeout = 40 * time.Minute
 
 type collection struct {
 	Source      string              `json:"source_sha256"`
@@ -57,7 +62,7 @@ func testEnvironment(goos string) map[string]string {
 }
 
 func testArgs(name string, batch []string) []string {
-	return append([]string{"test", "-count=1", "-tags=pcm_native", "-covermode=atomic", "-coverpkg=./...", "-coverprofile=" + name}, batch...)
+	return append([]string{"test", "-count=1", "-timeout=" + packageTimeout.String(), "-tags=pcm_native", "-covermode=atomic", "-coverpkg=./...", "-coverprofile=" + name}, batch...)
 }
 
 func collect(ctx context.Context, output string, out io.Writer) (result string, resultErr error) {
