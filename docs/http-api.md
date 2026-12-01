@@ -187,7 +187,7 @@ fields; normal mutation guards, snapshots, and undo apply to that separate opera
 | `GET /v1/sessions` | Played sessions from Engine's play history, newest first; see [Play history](#play-history) |
 | `GET /v1/sessions/{id}` | One played session with its plays in recorded order |
 
-Every operation, including reads, runs as a job. Submit a JSON object with `Content-Type: application/json`; use `{}` when there are no parameters. Unknown fields and missing required parameters are rejected before the job starts. Requests are limited to 1 MiB. A list parameter longer than its catalog `limits` entry, for example 501 `identifiers` for `track.batch.update`, is refused with `400` and `batch_limit_exceeded`, so a client can split the selection into consecutive jobs. A `track.batch.find-replace` whose `find` is not a valid Go regular expression is refused with `400` and `metadata_find_pattern_invalid`. Other invalid requests use `invalid_parameters`.
+Every operation, including reads, runs as a job. Submit a JSON object with `Content-Type: application/json`; use `{}` when there are no parameters. Unknown fields and missing required parameters are rejected before the job starts. Requests are limited to 1 MiB. A list parameter longer than its catalog `limits` entry, for example 501 `identifiers` for `track.batch.update`, is refused with `400` and `batch_limit_exceeded`, so a client can split the selection into consecutive jobs. A `track.batch.find-replace` with `mode: "regex"` whose `find` is not a valid Go regular expression is refused with `400` and `metadata_find_pattern_invalid`; in literal mode the same characters are text. Other invalid requests use `invalid_parameters`.
 
 ```sh
 curl -sS http://127.0.0.1:8787/v1/operations

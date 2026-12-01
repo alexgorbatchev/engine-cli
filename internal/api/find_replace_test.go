@@ -19,8 +19,8 @@ import (
 func TestFindReplacePatternRefusal(t *testing.T) {
 	s, root := testAPI(t)
 	for _, tc := range []struct{ name, options, code string }{
-		{"review", `"find":"\\s*\\((Original Mix","mode":"regex","dry_run":true`, track.FindPatternInvalidCode},
-		{"apply", `"find":"(","mode":"regex","plan_token":"reviewed"`, track.FindPatternInvalidCode},
+		{"review", `"find":"\\s*\\((Original Mix","mode":"regex","dry_run":true`, "metadata_find_pattern_invalid"},
+		{"apply", `"find":"(","mode":"regex","plan_token":"reviewed"`, "metadata_find_pattern_invalid"},
 		{"unknown mode", `"find":"(","mode":"fuzzy","dry_run":true`, "invalid_parameters"},
 		{"unknown field", `"find":"(","mode":"regex","pattern":"("`, "invalid_parameters"},
 	} {
