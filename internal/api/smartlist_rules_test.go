@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -72,6 +73,58 @@ func TestSmartlistRulesOperationsAndUndo(t *testing.T) {
 		t.Fatalf("Undo changed native NULL terminal: %v %v", preserved, err)
 	}
 
+}
+
+func TestRefusedSmartlistRuleIsNamedInTheFailedJob(t *testing.T) {
+	s, _ := testAPI(t)
+	body := `{"title":"Bad year","parent_id":0,"match":"all","rules":[{"filter":"genre","condition":"equal","value":"House"},{"filter":"year","condition":"greater","value":"1e3"}],"time_zone":"UTC"}`
+	w := requestAPI(t, s, http.MethodPost, "/v1/operations/smartlist.create", body)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("submit status=%d body=%s", w.Code, w.Body)
+	}
+	var accepted struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &accepted); err != nil {
+		t.Fatal(err)
+	}
+	job := awaitAPIJob(t, s, accepted.ID)
+	failure, _ := job["error"].(map[string]any)
+	if job["state"] != "failed" || failure["code"] != "smartlist_rules_invalid" || job["history_id"] != nil && job["history_id"] != "" {
+		t.Fatalf("job %#v", job)
+	}
+	result, _ := job["result"].(map[string]any)
+	want := map[string]any{"invalid_rule": map[string]any{"index": float64(1), "field": "value", "reason": "whole_number"}}
+	if !reflect.DeepEqual(result, want) {
+		t.Fatalf("result %#v", job["result"])
+	}
+	id := runAPIJob(t, s, "smartlist.create", createRulesBody)["result"].(map[string]any)["uuid"].(string)
+	getBody, _ := json.Marshal(map[string]string{"uuid": id, "time_zone": "UTC"})
+	revision := runAPIJob(t, s, "smartlist.get", string(getBody))["result"].(map[string]any)["revision"].(string)
+	update, err := json.Marshal(smartlist.UpdateOptions{UUID: id, Title: "House picks", Revision: revision, Document: smartlist.Document{Match: "all", TimeZone: "UTC", Rules: []smartlist.Rule{{Filter: "bpm", Condition: "range", Value: "140", Upper: "120"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, history, err := s.RunOperation(t.Context(), "smartlist.update", update)
+	if progress.ErrorCode(err) != "smartlist_rules_invalid" || history != "" {
+		t.Fatalf("update: history=%q err=%v", history, err)
+	}
+	if got := toJSONMap(t, refused); !reflect.DeepEqual(got, map[string]any{"invalid_rule": map[string]any{"index": float64(0), "field": "upper", "reason": "range_order"}}) {
+		t.Fatalf("update result %#v", got)
+	}
+}
+
+func toJSONMap(t *testing.T, value any) map[string]any {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func TestSmartlistRulesWritesRespectDesktopProtection(t *testing.T) {

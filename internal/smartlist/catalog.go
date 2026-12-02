@@ -12,7 +12,11 @@ type Filter struct {
 	Label      string      `json:"label"`
 	Editor     string      `json:"editor"`
 	Conditions []Condition `json:"conditions"`
-	column     string
+	// Max is the largest whole number a number or length (in seconds) accepts.
+	Max int64 `json:"max,omitempty"`
+	// Pattern is the regular expression a typed value must fully match.
+	Pattern string `json:"pattern,omitempty"`
+	column  string
 }
 
 var conditions = map[string]string{
@@ -30,21 +34,24 @@ func textFilter(id, label string) Filter {
 	return filter(id, label, "text", id, "contains", "not_contains", "equal", "not_equal", "begins", "ends", "empty")
 }
 
+func limited(f Filter, maximum int64) Filter    { f.Max = maximum; return f }
+func patterned(f Filter, pattern string) Filter { f.Pattern = pattern; return f }
+
 var filters = []Filter{
 	textFilter("album", "Album"), textFilter("artist", "Artist"),
-	filter("bpm", "BPM", "number", "ROUND(bpmAnalyzed)", "greater", "less", "equal", "range"),
+	limited(filter("bpm", "BPM", "number", "ROUND(bpmAnalyzed)", "greater", "less", "equal", "range"), maxNumber),
 	textFilter("comment", "Comment"),
 	filter("date_added", "Date added", "date", "dateAdded", "equal", "before", "after"),
-	filter("file_type", "File type", "text", "fileType", "equal"),
+	patterned(filter("file_type", "File type", "text", "fileType", "equal"), fileTypePattern.String()),
 	textFilter("genre", "Genre"),
 	filter("grid", "Beat grid", "boolean", "isAnalyzed", "exists"),
 	filter("key", "Key", "key", "key", "equal", "compatible"),
 	textFilter("label", "Label"),
-	filter("length", "Length", "duration", "length", "greater", "less", "equal"),
+	limited(filter("length", "Length", "duration", "length", "greater", "less", "equal"), maxNumber),
 	filter("rating", "Rating", "rating", "IFNULL(rating, 0)", "greater", "less", "equal"),
 	filter("stems", "Stems", "boolean", "stemsStatus", "exists"),
 	textFilter("title", "Title"),
-	filter("year", "Year", "number", "year", "greater", "less", "equal", "range"),
+	limited(filter("year", "Year", "number", "year", "greater", "less", "equal", "range"), 9999),
 }
 
 type Catalog struct {

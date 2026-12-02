@@ -66,7 +66,7 @@ func decodeRule(saved storedRule, loc *time.Location) (Rule, error) {
 		}
 		r.Value = strings.Split(strings.TrimPrefix(saved.Param, "("), ",")[0]
 	case f.Editor == "rating":
-		value, err := integer(saved.Param, 100)
+		value, err := integer("value", saved.Param, 100)
 		if err != nil || value%20 != 0 {
 			return Rule{}, invalid()
 		}
@@ -121,12 +121,12 @@ func decodeDate(saved storedRule, id string, loc *time.Location) (Rule, error) {
 	default:
 		return Rule{}, invalid()
 	}
-	start, err := integer(parts[0], 253402300799)
+	start, err := integer("value", parts[0], 253402300799)
 	if err != nil {
-		return Rule{}, err
+		return Rule{}, invalid()
 	}
 	if len(parts) == 2 {
-		end, err := integer(parts[1], 253402300799)
+		end, err := integer("value", parts[1], 253402300799)
 		if err != nil || end < start || end-start > 90000 {
 			return Rule{}, invalid()
 		}

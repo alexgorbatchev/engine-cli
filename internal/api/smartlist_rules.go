@@ -55,7 +55,7 @@ func (s *Server) smartlistRuleOperations() []operation {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				id, err := smartlist.Create(ctx, d, p)
 				if err != nil {
-					return nil, err
+					return refusedRule(err), err
 				}
 				return map[string]string{"uuid": id}, nil
 			})
@@ -63,10 +63,19 @@ func (s *Server) smartlistRuleOperations() []operation {
 		define("smartlist.update", true, []string{"uuid", "title", "revision", "match", "rules"}, func(ctx context.Context, p smartlist.UpdateOptions) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				if err := smartlist.Update(ctx, d, p); err != nil {
-					return nil, err
+					return refusedRule(err), err
 				}
 				return map[string]string{"uuid": p.UUID}, nil
 			})
 		}),
 	}
+}
+
+// refusedRule is the result a refused write leaves on its failed job: the rule
+// it was refused for, so clients can point at the field.
+func refusedRule(err error) any {
+	if refused := smartlist.InvalidRule(err); refused != nil {
+		return map[string]*smartlist.RuleError{"invalid_rule": refused}
+	}
+	return nil
 }

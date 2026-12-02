@@ -2,11 +2,14 @@ package smartlist
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
 func TestDesktopFixturesRoundTrip(t *testing.T) {
@@ -89,37 +92,105 @@ func TestRuleCatalogEncodesEveryCondition(t *testing.T) {
 	}
 }
 func TestInvalidRuleInputs(t *testing.T) {
-	cases := []Rule{
-		{Filter: "unknown", Condition: "equal", Value: "x"},
-		{Filter: "title", Condition: "range", Value: "a", Upper: "z"},
-		{Filter: "title", Condition: "equal", Value: "a", Upper: "z"},
-		{Filter: "title", Condition: "empty", Value: "yes"},
-		{Filter: "file_type", Condition: "equal", Value: "mp3%"},
-		{Filter: "bpm", Condition: "equal", Value: "-1"},
-		{Filter: "bpm", Condition: "equal", Value: "120.5"},
-		{Filter: "year", Condition: "equal", Value: "10000"},
-		{Filter: "bpm", Condition: "range", Value: "120", Upper: "100"},
-		{Filter: "bpm", Condition: "range", Value: "120", Upper: ""},
-		{Filter: "rating", Condition: "equal", Value: "6"},
-		{Filter: "key", Condition: "compatible", Value: "24"},
-		{Filter: "grid", Condition: "exists", Value: "1"},
-		{Filter: "stems", Condition: "exists", Value: "no"},
-		{Filter: "date_added", Condition: "equal", Value: "2026-02-30"},
-		{Filter: "date_added", Condition: "before", Value: "1960-01-01"},
-		{Filter: "length", Condition: "equal", Value: "3:60"},
-		{Filter: "length", Condition: "equal", Value: "1:2:3"},
-		{Filter: "length", Condition: "equal", Value: "-1:30"},
+	cases := []struct {
+		rule          Rule
+		field, reason string
+	}{
+		{Rule{Filter: "unknown", Condition: "equal", Value: "x"}, "filter", "unsupported"},
+		{Rule{Filter: "title", Condition: "range", Value: "a", Upper: "z"}, "condition", "unsupported"},
+		{Rule{Filter: "title", Condition: "equal", Value: "a", Upper: "z"}, "upper", "unsupported"},
+		{Rule{Filter: "title", Condition: "empty", Value: "yes"}, "value", "choice"},
+		{Rule{Filter: "file_type", Condition: "equal", Value: "mp3%"}, "value", "file_type"},
+		{Rule{Filter: "file_type", Condition: "equal", Value: ""}, "value", "required"},
+		{Rule{Filter: "bpm", Condition: "equal", Value: ""}, "value", "required"},
+		{Rule{Filter: "bpm", Condition: "equal", Value: "-1"}, "value", "whole_number"},
+		{Rule{Filter: "bpm", Condition: "equal", Value: "120.5"}, "value", "whole_number"},
+		{Rule{Filter: "bpm", Condition: "equal", Value: "0120"}, "value", "whole_number"},
+		{Rule{Filter: "bpm", Condition: "equal", Value: "99999999999999999999"}, "value", "too_large"},
+		{Rule{Filter: "bpm", Condition: "equal", Value: "9007199254740992"}, "value", "too_large"},
+		{Rule{Filter: "year", Condition: "greater", Value: "1e3"}, "value", "whole_number"},
+		{Rule{Filter: "year", Condition: "equal", Value: "10000"}, "value", "too_large"},
+		{Rule{Filter: "bpm", Condition: "range", Value: "abc", Upper: "100"}, "value", "whole_number"},
+		{Rule{Filter: "bpm", Condition: "range", Value: "120", Upper: "100"}, "upper", "range_order"},
+		{Rule{Filter: "bpm", Condition: "range", Value: "120", Upper: ""}, "upper", "required"},
+		{Rule{Filter: "bpm", Condition: "range", Value: "120", Upper: "1e3"}, "upper", "whole_number"},
+		{Rule{Filter: "year", Condition: "range", Value: "1990", Upper: "10000"}, "upper", "too_large"},
+		{Rule{Filter: "rating", Condition: "equal", Value: "6"}, "value", "choice"},
+		{Rule{Filter: "key", Condition: "compatible", Value: "24"}, "value", "choice"},
+		{Rule{Filter: "grid", Condition: "exists", Value: "1"}, "value", "choice"},
+		{Rule{Filter: "stems", Condition: "exists", Value: "no"}, "value", "choice"},
+		{Rule{Filter: "date_added", Condition: "equal", Value: ""}, "value", "required"},
+		{Rule{Filter: "date_added", Condition: "equal", Value: "2026-02-30"}, "value", "date"},
+		{Rule{Filter: "date_added", Condition: "before", Value: "1960-01-01"}, "value", "date"},
+		{Rule{Filter: "length", Condition: "equal", Value: ""}, "value", "required"},
+		{Rule{Filter: "length", Condition: "equal", Value: "abc"}, "value", "duration"},
+		{Rule{Filter: "length", Condition: "equal", Value: "3:60"}, "value", "duration"},
+		{Rule{Filter: "length", Condition: "equal", Value: "3:5"}, "value", "duration"},
+		{Rule{Filter: "length", Condition: "equal", Value: "3:+5"}, "value", "duration"},
+		{Rule{Filter: "length", Condition: "equal", Value: "1:2:3"}, "value", "duration"},
+		{Rule{Filter: "length", Condition: "equal", Value: "-1:30"}, "value", "duration"},
+		{Rule{Filter: "length", Condition: "equal", Value: "9007199254740992"}, "value", "too_large"},
+		{Rule{Filter: "length", Condition: "equal", Value: "150119987579017:00"}, "value", "too_large"},
 	}
-	for _, r := range cases {
-		t.Run(r.Filter+"/"+r.Condition+"/"+r.Value, func(t *testing.T) {
-			if _, err := encodeRule(r, time.UTC); err == nil {
-				t.Fatalf("accepted %#v", r)
+	for _, test := range cases {
+		r := test.rule
+		t.Run(r.Filter+"/"+r.Condition+"/"+r.Value+"/"+r.Upper, func(t *testing.T) {
+			_, err := encodeRule(r, time.UTC)
+			var refused *RuleError
+			if !errors.As(err, &refused) || refused.Field != test.field || refused.Reason != test.reason {
+				t.Fatalf("got %v, want %s %s", err, test.field, test.reason)
 			}
 		})
 	}
 	for _, doc := range []Document{{Match: "all"}, {Match: "invalid", Rules: []Rule{{Filter: "title", Condition: "equal"}}}, {Match: "all", TimeZone: "invalid/zone", Rules: []Rule{{Filter: "title", Condition: "equal"}}}, {Match: "all", Rules: make([]Rule, 9)}} {
-		if _, err := encode(doc); err == nil {
-			t.Fatalf("accepted %#v", doc)
+		_, err := encode(doc)
+		if progress.ErrorCode(err) != "smartlist_rules_invalid" || InvalidRule(err) != nil {
+			t.Fatalf("document %#v: %v", doc, err)
+		}
+	}
+}
+
+// A refusal names the rule by its position in the request, so a client can
+// point at the field that caused it.
+func TestRefusedRuleIsNamed(t *testing.T) {
+	doc := Document{Match: "all", Rules: []Rule{
+		{Filter: "genre", Condition: "equal", Value: "House"},
+		{Filter: "bpm", Condition: "range", Value: "124", Upper: "126"},
+		{Filter: "year", Condition: "greater", Value: "1e3"},
+	}}
+	_, err := encode(doc)
+	if progress.ErrorCode(err) != "smartlist_rules_invalid" {
+		t.Fatalf("code %q", progress.ErrorCode(err))
+	}
+	if got := InvalidRule(err); got == nil || *got != (RuleError{Index: 2, Field: "value", Reason: "whole_number"}) {
+		t.Fatalf("refusal %#v", got)
+	}
+	if err.Error() != "rule 3 value: must be a whole number of 0 or more" {
+		t.Fatalf("message %q", err.Error())
+	}
+}
+
+// Desktop compiles a blank text value to a match on every track that has the
+// field, so Engine keeps saving it; leaving it out is the editor's choice.
+func TestBlankTextValueStaysSavable(t *testing.T) {
+	saved, err := encodeRule(Rule{Filter: "title", Condition: "contains", Value: ""}, time.UTC)
+	if err != nil || saved.Param != "'%%'" {
+		t.Fatalf("%#v %v", saved, err)
+	}
+}
+
+func TestCatalogStatesValueLimits(t *testing.T) {
+	for _, f := range RuleCatalog().Filters {
+		want := map[string]int64{"bpm": maxNumber, "year": 9999, "length": maxNumber}[f.ID]
+		if f.Max != want {
+			t.Errorf("%s max %d, want %d", f.ID, f.Max, want)
+		}
+		pattern := ""
+		if f.ID == "file_type" {
+			pattern = fileTypePattern.String()
+		}
+		if f.Pattern != pattern {
+			t.Errorf("%s pattern %q", f.ID, f.Pattern)
 		}
 	}
 }
@@ -200,14 +271,16 @@ func TestIdenticalDisplayedDatesRetainTheirOwnSource(t *testing.T) {
 	}
 	for _, index := range []int{-1, 2} {
 		doc.Rules[0].OriginalIndex = new(index)
-		if _, err := updatedRules(raw, doc); err == nil {
-			t.Fatal("invalid source index accepted")
+		_, err := updatedRules(raw, doc)
+		if got := InvalidRule(err); got == nil || *got != (RuleError{Index: 0, Field: "original_index", Reason: "unsupported"}) {
+			t.Fatalf("invalid source index: %v", err)
 		}
 	}
 	doc.Rules[0].OriginalIndex = new(1)
 	doc.Rules = append(doc.Rules, doc.Rules[0])
-	if _, err := updatedRules(raw, doc); err == nil {
-		t.Fatal("duplicate source index accepted")
+	_, err = updatedRules(raw, doc)
+	if got := InvalidRule(err); got == nil || *got != (RuleError{Index: 1, Field: "original_index", Reason: "unsupported"}) {
+		t.Fatalf("duplicate source index: %v", err)
 	}
 }
 

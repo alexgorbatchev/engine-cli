@@ -3,6 +3,7 @@ package smartlist
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -42,6 +43,53 @@ type storedDocument struct {
 func invalid() error {
 	return &progress.Error{Code: "smartlist_rules_invalid", Cause: fmt.Errorf("invalid Smartlist rules")}
 }
+
+// RuleError names the rule a document was refused for: its zero-based position
+// in the request, the field at fault (filter, condition, value, upper or
+// original_index) and a stable reason clients map to their own message.
+type RuleError struct {
+	Index  int    `json:"index"`
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+}
+
+var ruleReasons = map[string]string{
+	"required":     "is required",
+	"whole_number": "must be a whole number of 0 or more",
+	"too_large":    "is larger than the field allows",
+	"range_order":  "must not be below the lower value",
+	"duration":     "must be seconds or minutes:seconds",
+	"date":         "must be a date from 1970 onward",
+	"file_type":    "must be letters and digits, optionally after a dot",
+	"choice":       "is not one of the listed values",
+	"unsupported":  "is not supported here",
+}
+
+func (e *RuleError) Error() string {
+	return fmt.Sprintf("rule %d %s: %s", e.Index+1, e.Field, ruleReasons[e.Reason])
+}
+
+func refuse(field, reason string) error { return &RuleError{Field: field, Reason: reason} }
+
+// ruleRefusal places a rule's refusal at its index under the document code.
+func ruleRefusal(index int, err error) error {
+	var refused *RuleError
+	if !errors.As(err, &refused) {
+		return err
+	}
+	refused.Index = index
+	return &progress.Error{Code: "smartlist_rules_invalid", Cause: refused}
+}
+
+// InvalidRule returns the rule a write was refused for, or nil when the
+// refusal concerns the whole document or another failure.
+func InvalidRule(err error) *RuleError {
+	var refused *RuleError
+	if errors.As(err, &refused) {
+		return refused
+	}
+	return nil
+}
 func location(zone string) (*time.Location, error) {
 	if zone == "" {
 		zone = "UTC"
@@ -61,10 +109,10 @@ func encode(doc Document) (storedDocument, error) {
 		return storedDocument{}, invalid()
 	}
 	saved := storedDocument{Match: doc.Match, Version: 2}
-	for _, r := range doc.Rules {
+	for index, r := range doc.Rules {
 		next, err := encodeRule(r, loc)
 		if err != nil {
-			return storedDocument{}, err
+			return storedDocument{}, ruleRefusal(index, err)
 		}
 		saved.Rules = append(saved.Rules, next)
 	}
@@ -135,7 +183,7 @@ func updatedRules(raw string, doc Document) (string, error) {
 		}
 		index := *r.OriginalIndex
 		if index < 0 || index >= len(before.Rules) || seen[index] {
-			return "", invalid()
+			return "", ruleRefusal(i, refuse("original_index", "unsupported"))
 		}
 		seen[index] = true
 		if reflect.DeepEqual(r, before.Rules[index]) {
