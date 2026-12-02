@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -20,7 +21,7 @@ func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 	responses, controlOut := io.Pipe()
 	t.Cleanup(func() { _ = commands.Close(); _ = responses.Close() })
 	command := newAPICommand()
-	command.SetArgs([]string{"companion", "--origin", origin, "--library", library, "--state-db", filepath.Join(t.TempDir(), "state.db")})
+	command.SetArgs([]string{"companion", "--desktop-version", "1.2.3", "--require-protocol", "1", "--origin", origin, "--library", library, "--state-db", filepath.Join(t.TempDir(), "state.db")})
 	command.SetIn(controlIn)
 	command.SetOut(controlOut)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -92,6 +93,11 @@ func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 		t.Fatal("unknown action was accepted", errorResult)
 	}
 	var code map[string]string
+	var metadata map[string]any
+	call("/v1/companion/version", http.MethodGet, "", "", http.StatusOK, &metadata)
+	if metadata["desktop_version"] != "1.2.3" || metadata["protocol"] != float64(api.CompanionProtocol) {
+		t.Fatalf("unexpected companion metadata: %v", metadata)
+	}
 	ctl(companionControlRequest{Action: "approve", LibraryKey: ready.Libraries[0].Key}, &code)
 	var paired map[string]any
 	call("/v1/companion/pair", http.MethodPost, `{"code":"`+code["code"]+`"}`, "", http.StatusOK, &paired)
@@ -122,5 +128,26 @@ func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 	if response, err := client.Get(ready.URL + "/v1/libraries"); err == nil {
 		response.Body.Close()
 		t.Fatal("companion continued serving after its parent disconnected")
+	}
+}
+
+func TestCompanionProtocolPreflight(t *testing.T) {
+	var out bytes.Buffer
+	cmd := newAPICommand()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"companion", "version"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var info struct {
+		EngineVersion string `json:"engine_version"`
+		Protocol      int
+	}
+	if err := json.Unmarshal(out.Bytes(), &info); err != nil || info.Protocol != api.CompanionProtocol || info.EngineVersion != version {
+		t.Fatal(info, err)
+	}
+	cmd.SetArgs([]string{"companion", "--require-protocol", "999"})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "install the matching Engine CLI") {
+		t.Fatal(err)
 	}
 }

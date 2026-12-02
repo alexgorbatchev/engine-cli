@@ -16,14 +16,18 @@ import (
 
 const companionPairPath = "/v1/companion/pair"
 
+// CompanionProtocol changes when the companion protocol breaks compatibility.
+const CompanionProtocol = 1
+
 // CompanionAccess is the browser-facing boundary of a companion listener.
 // Only the local controller calls its pairing approval and revocation methods.
 type CompanionAccess struct {
 	*browsergrant.Pairing
-	addr        netip.AddrPort
-	origin      string
-	libraryOpen func(string) bool
-	dispatch    func(http.ResponseWriter, *http.Request, browsergrant.Session)
+	DesktopVersion string
+	addr           netip.AddrPort
+	origin         string
+	libraryOpen    func(string) bool
+	dispatch       func(http.ResponseWriter, *http.Request, browsergrant.Session)
 }
 
 func NewCompanionAccess(addr netip.AddrPort, origin string, dispatch func(http.ResponseWriter, *http.Request, browsergrant.Session)) (*CompanionAccess, error) {
@@ -42,6 +46,10 @@ func (c *CompanionAccess) Approve(access browsergrant.Access) (string, error) {
 		return "", browsergrant.ErrPairingDenied
 	}
 	return c.Pairing.Approve(access)
+}
+
+func (c *CompanionAccess) Resume(saved browsergrant.Restart) error {
+	return c.ResumeAfterUpdate(saved, c.libraryOpen)
 }
 
 func (c *CompanionAccess) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +76,15 @@ func (c *CompanionAccess) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == companionPairPath {
 		c.pair(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/companion/version" {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request", "use GET to inspect compatibility")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"protocol": CompanionProtocol, "desktop_version": c.DesktopVersion})
 		return
 	}
 	authorization := r.Header.Values("Authorization")

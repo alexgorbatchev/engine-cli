@@ -22,12 +22,17 @@ func newCompanionCommand() *cobra.Command {
 	var port int
 	var origin, statePath string
 	var libraries []string
+	var requiredProtocol int
+	var desktopVersion string
 	command := &cobra.Command{
 		Use:   "companion",
 		Short: "Serve approved local library access for a desktop companion",
 		Long:  "Start a loopback browser API. The desktop companion controls approval and revocation through stdin and stdout.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("require-protocol") && requiredProtocol != api.CompanionProtocol {
+				return fmt.Errorf("Engine CLI companion protocol is %d, desktop requires %d; install the matching Engine CLI", api.CompanionProtocol, requiredProtocol)
+			}
 			if len(libraries) == 0 {
 				return errors.New("specify at least one existing library with --library")
 			}
@@ -39,21 +44,31 @@ func newCompanionCommand() *cobra.Command {
 				}
 			}
 			config := api.Config{LibraryDir: libraries[0], LibraryPaths: libraries, StatePath: statePath}
-			return serveCompanion(cmd.Context(), config, port, origin, cmd.InOrStdin(), cmd.OutOrStdout())
+			return serveCompanion(cmd.Context(), config, port, origin, desktopVersion, cmd.InOrStdin(), cmd.OutOrStdout())
 		},
 	}
 	command.Flags().StringVar(&origin, "origin", "", "Exact HTTPS origin of the hosted app")
 	command.Flags().StringArrayVar(&libraries, "library", nil, "Open an existing library; repeat for multiple paths")
 	command.Flags().IntVar(&port, "port", 0, "Loopback HTTP port (0 selects an available port)")
 	command.Flags().StringVar(&statePath, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
+	command.Flags().IntVar(&requiredProtocol, "require-protocol", 0, "Require this companion protocol major before opening libraries")
+	command.Flags().StringVar(&desktopVersion, "desktop-version", "", "Version of the controlling desktop application")
+	command.AddCommand(&cobra.Command{
+		Use: "version", Short: "Report companion compatibility without opening a library",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"engine_version": version, "protocol": api.CompanionProtocol})
+		},
+	})
 	return command
 }
 
 type companionControlRequest struct {
-	Action     string `json:"action"`
-	LibraryKey string `json:"library_key"`
-	AllowEdits bool   `json:"allow_edits"`
-	SessionID  string `json:"session_id"`
+	Restart    browsergrant.Restart `json:"restart,omitempty"`
+	Action     string               `json:"action"`
+	LibraryKey string               `json:"library_key"`
+	AllowEdits bool                 `json:"allow_edits"`
+	SessionID  string               `json:"session_id"`
 }
 
 type companionControlSession struct {
@@ -63,7 +78,7 @@ type companionControlSession struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
-func serveCompanion(ctx context.Context, config api.Config, port int, origin string, in io.Reader, out io.Writer) error {
+func serveCompanion(ctx context.Context, config api.Config, port int, origin, desktopVersion string, in io.Reader, out io.Writer) error {
 	if port < 0 || port > 65535 {
 		return errors.New("port must be between 0 and 65535")
 	}
@@ -82,6 +97,7 @@ func serveCompanion(ctx context.Context, config api.Config, port int, origin str
 		return err
 	}
 	defer access.Close()
+	access.DesktopVersion = desktopVersion
 	server := &http.Server{
 		Handler: access, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
@@ -118,6 +134,14 @@ func runCompanionControl(in io.Reader, out *json.Encoder, access *api.CompanionA
 			result = map[string]string{"error": "invalid_request"}
 		} else {
 			switch request.Action {
+			case "stop_for_update":
+				return out.Encode(access.StopForUpdate())
+			case "resume_after_update":
+				if err := access.Resume(request.Restart); err != nil {
+					result = map[string]string{"error": "resume_denied"}
+				} else {
+					result = map[string]bool{"resumed": true}
+				}
 			case "approve":
 				code, err := access.Approve(browsergrant.Access{LibraryKey: request.LibraryKey, AllowEdits: request.AllowEdits})
 				if err != nil {

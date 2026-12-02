@@ -21,9 +21,13 @@ Send one JSON object per stdin line and read one JSON object per stdout line. Ke
 | `{"action":"sessions"}` | `{"sessions":[…]}` with each active session's `id`, `library_key`, `allow_edits`, and `expires_at` |
 | `{"action":"revoke","session_id":"…"}` | `{"revoked":true}` when the session was active |
 
-Approve after the user selects the library and scope. Display the resulting code in the controller. Codes work once and expire after five minutes. Pairing refusal returns an `error` field. A controller restart requires new approval.
+Approve after the user selects the library and scope. Display the resulting code in the controller. Codes work once and expire after five minutes. Pairing refusal returns an `error` field.
+
+During a managed update, send `{"action":"stop_for_update"}` to receive the active approvals as a private handoff and stop the subprocess. Start the replacement on the same port with the same origin and library, then send `{"action":"resume_after_update","restart":…}` with that handoff. Existing browser tabs can continue with their original grants until expiry or revocation. Hold the handoff in memory and pass it only through the private pipes. Closing the controller outside the managed update ends its grants and requires a new approval.
 
 ## Browser requests
+
+`GET /v1/companion/version` reports the protocol and installed engine and desktop versions to the configured browser origin before pairing. The desktop controller can run `engine-cli api companion version` before opening a library and require its expected protocol with `--require-protocol`.
 
 Use the ready message's `url` as the API base. Send `POST /v1/companion/pair` with `Content-Type: application/json` and `{"code":"…"}`. The authorized origin receives `token`, `library_key`, `allow_edits`, and `expires_at`. Use `Authorization: Bearer <token>` for subsequent requests, including PCM windows, artwork, and job event streams. The browser should keep this credential in memory for the active session. Codes and grants travel in bodies or headers. The companion requires the configured HTTPS `Origin`, its exact loopback `Host`, and a loopback connection.
 
