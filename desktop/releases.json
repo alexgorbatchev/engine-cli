@@ -1,1 +1,10 @@
-{"latest":"1.0.0","minimum":"1.0.0"}
+{
+  "latest": "1.0.0",
+  "minimum": "1.0.0",
+  "platforms": {
+    "linux-x86_64": {
+      "desktop_sha256": "09ddd7aa003efcfa13899c2edaa5e4a2f0d119ae224bfba9e7e6323c66f21bda",
+      "engine_sha256": "92be6b2a4c152cbc0f75545b0ec8f4d77b7452d6c39966abd7f0c2abb24af271"
+    }
+  }
+}
