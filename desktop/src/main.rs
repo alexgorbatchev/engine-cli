@@ -9,6 +9,7 @@ use gpui::{
 use releases::{Release, Settings};
 use semver::Version;
 use std::{
+    borrow::Cow,
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -206,6 +207,7 @@ impl Render for Desktop {
         };
         let mut view = div()
             .size_full()
+            .font_family("JetBrains Mono")
             .bg(rgb(0xf5f5f7))
             .text_color(rgb(0x202124))
             .flex()
@@ -337,6 +339,14 @@ fn main() {
         None
     };
     Application::new().run(move |cx: &mut App| {
+        if let Err(error) = cx
+            .text_system()
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../assets/JetBrainsMono.ttf"
+            ))])
+        {
+            eprintln!("Could not load JetBrains Mono: {error}");
+        }
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.spawn(async |cx| {
