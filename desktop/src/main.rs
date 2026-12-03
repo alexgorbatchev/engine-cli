@@ -538,18 +538,26 @@ impl Render for Desktop {
                         .child(
                             div()
                                 .flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap_2()
-                                .child(Icon::new(dep_icon).color(dep_color))
-                                .child(div().text_color(colors.fg_muted).child(dep)),
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .child(Icon::new(dep_icon).color(dep_color)),
+                                )
+                                .child(div().min_w_0().text_color(colors.fg_muted).child(dep)),
                         )
                         .child(
-                            Button::new("dependency", "Recheck")
-                                .icon(IconName::RefreshCw)
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.dependency = service::check();
-                                    cx.notify();
-                                })),
+                            div().flex_none().child(
+                                Button::new("dependency", "Recheck")
+                                    .icon(IconName::RefreshCw)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.dependency = service::check();
+                                        cx.notify();
+                                    })),
+                            ),
                         ),
                 ),
             )
