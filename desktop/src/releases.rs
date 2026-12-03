@@ -11,6 +11,15 @@ pub const PAGE: &str = "https://github.com/alexgorbatchev/engine-cli/releases";
 const FEED: &str =
     "https://raw.githubusercontent.com/alexgorbatchev/engine-cli/main/desktop/releases.json";
 pub const WEEK: u64 = 7 * 24 * 3600;
+const SETTINGS_FILE: &str = "engine-companion/settings.json";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    Light,
+    Dark,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
@@ -21,6 +30,8 @@ pub struct Settings {
     pub origin: Option<String>,
     #[serde(default)]
     pub library: Option<PathBuf>,
+    #[serde(default)]
+    pub appearance: Appearance,
 }
 
 impl Default for Settings {
@@ -31,11 +42,29 @@ impl Default for Settings {
             release: None,
             origin: None,
             library: None,
+            appearance: Appearance::default(),
         }
     }
 }
 
 impl Settings {
+    pub fn path() -> Option<PathBuf> {
+        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+        Self::path_from(state.as_deref(), dirs::home_dir().as_deref())
+    }
+
+    fn path_from(state: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+        if let Some(state) = state.filter(|path| path.is_absolute()) {
+            return Some(state.join(SETTINGS_FILE));
+        }
+        home.map(|path| path.join(".local/state").join(SETTINGS_FILE))
+    }
+
+    pub fn load_from_disk(path: &Path) -> io::Result<Self> {
+        let previous = dirs::config_dir().map(|dir| dir.join(SETTINGS_FILE));
+        Self::load(path, previous.as_deref())
+    }
+
     pub fn due(&self, now: u64) -> bool {
         self.weekly
             && self
@@ -43,22 +72,45 @@ impl Settings {
                 .is_none_or(|last| now < last || now - last >= WEEK)
     }
 
-    pub fn load(path: &Path) -> io::Result<Self> {
+    fn read(path: &Path) -> io::Result<Option<Self>> {
         match fs::File::open(path) {
-            Ok(file) => Ok(serde_json::from_reader(file)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
+    fn load(path: &Path, previous: Option<&Path>) -> io::Result<Self> {
+        if let Some(settings) = Self::read(path)? {
+            return Ok(settings);
+        }
+        if let Some(previous) = previous.filter(|previous| *previous != path)
+            && let Some(settings) = Self::read(previous)?
+        {
+            let file = settings.stage(path)?;
+            return match file.persist_noclobber(path) {
+                Ok(_) => Ok(settings),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    Self::read(path)?.ok_or_else(|| io::ErrorKind::NotFound.into())
+                }
+                Err(error) => Err(error.into()),
+            };
+        }
+        Ok(Self::default())
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.stage(path)?.persist(path)?;
+        Ok(())
+    }
+
+    fn stage(&self, path: &Path) -> io::Result<tempfile::NamedTempFile> {
         let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         fs::create_dir_all(dir)?;
         let file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(file.as_file(), self)?;
         file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        Ok(file)
     }
 }
 
@@ -127,14 +179,14 @@ mod tests {
     fn weekly_preference_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let mut settings = Settings::load(&path).unwrap();
+        let mut settings = Settings::load(&path, None).unwrap();
         assert!(settings.due(0));
         settings.checked = Some(100);
         assert!(!settings.due(99 + WEEK));
         assert!(settings.due(100 + WEEK));
         settings.weekly = false;
         settings.save(&path).unwrap();
-        assert!(!Settings::load(&path).unwrap().due(101 + WEEK));
+        assert!(!Settings::load(&path, None).unwrap().due(101 + WEEK));
     }
 
     #[test]
@@ -142,15 +194,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, r#"{"weekly":false,"checked":0,"release":null}"#).unwrap();
-        let mut settings = Settings::load(&path).unwrap();
+        let mut settings = Settings::load(&path, None).unwrap();
+        assert_eq!(settings.appearance, Appearance::Light);
         assert!(settings.origin.is_none());
         assert!(settings.library.is_none());
         settings.origin = Some("https://music.example.com".into());
         settings.library = Some(dir.path().join("Music Library"));
         settings.save(&path).unwrap();
-        let saved = Settings::load(&path).unwrap();
+        let saved = Settings::load(&path, None).unwrap();
         assert_eq!(saved.origin, settings.origin);
         assert_eq!(saved.library, settings.library);
         assert!(!saved.weekly);
+    }
+
+    #[test]
+    fn state_home_follows_engine_cli_path_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        assert_eq!(
+            Settings::path_from(Some(&state), None),
+            Some(state.join(SETTINGS_FILE))
+        );
+        for state in [None, Some(Path::new("relative")), Some(Path::new(""))] {
+            assert_eq!(
+                Settings::path_from(state, Some(&home)),
+                Some(home.join(".local/state").join(SETTINGS_FILE))
+            );
+        }
+    }
+
+    #[test]
+    fn migration_preserves_connection_and_theme_changes_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("old/settings.json");
+        let path = dir.path().join("new/settings.json");
+        let original = Settings {
+            origin: Some("https://music.example.com".into()),
+            library: Some(dir.path().join("Music Library")),
+            weekly: false,
+            checked: Some(120),
+            ..Settings::default()
+        };
+        original.save(&previous).unwrap();
+        let mut settings = Settings::load(&path, Some(&previous)).unwrap();
+        assert!(path.is_file());
+        assert_eq!(settings.origin, original.origin);
+        assert_eq!(settings.library, original.library);
+        assert_eq!(settings.checked, original.checked);
+        assert!(!settings.weekly);
+
+        settings.appearance = Appearance::Dark;
+        settings.save(&path).unwrap();
+        let restarted = Settings::load(&path, Some(&previous)).unwrap();
+        assert_eq!(restarted.appearance, Appearance::Dark);
+        assert_eq!(restarted.origin, original.origin);
+        assert_eq!(restarted.library, original.library);
+        assert!(previous.is_file());
     }
 }

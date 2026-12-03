@@ -4,16 +4,16 @@ mod service;
 
 use ely_core::{
     Assets,
-    buttons::{Button, ButtonVariant},
+    buttons::{Button, ButtonVariant, SegmentedControl},
     forms::{Checkbox, Input, TextInput},
     primitives::{FocusScope, Icon, IconName},
-    theme::{ActiveTheme, Palette, Theme},
+    theme::{ActiveTheme, ControlSize, Mode, Palette, Theme},
 };
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, Window, WindowAppearance,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
-use releases::{Release, Settings};
+use releases::{Appearance, Release, Settings};
 use semver::Version;
 use std::{
     borrow::Cow,
@@ -127,6 +127,18 @@ impl Desktop {
         if let Err(e) = self.settings.save(&self.path) {
             self.release_note = format!("Could not save update settings: {e}");
         }
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        let previous = std::mem::replace(&mut self.settings.appearance, appearance);
+        if let Err(error) = self.settings.save(&self.path) {
+            self.settings.appearance = previous;
+            self.release_note = format!("Could not save theme: {error}");
+            cx.notify();
+            return;
+        }
+        apply_appearance(appearance, cx);
+        cx.notify();
     }
 
     fn check_release(&mut self, cx: &mut Context<Self>) {
@@ -490,6 +502,29 @@ impl Render for Desktop {
                         div()
                             .text_color(colors.fg_muted)
                             .child(format!("v{VERSION}")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        SegmentedControl::new(
+                            "theme",
+                            match self.settings.appearance {
+                                Appearance::Light => "light",
+                                Appearance::Dark => "dark",
+                            },
+                        )
+                        .size(ControlSize::Sm)
+                        .segment("light", "Light", Some(IconName::Sun))
+                        .segment("dark", "Dark", Some(IconName::Moon))
+                        .on_change(cx.listener(
+                            |app, selected: &gpui::SharedString, _, cx| {
+                                let appearance = match selected.as_ref() {
+                                    "light" => Appearance::Light,
+                                    "dark" => Appearance::Dark,
+                                    _ => return,
+                                };
+                                app.set_appearance(appearance, cx);
+                            },
+                        )),
                     ),
             )
             .child(connection)
@@ -548,6 +583,15 @@ fn section(colors: &Palette, icon: IconName, title: &'static str) -> gpui::Div {
         )
 }
 
+fn apply_appearance(appearance: Appearance, cx: &mut App) {
+    let (mode, window) = match appearance {
+        Appearance::Light => (Mode::Light, WindowAppearance::Light),
+        Appearance::Dark => (Mode::Dark, WindowAppearance::Dark),
+    };
+    cx.set_window_appearance(Some(window));
+    Theme::set_mode_now(mode, cx);
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let origin = args.next().and_then(|value| value.into_string().ok());
@@ -580,6 +624,18 @@ fn main() {
                 eprintln!("Could not load JetBrains Mono: {error}");
             }
             Theme::update(cx, |theme| theme.font_family = "JetBrains Mono".into());
+            let path = Settings::path().expect("user state directory");
+            let (settings, release_note) = match Settings::load_from_disk(&path) {
+                Ok(settings) => (settings, String::new()),
+                Err(error) => (
+                    Settings {
+                        weekly: false,
+                        ..Settings::default()
+                    },
+                    format!("Settings could not be loaded: {error}"),
+                ),
+            };
+            apply_appearance(settings.appearance, cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.spawn(async |cx| {
@@ -604,20 +660,6 @@ fn main() {
                     cx.new(|cx| {
                         let focus = cx.focus_handle();
                         window.focus(&focus, cx);
-                        let path = dirs::config_dir()
-                            .expect("user config directory")
-                            .join("engine-companion/settings.json");
-                        let (settings, release_note) = match Settings::load(&path) {
-                        Ok(settings) => (settings, String::new()),
-                        Err(_) => (
-                            Settings {
-                                weekly: false,
-                                ..Settings::default()
-                            },
-                            "Update settings could not be read. Check for updates to restore them."
-                                .into(),
-                        ),
-                    };
                         let library = library.or_else(|| settings.library.clone());
                         let origin = origin.or_else(|| settings.origin.clone());
                         let hosted_address = cx.new(|cx| {
