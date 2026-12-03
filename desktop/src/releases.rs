@@ -1,6 +1,11 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const PAGE: &str = "https://github.com/alexgorbatchev/engine-cli/releases";
 const FEED: &str =
@@ -12,6 +17,10 @@ pub struct Settings {
     pub weekly: bool,
     pub checked: Option<u64>,
     pub release: Option<Release>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub library: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -20,6 +29,8 @@ impl Default for Settings {
             weekly: true,
             checked: None,
             release: None,
+            origin: None,
+            library: None,
         }
     }
 }
@@ -104,5 +115,22 @@ mod tests {
         settings.weekly = false;
         settings.save(&path).unwrap();
         assert!(!Settings::load(&path).unwrap().due(101 + WEEK));
+    }
+
+    #[test]
+    fn existing_update_settings_can_add_a_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"weekly":false,"checked":0,"release":null}"#).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(settings.origin.is_none());
+        assert!(settings.library.is_none());
+        settings.origin = Some("https://music.example.com".into());
+        settings.library = Some(dir.path().join("Music Library"));
+        settings.save(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.origin, settings.origin);
+        assert_eq!(saved.library, settings.library);
+        assert!(!saved.weekly);
     }
 }

@@ -3,8 +3,12 @@ mod releases;
 mod service;
 
 use gpui::{
-    App, Application, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    rgb, size,
+    App, Application, Bounds, Context, Entity, PathPromptOptions, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size,
+};
+use gpui_component::{
+    Root, Theme,
+    input::{Input, InputState},
 };
 use releases::{Release, Settings};
 use semver::Version;
@@ -34,11 +38,80 @@ struct Desktop {
     service: Option<service::Service>,
     restart: Option<service::Restart>,
     installing: bool,
-    origin: Option<String>,
+    hosted_address: Entity<InputState>,
     library: Option<PathBuf>,
 }
 
+fn hosted_origin(value: &str) -> Option<String> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    (url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then(|| url.origin().ascii_serialization())
+}
+
 impl Desktop {
+    fn choose_library(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose your Engine library folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let selection = picker.await;
+            let _ = this.update(cx, |app, cx| {
+                match selection {
+                    Ok(Ok(Some(folders))) => app.library = folders.into_iter().next(),
+                    Ok(Ok(None)) => {}
+                    _ => app.connection = "Could not open the folder picker.".into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_connection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(origin) = hosted_origin(&self.hosted_address.read(cx).value()) else {
+            self.connection = "Enter the HTTPS address of your hosted Engine web app.".into();
+            cx.notify();
+            return false;
+        };
+        let Some(library) = self.library.clone() else {
+            self.connection = "Choose your Engine library folder.".into();
+            cx.notify();
+            return false;
+        };
+        let changed = self
+            .settings
+            .origin
+            .as_ref()
+            .is_some_and(|saved| saved != &origin)
+            || self
+                .settings
+                .library
+                .as_ref()
+                .is_some_and(|saved| saved != &library);
+        let previous_origin = self.settings.origin.replace(origin);
+        let previous_library = self.settings.library.replace(library);
+        if let Err(error) = self.settings.save(&self.path) {
+            self.settings.origin = previous_origin;
+            self.settings.library = previous_library;
+            self.connection = format!("Could not save connection settings: {error}");
+            cx.notify();
+            return false;
+        }
+        if changed {
+            self.restart = None;
+        }
+        true
+    }
+
     fn required(&self) -> bool {
         self.settings
             .release
@@ -100,7 +173,12 @@ impl Desktop {
         if self.installing || self.starting || self.required() || self.dependency.is_err() {
             return;
         }
-        let (Some(origin), Some(library)) = (self.origin.clone(), self.library.clone()) else {
+        if !self.save_connection(cx) {
+            return;
+        }
+        let (Some(origin), Some(library)) =
+            (self.settings.origin.clone(), self.settings.library.clone())
+        else {
             return;
         };
         self.starting = true;
@@ -120,7 +198,7 @@ impl Desktop {
                         Ok((service, info, port)) => {
                             app.service = Some(service);
                             app.connection = info;
-                            if !restoring && let Some(origin) = &app.origin {
+                            if !restoring && let Some(origin) = &app.settings.origin {
                                 cx.open_url(&format!("{origin}/local?desktop={port}"));
                             }
                         }
@@ -163,7 +241,9 @@ impl Desktop {
                         app.restart = Some(service.stop_for_update()?);
                     }
                     let mut next = std::process::Command::new(binary);
-                    if let (Some(origin), Some(library)) = (&app.origin, &app.library) {
+                    if let (Some(origin), Some(library)) =
+                        (&app.settings.origin, &app.settings.library)
+                    {
                         next.arg(origin).arg(library);
                     }
                     if app.restart.is_some() {
@@ -206,7 +286,9 @@ impl Render for Desktop {
             Err(message) => message.clone(),
         };
         let mut view = div()
+            .id("companion-settings")
             .size_full()
+            .overflow_y_scroll()
             .font_family("JetBrains Mono")
             .bg(rgb(0xf5f5f7))
             .text_color(rgb(0x202124))
@@ -234,26 +316,41 @@ impl Render for Desktop {
                 },
             )),
         );
-        if let (Some(origin), Some(library)) = (&self.origin, &self.library) {
-            view = view.child(format!("{} · {}", origin, library.display()));
-            if self.service.is_some()
-                || (!self.required() && self.dependency.is_ok() && !self.starting)
-            {
-                view = view.child(
-                    button(
-                        "connect",
-                        if self.service.is_some() {
-                            "Disconnect"
-                        } else {
-                            "Allow read-only pairing"
-                        }
-                        .into(),
-                    )
-                    .on_click(cx.listener(|app, _, _, cx| app.connect(cx))),
+        let can_edit = self.service.is_none() && !self.starting && !self.installing;
+        view = view
+            .child("Hosted web app address")
+            .child(Input::new(&self.hosted_address).disabled(!can_edit))
+            .child("Engine library folder")
+            .child(self.library.as_ref().map_or_else(
+                || "No folder selected".into(),
+                |path| path.display().to_string(),
+            ));
+        if can_edit {
+            view = view
+                .child(
+                    button("library", "Choose library folder…".into())
+                        .on_click(cx.listener(|app, _, _, cx| app.choose_library(cx))),
+                )
+                .child(
+                    button("save", "Save connection settings".into()).on_click(cx.listener(
+                        |app, _, _, cx| {
+                            if app.save_connection(cx) {
+                                app.connection = "Connection settings saved.".into();
+                                cx.notify();
+                            }
+                        },
+                    )),
                 );
-            }
-        } else {
-            view = view.child("To pair, launch with the hosted HTTPS origin and your library folder as arguments.");
+        }
+        if self.service.is_some() || (can_edit && !self.required() && self.dependency.is_ok()) {
+            let pairing = if self.service.is_some() {
+                button("connect", "Disconnect".into())
+            } else {
+                button("connect", "Allow read-only pairing".into())
+                    .bg(rgb(0x176438))
+                    .text_color(rgb(0xffffff))
+            };
+            view = view.child(pairing.on_click(cx.listener(|app, _, _, cx| app.connect(cx))));
         }
         if !self.connection.is_empty() {
             view = view.child(self.connection.clone());
@@ -347,6 +444,10 @@ fn main() {
         {
             eprintln!("Could not load JetBrains Mono: {error}");
         }
+        gpui_component::init(cx);
+        let theme = Theme::global_mut(cx);
+        theme.font_family = "JetBrains Mono".into();
+        theme.mono_font_family = "JetBrains Mono".into();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.spawn(async |cx| {
@@ -356,7 +457,7 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(620.), px(510.)), cx);
+        let bounds = Bounds::centered(None, size(px(620.), px(650.)), cx);
         cx.open_window(
             WindowOptions {
                 titlebar: Some(gpui::TitlebarOptions {
@@ -366,8 +467,8 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|cx| {
+            |window, cx| {
+                let desktop = cx.new(|cx| {
                     let path = dirs::config_dir()
                         .expect("user config directory")
                         .join("engine-companion/settings.json");
@@ -382,6 +483,13 @@ fn main() {
                                 .into(),
                         ),
                     };
+                    let library = library.or_else(|| settings.library.clone());
+                    let origin = origin.or_else(|| settings.origin.clone());
+                    let hosted_address = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("https://music.example.com")
+                            .default_value(origin.unwrap_or_default())
+                    });
                     let mut app = Desktop {
                         path,
                         settings,
@@ -394,7 +502,7 @@ fn main() {
                         service: None,
                         restart,
                         installing: false,
-                        origin,
+                        hosted_address,
                         library,
                     };
                     if app.restart.is_some() {
@@ -434,10 +542,33 @@ fn main() {
                     })
                     .detach();
                     app
-                })
+                });
+                cx.new(|cx| Root::new(desktop, window, cx))
             },
         )
         .expect("open Engine Companion");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hosted_origin;
+
+    #[test]
+    fn connection_requires_a_hosted_https_origin() {
+        assert_eq!(
+            hosted_origin(" https://Music.Example.com:8443/ "),
+            Some("https://music.example.com:8443".into())
+        );
+        for invalid in [
+            "http://music.example.com",
+            "https://person@music.example.com",
+            "https://music.example.com/settings",
+            "https://music.example.com/?query=value",
+            "https://music.example.com/#section",
+        ] {
+            assert_eq!(hosted_origin(invalid), None, "{invalid}");
+        }
+    }
 }
