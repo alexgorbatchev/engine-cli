@@ -486,6 +486,7 @@ fn main() {
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                is_resizable: false,
                 ..Default::default()
             },
             |window, cx| {
