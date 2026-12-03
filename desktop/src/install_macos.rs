@@ -2,7 +2,7 @@ use super::download;
 use crate::releases::Release;
 use std::{
     ffi::CString,
-    io,
+    fs, io,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     process::Command,
@@ -18,10 +18,11 @@ pub struct Update {
 }
 
 pub fn prepare(release: &Release) -> Result<Update, String> {
-    let digest = release
-        .macos_sha256
-        .as_deref()
+    let package = release
+        .macos_arm64
+        .as_ref()
         .ok_or("No update package is available for this Mac.")?;
+    let version = &package.latest;
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let installed = current
         .ancestors()
@@ -33,28 +34,20 @@ pub fn prepare(release: &Release) -> Result<Update, String> {
     let parent = installed.parent().ok_or("Cannot find the app folder.")?;
     let staging = tempfile::tempdir_in(parent)
         .map_err(|e| format!("Cannot write to the app folder. Move Engine Companion to a writable Applications folder: {e}"))?;
-    let archive = download(
+    let filename = format!("engine-companion-v{version}-macos-arm64.dmg");
+    let image = staging.path().join(&filename);
+    download(
         &format!(
-            "https://github.com/alexgorbatchev/engine-cli/releases/download/companion-v{}/engine-companion-macos-universal.zip",
-            release.latest
+            "{}/download/companion-macos-v{version}/{filename}",
+            crate::releases::PAGE
         ),
-        digest,
+        &package.sha256,
         staging.path(),
-    )?;
-    let extracted = staging.path().join("extracted");
-    let mut unpack = Command::new("/usr/bin/ditto");
-    unpack
-        .args(["-x", "-k"])
-        .arg(archive.path())
-        .arg(&extracted);
-    checked_output(&mut unpack)?;
-    let replacement = extracted.join("Engine Companion.app");
-    if !replacement
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.is_dir())
-    {
-        return Err("The update archive does not contain an app bundle.".into());
-    }
+    )?
+    .persist(&image)
+    .map_err(|e| e.to_string())?;
+    let replacement = staging.path().join("Engine Companion.app");
+    copy_from_image(&image, &staging.path().join("mounted"), &replacement)?;
 
     let mut identity = Command::new("/usr/bin/codesign");
     identity
@@ -86,7 +79,7 @@ pub fn prepare(release: &Release) -> Result<Update, String> {
         .arg(&replacement);
     checked_output(&mut verify)?;
     let output = checked_output(Command::new(replacement.join(COMPANION)).arg("--version"))?;
-    if String::from_utf8_lossy(&output.stdout).trim() != release.latest.to_string() {
+    if String::from_utf8_lossy(&output.stdout).trim() != version.to_string() {
         return Err("The app bundle version does not match the release.".into());
     }
     crate::service::verify_runtime(&replacement.join(ENGINE))?;
@@ -95,6 +88,33 @@ pub fn prepare(release: &Release) -> Result<Update, String> {
         replacement,
         _staging: staging,
     })
+}
+
+fn copy_from_image(image: &Path, mount: &Path, replacement: &Path) -> Result<(), String> {
+    fs::create_dir(mount).map_err(|e| e.to_string())?;
+    checked_output(
+        Command::new("/usr/bin/hdiutil")
+            .args([
+                "attach",
+                "-readonly",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+            ])
+            .arg(mount)
+            .arg(image),
+    )?;
+    let app = mount.join("Engine Companion.app");
+    let copied = if app
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        checked_output(Command::new("/usr/bin/ditto").arg(app).arg(replacement))
+    } else {
+        Err("The disk image does not contain an app bundle.".into())
+    };
+    let detached = checked_output(Command::new("/usr/bin/hdiutil").arg("detach").arg(mount));
+    copied.and(detached).map(|_| ())
 }
 
 impl Update {

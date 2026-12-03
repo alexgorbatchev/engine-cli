@@ -120,8 +120,15 @@ pub struct Release {
     pub minimum: Version,
     #[serde(default)]
     pub platforms: BTreeMap<String, Package>,
-    #[serde(default)]
-    pub macos_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_arm64: Option<MacRelease>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MacRelease {
+    pub latest: Version,
+    pub minimum: Version,
+    pub sha256: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -131,6 +138,20 @@ pub struct Package {
 }
 
 impl Release {
+    pub fn versions_for_host(&self) -> Option<(&Version, &Version)> {
+        #[cfg(not(target_os = "macos"))]
+        return Some((&self.latest, &self.minimum));
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return self
+            .macos_arm64
+            .as_ref()
+            .map(|release| (&release.latest, &release.minimum));
+
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+        return None;
+    }
+
     pub fn fetch() -> Result<Self, String> {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(12)))
@@ -146,8 +167,17 @@ impl Release {
             .limit(16_384)
             .read_to_string()
             .map_err(|e| e.to_string())?;
-        let release: Self = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-        if release.minimum > release.latest {
+        Self::parse_feed(&body)
+    }
+
+    fn parse_feed(body: &str) -> Result<Self, String> {
+        let release: Self = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        if release.minimum > release.latest
+            || release
+                .macos_arm64
+                .as_ref()
+                .is_some_and(|mac| mac.minimum > mac.latest)
+        {
             return Err("Invalid release range".into());
         }
         Ok(release)
@@ -159,20 +189,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn macos_archive_checksum_is_optional_in_existing_release_feeds() {
-        let current: Release = serde_json::from_str(include_str!("../releases.json")).unwrap();
+    fn macos_release_is_optional_and_has_its_own_version_range() {
+        let current = Release::parse_feed(include_str!("../releases.json")).unwrap();
         assert!(current.platforms.contains_key("linux-x86_64"));
 
         let mut feed = serde_json::to_value(current).unwrap();
-        feed.as_object_mut().unwrap().remove("macos_sha256");
+        feed.as_object_mut().unwrap().remove("macos_arm64");
         let older: Release = serde_json::from_value(feed.clone()).unwrap();
-        assert!(older.macos_sha256.is_none());
+        assert!(older.macos_arm64.is_none());
 
         let checksum = "ab".repeat(32);
-        feed["macos_sha256"] = serde_json::json!(checksum);
-        let universal: Release = serde_json::from_value(feed).unwrap();
-        assert_eq!(universal.macos_sha256.as_ref(), Some(&checksum));
-        assert!(universal.platforms.contains_key("linux-x86_64"));
+        feed["macos_arm64"] = serde_json::json!({
+            "latest": "2.0.0", "minimum": "1.1.0", "sha256": checksum
+        });
+        let release = Release::parse_feed(&feed.to_string()).unwrap();
+        let mac = release.macos_arm64.unwrap();
+        assert_eq!(mac.sha256, checksum);
+        assert_eq!(mac.latest, Version::new(2, 0, 0));
+        assert!(release.platforms.contains_key("linux-x86_64"));
+        feed["macos_arm64"]["minimum"] = serde_json::json!("2.0.1");
+        assert!(Release::parse_feed(&feed.to_string()).is_err());
     }
 
     #[test]

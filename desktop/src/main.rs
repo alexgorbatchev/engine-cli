@@ -121,7 +121,8 @@ impl Desktop {
         self.settings
             .release
             .as_ref()
-            .is_some_and(|release| self.local < release.minimum)
+            .and_then(Release::versions_for_host)
+            .is_some_and(|(_, minimum)| &self.local < minimum)
     }
 
     fn save(&mut self) {
@@ -187,7 +188,9 @@ impl Desktop {
                     .release
                     .as_ref()
                     .filter(|release| {
-                        update_needed(&app.local, &release.latest, app.dependency.is_ok())
+                        release.versions_for_host().is_some_and(|(latest, _)| {
+                            update_needed(&app.local, latest, app.dependency.is_ok())
+                        })
                     })
                     .cloned()
                 {

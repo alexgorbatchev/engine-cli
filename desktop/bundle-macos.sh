@@ -25,20 +25,16 @@ resources="$bundle/Contents/Resources"
 mkdir -p "$executables" "$resources"
 
 if "$release"; then
+  if [[ "$(uname -m)" != arm64 ]]; then
+    echo "Build the release on an Apple Silicon Mac." >&2
+    exit 1
+  fi
   : "${ENGINE_COMPANION_SIGNING_IDENTITY:?Set the Developer ID Application signing identity}"
-  for target in aarch64-apple-darwin x86_64-apple-darwin; do
-    cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$bundle_parent/target" --target "$target"
-  done
-  xcrun lipo -create \
-    "$bundle_parent/target/aarch64-apple-darwin/release/engine-companion" \
-    "$bundle_parent/target/x86_64-apple-darwin/release/engine-companion" \
-    -output "$executables/engine-companion"
-  for arch in arm64 amd64; do
-    GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go build -ldflags "-s -w" -o "$stage/engine-cli-$arch" ./cmd/engine-cli
-  done
-  xcrun lipo -create "$stage/engine-cli-arm64" "$stage/engine-cli-amd64" -output "$executables/engine-cli"
-  xcrun lipo -verify_arch arm64 x86_64 "$executables/engine-companion"
-  xcrun lipo -verify_arch arm64 x86_64 "$executables/engine-cli"
+  cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$bundle_parent/target" --target aarch64-apple-darwin
+  cp "$bundle_parent/target/aarch64-apple-darwin/release/engine-companion" "$executables/"
+  GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$executables/engine-cli" ./cmd/engine-cli
+  [[ "$(xcrun lipo -archs "$executables/engine-companion")" == arm64 ]]
+  [[ "$(xcrun lipo -archs "$executables/engine-cli")" == arm64 ]]
 else
   cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$bundle_parent/target"
   cp "$bundle_parent/target/release/engine-companion" "$executables/"
