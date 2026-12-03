@@ -4,10 +4,10 @@ mod service;
 
 use ely_core::{
     Assets,
-    buttons::{Button, ButtonVariant, SegmentedControl},
-    forms::{Checkbox, Input, InputEvent, TextInput},
+    buttons::{Button, ButtonVariant},
+    forms::{Checkbox, Choice, Input, InputEvent, RadioGroup, TextInput},
     primitives::{FocusScope, Icon, IconName},
-    theme::{ActiveTheme, ControlSize, Mode, Palette, Theme},
+    theme::{ActiveTheme, Mode, Palette, Theme},
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, Window, WindowAppearance,
@@ -513,16 +513,15 @@ impl Render for Desktop {
                     )
                     .child(div().flex_1())
                     .child(
-                        SegmentedControl::new(
+                        RadioGroup::new(
                             "theme",
-                            match self.settings.appearance {
-                                Appearance::Light => "light",
-                                Appearance::Dark => "dark",
-                            },
+                            [Choice::new("light", "Light"), Choice::new("dark", "Dark")],
                         )
-                        .size(ControlSize::Sm)
-                        .segment("light", "Light", Some(IconName::Sun))
-                        .segment("dark", "Dark", Some(IconName::Moon))
+                        .horizontal()
+                        .selected(match self.settings.appearance {
+                            Appearance::Light => "light",
+                            Appearance::Dark => "dark",
+                        })
                         .on_change(cx.listener(
                             |app, selected: &gpui::SharedString, _, cx| {
                                 let appearance = match selected.as_ref() {
@@ -656,7 +655,6 @@ fn main() {
             Theme::set_palette(Mode::Light, Some(light_palette), cx);
             let mut dark_palette = Palette::dark(false);
             dark_palette.border_strong = rgb(0x797979).into();
-            dark_palette.border = dark_palette.border_strong;
             Theme::set_palette(Mode::Dark, Some(dark_palette), cx);
             let path = Settings::path().expect("user state directory");
             let (settings, release_note) = match Settings::load_from_disk(&path) {
