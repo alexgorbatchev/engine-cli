@@ -2,13 +2,16 @@ mod install;
 mod releases;
 mod service;
 
-use gpui::{
-    App, Application, Bounds, Context, Entity, PathPromptOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+use ely_core::{
+    Assets,
+    buttons::{Button, ButtonVariant},
+    forms::{Checkbox, Input, TextInput},
+    primitives::{FocusScope, Icon, IconName},
+    theme::{ActiveTheme, Palette, Theme},
 };
-use gpui_component::{
-    Root, Theme,
-    input::{Input, InputState},
+use gpui::{
+    App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use releases::{Release, Settings};
 use semver::Version;
@@ -27,6 +30,7 @@ fn now() -> u64 {
 }
 
 struct Desktop {
+    focus: FocusHandle,
     path: PathBuf,
     settings: Settings,
     local: Version,
@@ -38,7 +42,7 @@ struct Desktop {
     service: Option<service::Service>,
     restart: Option<service::Restart>,
     installing: bool,
-    hosted_address: Entity<InputState>,
+    hosted_address: Entity<TextInput>,
     library: Option<PathBuf>,
 }
 
@@ -77,7 +81,7 @@ impl Desktop {
     }
 
     fn save_connection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(origin) = hosted_origin(&self.hosted_address.read(cx).value()) else {
+        let Some(origin) = hosted_origin(self.hosted_address.read(cx).text()) else {
             self.connection = "Enter the HTTPS address of your hosted Engine web app.".into();
             cx.notify();
             return false;
@@ -291,6 +295,9 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let font = theme.font_family.clone();
         let release = match &self.settings.release {
             Some(value) if self.required() => format!(
                 "Update Engine Companion to {} or later to connect.",
@@ -302,82 +309,106 @@ impl Render for Desktop {
             Some(_) => "Desktop is up to date.".into(),
             None => String::new(),
         };
-        let dep = match &self.dependency {
-            Ok(version) => format!("Engine CLI {version} · compatible"),
-            Err(message) => message.clone(),
+        let (dep, dep_icon, dep_color) = match &self.dependency {
+            Ok(version) => (
+                format!("Engine CLI {version} · compatible"),
+                IconName::CircleCheck,
+                colors.success,
+            ),
+            Err(message) => (message.clone(), IconName::CircleAlert, colors.danger),
         };
-        let mut view = div()
-            .id("companion-settings")
-            .size_full()
-            .overflow_y_scroll()
-            .font_family("JetBrains Mono")
-            .bg(rgb(0xf5f5f7))
-            .text_color(rgb(0x202124))
-            .flex()
-            .flex_col()
-            .p_5()
-            .gap_2()
-            .child(div().text_xl().child(format!("Engine Companion {VERSION}")))
-            .child(dep);
-        let button = |id, label: String| {
-            div()
-                .id(id)
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(0xffffff))
-                .cursor_pointer()
-                .child(label)
-        };
-        view = view.child(
-            button("dependency", "Recheck Engine CLI".into()).on_click(cx.listener(
-                |app, _, _, cx| {
-                    app.dependency = service::check();
-                    cx.notify();
-                },
-            )),
-        );
         let can_edit = self.service.is_none() && !self.starting && !self.installing;
-        view = view
-            .child("Hosted web app address")
-            .child(Input::new(&self.hosted_address).disabled(!can_edit))
-            .child("Engine library folder")
-            .child(self.library.as_ref().map_or_else(
-                || "No folder selected".into(),
-                |path| path.display().to_string(),
-            ));
+        if self.hosted_address.read(cx).is_disabled() == can_edit {
+            self.hosted_address
+                .update(cx, |input, cx| input.set_disabled(!can_edit, cx));
+        }
+        let library = self.library.as_ref().map_or_else(
+            || "No folder selected".into(),
+            |path| path.display().to_string(),
+        );
+        let mut connection = section(&colors, IconName::Link, "Connection")
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child("Hosted web app address")
+                    .child(Input::new(&self.hosted_address)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child("Engine library folder")
+                    .child(div().text_color(colors.fg_muted).child(library)),
+            );
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
         if can_edit {
-            view = view
+            actions = actions
                 .child(
-                    button("library", "Choose library folder…".into())
+                    Button::new("library", "Choose folder…")
+                        .icon(IconName::FolderOpen)
                         .on_click(cx.listener(|app, _, _, cx| app.choose_library(cx))),
                 )
-                .child(
-                    button("save", "Save connection settings".into()).on_click(cx.listener(
-                        |app, _, _, cx| {
-                            if app.save_connection(cx) {
-                                app.connection = "Connection settings saved.".into();
-                                cx.notify();
-                            }
-                        },
-                    )),
-                );
+                .child(Button::new("save", "Save settings").on_click(cx.listener(
+                    |app, _, _, cx| {
+                        if app.save_connection(cx) {
+                            app.connection = "Connection settings saved.".into();
+                            cx.notify();
+                        }
+                    },
+                )));
         }
         if self.service.is_some() || (can_edit && !self.required() && self.dependency.is_ok()) {
             let pairing = if self.service.is_some() {
-                button("connect", "Disconnect".into())
+                Button::new("connect", "Disconnect")
             } else {
-                button("connect", "Allow read-only pairing".into())
-                    .bg(rgb(0x176438))
-                    .text_color(rgb(0xffffff))
+                Button::new("connect", "Allow read-only pairing")
+                    .icon(IconName::Shield)
+                    .primary()
             };
-            view = view.child(pairing.on_click(cx.listener(|app, _, _, cx| app.connect(cx))));
+            actions = actions.child(pairing.on_click(cx.listener(|app, _, _, cx| app.connect(cx))));
         }
+        connection = connection.child(actions);
         if !self.connection.is_empty() {
-            view = view.child(self.connection.clone());
+            connection = connection.child(
+                div()
+                    .text_color(colors.fg_muted)
+                    .child(self.connection.clone()),
+            );
         }
+
+        let mut update_actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new(
+                    "check",
+                    if self.checking {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    },
+                )
+                .icon(IconName::RefreshCw)
+                .disabled(self.checking)
+                .on_click(cx.listener(|app, _, _, cx| app.check_release(cx))),
+            )
+            .child(
+                Button::new("download", "View releases")
+                    .variant(ButtonVariant::Ghost)
+                    .trailing_icon(IconName::ExternalLink)
+                    .on_click(|_, _, cx| cx.open_url(releases::PAGE)),
+            );
         if !release.is_empty() {
-            view = view.child(release);
+            let color = if self.required() {
+                colors.danger
+            } else {
+                colors.fg_muted
+            };
+            update_actions = update_actions.child(div().w_full().text_color(color).child(release));
         }
         if self
             .settings
@@ -385,56 +416,136 @@ impl Render for Desktop {
             .as_ref()
             .is_some_and(|r| r.latest > self.local || self.dependency.is_err())
         {
-            view = view.child(
-                button(
+            update_actions = update_actions.child(
+                Button::new(
                     "install",
                     if self.installing {
                         "Installing update…"
                     } else {
                         "Update and restart"
-                    }
-                    .into(),
+                    },
                 )
-                .bg(rgb(0x176438))
-                .text_color(rgb(0xffffff))
+                .icon(IconName::Download)
+                .primary()
+                .disabled(self.installing || self.starting)
                 .on_click(cx.listener(|app, _, _, cx| app.update(cx))),
             );
         }
-        view.child(
-            button(
-                "weekly",
-                format!(
-                    "Weekly update checks: {}",
-                    if self.settings.weekly { "On" } else { "Off" }
+        let toggle_weekly = cx.listener(|app, enabled, _, cx| {
+            app.settings.weekly = *enabled;
+            app.save();
+            if app.settings.due(now()) {
+                app.check_release(cx);
+            }
+            cx.notify();
+        });
+        let updates = section(&colors, IconName::Download, "Updates")
+            .child(
+                Checkbox::new("weekly", self.settings.weekly)
+                    .label("Check for updates weekly")
+                    .on_change(move |enabled, window, cx| toggle_weekly(&enabled, window, cx)),
+            )
+            .child(update_actions)
+            .when(!self.release_note.is_empty(), |updates| {
+                updates.child(
+                    div()
+                        .text_color(colors.fg_muted)
+                        .child(self.release_note.clone()),
+                )
+            });
+        let content = div()
+            .id("companion-settings")
+            .size_full()
+            .overflow_y_scroll()
+            .font_family(font)
+            .bg(colors.bg)
+            .text_color(colors.fg)
+            .text_sm()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size_10()
+                            .rounded_lg()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(colors.accent)
+                            .child(Icon::new(IconName::Music).color(colors.on_accent)),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Engine Companion"),
+                    )
+                    .child(
+                        div()
+                            .text_color(colors.fg_muted)
+                            .child(format!("v{VERSION}")),
+                    ),
+            )
+            .child(connection)
+            .child(
+                section(&colors, IconName::Settings, "Engine CLI").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Icon::new(dep_icon).color(dep_color))
+                                .child(div().text_color(colors.fg_muted).child(dep)),
+                        )
+                        .child(
+                            Button::new("dependency", "Recheck")
+                                .icon(IconName::RefreshCw)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.dependency = service::check();
+                                    cx.notify();
+                                })),
+                        ),
                 ),
             )
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.settings.weekly = !app.settings.weekly;
-                app.save();
-                if app.settings.due(now()) {
-                    app.check_release(cx);
-                }
-                cx.notify();
-            })),
-        )
-        .child(
-            button(
-                "check",
-                if self.checking {
-                    "Checking…"
-                } else {
-                    "Check for updates now"
-                }
-                .into(),
-            )
-            .on_click(cx.listener(|app, _, _, cx| app.check_release(cx))),
-        )
-        .child(
-            button("download", "View releases".into())
-                .on_click(|_, _, cx| cx.open_url(releases::PAGE)),
-        )
-        .child(self.release_note.clone())
+            .child(updates);
+        FocusScope::new(&self.focus)
+            .root()
+            .size_full()
+            .child(content)
     }
+}
+
+fn section(colors: &Palette, icon: IconName, title: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_3()
+        .p_4()
+        .rounded_lg()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.surface)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(Icon::new(icon).color(colors.fg_muted))
+                .child(title),
+        )
 }
 
 fn main() {
@@ -456,45 +567,47 @@ fn main() {
     } else {
         None
     };
-    Application::new().run(move |cx: &mut App| {
-        if let Err(error) = cx
-            .text_system()
-            .add_fonts(vec![Cow::Borrowed(include_bytes!(
-                "../assets/JetBrainsMono.ttf"
-            ))])
-        {
-            eprintln!("Could not load JetBrains Mono: {error}");
-        }
-        gpui_component::init(cx);
-        let theme = Theme::global_mut(cx);
-        theme.font_family = "JetBrains Mono".into();
-        theme.mono_font_family = "JetBrains Mono".into();
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.spawn(async |cx| {
-                    let _ = cx.update(|cx| cx.quit());
-                })
-                .detach();
+    gpui_platform::application()
+        .with_assets(Assets)
+        .run(move |cx: &mut App| {
+            ely_core::init(cx).expect("initialize Ely");
+            if let Err(error) = cx
+                .text_system()
+                .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                    "../assets/JetBrainsMono.ttf"
+                ))])
+            {
+                eprintln!("Could not load JetBrains Mono: {error}");
             }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(620.), px(650.)), cx);
-        cx.open_window(
-            WindowOptions {
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Engine Companion".into()),
+            Theme::update(cx, |theme| theme.font_family = "JetBrains Mono".into());
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.spawn(async |cx| {
+                        let _ = cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(620.), px(650.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("Engine Companion".into()),
+                        ..Default::default()
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    is_resizable: false,
                     ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                is_resizable: false,
-                ..Default::default()
-            },
-            |window, cx| {
-                let desktop = cx.new(|cx| {
-                    let path = dirs::config_dir()
-                        .expect("user config directory")
-                        .join("engine-companion/settings.json");
-                    let (settings, release_note) = match Settings::load(&path) {
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        let focus = cx.focus_handle();
+                        window.focus(&focus, cx);
+                        let path = dirs::config_dir()
+                            .expect("user config directory")
+                            .join("engine-companion/settings.json");
+                        let (settings, release_note) = match Settings::load(&path) {
                         Ok(settings) => (settings, String::new()),
                         Err(_) => (
                             Settings {
@@ -505,72 +618,74 @@ fn main() {
                                 .into(),
                         ),
                     };
-                    let library = library.or_else(|| settings.library.clone());
-                    let origin = origin.or_else(|| settings.origin.clone());
-                    let hosted_address = cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .placeholder("https://music.example.com")
-                            .default_value(origin.unwrap_or_default())
-                    });
-                    let mut app = Desktop {
-                        path,
-                        settings,
-                        local: Version::parse(VERSION).expect("package version"),
-                        dependency: service::check(),
-                        release_note,
-                        connection: String::new(),
-                        checking: false,
-                        starting: false,
-                        service: None,
-                        restart,
-                        installing: false,
-                        hosted_address,
-                        library,
-                    };
-                    if app.restart.is_some() {
-                        app.connect(cx);
-                    }
-                    if app.settings.due(now()) {
-                        app.check_release(cx);
-                    }
-                    cx.spawn(async |this, cx| {
-                        loop {
-                            let delay = this
-                                .update(cx, |app, _| {
-                                    if !app.settings.weekly {
-                                        return releases::WEEK;
-                                    }
-                                    app.settings.checked.map_or(releases::WEEK, |last| {
-                                        (last.saturating_add(releases::WEEK))
-                                            .saturating_sub(now())
-                                            .clamp(1, releases::WEEK)
-                                    })
-                                })
-                                .unwrap_or(releases::WEEK);
-                            cx.background_executor()
-                                .timer(Duration::from_secs(delay))
-                                .await;
-                            if this
-                                .update(cx, |app, cx| {
-                                    if app.settings.due(now()) {
-                                        app.check_release(cx);
-                                    }
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
+                        let library = library.or_else(|| settings.library.clone());
+                        let origin = origin.or_else(|| settings.origin.clone());
+                        let hosted_address = cx.new(|cx| {
+                            let mut input = TextInput::new(window, cx)
+                                .label("Hosted web app address")
+                                .placeholder("https://music.example.com");
+                            input.set_text(origin.unwrap_or_default(), cx);
+                            input
+                        });
+                        let mut app = Desktop {
+                            focus,
+                            path,
+                            settings,
+                            local: Version::parse(VERSION).expect("package version"),
+                            dependency: service::check(),
+                            release_note,
+                            connection: String::new(),
+                            checking: false,
+                            starting: false,
+                            service: None,
+                            restart,
+                            installing: false,
+                            hosted_address,
+                            library,
+                        };
+                        if app.restart.is_some() {
+                            app.connect(cx);
                         }
+                        if app.settings.due(now()) {
+                            app.check_release(cx);
+                        }
+                        cx.spawn(async |this, cx| {
+                            loop {
+                                let delay = this
+                                    .update(cx, |app, _| {
+                                        if !app.settings.weekly {
+                                            return releases::WEEK;
+                                        }
+                                        app.settings.checked.map_or(releases::WEEK, |last| {
+                                            (last.saturating_add(releases::WEEK))
+                                                .saturating_sub(now())
+                                                .clamp(1, releases::WEEK)
+                                        })
+                                    })
+                                    .unwrap_or(releases::WEEK);
+                                cx.background_executor()
+                                    .timer(Duration::from_secs(delay))
+                                    .await;
+                                if this
+                                    .update(cx, |app, cx| {
+                                        if app.settings.due(now()) {
+                                            app.check_release(cx);
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        app
                     })
-                    .detach();
-                    app
-                });
-                cx.new(|cx| Root::new(desktop, window, cx))
-            },
-        )
-        .expect("open Engine Companion");
-        cx.activate(true);
-    });
+                },
+            )
+            .expect("open Engine Companion");
+            cx.activate(true);
+        });
 }
 
 #[cfg(test)]
