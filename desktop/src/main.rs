@@ -10,16 +10,26 @@ use ely_core::{
     theme::{ActiveTheme, Mode, Palette, Theme},
 };
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, Entity, FocusHandle, Image, ImageFormat, PathPromptOptions, Pixels,
+    Window, WindowAppearance, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use releases::{Appearance, Release, Settings};
 use semver::Version;
 use std::{
     borrow::Cow,
+    cell::Cell,
     path::PathBuf,
+    rc::Rc,
+    sync::{Arc, LazyLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/EngineCompanion.png").to_vec(),
+    ))
+});
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn now() -> u64 {
@@ -41,6 +51,8 @@ struct Desktop {
     checking: bool,
     starting: bool,
     service: Option<service::Service>,
+    testing_connection: bool,
+    fitted_height: Rc<Cell<Option<Pixels>>>,
     restart: Option<service::Restart>,
     installing: bool,
     hosted_address: Entity<TextInput>,
@@ -171,7 +183,9 @@ impl Desktop {
                     false
                 };
                 if app.required() {
-                    if let Some(mut service) = app.service.take() {
+                    if let Some(mut service) = app.service.take()
+                        && !app.testing_connection
+                    {
                         match service.stop_for_update() {
                             Ok(state) => app.restart = Some(state),
                             Err(error) => {
@@ -211,8 +225,9 @@ impl Desktop {
         cx.notify();
     }
 
-    fn connect(&mut self, cx: &mut Context<Self>) {
+    fn connect(&mut self, test: bool, cx: &mut Context<Self>) {
         if self.service.take().is_some() {
+            self.testing_connection = false;
             self.connection.clear();
             cx.notify();
             return;
@@ -225,37 +240,55 @@ impl Desktop {
         {
             return;
         }
-        if !self.save_connection(cx) {
-            return;
-        }
-        let (Some(origin), Some(library)) =
+        let (origin, library) = if test {
+            (
+                hosted_origin(self.hosted_address.read(cx).text()),
+                self.library.clone(),
+            )
+        } else {
+            if !self.save_connection(cx) {
+                return;
+            }
             (self.settings.origin.clone(), self.settings.library.clone())
-        else {
+        };
+        let (Some(origin), Some(library)) = (origin, library) else {
             return;
         };
         self.starting = true;
-        let restart = self.restart.take();
+        let restart = if test { None } else { self.restart.take() };
         let restoring = restart.is_some();
-        let work = cx
-            .background_executor()
-            .spawn(async move { (service::start(&origin, &library, restart.as_ref()), restart) });
+        let work = cx.background_executor().spawn(async move {
+            let result = service::start(&origin, &library, restart.as_ref());
+            (result, restart, origin)
+        });
         cx.spawn(async move |this, cx| {
-            let (result, restart) = work.await;
+            let (result, restart, origin) = work.await;
             let _ = this.update(cx, |app, cx| {
                 app.starting = false;
                 if app.required() {
-                    app.restart = restart;
+                    if !test {
+                        app.restart = restart;
+                    }
                 } else {
                     match result {
                         Ok((service, info, port)) => {
                             app.service = Some(service);
-                            app.connection = info;
-                            if !restoring && let Some(origin) = &app.settings.origin {
+                            app.testing_connection = test;
+                            app.connection = if test {
+                                format!(
+                                    "Enter the code in the browser to test this library. {info}"
+                                )
+                            } else {
+                                info
+                            };
+                            if !restoring {
                                 cx.open_url(&format!("{origin}/local?desktop={port}"));
                             }
                         }
                         Err(message) => {
-                            app.restart = restart;
+                            if !test {
+                                app.restart = restart;
+                            }
                             app.connection = message;
                             app.dependency = service::check();
                         }
@@ -284,7 +317,9 @@ impl Desktop {
                 let result = result.and_then(|update| {
                     use std::io::Write;
 
-                    if let Some(mut service) = app.service.take() {
+                    if let Some(mut service) = app.service.take()
+                        && !app.testing_connection
+                    {
                         app.restart = Some(service.stop_for_update()?);
                     }
                     let handoff = app
@@ -396,17 +431,35 @@ impl Render for Desktop {
                 )));
         }
         if self.service.is_some() || (can_edit && !self.required() && self.dependency.is_ok()) {
-            let pairing = if self.service.is_some() {
-                Button::new("connect", "Disconnect")
+            if self.service.is_some() {
+                actions = actions.child(
+                    Button::new(
+                        "connect",
+                        if self.testing_connection {
+                            "End test"
+                        } else {
+                            "Disconnect"
+                        },
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
+                );
             } else {
                 let configured = self.library.is_some()
                     && hosted_origin(self.hosted_address.read(cx).text()).is_some();
-                Button::new("connect", "Allow read-only pairing")
-                    .icon(IconName::Shield)
-                    .primary()
-                    .disabled(!configured || self.checking)
-            };
-            actions = actions.child(pairing.on_click(cx.listener(|app, _, _, cx| app.connect(cx))));
+                actions = actions
+                    .child(
+                        Button::new("test", "Test connection")
+                            .disabled(!configured || self.checking)
+                            .on_click(cx.listener(|app, _, _, cx| app.connect(true, cx))),
+                    )
+                    .child(
+                        Button::new("connect", "Allow read-only pairing")
+                            .icon(IconName::Shield)
+                            .primary()
+                            .disabled(!configured || self.checking)
+                            .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
+                    );
+            }
         }
         connection = connection.child(actions);
         if !self.connection.is_empty() {
@@ -478,9 +531,8 @@ impl Render for Desktop {
                 )
             });
         let content = div()
-            .id("companion-settings")
-            .size_full()
-            .overflow_y_scroll()
+            .w_full()
+            .flex_none()
             .font_family(font)
             .bg(colors.bg)
             .text_color(colors.fg)
@@ -494,16 +546,7 @@ impl Render for Desktop {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .size_10()
-                            .rounded_lg()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(colors.accent)
-                            .child(Icon::new(IconName::Music).color(colors.on_accent)),
-                    )
+                    .child(img(APP_ICON.clone()).size_10().flex_none())
                     .child(
                         div()
                             .text_lg()
@@ -540,10 +583,35 @@ impl Render for Desktop {
             )
             .child(connection)
             .child(updates);
-        FocusScope::new(&self.focus)
-            .root()
-            .size_full()
-            .child(content)
+        FocusScope::new(&self.focus).root().size_full().child(
+            div()
+                .on_children_prepainted({
+                    let fitted_height = self.fitted_height.clone();
+                    move |children, window, cx| {
+                        let Some(content) = children.first() else {
+                            return;
+                        };
+                        let viewport = window.viewport_size();
+                        let max_height =
+                            window.display(cx).map_or(content.size.height, |display| {
+                                display.visible_bounds().size.height - px(70.)
+                            });
+                        let height = content.size.height.ceil().min(max_height.max(px(180.)));
+                        if fitted_height.replace(Some(height)) != Some(height)
+                            && viewport.height != height
+                        {
+                            window.on_next_frame(move |window, _| {
+                                window.resize(size(window.viewport_size().width, height));
+                            });
+                        }
+                    }
+                })
+                .id("companion-settings")
+                .size_full()
+                .bg(colors.bg)
+                .overflow_y_scroll()
+                .child(content),
+        )
     }
 }
 
@@ -644,7 +712,7 @@ fn main() {
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(620.), px(650.)), cx);
+            let bounds = Bounds::centered(None, size(px(580.), px(420.)), cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(gpui::TitlebarOptions {
@@ -686,13 +754,15 @@ fn main() {
                             checking: false,
                             starting: false,
                             service: None,
+                            testing_connection: false,
+                            fitted_height: Rc::default(),
                             restart,
                             installing: false,
                             hosted_address,
                             library,
                         };
                         if app.restart.is_some() {
-                            app.connect(cx);
+                            app.connect(false, cx);
                         }
                         if app.settings.due(now()) {
                             app.check_updates(cx);

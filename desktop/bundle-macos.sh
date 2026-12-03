@@ -44,12 +44,26 @@ version="$("$executables/engine-companion" --version)"
 cp LICENSE "$resources/EngineCLI-LICENSE.txt"
 cp desktop/assets/OFL.txt "$resources/JetBrainsMono-LICENSE.txt"
 
+iconset="$stage/EngineCompanion.iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+  for scale in 1 2; do
+    pixels=$((size * scale))
+    suffix=""
+    if [[ "$scale" == 2 ]]; then suffix="@2x"; fi
+    sips --resampleHeightWidth "$pixels" "$pixels" desktop/assets/EngineCompanion.png \
+      --out "$iconset/icon_${size}x${size}${suffix}.png" >/dev/null
+  done
+done
+iconutil -c icns "$iconset" -o "$resources/EngineCompanion.icns"
+
 plist="$bundle/Contents/Info.plist"
 plutil -create xml1 "$plist"
 plutil -insert CFBundleIdentifier -string com.alexgorbatchev.engine-companion "$plist"
 plutil -insert CFBundleName -string "Engine Companion" "$plist"
 plutil -insert CFBundleDisplayName -string "Engine Companion" "$plist"
 plutil -insert CFBundleExecutable -string engine-companion "$plist"
+plutil -insert CFBundleIconFile -string EngineCompanion.icns "$plist"
 plutil -insert CFBundlePackageType -string APPL "$plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$version" "$plist"
