@@ -6,7 +6,7 @@ use ely_core::{
     Assets,
     buttons::{Button, ButtonVariant},
     forms::{Checkbox, Choice, Input, InputEvent, RadioGroup, TextInput},
-    primitives::{FocusScope, Icon, IconName},
+    primitives::{FocusScope, Icon, IconName, Tooltip},
     theme::{ActiveTheme, Mode, Palette, Theme},
 };
 use gpui::{
@@ -406,7 +406,19 @@ impl Render for Desktop {
                     .flex_col()
                     .gap_1()
                     .child("Engine library folder")
-                    .child(div().text_color(colors.fg_muted).child(library)),
+                    .child(
+                        div()
+                            .id("library-path")
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .text_color(colors.fg_muted)
+                            .when(self.library.is_some(), |path| {
+                                path.tooltip(Tooltip::text(library.clone()))
+                            })
+                            .child(library),
+                    ),
             );
         let mut actions = div().flex().flex_wrap().items_center().gap_2().min_h_7();
         if can_edit {
