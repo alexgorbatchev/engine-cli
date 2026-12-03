@@ -370,7 +370,7 @@ impl Render for Desktop {
                     .child("Engine library folder")
                     .child(div().text_color(colors.fg_muted).child(library)),
             );
-        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        let mut actions = div().flex().flex_wrap().items_center().gap_2().min_h_7();
         if can_edit {
             actions = actions
                 .child(
@@ -417,22 +417,21 @@ impl Render for Desktop {
         let update_actions = div()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
             .child(
-                Button::new(
-                    "check",
-                    if self.installing {
-                        "Updating…"
-                    } else if self.checking {
-                        "Checking…"
-                    } else {
-                        "Check for updates"
-                    },
-                )
-                .icon(IconName::RefreshCw)
-                .disabled(self.checking || self.installing || self.starting)
-                .on_click(cx.listener(|app, _, _, cx| app.check_updates(cx))),
+                Button::new("check", "Check for updates")
+                    .icon(IconName::RefreshCw)
+                    .disabled(self.checking || self.installing || self.starting)
+                    .on_click(cx.listener(|app, _, _, cx| app.check_updates(cx))),
             )
+            .when(self.installing || self.checking, |actions| {
+                actions.child(if self.installing {
+                    "Updating…"
+                } else {
+                    "Checking…"
+                })
+            })
             .when(self.update_fallback, |actions| {
                 actions.child(release_link("Download companion package"))
             });
