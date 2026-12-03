@@ -354,7 +354,7 @@ impl Desktop {
                 move |window, cx| close(&(), window, cx),
             )
             .detail(
-                "Open the web app on this device and enter this one-time code within five minutes.",
+                "Open the web app on this device and select Connect. This code expires in five minutes.",
             )
             .child(
                 div()
