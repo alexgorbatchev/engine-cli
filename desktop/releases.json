@@ -6,5 +6,10 @@
       "desktop_sha256": "09ddd7aa003efcfa13899c2edaa5e4a2f0d119ae224bfba9e7e6323c66f21bda",
       "engine_sha256": "92be6b2a4c152cbc0f75545b0ec8f4d77b7452d6c39966abd7f0c2abb24af271"
     }
+  },
+  "macos_arm64": {
+    "latest": "1.0.0",
+    "minimum": "1.0.0",
+    "sha256": "95cbee1c3eb6429047c3ba136b6f829948a2abbcf761d9d94917e8b5d05881f1"
   }
 }
