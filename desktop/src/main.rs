@@ -287,10 +287,17 @@ impl Desktop {
                         Ok((service, code, port)) => {
                             app.service = Some(service);
                             app.testing_connection = test;
-                            app.pairing = code.map(|code| PairingPrompt {
-                                code,
-                                browser_url: format!("{origin}/local?desktop={port}"),
-                                copied: false,
+                            app.pairing = code.map(|code| {
+                                let fragment = url::form_urlencoded::Serializer::new(String::new())
+                                    .append_pair("code", &code)
+                                    .finish();
+                                PairingPrompt {
+                                    code,
+                                    browser_url: format!(
+                                        "{origin}/local?desktop={port}#{fragment}"
+                                    ),
+                                    copied: false,
+                                }
                             });
                             app.pairing_open = app.pairing.is_some();
                             app.connection = if test {
