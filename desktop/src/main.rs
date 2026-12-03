@@ -5,7 +5,7 @@ mod service;
 use ely_core::{
     Assets,
     buttons::{Button, ButtonVariant, SegmentedControl},
-    forms::{Checkbox, Input, TextInput},
+    forms::{Checkbox, Input, InputEvent, TextInput},
     primitives::{FocusScope, Icon, IconName},
     theme::{ActiveTheme, ControlSize, Mode, Palette, Theme},
 };
@@ -381,13 +381,12 @@ impl Render for Desktop {
             let pairing = if self.service.is_some() {
                 Button::new("connect", "Disconnect")
             } else {
+                let configured = self.library.is_some()
+                    && hosted_origin(self.hosted_address.read(cx).text()).is_some();
                 Button::new("connect", "Allow read-only pairing")
                     .icon(IconName::Shield)
-                    .variant(if self.library.is_some() {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    })
+                    .primary()
+                    .disabled(!configured)
             };
             actions = actions.child(pairing.on_click(cx.listener(|app, _, _, cx| app.connect(cx))));
         }
@@ -598,7 +597,7 @@ fn section(colors: &Palette, icon: IconName, title: &'static str) -> gpui::Div {
         .p_4()
         .rounded_lg()
         .border_1()
-        .border_color(colors.border)
+        .border_color(colors.active)
         .bg(colors.surface)
         .child(
             div()
@@ -652,8 +651,12 @@ fn main() {
                 eprintln!("Could not load JetBrains Mono: {error}");
             }
             Theme::update(cx, |theme| theme.font_family = "JetBrains Mono".into());
+            let mut light_palette = Palette::light(false);
+            light_palette.border_strong = rgb(0x909090).into();
+            Theme::set_palette(Mode::Light, Some(light_palette), cx);
             let mut dark_palette = Palette::dark(false);
             dark_palette.border_strong = rgb(0x797979).into();
+            dark_palette.border = dark_palette.border_strong;
             Theme::set_palette(Mode::Dark, Some(dark_palette), cx);
             let path = Settings::path().expect("user state directory");
             let (settings, release_note) = match Settings::load_from_disk(&path) {
@@ -700,6 +703,12 @@ fn main() {
                             input.set_text(origin.unwrap_or_default(), cx);
                             input
                         });
+                        cx.subscribe(&hosted_address, |_, _, event, cx| {
+                            if *event == InputEvent::Changed {
+                                cx.notify();
+                            }
+                        })
+                        .detach();
                         let mut app = Desktop {
                             focus,
                             path,
