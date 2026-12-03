@@ -36,6 +36,7 @@ struct Desktop {
     local: Version,
     dependency: Result<String, String>,
     release_note: String,
+    update_fallback: bool,
     connection: String,
     checking: bool,
     starting: bool,
@@ -142,10 +143,12 @@ impl Desktop {
     }
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
-        if self.checking {
+        if self.checking || self.installing || self.starting {
             return;
         }
         self.checking = true;
+        self.release_note.clear();
+        self.update_fallback = false;
         self.settings.checked = Some(now());
         self.save();
         let probe = cx.background_executor().spawn(async { service::check() });
@@ -159,25 +162,44 @@ impl Desktop {
             let result = fetch.await;
             let _ = this.update(cx, |app, cx| {
                 app.checking = false;
-                match result {
-                    Ok(release) => {
-                        app.settings.release = Some(release);
-                        app.release_note.clear();
-                        app.save();
-                        if app.required() {
-                            if let Some(mut service) = app.service.take() {
-                                match service.stop_for_update() {
-                                    Ok(state) => app.restart = Some(state),
-                                    Err(error) => app.release_note = error,
-                                }
+                let fetched = if let Ok(release) = result {
+                    app.settings.release = Some(release);
+                    app.save();
+                    true
+                } else {
+                    false
+                };
+                if app.required() {
+                    if let Some(mut service) = app.service.take() {
+                        match service.stop_for_update() {
+                            Ok(state) => app.restart = Some(state),
+                            Err(error) => {
+                                app.release_note = error;
+                                cx.notify();
+                                return;
                             }
-                            app.connection.clear();
                         }
                     }
-                    Err(_) => {
-                        app.release_note =
-                            "Could not reach the release feed. Check again later.".into()
-                    }
+                    app.connection.clear();
+                }
+                if let Some(release) = app
+                    .settings
+                    .release
+                    .as_ref()
+                    .filter(|release| {
+                        update_needed(&app.local, &release.latest, app.dependency.is_ok())
+                    })
+                    .cloned()
+                {
+                    app.install_update(release, cx);
+                } else if !fetched {
+                    app.release_note = "Could not check for updates. Try again later.".into();
+                    app.update_fallback = app.dependency.is_err();
+                } else if app.dependency.is_err() {
+                    app.release_note = "Install the latest companion package to connect.".into();
+                    app.update_fallback = true;
+                } else if app.release_note.is_empty() {
+                    app.release_note = "You’re up to date.".into();
                 }
                 cx.notify();
             });
@@ -192,7 +214,12 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if self.installing || self.starting || self.required() || self.dependency.is_err() {
+        if self.checking
+            || self.installing
+            || self.starting
+            || self.required()
+            || self.dependency.is_err()
+        {
             return;
         }
         if !self.save_connection(cx) {
@@ -231,6 +258,9 @@ impl Desktop {
                         }
                     }
                 }
+                if app.settings.due(now()) {
+                    app.check_updates(cx);
+                }
                 cx.notify();
             });
         })
@@ -238,19 +268,9 @@ impl Desktop {
         cx.notify();
     }
 
-    fn update(&mut self, cx: &mut Context<Self>) {
-        if self.installing || self.starting {
-            return;
-        }
-        let Some(release) = self.settings.release.clone() else {
-            self.check_updates(cx);
-            return;
-        };
-        if release.latest < self.local {
-            return;
-        }
+    fn install_update(&mut self, release: Release, cx: &mut Context<Self>) {
         self.installing = true;
-        self.release_note = "Downloading and verifying the companion and Engine CLI…".into();
+        self.release_note.clear();
         let work = cx
             .background_executor()
             .spawn(async move { install::install(&release) });
@@ -301,7 +321,11 @@ impl Desktop {
                 });
                 match result {
                     Ok(()) => cx.quit(),
-                    Err(message) => app.release_note = format!("Update failed: {message}"),
+                    Err(message) => {
+                        eprintln!("Engine Companion update failed: {message}");
+                        app.release_note = "Could not install the update. Try again or download the companion package.".into();
+                        app.update_fallback = true;
+                    }
                 }
                 cx.notify();
             });
@@ -311,30 +335,15 @@ impl Desktop {
     }
 }
 
+fn update_needed(local: &Version, available: &Version, dependency_compatible: bool) -> bool {
+    available > local || (available == local && !dependency_compatible)
+}
+
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let font = theme.font_family.clone();
-        let release = match &self.settings.release {
-            Some(value) if self.required() => format!(
-                "Update Engine Companion to {} or later to connect.",
-                value.minimum
-            ),
-            Some(value) if value.latest > self.local => {
-                format!("Desktop {} is available.", value.latest)
-            }
-            Some(_) => "Desktop is up to date.".into(),
-            None => String::new(),
-        };
-        let (dep, dep_icon, dep_color) = match &self.dependency {
-            Ok(version) => (
-                format!("Engine CLI {version} · compatible"),
-                IconName::CircleCheck,
-                colors.success,
-            ),
-            Err(message) => (message.clone(), IconName::CircleAlert, colors.danger),
-        };
         let can_edit = self.service.is_none() && !self.starting && !self.installing;
         if self.hosted_address.read(cx).is_disabled() == can_edit {
             self.hosted_address
@@ -392,7 +401,7 @@ impl Render for Desktop {
                 Button::new("connect", "Allow read-only pairing")
                     .icon(IconName::Shield)
                     .primary()
-                    .disabled(!configured)
+                    .disabled(!configured || self.checking)
             };
             actions = actions.child(pairing.on_click(cx.listener(|app, _, _, cx| app.connect(cx))));
         }
@@ -412,53 +421,34 @@ impl Render for Desktop {
             .child(
                 Button::new(
                     "check",
-                    if self.checking {
+                    if self.installing {
+                        "Updating…"
+                    } else if self.checking {
                         "Checking…"
                     } else {
                         "Check for updates"
                     },
                 )
                 .icon(IconName::RefreshCw)
-                .disabled(self.checking)
+                .disabled(self.checking || self.installing || self.starting)
                 .on_click(cx.listener(|app, _, _, cx| app.check_updates(cx))),
             )
-            .child(release_link(if self.dependency.is_ok() {
-                "View releases"
+            .when(self.update_fallback, |actions| {
+                actions.child(release_link("Download companion package"))
+            });
+        let updates_note = if !self.release_note.is_empty() {
+            self.release_note.as_str()
+        } else if !self.checking && !self.installing {
+            if self.required() {
+                "An update is required to connect."
+            } else if self.dependency.is_err() {
+                "Check for updates to get this app ready to connect."
             } else {
-                "Get the companion package"
-            }));
-        let mut updates = section(&colors, IconName::Download, "Updates");
-        if !release.is_empty() {
-            let color = if self.required() {
-                colors.danger
-            } else {
-                colors.fg_muted
-            };
-            updates = updates.child(div().text_color(color).child(release));
-        }
-        if self
-            .settings
-            .release
-            .as_ref()
-            .is_some_and(|r| r.latest > self.local || self.dependency.is_err())
-        {
-            updates = updates.child(
-                div().child(
-                    Button::new(
-                        "install",
-                        if self.installing {
-                            "Installing update…"
-                        } else {
-                            "Update and restart"
-                        },
-                    )
-                    .icon(IconName::Download)
-                    .primary()
-                    .disabled(self.installing || self.starting)
-                    .on_click(cx.listener(|app, _, _, cx| app.update(cx))),
-                ),
-            );
-        }
+                ""
+            }
+        } else {
+            ""
+        };
         let toggle_weekly = cx.listener(|app, enabled, _, cx| {
             app.settings.weekly = *enabled;
             app.save();
@@ -467,30 +457,22 @@ impl Render for Desktop {
             }
             cx.notify();
         });
-        let updates = updates
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(Icon::new(dep_icon).color(dep_color)),
-                    )
-                    .child(div().min_w_0().text_color(colors.fg_muted).child(dep)),
-            )
+        let updates = section(&colors, IconName::Download, "Updates")
             .child(
                 Checkbox::new("weekly", self.settings.weekly)
-                    .label("Check automatically each week")
+                    .label("Update automatically each week")
                     .on_change(move |enabled, window, cx| toggle_weekly(&enabled, window, cx)),
             )
             .child(update_actions)
-            .when(!self.release_note.is_empty(), |updates| {
+            .when(!updates_note.is_empty(), |updates| {
                 updates.child(
                     div()
-                        .text_color(colors.fg_muted)
-                        .child(self.release_note.clone()),
+                        .text_color(if self.required() {
+                            colors.danger
+                        } else {
+                            colors.fg_muted
+                        })
+                        .child(updates_note.to_owned()),
                 )
             });
         let content = div()
@@ -697,6 +679,7 @@ fn main() {
                             local: Version::parse(VERSION).expect("package version"),
                             dependency: service::check(),
                             release_note,
+                            update_fallback: false,
                             connection: String::new(),
                             checking: false,
                             starting: false,
@@ -753,7 +736,21 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::hosted_origin;
+    use super::{hosted_origin, update_needed};
+    use semver::Version;
+
+    #[test]
+    fn installs_newer_releases_or_repairs_the_current_package() {
+        let installed = Version::new(2, 0, 0);
+        let newer = Version::new(3, 0, 0);
+        let older = Version::new(1, 0, 0);
+        assert!(update_needed(&installed, &newer, true));
+        assert!(update_needed(&installed, &newer, false));
+        assert!(update_needed(&installed, &installed, false));
+        assert!(!update_needed(&installed, &installed, true));
+        assert!(!update_needed(&installed, &older, true));
+        assert!(!update_needed(&installed, &older, false));
+    }
 
     #[test]
     fn connection_requires_a_hosted_https_origin() {
