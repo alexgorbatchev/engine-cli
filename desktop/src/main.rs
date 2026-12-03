@@ -141,22 +141,28 @@ impl Desktop {
         cx.notify();
     }
 
-    fn check_release(&mut self, cx: &mut Context<Self>) {
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
         if self.checking {
             return;
         }
         self.checking = true;
         self.settings.checked = Some(now());
         self.save();
+        let probe = cx.background_executor().spawn(async { service::check() });
         let fetch = cx.background_executor().spawn(async { Release::fetch() });
         cx.spawn(async move |this, cx| {
+            let dependency = probe.await;
+            let _ = this.update(cx, |app, cx| {
+                app.dependency = dependency;
+                cx.notify();
+            });
             let result = fetch.await;
             let _ = this.update(cx, |app, cx| {
                 app.checking = false;
                 match result {
                     Ok(release) => {
                         app.settings.release = Some(release);
-                        app.release_note = "Release check complete.".into();
+                        app.release_note.clear();
                         app.save();
                         if app.required() {
                             if let Some(mut service) = app.service.take() {
@@ -237,7 +243,7 @@ impl Desktop {
             return;
         }
         let Some(release) = self.settings.release.clone() else {
-            self.check_release(cx);
+            self.check_updates(cx);
             return;
         };
         if release.latest < self.local {
@@ -414,11 +420,13 @@ impl Render for Desktop {
                 )
                 .icon(IconName::RefreshCw)
                 .disabled(self.checking)
-                .on_click(cx.listener(|app, _, _, cx| app.check_release(cx))),
+                .on_click(cx.listener(|app, _, _, cx| app.check_updates(cx))),
             )
-            .when(self.dependency.is_ok(), |actions| {
-                actions.child(release_link("View releases"))
-            });
+            .child(release_link(if self.dependency.is_ok() {
+                "View releases"
+            } else {
+                "Get the companion package"
+            }));
         let mut updates = section(&colors, IconName::Download, "Updates");
         if !release.is_empty() {
             let color = if self.required() {
@@ -455,14 +463,26 @@ impl Render for Desktop {
             app.settings.weekly = *enabled;
             app.save();
             if app.settings.due(now()) {
-                app.check_release(cx);
+                app.check_updates(cx);
             }
             cx.notify();
         });
         let updates = updates
             .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(Icon::new(dep_icon).color(dep_color)),
+                    )
+                    .child(div().min_w_0().text_color(colors.fg_muted).child(dep)),
+            )
+            .child(
                 Checkbox::new("weekly", self.settings.weekly)
-                    .label("Check for updates weekly")
+                    .label("Check automatically each week")
                     .on_change(move |enabled, window, cx| toggle_weekly(&enabled, window, cx)),
             )
             .child(update_actions)
@@ -535,43 +555,6 @@ impl Render for Desktop {
                     ),
             )
             .child(connection)
-            .child(
-                section(&colors, IconName::Settings, "Engine CLI")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .child(Icon::new(dep_icon).color(dep_color)),
-                                    )
-                                    .child(div().min_w_0().text_color(colors.fg_muted).child(dep)),
-                            )
-                            .child(
-                                div().flex_none().child(
-                                    Button::new("dependency", "Recheck")
-                                        .icon(IconName::RefreshCw)
-                                        .on_click(cx.listener(|app, _, _, cx| {
-                                            app.dependency = service::check();
-                                            cx.notify();
-                                        })),
-                                ),
-                            ),
-                    )
-                    .when(self.dependency.is_err(), |engine| {
-                        engine.child(div().child(release_link("Get the companion package")))
-                    }),
-            )
             .child(updates);
         FocusScope::new(&self.focus)
             .root()
@@ -727,7 +710,7 @@ fn main() {
                             app.connect(cx);
                         }
                         if app.settings.due(now()) {
-                            app.check_release(cx);
+                            app.check_updates(cx);
                         }
                         cx.spawn(async |this, cx| {
                             loop {
@@ -749,7 +732,7 @@ fn main() {
                                 if this
                                     .update(cx, |app, cx| {
                                         if app.settings.due(now()) {
-                                            app.check_release(cx);
+                                            app.check_updates(cx);
                                         }
                                     })
                                     .is_err()
