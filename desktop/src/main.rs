@@ -11,7 +11,7 @@ use ely_core::{
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use releases::{Appearance, Release, Settings};
 use semver::Version;
@@ -361,6 +361,11 @@ impl Render for Desktop {
                 .child(
                     Button::new("library", "Choose folder…")
                         .icon(IconName::FolderOpen)
+                        .variant(if self.library.is_none() {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
                         .on_click(cx.listener(|app, _, _, cx| app.choose_library(cx))),
                 )
                 .child(Button::new("save", "Save settings").on_click(cx.listener(
@@ -378,7 +383,11 @@ impl Render for Desktop {
             } else {
                 Button::new("connect", "Allow read-only pairing")
                     .icon(IconName::Shield)
-                    .primary()
+                    .variant(if self.library.is_some() {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
             };
             actions = actions.child(pairing.on_click(cx.listener(|app, _, _, cx| app.connect(cx))));
         }
@@ -391,7 +400,7 @@ impl Render for Desktop {
             );
         }
 
-        let mut update_actions = div()
+        let update_actions = div()
             .flex()
             .flex_wrap()
             .gap_2()
@@ -408,19 +417,17 @@ impl Render for Desktop {
                 .disabled(self.checking)
                 .on_click(cx.listener(|app, _, _, cx| app.check_release(cx))),
             )
-            .child(
-                Button::new("download", "View releases")
-                    .variant(ButtonVariant::Ghost)
-                    .trailing_icon(IconName::ExternalLink)
-                    .on_click(|_, _, cx| cx.open_url(releases::PAGE)),
-            );
+            .when(self.dependency.is_ok(), |actions| {
+                actions.child(release_link("View releases"))
+            });
+        let mut updates = section(&colors, IconName::Download, "Updates");
         if !release.is_empty() {
             let color = if self.required() {
                 colors.danger
             } else {
                 colors.fg_muted
             };
-            update_actions = update_actions.child(div().w_full().text_color(color).child(release));
+            updates = updates.child(div().text_color(color).child(release));
         }
         if self
             .settings
@@ -428,19 +435,21 @@ impl Render for Desktop {
             .as_ref()
             .is_some_and(|r| r.latest > self.local || self.dependency.is_err())
         {
-            update_actions = update_actions.child(
-                Button::new(
-                    "install",
-                    if self.installing {
-                        "Installing update…"
-                    } else {
-                        "Update and restart"
-                    },
-                )
-                .icon(IconName::Download)
-                .primary()
-                .disabled(self.installing || self.starting)
-                .on_click(cx.listener(|app, _, _, cx| app.update(cx))),
+            updates = updates.child(
+                div().child(
+                    Button::new(
+                        "install",
+                        if self.installing {
+                            "Installing update…"
+                        } else {
+                            "Update and restart"
+                        },
+                    )
+                    .icon(IconName::Download)
+                    .primary()
+                    .disabled(self.installing || self.starting)
+                    .on_click(cx.listener(|app, _, _, cx| app.update(cx))),
+                ),
             );
         }
         let toggle_weekly = cx.listener(|app, enabled, _, cx| {
@@ -451,7 +460,7 @@ impl Render for Desktop {
             }
             cx.notify();
         });
-        let updates = section(&colors, IconName::Download, "Updates")
+        let updates = updates
             .child(
                 Checkbox::new("weekly", self.settings.weekly)
                     .label("Check for updates weekly")
@@ -529,37 +538,41 @@ impl Render for Desktop {
             )
             .child(connection)
             .child(
-                section(&colors, IconName::Settings, "Engine CLI").child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .child(Icon::new(dep_icon).color(dep_color)),
-                                )
-                                .child(div().min_w_0().text_color(colors.fg_muted).child(dep)),
-                        )
-                        .child(
-                            div().flex_none().child(
-                                Button::new("dependency", "Recheck")
-                                    .icon(IconName::RefreshCw)
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        app.dependency = service::check();
-                                        cx.notify();
-                                    })),
+                section(&colors, IconName::Settings, "Engine CLI")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .child(Icon::new(dep_icon).color(dep_color)),
+                                    )
+                                    .child(div().min_w_0().text_color(colors.fg_muted).child(dep)),
+                            )
+                            .child(
+                                div().flex_none().child(
+                                    Button::new("dependency", "Recheck")
+                                        .icon(IconName::RefreshCw)
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.dependency = service::check();
+                                            cx.notify();
+                                        })),
+                                ),
                             ),
-                        ),
-                ),
+                    )
+                    .when(self.dependency.is_err(), |engine| {
+                        engine.child(div().child(release_link("Get the companion package")))
+                    }),
             )
             .child(updates);
         FocusScope::new(&self.focus)
@@ -567,6 +580,13 @@ impl Render for Desktop {
             .size_full()
             .child(content)
     }
+}
+
+fn release_link(label: &'static str) -> Button {
+    Button::new("release-link", label)
+        .variant(ButtonVariant::Link)
+        .trailing_icon(IconName::ExternalLink)
+        .on_click(|_, _, cx| cx.open_url(releases::PAGE))
 }
 
 fn section(colors: &Palette, icon: IconName, title: &'static str) -> gpui::Div {
@@ -632,6 +652,9 @@ fn main() {
                 eprintln!("Could not load JetBrains Mono: {error}");
             }
             Theme::update(cx, |theme| theme.font_family = "JetBrains Mono".into());
+            let mut dark_palette = Palette::dark(false);
+            dark_palette.border_strong = rgb(0x797979).into();
+            Theme::set_palette(Mode::Dark, Some(dark_palette), cx);
             let path = Settings::path().expect("user state directory");
             let (settings, release_note) = match Settings::load_from_disk(&path) {
                 Ok(settings) => (settings, String::new()),
