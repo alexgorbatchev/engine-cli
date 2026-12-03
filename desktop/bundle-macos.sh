@@ -7,6 +7,13 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 xcrun --find metal >/dev/null
 
+release=false
+case "${1:-}" in
+  "") ;;
+  --release) release=true ;;
+  *) echo "Usage: bash desktop/bundle-macos.sh [--release]" >&2; exit 2 ;;
+esac
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 bundle_parent="$PWD/.dist/companion-macos"
 mkdir -p "$bundle_parent"
@@ -17,10 +24,27 @@ executables="$bundle/Contents/MacOS"
 resources="$bundle/Contents/Resources"
 mkdir -p "$executables" "$resources"
 
-cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$bundle_parent/target"
-cp "$bundle_parent/target/release/engine-companion" "$executables/"
+if "$release"; then
+  : "${ENGINE_COMPANION_SIGNING_IDENTITY:?Set the Developer ID Application signing identity}"
+  for target in aarch64-apple-darwin x86_64-apple-darwin; do
+    cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$bundle_parent/target" --target "$target"
+  done
+  xcrun lipo -create \
+    "$bundle_parent/target/aarch64-apple-darwin/release/engine-companion" \
+    "$bundle_parent/target/x86_64-apple-darwin/release/engine-companion" \
+    -output "$executables/engine-companion"
+  for arch in arm64 amd64; do
+    GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go build -ldflags "-s -w" -o "$stage/engine-cli-$arch" ./cmd/engine-cli
+  done
+  xcrun lipo -create "$stage/engine-cli-arm64" "$stage/engine-cli-amd64" -output "$executables/engine-cli"
+  xcrun lipo -verify_arch arm64 x86_64 "$executables/engine-companion"
+  xcrun lipo -verify_arch arm64 x86_64 "$executables/engine-cli"
+else
+  cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$bundle_parent/target"
+  cp "$bundle_parent/target/release/engine-companion" "$executables/"
+  go build -ldflags "-s -w" -o "$executables/engine-cli" ./cmd/engine-cli
+fi
 version="$("$executables/engine-companion" --version)"
-go build -ldflags "-s -w" -o "$executables/engine-cli" ./cmd/engine-cli
 cp LICENSE "$resources/EngineCLI-LICENSE.txt"
 cp desktop/assets/OFL.txt "$resources/JetBrainsMono-LICENSE.txt"
 
@@ -34,9 +58,21 @@ plutil -insert CFBundlePackageType -string APPL "$plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$version" "$plist"
 
-codesign --force --sign - "$executables/engine-cli"
-codesign --force --sign - "$bundle"
+if "$release"; then
+  codesign --force --options runtime --timestamp --sign "$ENGINE_COMPANION_SIGNING_IDENTITY" "$executables/engine-cli"
+  codesign --force --options runtime --timestamp --sign "$ENGINE_COMPANION_SIGNING_IDENTITY" "$bundle"
+else
+  codesign --force --sign - "$executables/engine-cli"
+  codesign --force --sign - "$bundle"
+fi
 codesign --verify --deep --strict "$bundle"
+if "$release"; then
+  release_dir="$bundle_parent/release-$version"
+  mkdir "$release_dir"
+  mv "$bundle" "$release_dir/"
+  echo "$release_dir/Engine Companion.app"
+  exit 0
+fi
 output="$bundle_parent/Engine Companion.app"
 if [[ -e "$output" ]]; then
   previous="$(mktemp -d "$bundle_parent/previous.XXXXXX")"

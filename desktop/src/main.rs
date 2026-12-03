@@ -236,25 +236,46 @@ impl Desktop {
             let result = work.await;
             let _ = this.update(cx, |app, cx| {
                 app.installing = false;
-                let result = result.and_then(|binary| {
+                let result = result.and_then(|update| {
+                    use std::io::Write;
+
                     if let Some(mut service) = app.service.take() {
                         app.restart = Some(service.stop_for_update()?);
                     }
-                    let mut next = std::process::Command::new(binary);
-                    if let (Some(origin), Some(library)) =
-                        (&app.settings.origin, &app.settings.library)
-                    {
-                        next.arg(origin).arg(library);
-                    }
-                    if app.restart.is_some() {
-                        next.arg("--resume-update")
-                            .stdin(std::process::Stdio::piped());
-                    }
-                    let mut child = next.spawn().map_err(|e| e.to_string())?;
-                    if let Some(input) = child.stdin.take() {
-                        serde_json::to_writer(input, &app.restart).map_err(|e| e.to_string())?;
-                    }
-                    Ok(())
+                    let handoff = app
+                        .restart
+                        .as_ref()
+                        .map(serde_json::to_vec)
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                    update.restart(|binary| {
+                        let mut next = std::process::Command::new(binary);
+                        if let (Some(origin), Some(library)) =
+                            (&app.settings.origin, &app.settings.library)
+                        {
+                            next.arg(origin).arg(library);
+                        }
+                        if handoff.is_some() {
+                            next.arg("--resume-update")
+                                .stdin(std::process::Stdio::piped());
+                        }
+                        let mut child = next.spawn().map_err(|e| e.to_string())?;
+                        if let Some(handoff) = handoff {
+                            let result = child
+                                .stdin
+                                .take()
+                                .ok_or_else(|| "Missing restart channel.".to_owned())
+                                .and_then(|mut input| {
+                                    input.write_all(&handoff).map_err(|e| e.to_string())
+                                });
+                            if let Err(error) = result {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err(error);
+                            }
+                        }
+                        Ok(())
+                    })
                 });
                 match result {
                     Ok(()) => cx.quit(),

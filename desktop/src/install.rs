@@ -1,4 +1,5 @@
 use crate::releases::Release;
+#[cfg(not(target_os = "macos"))]
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,6 +9,24 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "macos")]
+#[path = "install_macos.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+pub use macos::Update;
+
+#[cfg(not(target_os = "macos"))]
+pub struct Update(PathBuf);
+
+#[cfg(not(target_os = "macos"))]
+impl Update {
+    pub fn restart(self, launch: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+        launch(&self.0)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn runtime(version: &Version) -> Option<PathBuf> {
     Some(
         dirs::data_local_dir()?
@@ -18,7 +37,8 @@ pub fn runtime(version: &Version) -> Option<PathBuf> {
     )
 }
 
-pub fn platform() -> String {
+#[cfg(not(target_os = "macos"))]
+fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
@@ -62,7 +82,13 @@ fn download(url: &str, digest: &str, dir: &Path) -> Result<tempfile::NamedTempFi
     Ok(file)
 }
 
-pub fn install(release: &Release) -> Result<PathBuf, String> {
+#[cfg(target_os = "macos")]
+pub fn install(release: &Release) -> Result<Update, String> {
+    macos::prepare(release)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install(release: &Release) -> Result<Update, String> {
     let platform = platform();
     let package = release
         .platforms
@@ -93,5 +119,5 @@ pub fn install(release: &Release) -> Result<PathBuf, String> {
     cli.persist(&engine).map_err(|e| e.to_string())?;
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     self_replace::self_replace(desktop.path()).map_err(|e| e.to_string())?;
-    Ok(current)
+    Ok(Update(current))
 }

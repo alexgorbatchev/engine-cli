@@ -68,6 +68,8 @@ pub struct Release {
     pub minimum: Version,
     #[serde(default)]
     pub platforms: BTreeMap<String, Package>,
+    #[serde(default)]
+    pub macos_sha256: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,6 +105,24 @@ impl Release {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_archive_checksum_is_optional_in_existing_release_feeds() {
+        let current: Release = serde_json::from_str(include_str!("../releases.json")).unwrap();
+        assert!(current.platforms.contains_key("linux-x86_64"));
+
+        let mut feed = serde_json::to_value(current).unwrap();
+        feed.as_object_mut().unwrap().remove("macos_sha256");
+        let older: Release = serde_json::from_value(feed.clone()).unwrap();
+        assert!(older.macos_sha256.is_none());
+
+        let checksum = "ab".repeat(32);
+        feed["macos_sha256"] = serde_json::json!(checksum);
+        let universal: Release = serde_json::from_value(feed).unwrap();
+        assert_eq!(universal.macos_sha256.as_ref(), Some(&checksum));
+        assert!(universal.platforms.contains_key("linux-x86_64"));
+    }
+
     #[test]
     fn weekly_preference_survives_restart() {
         let dir = tempfile::tempdir().unwrap();

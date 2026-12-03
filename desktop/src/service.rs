@@ -8,6 +8,7 @@ use std::{
 const PROTOCOL: u32 = 1;
 
 pub fn executable() -> PathBuf {
+    #[cfg(not(target_os = "macos"))]
     if let Ok(version) = semver::Version::parse(env!("CARGO_PKG_VERSION"))
         && let Some(path) = crate::install::runtime(&version)
         && path.is_file()
@@ -30,17 +31,21 @@ struct Probe {
 }
 
 pub fn check() -> Result<String, String> {
-    let probe = probe(&executable())?;
+    compatible_runtime(&executable()).map(|probe| probe.engine_version)
+}
+
+pub(crate) fn verify_runtime(path: &Path) -> Result<(), String> {
+    compatible_runtime(path).map(|_| ())
+}
+
+fn compatible_runtime(path: &Path) -> Result<Probe, String> {
+    let probe = probe(path)?;
     if probe.protocol != PROTOCOL {
         return Err(format!(
             "Install Engine CLI with companion protocol {PROTOCOL}, then check again."
         ));
     }
-    Ok(probe.engine_version)
-}
-
-pub(crate) fn verify_runtime(path: &Path) -> Result<(), String> {
-    probe(path).map(|_| ())
+    Ok(probe)
 }
 
 fn probe(path: &Path) -> Result<Probe, String> {
