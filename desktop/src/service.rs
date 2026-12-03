@@ -128,7 +128,7 @@ pub fn start(
     origin: &str,
     library: &Path,
     restart: Option<&Restart>,
-) -> Result<(Service, String, u16), String> {
+) -> Result<(Service, Option<String>, u16), String> {
     check()?;
     let mut child = Command::new(executable())
         .args([
@@ -182,14 +182,10 @@ pub fn start(
         if result["resumed"] != true {
             return Err("Could not restore approved browsers.".into());
         }
-        return Ok((service, "Browser connection restored.".into(), port));
+        return Ok((service, None, port));
     }
     let line = service.control(approval)?;
     let approval: Approval =
         serde_json::from_str(&line).map_err(|_| "Could not issue a pairing code.")?;
-    Ok((
-        service,
-        format!("{}   Pairing code {}", ready.url, approval.code),
-        port,
-    ))
+    Ok((service, Some(approval.code), port))
 }

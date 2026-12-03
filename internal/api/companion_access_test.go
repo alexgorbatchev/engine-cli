@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -105,7 +106,7 @@ func TestCompanionExchangeAndRevocationCancelAnAuthorizedRequest(t *testing.T) {
 		{companionTestRequest(http.MethodPost, companionPairPath, `{"code":"fake"}`), http.StatusUnauthorized},
 		{companionTestRequest(http.MethodPost, companionPairPath, `{"code":"fake","extra":true}`), http.StatusBadRequest},
 		{companionTestRequest(http.MethodPost, companionPairPath, string(body)+`{}`), http.StatusBadRequest},
-		{companionTestRequest(http.MethodPost, companionPairPath+"?code="+code, string(body)), http.StatusBadRequest},
+		{companionTestRequest(http.MethodPost, companionPairPath+"?code="+url.QueryEscape(code), string(body)), http.StatusBadRequest},
 	} {
 		w := httptest.NewRecorder()
 		app.ServeHTTP(w, request.r)

@@ -6,12 +6,14 @@ use ely_core::{
     Assets,
     buttons::{Button, ButtonVariant},
     forms::{Checkbox, Choice, Input, InputEvent, RadioGroup, TextInput},
+    overlays::Dialog,
     primitives::{FocusScope, Icon, IconName, Tooltip},
     theme::{ActiveTheme, Mode, Palette, Theme},
 };
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Image, ImageFormat, PathPromptOptions, Pixels,
-    Window, WindowAppearance, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Image, ImageFormat,
+    PathPromptOptions, Pixels, Window, WindowAppearance, WindowBounds, WindowOptions, div, img,
+    prelude::*, px, rgb, size,
 };
 use releases::{Appearance, Release, Settings};
 use semver::Version;
@@ -39,6 +41,12 @@ fn now() -> u64 {
         .as_secs()
 }
 
+struct PairingPrompt {
+    code: String,
+    browser_url: String,
+    copied: bool,
+}
+
 struct Desktop {
     focus: FocusHandle,
     path: PathBuf,
@@ -52,6 +60,8 @@ struct Desktop {
     starting: bool,
     service: Option<service::Service>,
     testing_connection: bool,
+    pairing: Option<PairingPrompt>,
+    pairing_open: bool,
     fitted_height: Rc<Cell<Option<Pixels>>>,
     restart: Option<service::Restart>,
     installing: bool,
@@ -195,6 +205,8 @@ impl Desktop {
                             }
                         }
                     }
+                    app.pairing = None;
+                    app.pairing_open = false;
                     app.connection.clear();
                 }
                 if let Some(release) = app
@@ -228,6 +240,8 @@ impl Desktop {
     fn connect(&mut self, test: bool, cx: &mut Context<Self>) {
         if self.service.take().is_some() {
             self.testing_connection = false;
+            self.pairing = None;
+            self.pairing_open = false;
             self.connection.clear();
             cx.notify();
             return;
@@ -256,7 +270,6 @@ impl Desktop {
         };
         self.starting = true;
         let restart = if test { None } else { self.restart.take() };
-        let restoring = restart.is_some();
         let work = cx.background_executor().spawn(async move {
             let result = service::start(&origin, &library, restart.as_ref());
             (result, restart, origin)
@@ -271,19 +284,23 @@ impl Desktop {
                     }
                 } else {
                     match result {
-                        Ok((service, info, port)) => {
+                        Ok((service, code, port)) => {
                             app.service = Some(service);
                             app.testing_connection = test;
+                            app.pairing = code.map(|code| PairingPrompt {
+                                code,
+                                browser_url: format!("{origin}/local?desktop={port}"),
+                                copied: false,
+                            });
+                            app.pairing_open = app.pairing.is_some();
                             app.connection = if test {
-                                format!(
-                                    "Enter the code in the browser to test this library. {info}"
-                                )
+                                "Connection test is running."
+                            } else if app.pairing_open {
+                                "Read-only pairing is open."
                             } else {
-                                info
-                            };
-                            if !restoring {
-                                cx.open_url(&format!("{origin}/local?desktop={port}"));
+                                "Browser connection restored."
                             }
+                            .into();
                         }
                         Err(message) => {
                             if !test {
@@ -304,6 +321,72 @@ impl Desktop {
         cx.notify();
     }
 
+    fn pairing_dialog(&self, cx: &mut Context<Self>) -> Option<Dialog> {
+        let prompt = self.pairing.as_ref().filter(|_| self.pairing_open)?;
+        let close = cx.listener(|app, _: &(), _, cx| {
+            app.pairing_open = false;
+            cx.notify();
+        });
+        let copy = cx.listener(|app, _, _, cx| {
+            if let Some(prompt) = &mut app.pairing {
+                cx.write_to_clipboard(ClipboardItem::new_string(prompt.code.clone()));
+                prompt.copied = true;
+                cx.notify();
+            }
+        });
+        let browser_url = prompt.browser_url.clone();
+        let colors = cx.theme().colors.clone();
+        Some(
+            Dialog::new(
+                "pair-browser",
+                if self.testing_connection {
+                    "Test the connection"
+                } else {
+                    "Pair this browser"
+                },
+                move |window, cx| close(&(), window, cx),
+            )
+            .detail(
+                "Open the web app on this device and enter this one-time code within five minutes.",
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(colors.bg)
+                    .p_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(prompt.code.clone()),
+                    )
+                    .child(
+                        Button::new(
+                            "copy-pairing-code",
+                            if prompt.copied { "Copied" } else { "Copy code" },
+                        )
+                        .icon(if prompt.copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        })
+                        .on_click(copy),
+                    ),
+            )
+            .action(move |_| {
+                Button::new("open-pairing-browser", "Open web app")
+                    .primary()
+                    .trailing_icon(IconName::ExternalLink)
+                    .on_click(move |_, _, cx| cx.open_url(&browser_url))
+            }),
+        )
+    }
+
     fn install_update(&mut self, release: Release, cx: &mut Context<Self>) {
         self.installing = true;
         self.release_note.clear();
@@ -322,6 +405,8 @@ impl Desktop {
                     {
                         app.restart = Some(service.stop_for_update()?);
                     }
+                    app.pairing = None;
+                    app.pairing_open = false;
                     let handoff = app
                         .restart
                         .as_ref()
@@ -444,17 +529,31 @@ impl Render for Desktop {
         }
         if self.service.is_some() || (can_edit && !self.required() && self.dependency.is_ok()) {
             if self.service.is_some() {
-                actions = actions.child(
-                    Button::new(
-                        "connect",
-                        if self.testing_connection {
-                            "End test"
-                        } else {
-                            "Disconnect"
-                        },
-                    )
-                    .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
-                );
+                actions = actions
+                    .when(self.pairing.is_some(), |actions| {
+                        actions.child(
+                            Button::new("show-pairing-code", "Show pairing code").on_click(
+                                cx.listener(|app, _, _, cx| {
+                                    app.pairing_open = true;
+                                    if let Some(prompt) = &mut app.pairing {
+                                        prompt.copied = false;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        Button::new(
+                            "connect",
+                            if self.testing_connection {
+                                "End test"
+                            } else {
+                                "Disconnect"
+                            },
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
+                    );
             } else {
                 let configured = self.library.is_some()
                     && hosted_origin(self.hosted_address.read(cx).text()).is_some();
@@ -595,35 +694,37 @@ impl Render for Desktop {
             )
             .child(connection)
             .child(updates);
-        FocusScope::new(&self.focus).root().size_full().child(
-            div()
-                .on_children_prepainted({
-                    let fitted_height = self.fitted_height.clone();
-                    move |children, window, cx| {
-                        let Some(content) = children.first() else {
-                            return;
-                        };
-                        let viewport = window.viewport_size();
-                        let max_height =
-                            window.display(cx).map_or(content.size.height, |display| {
-                                display.visible_bounds().size.height - px(70.)
-                            });
-                        let height = content.size.height.ceil().min(max_height.max(px(180.)));
-                        if fitted_height.replace(Some(height)) != Some(height)
-                            && viewport.height != height
-                        {
-                            window.on_next_frame(move |window, _| {
-                                window.resize(size(window.viewport_size().width, height));
-                            });
-                        }
+        let settings = div()
+            .on_children_prepainted({
+                let fitted_height = self.fitted_height.clone();
+                move |children, window, cx| {
+                    let Some(content) = children.first() else {
+                        return;
+                    };
+                    let viewport = window.viewport_size();
+                    let max_height = window.display(cx).map_or(content.size.height, |display| {
+                        display.visible_bounds().size.height - px(70.)
+                    });
+                    let height = content.size.height.ceil().min(max_height.max(px(180.)));
+                    if fitted_height.replace(Some(height)) != Some(height)
+                        && viewport.height != height
+                    {
+                        window.on_next_frame(move |window, _| {
+                            window.resize(size(window.viewport_size().width, height));
+                        });
                     }
-                })
-                .id("companion-settings")
-                .size_full()
-                .bg(colors.bg)
-                .overflow_y_scroll()
-                .child(content),
-        )
+                }
+            })
+            .id("companion-settings")
+            .size_full()
+            .bg(colors.bg)
+            .overflow_y_scroll()
+            .child(content);
+        FocusScope::new(&self.focus)
+            .root()
+            .size_full()
+            .child(settings)
+            .children(self.pairing_dialog(cx))
     }
 }
 
@@ -767,6 +868,8 @@ fn main() {
                             starting: false,
                             service: None,
                             testing_connection: false,
+                            pairing: None,
+                            pairing_open: false,
                             fitted_height: Rc::default(),
                             restart,
                             installing: false,

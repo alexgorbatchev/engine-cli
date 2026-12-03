@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"math/big"
 	"net/url"
 	"slices"
 	"strings"
@@ -17,6 +19,7 @@ const (
 	codeLifetime    = 5 * time.Minute
 	sessionLifetime = 12 * time.Hour
 	maxPairings     = 32
+	maxCodeAttempts = 10
 )
 
 var (
@@ -42,6 +45,7 @@ type Session struct {
 type approval struct {
 	access    Access
 	expiresAt time.Time
+	attempts  int
 }
 
 type grant struct {
@@ -84,9 +88,37 @@ func (p *Pairing) Approve(access Access) (string, error) {
 	if p.closed || len(p.pending)+len(p.grants) >= maxPairings {
 		return "", ErrPairingUnavailable
 	}
-	code := rand.Text()
-	p.pending[sha256.Sum256([]byte(code))] = approval{access: access, expiresAt: now.Add(codeLifetime)}
-	return code, nil
+	for {
+		code, err := newPairingCode()
+		if err != nil {
+			return "", err
+		}
+		key := pairingCodeKey(code)
+		if _, exists := p.pending[key]; !exists {
+			p.pending[key] = approval{access: access, expiresAt: now.Add(codeLifetime), attempts: maxCodeAttempts}
+			return code, nil
+		}
+	}
+}
+
+func newPairingCode() (string, error) {
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	const digits = 10000
+	value, err := rand.Int(rand.Reader, big.NewInt(26*26*26*26*digits))
+	if err != nil {
+		return "", err
+	}
+	n := value.Int64()
+	var prefix [4]byte
+	for i, index := len(prefix)-1, n/digits; i >= 0; i-- {
+		prefix[i] = letters[index%26]
+		index /= 26
+	}
+	return fmt.Sprintf("%s %04d", prefix, n%digits), nil
+}
+
+func pairingCodeKey(code string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(strings.ToUpper(strings.Join(strings.Fields(code), ""))))
 }
 
 func (p *Pairing) Exchange(origin, code string) (Session, string, error) {
@@ -97,9 +129,18 @@ func (p *Pairing) Exchange(origin, code string) (Session, string, error) {
 	defer p.mu.Unlock()
 	now := time.Now()
 	p.prune(now)
-	key := sha256.Sum256([]byte(code))
+	key := pairingCodeKey(code)
 	approved, ok := p.pending[key]
 	if !ok {
+		// Every incorrect guess uses an attempt against each live code.
+		for key, pending := range p.pending {
+			pending.attempts--
+			if pending.attempts == 0 {
+				delete(p.pending, key)
+			} else {
+				p.pending[key] = pending
+			}
+		}
 		return Session{}, "", ErrPairingDenied
 	}
 	delete(p.pending, key)

@@ -3,6 +3,8 @@ package browsergrant
 import (
 	"crypto/sha256"
 	"errors"
+	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,7 +47,11 @@ func TestPairingBindsAccessToOriginAndConsumesCode(t *testing.T) {
 	if _, _, err := pairing.Exchange("https://other.example", code); !errors.Is(err, ErrPairingDenied) {
 		t.Fatal("foreign origin redeemed code", err)
 	}
-	session, secret, err := pairing.Exchange(hostedOrigin, code)
+	if !regexp.MustCompile(`^[A-Z]{4} [0-9]{4}$`).MatchString(code) {
+		t.Fatalf("unexpected code format %q", code)
+	}
+	typed := strings.ToLower(strings.ReplaceAll(code, " ", ""))
+	session, secret, err := pairing.Exchange(hostedOrigin, typed)
 	if err != nil || secret == code || secret == session.ID || session.Access != access || session.ID == "" {
 		t.Fatal("session did not preserve a distinct identity and scope", err)
 	}
@@ -111,7 +117,7 @@ func TestPairingExpiresCodesAndGrantsAndClosesOnShutdown(t *testing.T) {
 	pairing := pairingForTest(t)
 	access := Access{LibraryKey: "studio"}
 	expiredCode := approveLibrary(t, pairing, access)
-	codeKey := sha256.Sum256([]byte(expiredCode))
+	codeKey := pairingCodeKey(expiredCode)
 	expired := pairing.pending[codeKey]
 	expired.expiresAt = time.Now().Add(-time.Minute)
 	pairing.pending[codeKey] = expired
@@ -161,5 +167,22 @@ func TestPairingExpiresCodesAndGrantsAndClosesOnShutdown(t *testing.T) {
 	}
 	if _, err := pairing.Approve(access); !errors.Is(err, ErrPairingUnavailable) {
 		t.Fatal("approval succeeded after shutdown", err)
+	}
+}
+
+func TestPairingCodeRunsOutOfAttempts(t *testing.T) {
+	pairing := pairingForTest(t)
+	code := approveLibrary(t, pairing, Access{LibraryKey: "studio"})
+	for range maxCodeAttempts {
+		if _, _, err := pairing.Exchange(hostedOrigin, "wrong"); !errors.Is(err, ErrPairingDenied) {
+			t.Fatal("incorrect code accepted", err)
+		}
+	}
+	if _, _, err := pairing.Exchange(hostedOrigin, code); !errors.Is(err, ErrPairingDenied) {
+		t.Fatal("code survived too many incorrect attempts", err)
+	}
+	newCode := approveLibrary(t, pairing, Access{LibraryKey: "studio"})
+	if _, _, err := pairing.Exchange(hostedOrigin, newCode); err != nil {
+		t.Fatal("new approval did not recover after failed attempts", err)
 	}
 }
