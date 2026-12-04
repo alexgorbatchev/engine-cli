@@ -1,6 +1,6 @@
-mod install;
-mod releases;
-mod service;
+pub(crate) mod install;
+pub(crate) mod releases;
+pub(crate) mod service;
 
 use ely_core::{
     Assets,
@@ -369,6 +369,7 @@ impl Desktop {
                     .child(
                         div()
                             .text_xl()
+                            .text_color(colors.fg)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(prompt.code.clone()),
                     )
@@ -773,6 +774,25 @@ fn apply_appearance(appearance: Appearance, cx: &mut App) {
     Theme::set_mode_now(mode, cx);
 }
 
+fn initialize_ui(cx: &mut App) {
+    ely_core::init(cx).expect("initialize Ely");
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../assets/JetBrainsMono.ttf"
+        ))])
+    {
+        eprintln!("Could not load JetBrains Mono: {error}");
+    }
+    Theme::update(cx, |theme| theme.font_family = "JetBrains Mono".into());
+    let mut light_palette = Palette::light(false);
+    light_palette.border_strong = rgb(0x909090).into();
+    Theme::set_palette(Mode::Light, Some(light_palette), cx);
+    let mut dark_palette = Palette::dark(false);
+    dark_palette.border_strong = rgb(0x797979).into();
+    Theme::set_palette(Mode::Dark, Some(dark_palette), cx);
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let origin = args.next().and_then(|value| value.into_string().ok());
@@ -795,22 +815,7 @@ fn main() {
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
-            ely_core::init(cx).expect("initialize Ely");
-            if let Err(error) = cx
-                .text_system()
-                .add_fonts(vec![Cow::Borrowed(include_bytes!(
-                    "../assets/JetBrainsMono.ttf"
-                ))])
-            {
-                eprintln!("Could not load JetBrains Mono: {error}");
-            }
-            Theme::update(cx, |theme| theme.font_family = "JetBrains Mono".into());
-            let mut light_palette = Palette::light(false);
-            light_palette.border_strong = rgb(0x909090).into();
-            Theme::set_palette(Mode::Light, Some(light_palette), cx);
-            let mut dark_palette = Palette::dark(false);
-            dark_palette.border_strong = rgb(0x797979).into();
-            Theme::set_palette(Mode::Dark, Some(dark_palette), cx);
+            initialize_ui(cx);
             let path = Settings::path().expect("user state directory");
             let (settings, release_note) = match Settings::load_from_disk(&path) {
                 Ok(settings) => (settings, String::new()),

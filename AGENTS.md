@@ -18,6 +18,7 @@ The test for everything this CLI writes: close the app, open the library in Engi
 - **Architecture:** [diagram index](docs/internal/architecture/index.md); `just architecture` regenerates the diagrams with `ARCHIFY_CLI` pointing to Archify 3.3.1's `bin/archify.mjs`. `just architecture-serve` serves the index at the URL printed by devhost. Use `just architecture-serve --local` to force local routing and `just architecture-stop` to stop serving.
 - **Build Local Binary:** `just build` (compiles to `bin/engine-cli`)
 - **Maintainer Desktop Fixtures:** [native repair handoff procedure](docs/internal/references/desktop-repair-handoff.md); `just desktop-repair-handoff` requires a clean committed native macOS checkout and explicit reviewed source/golden revisions. It is not a public CLI command or Desktop acceptance result.
+- **Engine Companion UI evidence:** Use the [companion screenshot workflow](desktop/README.md#capture-ui-evidence) for GPUI fixture capture and agent-snip comparisons or native window evidence.
 - **Run CLI with Arguments:** `just run [args...]`
 - **Run CLI in Agent Mode:** `just run-ai [args...]` (`AGENT=1`)
 - **Setup:** `just setup` (`go mod download`)

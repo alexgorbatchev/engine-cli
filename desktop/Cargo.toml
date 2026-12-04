@@ -18,6 +18,13 @@ tempfile = "3"
 ureq = "3"
 url = "2"
 
+[dev-dependencies]
+gpui-screenshots = { git = "https://github.com/alexgorbatchev/gpui-screenshots.git", rev = "16c0c5d2b669f790cd4014b230247a6471589ca1" }
+
+[[example]]
+name = "screenshots"
+harness = false
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 

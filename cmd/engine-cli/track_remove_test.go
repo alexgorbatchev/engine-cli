@@ -58,6 +58,7 @@ func requireOutput(t *testing.T, out string, want ...string) {
 }
 
 func TestTrackRmReportsWhatHappenedToTheAudioFile(t *testing.T) {
+	t.Setenv("AGENT", "0")
 	lib, song, statePath := sharedRemovalLibrary(t)
 	// A library selected by a relative path is still itself, not another library.
 	t.Chdir(filepath.Dir(lib))
@@ -95,6 +96,7 @@ func TestTrackRmKeepsAudioOtherKnownLibrariesMayUse(t *testing.T) {
 		{"unreadable", offline, "unverified", "Could not read library " + displayPath(offline), "unavailable: " + displayPath(offline)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AGENT", "0")
 			lib, song, statePath := sharedRemovalLibrary(t, tt.library)
 			if tt.library == peer {
 				storeSharedSong(t, peer, song, 101)
@@ -119,6 +121,7 @@ func TestTrackRmKeepsAudioOtherKnownLibrariesMayUse(t *testing.T) {
 
 // Undo history saves no symbolic links, so the link stays on disk.
 func TestTrackRmReportsAFileItCouldNotDelete(t *testing.T) {
+	t.Setenv("AGENT", "0")
 	lib, song, statePath := sharedRemovalLibrary(t)
 	links := []string{filepath.Join(lib, "link1.mp3"), filepath.Join(lib, "link2.mp3")}
 	for i, link := range links {
