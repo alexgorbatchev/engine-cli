@@ -8,8 +8,8 @@
     }
   },
   "macos_arm64": {
-    "latest": "1.0.0",
+    "latest": "1.1.0",
     "minimum": "1.0.0",
-    "sha256": "95cbee1c3eb6429047c3ba136b6f829948a2abbcf761d9d94917e8b5d05881f1"
+    "sha256": "82e747c68296080b1a0111fc4c866563769800d5c9e441d86d588ebb7b17fd2b"
   }
 }
