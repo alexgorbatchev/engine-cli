@@ -153,8 +153,8 @@ The test for everything this CLI writes: close the app, open the library in Engi
 ## Boundaries
 - **Always:** Automatically record all new instructions in the most appropriate `AGENTS.md` file immediately upon receipt (check with user if existing instructions conflict).
 - **Always:** Back up Engine DJ SQLite databases (`Database2/` and root `.db` files) before applying modifications.
-- **Always:** Any time code is changed such that results from running that code are changed, a test file must be changed as well; 90% code coverage is required (the `scripts/` folder is explicitly excluded from this rule).
+- For executable behavior changes, add or update meaningful behavioral tests and apply the coverage scope and metrics in the `programming` skill.
 - **Always:** Maintain >= 90% statement code coverage across all Go packages.
-- **Always:** Run `just test` and `just vet` before committing changes.
+- Select affected tests and vet checks. Use `just test` and `just vet` when their full scope applies or a protected gate requires them.
 - **Never:** Perform lossy-to-lossy audio re-encoding when updating artwork or metadata.
 - **Never:** Commit compiled Go binaries (e.g. `bin/engine-cli`) or master databases to git.
