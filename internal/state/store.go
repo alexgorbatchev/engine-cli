@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -24,10 +26,16 @@ type Library struct {
 type Store struct {
 	database *sql.DB
 	requests requestSeams
+	// requestTables is set once this handle has seen the request tables
+	// committed. Until then every request transaction creates them first.
+	requestTables atomic.Bool
 }
 
 const applicationID = 0x454E4753
 const schemaVersion = 1
+
+// busyWait is how long a connection waits for a lock another process holds.
+const busyWait = 5 * time.Second
 
 var ErrInvalidPreference = errors.New("invalid library preference")
 
@@ -58,8 +66,41 @@ func Open(path string) (*Store, error) {
 		if !strings.HasPrefix(uri, "/") {
 			uri = "/" + uri
 		}
-		dsn = (&url.URL{Scheme: "file", Path: uri}).String() + "?_pragma=busy_timeout(5000)&_txlock=immediate"
+		dsn = (&url.URL{Scheme: "file", Path: uri}).String() + fmt.Sprintf("?_pragma=busy_timeout(%d)&_txlock=immediate", busyWait.Milliseconds())
 	}
+	// The request tables are additive: the schema version is unchanged, so
+	// binaries without them keep opening the store and never read them.
+	d, err := openDatabase(dsn, true)
+	var additive *requestSchemaError
+	if !errors.As(err, &additive) {
+		if err != nil {
+			return nil, err
+		}
+		store := &Store{database: d}
+		store.requestTables.Store(true)
+		return store, nil
+	}
+	// The store could not take the request tables, as when its disk is full.
+	// Everything else must keep working as it did before they existed, so the
+	// store is opened again exactly as a version without them opens it. The
+	// request functions create the tables themselves when they are next used.
+	d, err = openDatabase(dsn, false)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{database: d}, nil
+}
+
+// requestSchemaError marks a failure of the opening transaction that carried
+// the request tables, from the statement that creates them onwards.
+type requestSchemaError struct{ err error }
+
+func (e *requestSchemaError) Error() string { return e.err.Error() }
+func (e *requestSchemaError) Unwrap() error { return e.err }
+
+// openDatabase opens the database and runs the opening transaction, with the
+// request tables in it when requests is set.
+func openDatabase(dsn string, requests bool) (*sql.DB, error) {
 	d, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -80,18 +121,23 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize state database: %w", errors.Join(err, tx.Rollback(), d.Close()))
 	}
-	// The request tables are additive: the schema version is unchanged, so
-	// binaries without them keep opening the store and never read them.
-	if _, err = tx.Exec(requestSchema); err != nil {
-		return nil, fmt.Errorf("initialize state database: %w", errors.Join(err, tx.Rollback(), d.Close()))
+	if requests {
+		if _, err = tx.Exec(requestSchema); err != nil {
+			return nil, &requestSchemaError{errors.Join(err, tx.Rollback(), d.Close())}
+		}
 	}
 	if _, err = tx.Exec(fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=%d", applicationID, schemaVersion)); err != nil {
 		return nil, errors.Join(err, tx.Rollback(), d.Close())
 	}
 	if err = tx.Commit(); err != nil {
-		return nil, errors.Join(err, d.Close())
+		err = errors.Join(err, d.Close())
+		if requests {
+			// The new pages are written here, so this is where a full disk shows.
+			return nil, &requestSchemaError{err}
+		}
+		return nil, err
 	}
-	return &Store{database: d}, nil
+	return d, nil
 }
 
 func (s *Store) Close() error { return s.database.Close() }

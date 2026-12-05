@@ -108,19 +108,7 @@ func countRequests(t *testing.T, store *Store) (rows, counted int) {
 
 func TestRequestTablesAreAddedWithoutChangingTheSchemaVersion(t *testing.T) {
 	path := fencePath(t)
-	// The store exactly as a binary without the request tables leaves it.
-	older, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = older.Exec(`CREATE TABLE libraries(path TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)), retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1))) STRICT;
-		INSERT INTO libraries(path, name, hidden) VALUES('/music/library', 'Evening sets', 1);
-		PRAGMA application_id=1162757971; PRAGMA user_version=1`); err != nil {
-		t.Fatal(err)
-	}
-	if err = older.Close(); err != nil {
-		t.Fatal(err)
-	}
+	writeOlderStore(t, path, "")
 	for _, kind := range []string{"older store", "new store", "in memory"} {
 		t.Run(kind, func(t *testing.T) {
 			target := map[string]string{"older store": path, "new store": fencePath(t), "in memory": ""}[kind]
@@ -326,9 +314,11 @@ func TestCloseRequestReportsEveryOutcome(t *testing.T) {
 }
 
 func TestConcurrentAdmissionsOfOneIDGrantOne(t *testing.T) {
-	path := fencePath(t)
-	stores := []*Store{openFence(t, path), openFence(t, path), openFence(t, path), openFence(t, path)}
-	epoch := startEpoch(t, stores[0], fenceStart)
+	// One handle has one connection, so its callers queue in this process and
+	// none can be refused by a busy store: every one of them gets an answer.
+	// Handles contending for the file are the next test's subject.
+	store := openFence(t, fencePath(t))
+	epoch := startEpoch(t, store, fenceStart)
 	id := fenceID(epoch, 1)
 	const callers = 100
 	outcomes := make(chan AdmitResult, callers)
@@ -336,7 +326,7 @@ func TestConcurrentAdmissionsOfOneIDGrantOne(t *testing.T) {
 	var group sync.WaitGroup
 	for n := range callers {
 		group.Go(func() {
-			result, err := stores[n%len(stores)].Admit(context.Background(), Admission{Epoch: epoch, ID: id, JobID: "job-" + string(rune('a'+n%26)), Now: fenceStart})
+			result, err := store.Admit(context.Background(), Admission{Epoch: epoch, ID: id, JobID: "job-" + string(rune('a'+n%26)), Now: fenceStart})
 			if err != nil {
 				failures <- err
 				return
@@ -348,14 +338,10 @@ func TestConcurrentAdmissionsOfOneIDGrantOne(t *testing.T) {
 	close(outcomes)
 	close(failures)
 	for err := range failures {
-		// Under a loaded disk a caller can wait out its busy timeout behind the
-		// others. It was told nothing, which is not a second grant.
-		if !busyStore(err) {
-			t.Fatal(err)
-		}
+		t.Fatal(err)
 	}
-	granted := 0
-	stored, _ := storedRequest(t, stores[0], id)
+	granted, saw := 0, 0
+	stored, _ := storedRequest(t, store, id)
 	for result := range outcomes {
 		switch result.Outcome {
 		case AdmitGranted:
@@ -364,12 +350,13 @@ func TestConcurrentAdmissionsOfOneIDGrantOne(t *testing.T) {
 			if result.Existing != stored {
 				t.Fatalf("a loser saw %+v, stored is %+v", result.Existing, stored)
 			}
+			saw++
 		default:
 			t.Fatalf("unexpected outcome %+v", result)
 		}
 	}
-	if rows, counted := countRequests(t, stores[0]); granted != 1 || rows != 1 || counted != 1 {
-		t.Fatalf("%d admissions granted, %d rows, %d counted", granted, rows, counted)
+	if rows, counted := countRequests(t, store); granted != 1 || saw != callers-1 || rows != 1 || counted != 1 {
+		t.Fatalf("%d admissions granted, %d saw the row, %d rows, %d counted", granted, saw, rows, counted)
 	}
 }
 
@@ -797,6 +784,22 @@ func TestFileStoresUseTheRollbackJournalWithFullSync(t *testing.T) {
 	}
 	if journal != "delete" || synchronous != 2 {
 		t.Fatalf("journal mode %q, synchronous %d", journal, synchronous)
+	}
+
+	// The store chooses no journal mode. A file that carries another one
+	// keeps it, and the request functions work on it all the same.
+	path := fencePath(t)
+	writeOlderStore(t, path, "PRAGMA journal_mode=wal")
+	kept := openFence(t, path)
+	if err := kept.database.QueryRow("SELECT journal_mode, synchronous FROM pragma_journal_mode, pragma_synchronous").Scan(&journal, &synchronous); err != nil {
+		t.Fatal(err)
+	}
+	if journal != "wal" || synchronous != 2 {
+		t.Fatalf("a file in write-ahead mode opened with journal mode %q, synchronous %d", journal, synchronous)
+	}
+	epoch := startEpoch(t, kept, fenceStart)
+	if result := admit(t, kept, epoch, fenceID(epoch, 1), "job"); result.Outcome != AdmitGranted {
+		t.Fatalf("an admission in a write-ahead store: %+v", result)
 	}
 }
 

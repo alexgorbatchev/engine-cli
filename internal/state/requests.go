@@ -5,11 +5,16 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // The request fence records which write requests a daemon admitted, so a
@@ -239,38 +244,86 @@ func (s *Store) requestFault(step RequestStep, phase FaultPhase) error {
 // requestTx runs work as one write transaction. The commit is acknowledged
 // only by a nil return; after any error the caller knows nothing about
 // whether its write stands and must not repeat it.
+//
+// The transaction waits for other processes' locks once: what BEGIN used of
+// the busy wait, COMMIT cannot use again.
 func (s *Store) requestTx(ctx context.Context, step RequestStep, work func(*sql.Conn) error) (err error) {
 	conn, err := s.database.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
-	defer func() { err = errors.Join(err, conn.Close()) }()
+	defer func() {
+		if closeErr := conn.Close(); !errors.Is(closeErr, sql.ErrConnDone) {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	committed := false
+	restoreTimeout := false
+	// Armed before BEGIN: the driver reports a cancelled context even for a
+	// statement SQLite completed, so a BEGIN that returned an error may have
+	// opened the transaction. The connection must leave it whatever failed.
+	defer func() {
+		if !committed {
+			_, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			if rollbackErr != nil && !noRequestTransaction(rollbackErr) {
+				err = errors.Join(err, fmt.Errorf("rollback request store: %w", rollbackErr), discardRequestConnection(conn))
+				return
+			}
+		}
+		if restoreTimeout {
+			if _, restoreErr := conn.ExecContext(context.WithoutCancel(ctx), busyTimeout(busyWait)); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restore request store timeout: %w", restoreErr), discardRequestConnection(conn))
+			}
+		}
+	}()
+	began := time.Now()
 	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			// The connection must leave the transaction whatever failed. SQLite
-			// has already rolled back after some commit errors, so this error
-			// adds nothing to the one being returned.
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+	wait := busyWait - time.Since(began)
+	if !s.requestTables.Load() {
+		if _, err = conn.ExecContext(ctx, requestSchema); err != nil {
+			return fmt.Errorf("request store %s: create the request tables: %w", step, err)
 		}
-	}()
+	}
 	if err = work(conn); err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
 	if err = s.requestFault(step, FaultBeforeCommit); err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
+	restoreTimeout = true
+	if _, err = conn.ExecContext(ctx, busyTimeout(max(wait, 0))); err != nil {
+		return fmt.Errorf("request store %s: %w", step, err)
+	}
 	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
 	committed = true
+	s.requestTables.Store(true)
 	if err = s.requestFault(step, FaultAfterCommit); err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
 	return nil
+}
+
+// SQLite uses SQLITE_ERROR for ROLLBACK in autocommit mode.
+func noRequestTransaction(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_ERROR &&
+		strings.Contains(sqliteErr.Error(), "cannot rollback - no transaction is active")
+}
+
+func discardRequestConnection(conn *sql.Conn) error {
+	err := conn.Raw(func(any) error { return driver.ErrBadConn })
+	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) {
+		return nil
+	}
+	return err
+}
+
+func busyTimeout(wait time.Duration) string {
+	return fmt.Sprintf("PRAGMA busy_timeout=%d", wait.Milliseconds())
 }
 
 // StartEpoch stores a new epoch for a daemon that is starting and removes the

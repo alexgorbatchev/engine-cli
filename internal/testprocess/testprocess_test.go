@@ -30,18 +30,45 @@ func TestHelperProcess(t *testing.T) {
 			}
 		case "fail":
 			os.Exit(3)
+		case "deaf":
+			// Stop reading and never finish: only a kill or the time limit
+			// of this process ends it.
+			fmt.Println("deaf")
+			select {}
+		case "heir":
+			// Leave a process behind that keeps this one's output open.
+			heir := CommandWithin(5*time.Second, "^TestHelperProcess$")
+			heir.Env = append(os.Environ(), helperMode+"=lingering")
+			heir.Stdin, heir.Stdout = os.Stdin, os.Stdout
+			if err := heir.Start(); err != nil {
+				fmt.Println("error", err)
+				continue
+			}
+			fmt.Println("heir", heir.Process.Pid)
 		default:
 			fmt.Println("echo " + line)
 		}
+	}
+	if os.Getenv(helperMode) == "lingering" {
+		select {} // The end of the input does not end this helper.
 	}
 	os.Exit(0) // Leave without the test binary's own summary lines.
 }
 
 func startHelper(t *testing.T) *Process {
 	t.Helper()
-	command := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
-	command.Env = append(os.Environ(), helperMode+"=1")
+	return startHelperAs(t, "1", Command(t, "^TestHelperProcess$"))
+}
+
+func startHelperAs(t *testing.T, mode string, command *exec.Cmd) *Process {
+	t.Helper()
+	command.Env = append(os.Environ(), helperMode+"="+mode)
 	return Start(t, command)
+}
+
+// gone reports whether the process has been reaped.
+func gone(p *Process) bool {
+	return errors.Is(p.command.Process.Signal(os.Interrupt), os.ErrProcessDone)
 }
 
 func TestCallExchangesOneLineEachWay(t *testing.T) {
@@ -123,21 +150,121 @@ func TestStartRefusesACommandThatCannotRun(t *testing.T) {
 	if !strings.Contains(result, "starting helper process") {
 		t.Fatalf("a missing executable was reported as %q", result)
 	}
-	result = runFailing(t, func(t testing.TB) {
-		command := exec.Command(os.Args[0])
-		command.Stdin = strings.NewReader("")
-		Start(t, command)
-	})
-	if !strings.Contains(result, "helper process input") {
-		t.Fatalf("a command with its own input was reported as %q", result)
+	// A command the harness cannot pipe is refused before a pipe is made for
+	// it: nothing was opened that the refusal would have to close.
+	withInput := exec.Command(os.Args[0])
+	withInput.Stdin = strings.NewReader("")
+	withOutput := exec.Command(os.Args[0])
+	withOutput.Stdout = io.Discard
+	for name, command := range map[string]*exec.Cmd{"its own input": withInput, "its own output": withOutput} {
+		result = runFailing(t, func(t testing.TB) { Start(t, command) })
+		if !strings.Contains(result, "must leave its standard input and output unset") {
+			t.Fatalf("a command with %s was reported as %q", name, result)
+		}
 	}
-	result = runFailing(t, func(t testing.TB) {
-		command := exec.Command(os.Args[0])
-		command.Stdout = io.Discard
-		Start(t, command)
-	})
-	if !strings.Contains(result, "helper process output") {
-		t.Fatalf("a command with its own output was reported as %q", result)
+	if withOutput.Stdin != nil || withInput.Stdout != nil {
+		t.Fatalf("a refused command was given a pipe: input %v, output %v", withOutput.Stdin, withInput.Stdout)
+	}
+	started := startHelper(t)
+	result = runFailing(t, func(t testing.TB) { Start(t, started.command) })
+	if !strings.Contains(result, "must not have started") {
+		t.Fatalf("a started command was reported as %q", result)
+	}
+}
+
+func TestStopKillsAHelperThatIgnoresTheEndOfItsInput(t *testing.T) {
+	p := startHelperAs(t, "lingering", Command(t, "^TestHelperProcess$"))
+	if reply, err := p.Call("ready"); err != nil || reply != "echo ready" {
+		t.Fatalf("%q, %v", reply, err)
+	}
+	p.patient = 300 * time.Millisecond
+	began := time.Now()
+	if err := p.Stop(); !errors.Is(err, ErrStalled) {
+		t.Fatalf("stopping a helper that ignores the end of its input: %v", err)
+	}
+	if waited := time.Since(began); waited > 5*time.Second {
+		t.Fatalf("Stop waited %s for a helper that never finishes", waited)
+	}
+	if !gone(p) {
+		t.Fatal("the helper outlived Stop")
+	}
+}
+
+func TestSendGivesUpOnAHelperThatStoppedReading(t *testing.T) {
+	p := startHelper(t)
+	if reply, err := p.Call("deaf"); err != nil || reply != "deaf" {
+		t.Fatalf("%q, %v", reply, err)
+	}
+	// More than a pipe holds, so the write cannot finish.
+	line := strings.Repeat("x", 4<<20)
+	if err := p.send(line, 200*time.Millisecond); !errors.Is(err, ErrStalled) {
+		t.Fatalf("sending to a helper that stopped reading: %v", err)
+	}
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if !gone(p) {
+		t.Fatal("the helper outlived Kill")
+	}
+}
+
+func TestAHelperEndsByItselfWhenItsTimeIsUp(t *testing.T) {
+	// The parent's watchdog would end the parent without killing this helper.
+	// Nothing here stops it either: its own limit does.
+	command := CommandWithin(time.Second, "^TestHelperProcess$")
+	command.Stderr = io.Discard // The helper reports its limit as a test timeout.
+	p := startHelperAs(t, "lingering", command)
+	if reply, err := p.Call("deaf"); err != nil || reply != "deaf" {
+		t.Fatalf("%q, %v", reply, err)
+	}
+	_, err := p.Receive(ReplyTimeout)
+	var exit *exec.ExitError
+	if !errors.Is(err, io.EOF) || !errors.As(err, &exit) {
+		t.Fatalf("a helper past its time limit: %v", err)
+	}
+
+	limited := Command(t, "^TestHelperProcess$")
+	deadline, ok := t.Deadline()
+	want := "-test.timeout=" + defaultLifetime.String()
+	if ok {
+		want = "-test.timeout="
+	}
+	if last := limited.Args[len(limited.Args)-1]; !strings.HasPrefix(last, want) {
+		t.Fatalf("a helper of a test ending at %v (%v) was started with %q", deadline, ok, limited.Args)
+	}
+	if got := Command(noDeadline{}, "x").Args; got[len(got)-1] != "-test.timeout="+defaultLifetime.String() {
+		t.Fatalf("a helper of a test without a deadline: %q", got)
+	}
+	if got := Command(pastDeadline{}, "x").Args; got[len(got)-1] != "-test.timeout="+lifetimeSlack.String() {
+		t.Fatalf("a helper of a test past its deadline: %q", got)
+	}
+}
+
+type noDeadline struct{}
+
+func (noDeadline) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+type pastDeadline struct{}
+
+func (pastDeadline) Deadline() (time.Time, bool) { return time.Now().Add(-time.Hour), true }
+
+func TestKillDoesNotWaitForWhatTheHelperLeftBehind(t *testing.T) {
+	p := startHelper(t)
+	reply, err := p.Call("heir")
+	if err != nil || !strings.HasPrefix(reply, "heir ") {
+		t.Fatalf("%q, %v", reply, err)
+	}
+	p.patient = 300 * time.Millisecond
+	began := time.Now()
+	if err = p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	// The heir holds the output open until its own time limit, five seconds.
+	if waited := time.Since(began); waited > 3*time.Second {
+		t.Fatalf("Kill waited %s for a process the helper left behind", waited)
+	}
+	if !gone(p) {
+		t.Fatal("the helper outlived Kill")
 	}
 }
 
