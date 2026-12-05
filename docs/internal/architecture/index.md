@@ -32,6 +32,8 @@ The overview specification cites committed engine-cli `6f724a545fa0944deef7d8e26
 
 The diagrams are rendered with [Archify](https://github.com/alexgorbatchev/archify) `3.3.1` under Node `22.22.0`. Their embedded software notices preserve the Apache 2.0 license and historical MIT grants.
 
+The collection-write page documents reviewed replacement audio at committed revision `036e1a2bc4fe9e96742f719456e88d73d3998c37`. The prepare job retains verified private audio and a reviewed destination. Apply uses the existing Desktop guard, history and SQLite transaction. History preserves the original across file publication and restores both the original audio and matching Track fields through Undo.
+
 ## Viewing
 
 The job lifecycle includes committed metadata-refresh failure handling in `c012308d842940a41e2aad703d31f08c14e02d03`: unexpected inspection, write, and scan failures stop refresh with stable codes; failed and cancelled jobs retain saved counts and their existing undo record. Initial failures can have no report, and partial counts do not imply completion or authorize automatic retry. The scheduler, fresh Desktop guard, snapshot, and history ownership are unchanged. Uncommitted working-tree changes are outside this review.
