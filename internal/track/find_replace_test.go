@@ -12,13 +12,16 @@ import (
 
 func TestFindReplacePreflightRequiresExactReview(t *testing.T) {
 	d, _, _ := createTestDB(t)
-	if _, err := d.Exec("INSERT INTO Track(id,title,path) VALUES(1,'before','one.mp3')"); err != nil {
+	if _, err := d.Exec("INSERT INTO Track(id,title,artist,path) VALUES(1,'before','Review artist','one.mp3')"); err != nil {
 		t.Fatal(err)
 	}
 	opts := FindReplaceOptions{Identifiers: []string{"1"}, Fields: []string{"title"}, Find: "before", Replacement: new("after")}
 	plan, err := PreviewFindReplace(t.Context(), d, opts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(plan.Tracks) != 1 || plan.Tracks[0].Title != "before" || plan.Tracks[0].Artist != "Review artist" {
+		t.Fatalf("preview is missing track identity: %+v", plan.Tracks)
 	}
 	if _, err := CheckFindReplace(t.Context(), d, opts); progress.ErrorCode(err) != "metadata_transform_stale" {
 		t.Fatalf("unreviewed preflight accepted: %v", err)

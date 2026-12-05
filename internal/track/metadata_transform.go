@@ -51,6 +51,7 @@ type MetadataChange struct {
 type TrackTransform struct {
 	TrackID int64            `json:"track_id"`
 	Title   string           `json:"title"`
+	Artist  string           `json:"artist"`
 	Changes []MetadataChange `json:"changes"`
 }
 
@@ -188,7 +189,7 @@ func (t metadataTransform) plan(ctx context.Context, q db.Executor, root string,
 			return nil, err
 		}
 		evidence = append(evidence, e)
-		tr := TrackTransform{TrackID: id, Title: e.Values[0].String, Changes: []MetadataChange{}}
+		tr := TrackTransform{TrackID: id, Title: e.Values[0].String, Artist: e.Values[1].String, Changes: []MetadataChange{}}
 		for _, field := range t.Fields {
 			before := e.Values[slices.Index(transformFields, field)]
 			if !before.Valid {
