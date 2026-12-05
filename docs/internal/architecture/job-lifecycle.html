@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
-  <meta name="generator" content="archify 3.3.1">
+  <meta name="generator" content="archify 3.3.2">
   <meta name="archify-reader-contract" content="declared-wide-v1">
   <title>HTTP job lifecycle Diagram</title>
   <script>
@@ -5149,7 +5149,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     .c-change-badge-added     { fill: color-mix(in srgb, var(--backend-stroke) 18%, var(--mask));  stroke: var(--backend-stroke); }
     .c-change-badge-modified  { fill: color-mix(in srgb, var(--cloud-stroke) 18%, var(--mask));    stroke: var(--cloud-stroke); }
     .c-change-badge-removed   { fill: color-mix(in srgb, var(--security-stroke) 18%, var(--mask)); stroke: var(--security-stroke); }
-    .c-change-swatch-removed { stroke-dasharray: 3,2; }
+    .c-change-swatch-removed { stroke-dasharray: 0.1,2.6; stroke-linecap: round; stroke-width: 1.4; }
     .c-change-swatch-unchanged { fill: var(--mask); stroke: var(--text-dim); }
     .t-change-added, .t-change-badge-added       { fill: var(--backend-stroke); }
     .t-change-modified, .t-change-badge-modified { fill: var(--cloud-stroke); }
@@ -5160,32 +5160,38 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
     svg [data-change="added"] > :is(rect, circle, ellipse, polygon, path)[class^="c-"]:not(.c-mask) {
       stroke: var(--backend-stroke);
-      stroke-width: 2.4;
+      stroke-width: 1.75;
     }
     svg [data-change="modified"] > :is(rect, circle, ellipse, polygon, path)[class^="c-"]:not(.c-mask) {
       stroke: var(--cloud-stroke);
-      stroke-width: 2.4;
+      stroke-width: 1.75;
     }
     svg [data-change="removed"] > :is(rect, circle, ellipse, polygon, path)[class^="c-"]:not(.c-mask) {
       stroke: var(--security-stroke);
       stroke-width: 1.6;
-      stroke-dasharray: 5,4;
+      /* Fine round dots: removal must not read as the security dash (5,5). */
+      stroke-dasharray: 0.1,3.4;
+      stroke-linecap: round;
     }
     svg rect[data-change="added"][data-graph-role],
     svg [data-change="added"] > rect.c-lane-wash,
-    svg [data-change="added"] > rect.c-lane-rule { stroke: var(--backend-stroke); stroke-width: 2; stroke-dasharray: none; }
+    svg [data-change="added"] > rect.c-lane-rule { stroke: var(--backend-stroke); stroke-width: 1.25; stroke-dasharray: none; }
     svg rect[data-change="modified"][data-graph-role],
     svg [data-change="modified"] > rect.c-lane-wash,
-    svg [data-change="modified"] > rect.c-lane-rule { stroke: var(--cloud-stroke); stroke-width: 2; stroke-dasharray: none; }
+    svg [data-change="modified"] > rect.c-lane-rule { stroke: var(--cloud-stroke); stroke-width: 1.25; stroke-dasharray: none; }
     svg rect[data-change="removed"][data-graph-role],
     svg [data-change="removed"] > rect.c-lane-wash,
-    svg [data-change="removed"] > rect.c-lane-rule { stroke: var(--security-stroke); stroke-width: 1.4; stroke-dasharray: 5,4; }
+    svg [data-change="removed"] > rect.c-lane-rule { stroke: var(--security-stroke); stroke-width: 1.4; stroke-dasharray: 0.1,3.4; stroke-linecap: round; }
     svg path[data-change="added"][data-edge-from],
-    svg [data-change="added"][data-edge-from] > path { stroke: var(--backend-stroke); stroke-width: 2.4; }
+    svg [data-change="added"][data-edge-from] > path { stroke: var(--backend-stroke); stroke-width: 1.75; }
     svg path[data-change="modified"][data-edge-from],
-    svg [data-change="modified"][data-edge-from] > path { stroke: var(--cloud-stroke); stroke-width: 2.4; }
+    svg [data-change="modified"][data-edge-from] > path { stroke: var(--cloud-stroke); stroke-width: 1.75; }
     svg path[data-change="removed"][data-edge-from],
-    svg [data-change="removed"][data-edge-from] > path { stroke: var(--security-stroke); stroke-width: 1.6; stroke-dasharray: 5,4; }
+    svg [data-change="removed"][data-edge-from] > path { stroke: var(--security-stroke); stroke-width: 1.6; stroke-dasharray: 0.1,3.4; stroke-linecap: round; }
+    /* A changed edge's label stays in ink; only its +/~/− prefix carries the
+       change colour, so the label never competes with the line's colour. */
+    svg [data-change]:not([data-change="unchanged"])[data-edge-from] > text:not([data-detail]):not([class*="t-change-badge"]),
+    svg [data-change]:not([data-change="unchanged"])[data-edge-from] > g > text:not([class*="t-change-badge"]) { fill: var(--text); }
     svg [data-change="removed"],
     svg text[data-change="removed"] { opacity: 0.62; }
     svg [data-change="removed"] > text[data-node-label],
@@ -5196,10 +5202,45 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     svg [data-class-row][data-change="removed"] > text { text-decoration: line-through; }
     svg [data-emphasis] > :is(rect, circle, ellipse, polygon, path)[class^="c-"]:not(.c-mask),
     svg path[data-emphasis][data-edge-from],
-    svg [data-emphasis][data-edge-from] > path { stroke-width: 3.2; }
+    svg [data-emphasis][data-edge-from] > path { stroke-width: 2.4; }
     svg [data-emphasis] > text[data-node-label] { font-weight: 800; }
     svg [data-change-context="subdued"] { opacity: 0.48; }
     svg [data-change-context="subdued"] > :is(rect, circle, ellipse, polygon, path)[class^="c-"]:not(.c-mask) { stroke-dasharray: none; }
+    /* Change-only colour. Once a diagram carries change marks, colour means change:
+       unchanged nodes turn neutral and changed nodes take the change colour as
+       border and tint, so a type colour can never be read as "added" or
+       "modified". The node type stays readable from its icon. Card presets style
+       nodes with very specific selectors, so these review rules are important.
+       Class, ERD and tree cards recolour through their own hue variables, and
+       waterfall bars keep their service tone: their rows carry the change. */
+    svg [data-node-id][data-change-context] > :is(rect, circle, ellipse, polygon, path):not(.c-mask, .wf-solid, .wf-span, .wf-open, .tree-root, .tree-branch, .tree-leaf, .cl-type, .er-table):is(.c-frontend, .c-backend, .c-database, .c-cloud, .c-security, .c-messagebus, .c-external) {
+      fill: color-mix(in srgb, var(--text-dim) 6%, var(--mask)) !important;
+      stroke: color-mix(in srgb, var(--text-dim) 72%, var(--mask)) !important;
+    }
+    svg [data-node-id][data-change="added"] > :is(rect, circle, ellipse, polygon, path):not(.c-mask, .wf-solid, .wf-span, .wf-open, .tree-root, .tree-branch, .tree-leaf, .cl-type, .er-table):is(.c-frontend, .c-backend, .c-database, .c-cloud, .c-security, .c-messagebus, .c-external) {
+      fill: color-mix(in srgb, var(--backend-stroke) 11%, var(--mask)) !important;
+      stroke: var(--backend-stroke) !important;
+    }
+    svg [data-node-id][data-change="modified"] > :is(rect, circle, ellipse, polygon, path):not(.c-mask, .wf-solid, .wf-span, .wf-open, .tree-root, .tree-branch, .tree-leaf, .cl-type, .er-table):is(.c-frontend, .c-backend, .c-database, .c-cloud, .c-security, .c-messagebus, .c-external) {
+      fill: color-mix(in srgb, var(--cloud-stroke) 12%, var(--mask)) !important;
+      stroke: var(--cloud-stroke) !important;
+    }
+    svg [data-node-id][data-change="removed"] > :is(rect, circle, ellipse, polygon, path):not(.c-mask, .wf-solid, .wf-span, .wf-open, .tree-root, .tree-branch, .tree-leaf, .cl-type, .er-table):is(.c-frontend, .c-backend, .c-database, .c-cloud, .c-security, .c-messagebus, .c-external) {
+      fill: color-mix(in srgb, var(--security-stroke) 7%, var(--mask)) !important;
+      stroke: var(--security-stroke) !important;
+    }
+    svg path[data-change-context][data-edge-from]:is(.a-emphasis, .a-security, .a-dashed),
+    svg [data-change-context][data-edge-from] > path:is(.a-emphasis, .a-security, .a-dashed) { stroke: var(--arrow); }
+    svg [data-change-context][data-edge-from] text:is(.t-edge-emphasis, .t-edge-security, .t-edge-dashed) { fill: var(--edge-label); }
+    /* Frame titles and unchanged frames drop their type tint too; a changed frame
+       keeps its change-coloured outline and badge. */
+    svg g[data-composition-frame-kind]:is([data-change], [data-change-context]) > [data-graph-role="structural-frame-label-mask"] {
+      fill: var(--mask) !important;
+      stroke: var(--lane-stroke) !important;
+    }
+    svg g[data-composition-frame-kind]:is([data-change], [data-change-context]) > text[data-boundary-label] { fill: var(--text-muted); }
+    svg rect[data-graph-role="structural-frame"][data-change-context]:is(.c-security-group, .c-region) { stroke: var(--lane-stroke); }
+    .c-activation-review { fill: color-mix(in srgb, var(--text-dim) 14%, var(--mask)); stroke: color-mix(in srgb, var(--text-dim) 80%, var(--mask)); }
 
     /* Stable semantic exploration hooks emitted by every renderer. */
     svg [data-node-id] {
@@ -6179,7 +6220,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / PLATE 04">
-      <svg viewBox="0 0 753 348" data-reader-fit="intrinsic-height" data-reader-fit-cards="" data-lifecycle-layout="main-path-v3" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="walk">
+      <svg viewBox="0 0 831 326" data-reader-fit="intrinsic-height" data-reader-fit-cards="" data-lifecycle-layout="main-path-v3" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="walk">
         <title id="archify-diagram-title">HTTP job lifecycle</title>
         <desc id="archify-diagram-description">A lifecycle diagram generated by Archify.</desc>
         <!-- Definitions -->
@@ -6209,106 +6250,106 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
         <!-- Transition paths -->
         <g data-graph-role="automatic-crossover" style="--step:0">
-          <path data-graph-role="automatic-crossover-underlay" d="M 196 60 L 324 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="queued" data-edge-to="running" data-edge-label="access acquired" data-edge-key="0" data-edge-id="queued-running" data-composition-points="196,60;324,60" data-composition-crossover="halo" data-composition-independent="true" d="M 196 60 L 324 60" class="a-emphasis" data-animate="edge" style="--step:0" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 196 60 L 402 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="queued" data-edge-to="running" data-edge-label="access or preparation starts" data-edge-key="0" data-edge-id="queued-running" data-composition-points="196,60;402,60" data-composition-crossover="halo" data-composition-independent="true" d="M 196 60 L 402 60" class="a-emphasis" data-animate="edge" style="--step:0" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:1">
-          <path data-graph-role="automatic-crossover-underlay" d="M 464 60 L 550 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="running" data-edge-to="succeeded" data-edge-label="no error" data-edge-key="1" data-edge-id="running-succeeded" data-composition-points="464,60;550,60" data-composition-crossover="halo" data-composition-independent="true" d="M 464 60 L 550 60" class="a-emphasis" data-animate="edge" style="--step:1" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 542 60 L 628 60" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="running" data-edge-to="succeeded" data-edge-label="no error" data-edge-key="1" data-edge-id="running-succeeded" data-composition-points="542,60;628,60" data-composition-crossover="halo" data-composition-independent="true" d="M 542 60 L 628 60" class="a-emphasis" data-animate="edge" style="--step:1" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:2">
-          <path data-graph-role="automatic-crossover-underlay" d="M 442 92 L 442 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="running" data-edge-to="failed" data-edge-label="operation error" data-edge-key="2" data-edge-id="running-failed" data-composition-points="442,92;442,184" data-composition-crossover="halo" data-composition-independent="true" d="M 442 92 L 442 184" class="a-security" data-animate="edge" style="--step:2" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 512.3 92 L 512.3 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="running" data-edge-to="failed" data-edge-label="operation error" data-edge-key="2" data-edge-id="running-failed" data-composition-points="512.3,92;512.3,184" data-composition-crossover="halo" data-composition-independent="true" d="M 512.3 92 L 512.3 184" class="a-security" data-animate="edge" style="--step:2" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:3">
-          <path data-graph-role="automatic-crossover-underlay" d="M 174 92 L 174 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="queued" data-edge-to="cancelled" data-edge-label="cancel while waiting" data-edge-key="3" data-edge-id="queued-cancelled" data-composition-points="174,92;174,184" data-composition-crossover="halo" data-composition-independent="true" d="M 174 92 L 174 184" class="a-dashed" data-animate="edge" style="--step:3" stroke-width="1.2" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 174 92 L 174 114 Q 174 126 186 126 L 195.8 126 Q 207.8 126 207.8 138 L 207.8 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="queued" data-edge-to="cancelled" data-edge-label="cancel while waiting" data-edge-key="3" data-edge-id="queued-cancelled" data-composition-points="174,92;174,126;207.8,126;207.8,184" data-composition-crossover="halo" data-composition-independent="true" d="M 174 92 L 174 114 Q 174 126 186 126 L 195.8 126 Q 207.8 126 207.8 138 L 207.8 184" class="a-dashed" data-animate="edge" style="--step:3" stroke-width="1.2" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:4">
-          <path data-graph-role="automatic-crossover-underlay" d="M 346 92 L 346 114 Q 346 126 334 126 L 307.3 126 Q 295.3 126 295.3 138 L 295.3 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="running" data-edge-to="cancelled" data-edge-label="error + cancellation" data-edge-key="4" data-edge-id="running-cancelled" data-composition-points="346,92;346,126;295.3,126;295.3,184" data-composition-crossover="halo" data-composition-independent="true" d="M 346 92 L 346 114 Q 346 126 334 126 L 307.3 126 Q 295.3 126 295.3 138 L 295.3 184" class="a-dashed" data-animate="edge" style="--step:4" stroke-width="1.2" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 424 92 L 424 114 Q 424 126 412 126 L 365.8 126 Q 353.8 126 353.8 138 L 353.8 184" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="running" data-edge-to="cancelled" data-edge-label="error + cancellation" data-edge-key="4" data-edge-id="running-cancelled" data-composition-points="424,92;424,126;353.8,126;353.8,184" data-composition-crossover="halo" data-composition-independent="true" d="M 424 92 L 424 114 Q 424 126 412 126 L 365.8 126 Q 353.8 126 353.8 138 L 353.8 184" class="a-dashed" data-animate="edge" style="--step:4" stroke-width="1.2" marker-end="url(#arrowhead-dashed)"/>
         </g>
 
 
         <!-- States -->
-        <g id="node-queued" data-node-id="queued" data-node-label="Queued" tabindex="0" role="button" aria-label="Focus Queued, wait for access, Lifecycle state" aria-pressed="false" data-node-kind="start" data-node-sublabel="wait for access" data-node-context="Lifecycle state">
-          <title>Queued · wait for access · Lifecycle state</title>
+        <g id="node-queued" data-node-id="queued" data-node-label="Queued" tabindex="0" role="button" aria-label="Focus Queued, wait to start, Lifecycle state" aria-pressed="false" data-node-kind="start" data-node-sublabel="wait to start" data-node-context="Lifecycle state">
+          <title>Queued · wait to start · Lifecycle state</title>
           <rect x="56" y="28" width="140" height="64" rx="8" class="c-mask"/>
           <rect x="56" y="28" width="140" height="64" rx="8" class="c-frontend" data-animate="node" style="--step:0" stroke-width="1.5"/>
           <g aria-hidden="true" data-lifecycle-initial-marker=""><circle cx="30" cy="60" r="4.5" style="fill: var(--arrow-emphasis)"/><path d="M 34.5 60 L 49 60" class="a-emphasis" stroke-width="1.4"/><path d="M 48 56.5 L 55 60 L 48 63.5 Z" style="fill: var(--arrow-emphasis)"/></g>
           
           <text data-node-label="" data-detail-anchor="" x="126" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Queued</text>
-          <text data-detail="context" x="126" y="73" class="t-muted" font-size="9" text-anchor="middle">wait for access</text>
+          <text data-detail="context" x="126" y="73" class="t-muted" font-size="9" text-anchor="middle">wait to start</text>
         </g>
 
         <g id="node-running" data-node-id="running" data-node-label="Running" tabindex="0" role="button" aria-label="Focus Running, execute operation, Lifecycle state" aria-pressed="false" data-node-kind="active" data-node-sublabel="execute operation" data-node-context="Lifecycle state">
           <title>Running · execute operation · Lifecycle state</title>
-          <rect x="324" y="28" width="140" height="64" rx="8" class="c-mask"/>
-          <rect x="324" y="28" width="140" height="64" rx="8" class="c-frontend" data-animate="node" style="--step:1" stroke-width="1.5"/>
+          <rect x="402" y="28" width="140" height="64" rx="8" class="c-mask"/>
+          <rect x="402" y="28" width="140" height="64" rx="8" class="c-frontend" data-animate="node" style="--step:1" stroke-width="1.5"/>
           
-          <text data-node-label="" data-detail-anchor="" x="394" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Running</text>
-          <text data-detail="context" x="394" y="73" class="t-muted" font-size="9" text-anchor="middle">execute operation</text>
+          <text data-node-label="" data-detail-anchor="" x="472" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Running</text>
+          <text data-detail="context" x="472" y="73" class="t-muted" font-size="9" text-anchor="middle">execute operation</text>
         </g>
 
         <g id="node-succeeded" data-node-id="succeeded" data-node-label="Succeeded" tabindex="0" role="button" aria-label="Focus Succeeded, result + history ID, Lifecycle state" aria-pressed="false" data-node-kind="success" data-node-sublabel="result + history ID" data-node-context="Lifecycle state">
           <title>Succeeded · result + history ID · Lifecycle state</title>
-          <rect x="550" y="28" width="147" height="64" rx="8" class="c-mask"/>
-          <rect x="550" y="28" width="147" height="64" rx="8" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
-          <rect x="553" y="31" width="141" height="58" rx="5" class="c-backend" style="fill: none" stroke-width="1"/>
-          <g aria-hidden="true" data-semantic-sigil="success" class="semantic-sigil s-backend" transform="translate(556 34) scale(0.6875)">
+          <rect x="628" y="28" width="147" height="64" rx="8" class="c-mask"/>
+          <rect x="628" y="28" width="147" height="64" rx="8" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
+          <rect x="631" y="31" width="141" height="58" rx="5" class="c-backend" style="fill: none" stroke-width="1"/>
+          <g aria-hidden="true" data-semantic-sigil="success" class="semantic-sigil s-backend" transform="translate(634 34) scale(0.6875)">
             <circle cx="8" cy="8" r="5.3"/>
             <path d="m5.2 8 1.8 1.8 3.8-4"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="622.6" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Succeeded</text>
-          <text data-detail="context" x="623.5" y="73" class="t-muted" font-size="9" text-anchor="middle">result + history ID</text>
+          <text data-node-label="" data-detail-anchor="" x="700.6" y="55" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Succeeded</text>
+          <text data-detail="context" x="701.5" y="73" class="t-muted" font-size="9" text-anchor="middle">result + history ID</text>
         </g>
 
         <g id="node-failed" data-node-id="failed" data-node-label="Failed" tabindex="0" role="button" aria-label="Focus Failed, error; result if available, Lifecycle state" aria-pressed="false" data-node-kind="failure" data-node-sublabel="error; result if available" data-node-context="Lifecycle state">
           <title>Failed · error; result if available · Lifecycle state</title>
-          <rect x="361.25" y="184" width="185" height="64" rx="8" class="c-mask"/>
-          <rect x="361.25" y="184" width="185" height="64" rx="8" class="c-security" data-animate="node" style="--step:3" stroke-width="1.5"/>
-          <rect x="364.25" y="187" width="179" height="58" rx="5" class="c-security" style="fill: none" stroke-width="1"/>
-          <g aria-hidden="true" data-semantic-sigil="failure" class="semantic-sigil s-security" transform="translate(367.25 190) scale(0.6875)">
+          <rect x="419.75" y="184" width="185" height="64" rx="8" class="c-mask"/>
+          <rect x="419.75" y="184" width="185" height="64" rx="8" class="c-security" data-animate="node" style="--step:3" stroke-width="1.5"/>
+          <rect x="422.75" y="187" width="179" height="58" rx="5" class="c-security" style="fill: none" stroke-width="1"/>
+          <g aria-hidden="true" data-semantic-sigil="failure" class="semantic-sigil s-security" transform="translate(425.75 190) scale(0.6875)">
             <circle cx="8" cy="8" r="5.3"/>
             <path d="m5.7 5.7 4.6 4.6m0-4.6-4.6 4.6"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="453.75" y="211" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Failed</text>
-          <text data-detail="context" x="453.75" y="229" class="t-muted" font-size="9" text-anchor="middle">error; result if available</text>
+          <text data-node-label="" data-detail-anchor="" x="512.25" y="211" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Failed</text>
+          <text data-detail="context" x="512.25" y="229" class="t-muted" font-size="9" text-anchor="middle">error; result if available</text>
         </g>
 
         <g id="node-cancelled" data-node-id="cancelled" data-node-label="Cancelled" tabindex="0" role="button" aria-label="Focus Cancelled, cancel; result if available, Lifecycle state" aria-pressed="false" data-node-kind="neutral" data-node-sublabel="cancel; result if available" data-node-context="Lifecycle state">
           <title>Cancelled · cancel; result if available · Lifecycle state</title>
-          <rect x="127.25" y="184" width="190" height="64" rx="8" class="c-mask"/>
-          <rect x="127.25" y="184" width="190" height="64" rx="8" class="c-external" data-animate="node" style="--step:4" stroke-width="1.5"/>
-          <rect x="130.25" y="187" width="184" height="58" rx="5" class="c-external" style="fill: none" stroke-width="1"/>
-          <g aria-hidden="true" data-semantic-sigil="stop" class="semantic-sigil s-external" transform="translate(133.25 190) scale(0.6875)">
+          <rect x="185.75" y="184" width="190" height="64" rx="8" class="c-mask"/>
+          <rect x="185.75" y="184" width="190" height="64" rx="8" class="c-external" data-animate="node" style="--step:4" stroke-width="1.5"/>
+          <rect x="188.75" y="187" width="184" height="58" rx="5" class="c-external" style="fill: none" stroke-width="1"/>
+          <g aria-hidden="true" data-semantic-sigil="stop" class="semantic-sigil s-external" transform="translate(191.75 190) scale(0.6875)">
             <circle cx="8" cy="8" r="5.3"/>
             <rect x="6.1" y="6.1" width="3.8" height="3.8" rx=".5" class="sigil-fill"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="222.25" y="211" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Cancelled</text>
-          <text data-detail="context" x="222.25" y="229" class="t-muted" font-size="9" text-anchor="middle">cancel; result if available</text>
+          <text data-node-label="" data-detail-anchor="" x="280.75" y="211" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Cancelled</text>
+          <text data-detail="context" x="280.75" y="229" class="t-muted" font-size="9" text-anchor="middle">cancel; result if available</text>
         </g>
 
         <!-- Transition labels -->
-        <g data-detail="context" data-edge-from="queued" data-edge-to="running" data-edge-label="access acquired" data-edge-key="0" data-edge-id="queued-running">
-          <rect x="209" y="38" width="102" height="16" rx="4" class="c-mask"/>
-          <text x="260" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">access acquired</text>
+        <g data-detail="context" data-edge-from="queued" data-edge-to="running" data-edge-label="access or preparation starts" data-edge-key="0" data-edge-id="queued-running">
+          <rect x="209" y="38" width="180" height="16" rx="4" class="c-mask"/>
+          <text x="299" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">access or preparation starts</text>
         </g>
         <g data-detail="context" data-edge-from="running" data-edge-to="succeeded" data-edge-label="no error" data-edge-key="1" data-edge-id="running-succeeded">
-          <rect x="477" y="38" width="60" height="16" rx="4" class="c-mask"/>
-          <text x="507" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">no error</text>
+          <rect x="555" y="38" width="60" height="16" rx="4" class="c-mask"/>
+          <text x="585" y="49.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">no error</text>
         </g>
         <g data-detail="context" data-edge-from="running" data-edge-to="failed" data-edge-label="operation error" data-edge-key="2" data-edge-id="running-failed">
-          <rect x="334" y="140" width="102" height="16" rx="4" class="c-mask"/>
-          <text x="385" y="151.5" class="t-edge-security" font-size="10" text-anchor="middle">operation error</text>
+          <rect x="518.3" y="130" width="102" height="16" rx="4" class="c-mask"/>
+          <text x="569.3" y="141.5" class="t-edge-security" font-size="10" text-anchor="middle">operation error</text>
         </g>
         <g data-detail="context" data-edge-from="queued" data-edge-to="cancelled" data-edge-label="cancel while waiting" data-edge-key="3" data-edge-id="queued-cancelled">
-          <rect x="36" y="130" width="132" height="16" rx="4" class="c-mask"/>
-          <text x="102" y="141.5" class="t-edge-dashed" font-size="10" text-anchor="middle">cancel while waiting</text>
+          <rect x="69.80000000000001" y="147" width="132" height="16" rx="4" class="c-mask"/>
+          <text x="135.8" y="158.5" class="t-edge-dashed" font-size="10" text-anchor="middle">cancel while waiting</text>
         </g>
         <g data-detail="context" data-edge-from="running" data-edge-to="cancelled" data-edge-label="error + cancellation" data-edge-key="4" data-edge-id="running-cancelled">
-          <rect x="208" y="101" width="132" height="16" rx="4" class="c-mask"/>
-          <text x="274" y="112.5" class="t-edge-dashed" font-size="10" text-anchor="middle">error + cancellation</text>
+          <rect x="359.8" y="147" width="132" height="16" rx="4" class="c-mask"/>
+          <text x="425.8" y="158.5" class="t-edge-dashed" font-size="10" text-anchor="middle">error + cancellation</text>
         </g>
 
         <!-- Legend -->
@@ -6334,9 +6375,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
             <rect x="562" y="286" width="14" height="9" rx="2" class="c-external" stroke-width="1"/>
             <text x="584" y="294" class="t-muted" font-size="10" font-weight="500">neutral</text>
           </g>
-          <g data-legend-semantic-kind="final" data-legend-x="40" data-legend-baseline="316" data-legend-width="93">
-            <rect x="40" y="308" width="14" height="9" rx="2" class="c-external" stroke-width="1"/><rect x="42.5" y="310.5" width="9" height="4" rx="1" class="c-external" style="fill: none" stroke-width="0.8"/>
-            <text x="64" y="316" class="t-muted" font-size="10" font-weight="500">final state</text>
+          <g data-legend-semantic-kind="final" data-legend-x="671" data-legend-baseline="294" data-legend-width="93">
+            <rect x="671" y="286" width="14" height="9" rx="2" class="c-external" stroke-width="1"/><rect x="673.5" y="288.5" width="9" height="4" rx="1" class="c-external" style="fill: none" stroke-width="0.8"/>
+            <text x="695" y="294" class="t-muted" font-size="10" font-weight="500">final state</text>
           </g>
         </g>
       </svg>
@@ -6713,6 +6754,18 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <li>Committed source evidence 6ff19b8: internal/api/operations.go (bind), internal/api/jobs.go (evictFinished); 41a6341: internal/api/limits.go, internal/api/operations.go (checkLimits); 1529216: internal/progress/progress.go (Item, Range), internal/api/media_batch.go, internal/staging/import.go. No new scheduler state or durable job storage is introduced.</li>
         </ul>
       </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>Reviewed mix downloads before collection access</h3>
+        </div>
+        <ul>
+          <li>A reviewed Fetch mix import starts running during preparation. It validates the selected sources and checks Desktop before downloading. If a playlist was selected, a short collection read checks the playlist and existing tracks, then releases access during the downloads.</li>
+          <li>The same running job reports mix.waiting while it acquires write access. If it is cancelled or refused before import, the final receipt keeps any completed preparation result, and downloaded files remain in Staging.</li>
+          <li>Committed source evidence 6b272dd52be9be690b299369555bfd18ca48a13d: internal/api/jobs.go:276–304; internal/api/operations.go:302–327; internal/api/mix_plan.go:141–180.</li>
+        </ul>
+      </div>
     </div>
     <nav class="node-outline no-print" id="node-outline" hidden aria-labelledby="node-outline-title">
       <div class="node-outline-head">
@@ -6777,7 +6830,101 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         </button>
       </div>
     </details>
-  </footer>
+  <!-- archify-update-notice:start --><style data-archify-update-notice-style="">.archify-update-notice{display:flex;justify-content:center;box-sizing:border-box;width:100%;margin:16px 0 20px;grid-column:1/-1;flex:1 0 100%;font:500 11px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:0;text-align:center}
+.page-feedback>.archify-update-notice{margin:0}
+.archify-update-notice[data-header]{position:absolute;width:max-content;margin:0;z-index:10}
+.archify-update-notice__pill{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;column-gap:8px;row-gap:2px;box-sizing:border-box;width:max-content;max-width:calc(100% - 32px);padding:2px 2px 2px 12px;border:1px solid rgba(100,116,139,.30);border-radius:14px;background:rgba(255,255,255,.88);color:#475569}
+.archify-update-notice[data-header] .archify-update-notice__pill{flex-wrap:nowrap;max-width:none;white-space:nowrap}
+.archify-update-notice__link,.archify-update-notice__copy{color:#0f766e;text-decoration:underline;text-underline-offset:2px}
+.archify-update-notice__copy{font:inherit;background:none;border:0;padding:0;cursor:pointer}
+.archify-update-notice__close{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:999px;color:#64748b;cursor:pointer;font-size:14px;line-height:1}
+.archify-update-notice__close:hover{background:rgba(100,116,139,.16)}
+.archify-update-notice__close:focus-within{outline:2px solid currentColor;outline-offset:1px}
+.archify-update-notice__dismiss{position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+.archify-update-notice:has(.archify-update-notice__dismiss:checked){display:none}
+html[data-theme="dark"] .archify-update-notice__pill{background:rgba(15,23,42,.80);color:#cbd5e1;border-color:rgba(148,163,184,.28)}
+html[data-theme="dark"] :is(.archify-update-notice__link,.archify-update-notice__copy){color:#5eead4}
+html[data-theme="dark"] .archify-update-notice__close{color:#94a3b8}
+@media (prefers-color-scheme:dark){html:not([data-theme]) .archify-update-notice__pill{background:rgba(15,23,42,.80);color:#cbd5e1;border-color:rgba(148,163,184,.28)}html:not([data-theme]) :is(.archify-update-notice__link,.archify-update-notice__copy){color:#5eead4}}
+html .archify-update-notice[data-header] .archify-update-notice__pill{border-color:color-mix(in srgb,var(--panel-border,#94a3b8) 85%,transparent);background:color-mix(in srgb,var(--panel,#fff) 78%,transparent);box-shadow:0 1px 2px rgba(15,23,42,.04),0 8px 20px -14px rgba(15,23,42,.22);backdrop-filter:blur(12px)}
+html[data-present="true"] .archify-update-notice,html[data-embed="true"] .archify-update-notice{display:none}
+@media (min-width:1080px){html:not([data-present="true"], [data-embed="true"]):has(.archify-update-notice[data-viewer]) .header-row{width:fit-content;max-width:100%}}
+@media print{.archify-update-notice{display:none!important}}</style>
+<div class="archify-update-notice no-print" data-archify-update-notice="" data-installed-version="3.3.2" data-available-version="3.3.4" role="note" aria-label="Archify update"><div class="archify-update-notice__pill"><span class="archify-update-notice__text">↑ Archify 3.3.4 available</span><button class="archify-update-notice__copy" type="button" hidden data-prompt="Update my installed Archify skill to 3.3.4 (confirm my current install method and scope first, then follow https://archify.si/llms.txt)." data-copied-label="Copied for Agent"><span aria-live="polite">Copy update prompt</span></button><a class="archify-update-notice__link" href="https://github.com/tt-a1i/archify/releases/tag/v3.3.4" target="_blank" rel="noopener noreferrer">Notes</a><label class="archify-update-notice__close" title="Dismiss update notice"><input class="archify-update-notice__dismiss" type="checkbox" aria-label="Dismiss update notice"><span aria-hidden="true">×</span></label></div><script>(() => {
+  const notice = document.currentScript.parentElement;
+  const copy = notice.querySelector('.archify-update-notice__copy');
+  const label = copy.firstElementChild;
+  const originalLabel = label.textContent;
+  let resetLabel;
+  copy.hidden = false;
+  copy.addEventListener('click', async () => {
+    const prompt = copy.dataset.prompt;
+    try {
+      await navigator.clipboard.writeText(prompt);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = prompt;
+      textarea.readOnly = true;
+      textarea.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0';
+      document.body.append(textarea);
+      textarea.focus({ preventScroll: true });
+      textarea.select();
+      try {
+        if (!document.execCommand('copy')) return;
+      } catch {
+        return;
+      } finally {
+        textarea.remove();
+        copy.focus({ preventScroll: true });
+      }
+    }
+    label.textContent = copy.dataset.copiedLabel;
+    copy.dataset.copied = 'true';
+    clearTimeout(resetLabel);
+    resetLabel = setTimeout(() => {
+      label.textContent = originalLabel;
+      delete copy.dataset.copied;
+    }, 2000);
+  });
+
+  const header = document.querySelector('.header');
+  const toolbar = document.querySelector('.toolbar');
+  const title = header?.querySelector('h1');
+  const root = document.documentElement;
+  if (!title || !toolbar || root.matches('[data-archify-artifact="explainer"], [data-hosted="explainer"]')) return;
+  const row = title.closest('.header-row') || title;
+  const footer = notice.parentElement;
+  notice.dataset.viewer = '';
+  const wide = matchMedia('(min-width: 1080px)');
+  const pill = notice.firstElementChild;
+  function dock() {
+    if (!notice.isConnected) {
+      observer.disconnect();
+      return;
+    }
+    const box = pill.getBoundingClientRect();
+    if (!box.width) return;
+    const heading = row.getBoundingClientRect();
+    const left = Math.max(heading.right, title.getBoundingClientRect().right) + 12;
+    const right = toolbar.getBoundingClientRect().left - 12;
+    if (!wide.matches || right - left < box.width) {
+      if (notice.hasAttribute('data-header')) {
+        delete notice.dataset.header;
+        footer.append(notice);
+      }
+      return;
+    }
+    notice.style.left = (left + (right - left - box.width) / 2 + scrollX) + 'px';
+    notice.style.top = (heading.top + (heading.height - box.height) / 2 + scrollY) + 'px';
+    if (!notice.hasAttribute('data-header')) {
+      notice.dataset.header = '';
+      document.body.append(notice);
+    }
+  }
+  const observer = new ResizeObserver(() => requestAnimationFrame(dock));
+  for (const element of new Set([root, header, row, title, toolbar, pill])) observer.observe(element);
+})();</script></div><!-- archify-update-notice:end -->
+</footer>
 
 
   <script>
@@ -8147,6 +8294,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         var vb = svg.viewBox.baseVal;
         var scale = Math.min(1, 1280 / vb.width);
         var data = serializeSvg(scale);
+        var sequence = Archify.motionGovernor && Archify.motionGovernor.sequenceRecordingPlan
+          ? Archify.motionGovernor.sequenceRecordingPlan() : null;
+        // Keep the requested WebM duration. Scale the complete live Sequence
+        // cycle into it so handoffs and the final arrival remain visible.
+        var secondsPerPlanSecond = sequence ? duration / (1000 * sequence.cycle) : 1;
 
         function createMotionScene(root) {
           var rootMatrix = root.getCTM ? root.getCTM() : null;
@@ -8188,27 +8340,33 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           }
 
           var edges = Array.prototype.slice.call(root.querySelectorAll('[data-animate="edge"]')).map(function (element, index) {
+            var cue = sequence && sequence.edges.get(element);
+            if (sequence && !cue) return null;
             var computed = getComputedStyle(element);
             return {
               points: samplesFor(element),
               color: computed.stroke && computed.stroke !== 'none' ? computed.stroke : '#22d3ee',
               width: Math.max(1.5, parseFloat(computed.strokeWidth) || 1.5),
-              delay: Math.min(12, authoredStep(element, index)) * 0.16
+              delay: cue ? cue.depart * secondsPerPlanSecond : Math.min(12, authoredStep(element, index)) * 0.16,
+              travel: cue ? cue.travel * secondsPerPlanSecond : 1.75
             };
-          }).filter(function (edge) { return edge.points.length > 1; });
+          }).filter(function (edge) { return edge && edge.points.length > 1; });
 
           var nodes = Array.prototype.slice.call(root.querySelectorAll('[data-node-id][data-animate="node"]')).map(function (element, index) {
             var box;
             try { box = element.getBBox(); } catch (_) { return null; }
             var painted = element.querySelector('[class*="c-"]') || element;
             var computed = getComputedStyle(painted);
+            var windows = sequence && sequence.nodes[element.getAttribute('data-node-id')];
             return {
               x: box.x,
               y: box.y,
               width: box.width,
               height: box.height,
               color: computed.stroke && computed.stroke !== 'none' ? computed.stroke : '#22d3ee',
-              delay: Math.min(12, authoredStep(element, index)) * 0.16
+              pulses: sequence ? (windows || []).map(function (window) {
+                return { delay: window.start * secondsPerPlanSecond, duration: 0.35 * secondsPerPlanSecond };
+              }) : [{ delay: Math.min(12, authoredStep(element, index)) * 0.16, duration: 2.6 }]
             };
           }).filter(Boolean);
 
@@ -8248,8 +8406,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           ctx.translate(-motionScene.x, -motionScene.y);
 
           motionScene.edges.forEach(function (edge) {
-            var duration = 1.75;
-            var progress = (elapsed - edge.delay) / duration;
+            var progress = (elapsed - edge.delay) / edge.travel;
             if (progress < 0 || progress > 1) return;
             var head = Math.max(0, Math.min(1, progress));
             var tail = Math.max(0, head - 0.24);
@@ -8281,9 +8438,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           });
 
           motionScene.nodes.forEach(function (node) {
-            var progress = (elapsed - node.delay) / 2.6;
-            if (progress < 0 || progress > 1) return;
-            var pulse = Math.sin(Math.PI * progress);
+            var pulse = node.pulses.reduce(function (peak, window) {
+              var progress = (elapsed - window.delay) / window.duration;
+              return progress < 0 || progress > 1 ? peak : Math.max(peak, Math.sin(Math.PI * progress));
+            }, 0);
             if (pulse <= 0.02) return;
             ctx.save();
             ctx.strokeStyle = node.color;
@@ -8796,6 +8954,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       var entryStarted = false;
       var entryPending = new Set();
       var flowCount = 0;
+      var sequencePlan = null;
 
       // Runtime decoration carries geometry and tree visibility only. Keep each
       // flow beside its authored edge so transforms, clipping and crossover
@@ -9149,6 +9308,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           }
           var record = {
             index: records.length,
+            shape: shape,
             len: len,
             from: shape.getAttribute('data-edge-from') || shape.getAttribute('data-composition-edge-from') || '',
             to: shape.getAttribute('data-edge-to') || shape.getAttribute('data-composition-edge-to') || '',
@@ -9229,6 +9389,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         var active = records.filter(function (record) { return record.active; });
         if (!active.length && !extras.length) return;
         var cycle = Math.max(RELAY.minCycle, span + RELAY.land + RELAY.rest);
+        if (choreography === 'sequence') {
+          sequencePlan = {
+            cycle: cycle,
+            edges: new Map(active.map(function (record) {
+              return [record.shape, { depart: record.depart, travel: record.travel }];
+            })),
+            nodes: windows
+          };
+        }
         writeKeyframes(active, windows, extras, cycle);
         svg.style.setProperty('--flow-cycle', cycle.toFixed(3) + 's');
         html.style.setProperty('--flow-cycle-chrome', cycle.toFixed(3) + 's');
@@ -9472,6 +9641,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
       return {
         capable: true,
+        sequenceRecordingPlan: function () { return sequencePlan; },
         pause: function () { return setPaused(true); },
         resume: function () { return setPaused(false); },
         toggle: function () { return setPaused(!readerPaused); },

@@ -22,7 +22,7 @@
       "id": "queued",
       "type": "start",
       "label": "Queued",
-      "sublabel": "wait for access",
+      "sublabel": "wait to start",
       "sources": [
         {
           "path": "internal/api/jobs.go",
@@ -119,7 +119,7 @@
       "id": "queued-running",
       "from": "queued",
       "to": "running",
-      "label": "access acquired"
+      "label": "access or preparation starts"
     },
     {
       "id": "running-succeeded",
@@ -283,6 +283,15 @@
         "The operation catalog publishes limits, the most items each list parameter accepts in one job. Bind refuses a longer list before a job exists, with HTTP 400 and batch_limit_exceeded.",
         "Progress phases are stable IDs. Item events of batch phases carry processed and total counts, failed items included; a range without a parent observer leaves progress off.",
         "Committed source evidence 6ff19b8: internal/api/operations.go (bind), internal/api/jobs.go (evictFinished); 41a6341: internal/api/limits.go, internal/api/operations.go (checkLimits); 1529216: internal/progress/progress.go (Item, Range), internal/api/media_batch.go, internal/staging/import.go. No new scheduler state or durable job storage is introduced."
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Reviewed mix downloads before collection access",
+      "items": [
+        "A reviewed Fetch mix import starts running during preparation. It validates the selected sources and checks Desktop before downloading. If a playlist was selected, a short collection read checks the playlist and existing tracks, then releases access during the downloads.",
+        "The same running job reports mix.waiting while it acquires write access. If it is cancelled or refused before import, the final receipt keeps any completed preparation result, and downloaded files remain in Staging.",
+        "Committed source evidence 6b272dd52be9be690b299369555bfd18ca48a13d: internal/api/jobs.go:276–304; internal/api/operations.go:302–327; internal/api/mix_plan.go:141–180."
       ]
     }
   ]

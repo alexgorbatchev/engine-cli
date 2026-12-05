@@ -656,6 +656,15 @@
         "Creation validates the native sibling graph, checks logical parent/name uniqueness, appends a UUID by terminal identity and inserts native rules with creation time in one transaction. Update preserves links and edit time; unchanged original-index rows retain native date boundaries and versions. Unchanged documents retain their bytes. Rename also normalizes NULL and empty root parents when checking name collisions.",
         "Committed source evidence dd7e2e8056ba038513795892e0549ec52584bb5e: internal/api/smartlist_rules.go:14\u201338; internal/smartlist/store.go:83\u2013187; internal/smartlist/rules.go; internal/playlist/smartlist_rename.go. Captured Desktop fixtures and recovered parser/editor source establish the persisted encoding contract without claiming a new Desktop run. Membership evaluation remains a separate read contract. No new store, actor or publication owner is introduced."
       ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Reviewed mix import and playlist placement",
+      "items": [
+        "Source validation and staging downloads happen before the collection owner and its Before snapshot. Once the protected apply starts, it rechecks the destination and selected existing matches. A refusal preserves the staged downloads and leaves the collection untouched.",
+        "After its last cancellation check the operation imports ready downloads, places imported and selected existing tracks in source order, and optionally analyzes the imports. These steps finish under the same write owner, with one history entry that records actual changes. Undo reverses the collection and playlist changes and restores imported items to Staging.",
+        "Committed source evidence 6b272dd52be9be690b299369555bfd18ca48a13d: internal/api/mix_plan.go:148–180, 234–321; internal/api/operations.go:302–327, 332–400."
+      ]
     }
   ]
 }
