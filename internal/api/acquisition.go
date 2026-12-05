@@ -188,9 +188,7 @@ func (s *Server) acquisitionOperations() []operation {
 			}
 			return s.importAcquisition(ctx, r.Item.ID, p.ToPlaylist, p.importAnalysis, r)
 		}),
-		defineEffect("mix.inspect", "read", []string{"query"}, func(ctx context.Context, p mixLookupParams) (any, error) {
-			return s.acquisitionService().InspectMix(ctx, acquisition.MixRequest{Query: p.Query, Options: p.options()}, false)
-		}),
+		defineEffect("mix.inspect", "read", []string{"query"}, s.inspectMix),
 		defineEffect("mix.candidates", "read", []string{"query"}, func(ctx context.Context, p mixLookupParams) (any, error) {
 			r, err := s.acquisitionService().MixCandidates(ctx, acquisition.MixRequest{Query: p.Query, Options: p.options()})
 			if err != nil {

@@ -18,13 +18,15 @@ type MixOptions struct {
 	SkipMetadata bool   `json:"skip_metadata"`
 }
 type MixTrack struct {
-	Index      int    `json:"index"`
-	Artist     string `json:"artist"`
-	Title      string `json:"title"`
-	Status     string `json:"status"`
-	OutputFile string `json:"output_file,omitempty"`
-	Error      string `json:"error,omitempty"`
-	ErrorCode  string `json:"error_code,omitempty"`
+	Index      int     `json:"index"`
+	Artist     string  `json:"artist"`
+	Title      string  `json:"title"`
+	Status     string  `json:"status"`
+	Timestamp  string  `json:"timestamp,omitempty"`
+	Duration   float64 `json:"duration,omitempty"`
+	OutputFile string  `json:"output_file,omitempty"`
+	Error      string  `json:"error,omitempty"`
+	ErrorCode  string  `json:"error_code,omitempty"`
 }
 type MixCandidate struct {
 	Title string `json:"title"`

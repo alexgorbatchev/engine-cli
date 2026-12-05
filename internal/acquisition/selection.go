@@ -35,15 +35,20 @@ type Selection[T any] struct {
 	Result         T      `json:"result"`
 }
 type selectionRecord struct {
-	Kind    string          `json:"kind"`
-	Request json.RawMessage `json:"request"`
-	URLs    []string        `json:"urls"`
+	Kind    string             `json:"kind"`
+	Request json.RawMessage    `json:"request"`
+	URLs    []string           `json:"urls,omitempty"`
+	Plan    *acquire.MixResult `json:"plan,omitempty"`
 }
 
 func (s Service) selectionDirectory() string {
 	return filepath.Join(s.Library, ".engine-cli", "acquisition-selections")
 }
 func (s Service) saveSelection(ctx context.Context, kind string, request any, urls []string) (string, error) {
+	return s.writeSelection(ctx, kind, request, urls, nil)
+}
+
+func (s Service) writeSelection(ctx context.Context, kind string, request any, urls []string, plan *acquire.MixResult) (string, error) {
 	data, err := json.Marshal(request)
 	if err != nil {
 		return "", err
@@ -54,7 +59,7 @@ func (s Service) saveSelection(ctx context.Context, kind string, request any, ur
 	}
 	token := hex.EncodeToString(random)
 	path := filepath.Join(s.selectionDirectory(), token+".json")
-	if err := sidecar.WriteJSON(ctx, path, selectionRecord{Kind: kind, Request: data, URLs: urls}); err != nil {
+	if err := sidecar.WriteJSON(ctx, path, selectionRecord{Kind: kind, Request: data, URLs: urls, Plan: plan}); err != nil {
 		return "", err
 	}
 	s.pruneSelections(time.Now(), token)
@@ -92,32 +97,48 @@ func (s Service) pruneSelections(now time.Time, keep string) {
 		_ = os.Remove(filepath.Join(s.selectionDirectory(), file.name))
 	}
 }
-func (s Service) ValidateSelection(ctx context.Context, token, kind string, request any, url string) error {
+func (s Service) readSelection(ctx context.Context, token string) (selectionRecord, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return selectionRecord{}, err
 	}
 	decoded, err := hex.DecodeString(token)
 	if err != nil || len(decoded) != 32 {
-		return selectionError("invalid_selection_token", "invalid selection_token")
+		return selectionRecord{}, selectionError("invalid_selection_token", "invalid selection_token")
 	}
 	root, err := os.OpenRoot(s.selectionDirectory())
 	if errors.Is(err, fs.ErrNotExist) {
-		return selectionError("selection_expired", "selection_token not found; search again")
+		return selectionRecord{}, selectionError("selection_expired", "selection_token not found; search again")
 	}
 	if err != nil {
-		return err
+		return selectionRecord{}, err
 	}
 	defer root.Close()
-	data, err := root.ReadFile(token + ".json")
+	file, err := root.Open(token + ".json")
 	if errors.Is(err, fs.ErrNotExist) {
-		return selectionError("selection_expired", "selection_token not found; search again")
+		return selectionRecord{}, selectionError("selection_expired", "selection_token not found; search again")
 	}
 	if err != nil {
-		return err
+		return selectionRecord{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return selectionRecord{}, err
+	}
+	if time.Since(info.ModTime()) >= selectionRetention {
+		return selectionRecord{}, selectionError("selection_expired", "selection_token expired; search again")
 	}
 	var record selectionRecord
-	if err = json.Unmarshal(data, &record); err != nil {
-		return selectionError("selection_expired", "selection_token is unreadable; search again")
+	if err := json.NewDecoder(file).Decode(&record); err != nil {
+		return selectionRecord{}, selectionError("selection_expired", "selection_token is unreadable; search again")
+	}
+	return record, nil
+}
+
+func (s Service) ValidateSelection(ctx context.Context, token, kind string, request any, url string) error {
+	record, err := s.readSelection(ctx, token)
+	if err != nil {
+		return err
 	}
 	expected, err := json.Marshal(request)
 	if err != nil {

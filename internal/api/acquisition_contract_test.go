@@ -525,7 +525,9 @@ func TestLookupEffectsAndStrictParameters(t *testing.T) {
 	for _, name := range []string{"track.candidates", "mix.candidates", "mix.inspect"} {
 		for _, key := range []string{"import", "to_playlist", "selection_token", "candidate_url"} {
 			raw, _ := json.Marshal(map[string]any{"query": "Mix", key: map[string]any{"import": true, "to_playlist": "1", "selection_token": "ignored", "candidate_url": "https://example.test/ignored"}[key]})
-			if _, _, err := s.RunOperation(context.Background(), name, raw); err == nil || !strings.Contains(err.Error(), "unknown field") {
+			_, _, err := s.RunOperation(context.Background(), name, raw)
+			if err == nil || (!strings.Contains(err.Error(), "unknown field") &&
+				!(name == "mix.inspect" && (key == "selection_token" || key == "candidate_url") && strings.Contains(err.Error(), "source selection requires"))) {
 				t.Fatalf("%s accepted ignored %s: %v", name, key, err)
 			}
 		}
