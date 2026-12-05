@@ -30,6 +30,7 @@ type Track struct {
 	FileType           sql.NullString  `json:"fileType"`
 	IsAnalyzed         sql.NullBool    `json:"isAnalyzed"`
 	IsAvailable        sql.NullBool    `json:"isAvailable"`
+	DateAdded          sql.NullInt64   `json:"dateAdded"`
 	LastEditTime       sql.NullString  `json:"lastEditTime"`
 	AlbumArtSourceHash sql.NullString  `json:"albumArtSourceHash"`
 }

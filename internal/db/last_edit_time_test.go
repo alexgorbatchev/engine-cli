@@ -9,13 +9,13 @@ import (
 // Writes guard on the stored lastEditTime (WHERE lastEditTime IS ?), so reads
 // must return the stored text unchanged. The driver would otherwise parse the
 // DATETIME column and format it again, dropping trailing zeros.
-func TestTrackReadsKeepTheStoredLastEditTime(t *testing.T) {
+func TestTrackReadsKeepTheStoredDates(t *testing.T) {
 	d := nativeMembershipDB(t)
 	ctx := context.Background()
 	const stored = "2026-11-27T10:00:00.120Z"
 	statements := []string{
 		`INSERT INTO Playlist(id,title,parentListId) VALUES(1,'Set',0)`,
-		`INSERT INTO Track(id,originTrackId,originDatabaseUuid,path,filename,title,lastEditTime) VALUES(1,101,'source','song.mp3','song.mp3','Song','` + stored + `'),(2,102,'source','never.mp3','never.mp3','Never edited',NULL)`,
+		`INSERT INTO Track(id,originTrackId,originDatabaseUuid,path,filename,title,lastEditTime,dateAdded) VALUES(1,101,'source','song.mp3','song.mp3','Song','` + stored + `',1793343600),(2,102,'source','never.mp3','never.mp3','Never edited',NULL,NULL)`,
 		`INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(10,1,101,'source',20),(20,1,102,'source',0)`,
 	}
 	for _, statement := range statements {
@@ -24,6 +24,7 @@ func TestTrackReadsKeepTheStoredLastEditTime(t *testing.T) {
 		}
 	}
 	want := map[int64]sql.NullString{1: {String: stored, Valid: true}, 2: {}}
+	added := map[int64]sql.NullInt64{1: {Int64: 1793343600, Valid: true}, 2: {}}
 	reads := map[string][]*Track{}
 	for _, path := range []string{"song.mp3", "never.mp3"} {
 		found, err := FindTrack(ctx, d, path)
@@ -58,6 +59,9 @@ func TestTrackReadsKeepTheStoredLastEditTime(t *testing.T) {
 			t.Fatalf("%s read %d tracks, want %d", name, len(tracks), len(want))
 		}
 		for _, track := range tracks {
+			if track.DateAdded != added[track.ID] {
+				t.Fatalf("%s track %d dateAdded = %+v, want %+v", name, track.ID, track.DateAdded, added[track.ID])
+			}
 			if track.LastEditTime != want[track.ID] {
 				t.Fatalf("%s track %d lastEditTime = %+v, want %+v", name, track.ID, track.LastEditTime, want[track.ID])
 			}

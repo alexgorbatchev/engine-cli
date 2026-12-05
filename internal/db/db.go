@@ -88,6 +88,7 @@ func InitSchema(ctx context.Context, database *sql.DB) error {
 		fileType TEXT,
 		isAnalyzed BOOLEAN,
 		isAvailable BOOLEAN,
+		dateAdded DATETIME,
 		lastEditTime DATETIME,
 		albumArtSourceHash CHAR(40),
 		originDatabaseUuid TEXT,
@@ -163,7 +164,8 @@ func getTracks(ctx context.Context, database *sql.DB, where string, args []any) 
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
 		       composer, remixer, key, rating, albumArt, fileType, isAnalyzed, isAvailable,
-		       CAST(lastEditTime AS TEXT), albumArtSourceHash
+		       CAST(lastEditTime AS TEXT), albumArtSourceHash,
+		       CASE WHEN typeof(dateAdded) = 'integer' AND dateAdded BETWEEN 0 AND 253402300799 THEN dateAdded END
 		FROM Track
  ` + where + `
 		ORDER BY id ASC;
@@ -181,7 +183,7 @@ func getTracks(ctx context.Context, database *sql.DB, where string, args []any) 
 			&t.ID, &t.PlayOrder, &t.Length, &t.BPM, &t.Year, &t.Path, &t.Filename, &t.Bitrate, &t.BPMAnalyzed,
 			&t.AlbumArtID, &t.FileBytes, &t.Title, &t.Artist, &t.Album, &t.Genre, &t.Comment, &t.Label,
 			&t.Composer, &t.Remixer, &t.Key, &t.Rating, &t.AlbumArt, &t.FileType, &t.IsAnalyzed, &t.IsAvailable,
-			&t.LastEditTime, &t.AlbumArtSourceHash,
+			&t.LastEditTime, &t.AlbumArtSourceHash, &t.DateAdded,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scanning track: %w", err)
@@ -213,7 +215,8 @@ func ReadTrackByID(ctx context.Context, database Reader, id int64) (*Track, erro
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
 		       composer, remixer, key, rating, albumArt, fileType, isAnalyzed, isAvailable,
-		       CAST(lastEditTime AS TEXT), albumArtSourceHash
+		       CAST(lastEditTime AS TEXT), albumArtSourceHash,
+		       CASE WHEN typeof(dateAdded) = 'integer' AND dateAdded BETWEEN 0 AND 253402300799 THEN dateAdded END
 		FROM Track
 		WHERE id = ?;
 	`
@@ -223,7 +226,7 @@ func ReadTrackByID(ctx context.Context, database Reader, id int64) (*Track, erro
 		&t.ID, &t.PlayOrder, &t.Length, &t.BPM, &t.Year, &t.Path, &t.Filename, &t.Bitrate, &t.BPMAnalyzed,
 		&t.AlbumArtID, &t.FileBytes, &t.Title, &t.Artist, &t.Album, &t.Genre, &t.Comment, &t.Label,
 		&t.Composer, &t.Remixer, &t.Key, &t.Rating, &t.AlbumArt, &t.FileType, &t.IsAnalyzed, &t.IsAvailable,
-		&t.LastEditTime, &t.AlbumArtSourceHash,
+		&t.LastEditTime, &t.AlbumArtSourceHash, &t.DateAdded,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -298,7 +301,8 @@ func GetPlaylistTracks(ctx context.Context, database *sql.DB, listID int64) ([]T
 		SELECT pe.id, pe.nextEntityId, t.id, t.playOrder, t.length, t.bpm, t.year, t.path, t.filename, t.bitrate, t.bpmAnalyzed,
 		       t.albumArtId, t.fileBytes, t.title, t.artist, t.album, t.genre, t.comment, t.label,
 		       t.composer, t.remixer, t.key, t.rating, t.albumArt, t.fileType, t.isAnalyzed, t.isAvailable,
-		       CAST(t.lastEditTime AS TEXT), t.albumArtSourceHash
+		       CAST(t.lastEditTime AS TEXT), t.albumArtSourceHash,
+		       CASE WHEN typeof(t.dateAdded) = 'integer' AND t.dateAdded BETWEEN 0 AND 253402300799 THEN t.dateAdded END
 		FROM PlaylistEntity pe
 		LEFT JOIN Track t ON t.originTrackId = pe.trackId AND t.originDatabaseUuid = pe.databaseUuid
 		WHERE pe.listId = ?;
@@ -319,7 +323,7 @@ func GetPlaylistTracks(ctx context.Context, database *sql.DB, listID int64) ([]T
 			&entityID, &nextID, &trackID, &t.PlayOrder, &t.Length, &t.BPM, &t.Year, &t.Path, &t.Filename, &t.Bitrate, &t.BPMAnalyzed,
 			&t.AlbumArtID, &t.FileBytes, &t.Title, &t.Artist, &t.Album, &t.Genre, &t.Comment, &t.Label,
 			&t.Composer, &t.Remixer, &t.Key, &t.Rating, &t.AlbumArt, &t.FileType, &t.IsAnalyzed, &t.IsAvailable,
-			&t.LastEditTime, &t.AlbumArtSourceHash,
+			&t.LastEditTime, &t.AlbumArtSourceHash, &t.DateAdded,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scanning playlist track: %w", err)
@@ -832,7 +836,8 @@ func ReadTrackByPath(ctx context.Context, database Reader, path string) (*Track,
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
 		       composer, remixer, key, rating, albumArt, fileType, isAnalyzed, isAvailable,
-		       CAST(lastEditTime AS TEXT), albumArtSourceHash
+		       CAST(lastEditTime AS TEXT), albumArtSourceHash,
+		       CASE WHEN typeof(dateAdded) = 'integer' AND dateAdded BETWEEN 0 AND 253402300799 THEN dateAdded END
 		FROM Track
 		WHERE path = ?;
 	`
@@ -842,7 +847,7 @@ func ReadTrackByPath(ctx context.Context, database Reader, path string) (*Track,
 		&t.ID, &t.PlayOrder, &t.Length, &t.BPM, &t.Year, &t.Path, &t.Filename, &t.Bitrate, &t.BPMAnalyzed,
 		&t.AlbumArtID, &t.FileBytes, &t.Title, &t.Artist, &t.Album, &t.Genre, &t.Comment, &t.Label,
 		&t.Composer, &t.Remixer, &t.Key, &t.Rating, &t.AlbumArt, &t.FileType, &t.IsAnalyzed, &t.IsAvailable,
-		&t.LastEditTime, &t.AlbumArtSourceHash,
+		&t.LastEditTime, &t.AlbumArtSourceHash, &t.DateAdded,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {

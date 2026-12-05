@@ -68,6 +68,7 @@ func Track(t *db.Track, playlistIDs []int64, history History) map[string]any {
 		"fileType":           valueOrNull(t.FileType.String, t.FileType.Valid),
 		"isAnalyzed":         valueOrNull(t.IsAnalyzed.Bool, t.IsAnalyzed.Valid),
 		"isAvailable":        valueOrNull(t.IsAvailable.Bool, t.IsAvailable.Valid),
+		"dateAdded":          valueOrNull(t.DateAdded.Int64, t.DateAdded.Valid),
 		"lastEditTime":       valueOrNull(t.LastEditTime.String, t.LastEditTime.Valid),
 		"albumArtSourceHash": valueOrNull(t.AlbumArtSourceHash.String, t.AlbumArtSourceHash.Valid),
 		"playlistIds":        playlistIDs,
