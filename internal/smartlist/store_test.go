@@ -127,18 +127,47 @@ func TestUpdatePreservesIdentityAndRefusesStaleWrites(t *testing.T) {
 func TestUnsupportedRulesCannotBeOverwritten(t *testing.T) {
 	d := library(t)
 	id := create(t, d, "Future", 0)
-	for _, raw := range []any{nil, "opaque", `{"rv":99,"match":"all","rules":[]}`} {
-		if _, err := d.Exec(`UPDATE Smartlist SET rules=? WHERE listUuid=?`, raw, id); err != nil {
-			t.Fatal(err)
-		}
-		before := details(t, d, id)
-		if !before.ReadOnly || before.Reason != "smartlist_rules_read_only" || len(before.Rules) != 0 {
-			t.Fatalf("unsafe detail %#v", before)
-		}
-		requireCode(t, Update(t.Context(), d, UpdateOptions{UUID: id, Title: "Overwrite", Revision: before.Revision, Document: document()}), "smartlist_rules_read_only")
-		if !reflect.DeepEqual(details(t, d, id), before) {
-			t.Fatal("read-only data changed")
-		}
+	const knownRule = `{"v":"2.20.0","col":"title","con":"LIKE","param":"'%house%'"}`
+	const futureRule = `{"v":"3.0.0","col":"title","con":"LIKE","param":"'%house%'"}`
+	for _, scenario := range []struct {
+		name, reason string
+		raw          any
+		count        *int
+		rules        []Rule
+	}{
+		{name: "NULL", reason: "smartlist_rules_unreadable", rules: []Rule{}},
+		{name: "opaque", raw: "opaque", reason: "smartlist_rules_unreadable", rules: []Rule{}},
+		{name: "future envelope", raw: `{"rv":99,"match":"all","rules":[]}`, reason: "smartlist_rules_newer_format", count: new(0), rules: []Rule{}},
+		{
+			name: "mixed versions", raw: `{"rv":2,"match":"all","rules":[` + futureRule + "," + knownRule + `]}`,
+			reason: "smartlist_rules_newer_format", count: new(2),
+			rules: []Rule{{OriginalIndex: new(1), Filter: "title", Condition: "contains", Value: "house"}},
+		},
+		{
+			name: "malformed individual rule", raw: `{"rv":2,"match":"all","rules":[false,` + knownRule + `]}`,
+			reason: "smartlist_rules_unreadable", count: new(2),
+			rules: []Rule{{OriginalIndex: new(1), Filter: "title", Condition: "contains", Value: "house"}},
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if _, err := d.Exec(`UPDATE Smartlist SET rules=? WHERE listUuid=?`, scenario.raw, id); err != nil {
+				t.Fatal(err)
+			}
+			before := details(t, d, id)
+			if !before.ReadOnly || before.Reason != scenario.reason ||
+				!reflect.DeepEqual(before.RuleCount, scenario.count) || !reflect.DeepEqual(before.Rules, scenario.rules) {
+				t.Fatalf("unexpected detail %#v", before)
+			}
+			requireCode(t, Update(t.Context(), d, UpdateOptions{UUID: id, Title: "Overwrite", Revision: before.Revision, Document: document()}), "smartlist_rules_read_only")
+			var title string
+			var raw any
+			if err := d.QueryRow(`SELECT title,rules FROM Smartlist WHERE listUuid=?`, id).Scan(&title, &raw); err != nil {
+				t.Fatal(err)
+			}
+			if title != "Future" || raw != scenario.raw {
+				t.Fatal("read-only data changed")
+			}
+		})
 	}
 	_, err := Get(t.Context(), d, "missing", "UTC")
 	requireCode(t, err, "smartlist_not_found")

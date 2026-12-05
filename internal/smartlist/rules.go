@@ -131,7 +131,7 @@ func parse(raw string, zone string) (Document, storedDocument, error) {
 	}
 	doc := Document{Match: stored.Match, TimeZone: loc.String()}
 	for index, s := range stored.Rules {
-		if !readableVersion(s.Version) {
+		if readable, _ := checkRuleVersion(s.Version); !readable {
 			return Document{}, storedDocument{}, invalid()
 		}
 		r, err := decodeRule(s, loc)
@@ -143,20 +143,66 @@ func parse(raw string, zone string) (Document, storedDocument, error) {
 	}
 	return doc, stored, nil
 }
-func readableVersion(value string) bool {
+
+// describeReadOnly decodes recognizable rules for display while the strict parser
+// remains the sole authority on whether the whole document can be edited.
+func describeReadOnly(raw string, loc *time.Location) (doc Document, count *int, reason string) {
+	doc = Document{Rules: []Rule{}, TimeZone: loc.String()}
+	reason = "smartlist_rules_unreadable"
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return doc, nil, reason
+	}
+	var version int
+	if err := json.Unmarshal(fields["rv"], &version); err == nil && version > 2 {
+		reason = "smartlist_rules_newer_format"
+	}
+	var match string
+	if err := json.Unmarshal(fields["match"], &match); err == nil && (match == "all" || match == "one") {
+		doc.Match = match
+	}
+	var saved []json.RawMessage
+	if err := json.Unmarshal(fields["rules"], &saved); err != nil || saved == nil {
+		return doc, nil, reason
+	}
+	for index, rawRule := range saved {
+		var entry storedRule
+		reader := json.NewDecoder(strings.NewReader(string(rawRule)))
+		reader.DisallowUnknownFields()
+		if err := reader.Decode(&entry); err != nil {
+			continue
+		}
+		readable, newer := checkRuleVersion(entry.Version)
+		if newer {
+			reason = "smartlist_rules_newer_format"
+		}
+		if !readable {
+			continue
+		}
+		rule, err := decodeRule(entry, loc)
+		if err == nil {
+			rule.OriginalIndex = new(index)
+			doc.Rules = append(doc.Rules, rule)
+		}
+	}
+	return doc, new(len(saved)), reason
+}
+
+func checkRuleVersion(value string) (readable bool, newer bool) {
 	parts := strings.Split(value, ".")
 	if len(parts) != 3 {
-		return false
+		return false, false
 	}
 	var nums [3]int
 	for i, p := range parts {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 0 || n > 1023 {
-			return false
+			return false, false
 		}
 		nums[i] = n
 	}
-	return nums[0] < 2 || nums[0] == 2 && (nums[1] < 21 || nums[1] == 21 && nums[2] == 0)
+	readable = nums[0] < 2 || nums[0] == 2 && (nums[1] < 21 || nums[1] == 21 && nums[2] == 0)
+	return readable, !readable
 }
 func revision(title, raw string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(title+"\x00"+raw)))

@@ -16,11 +16,12 @@ import (
 )
 
 type Details struct {
-	UUID     string `json:"uuid"`
-	Title    string `json:"title"`
-	Revision string `json:"revision"`
-	ReadOnly bool   `json:"read_only"`
-	Reason   string `json:"reason,omitempty"`
+	UUID      string `json:"uuid"`
+	Title     string `json:"title"`
+	Revision  string `json:"revision"`
+	ReadOnly  bool   `json:"read_only"`
+	Reason    string `json:"reason,omitempty"`
+	RuleCount *int   `json:"rule_count,omitempty"`
 	Document
 }
 type CreateOptions struct {
@@ -48,7 +49,8 @@ func read(ctx context.Context, d db.Reader, id string) (string, string, error) {
 	return title, raw.String, err
 }
 func Get(ctx context.Context, d *sql.DB, id, zone string) (*Details, error) {
-	if _, err := location(zone); err != nil {
+	loc, err := location(zone)
+	if err != nil {
 		return nil, err
 	}
 	title, raw, err := read(ctx, d, id)
@@ -59,8 +61,7 @@ func Get(ctx context.Context, d *sql.DB, id, zone string) (*Details, error) {
 	result.Document, _, err = parse(raw, zone)
 	if err != nil {
 		result.ReadOnly = true
-		result.Reason = "smartlist_rules_read_only"
-		result.Document = Document{Rules: []Rule{}, TimeZone: zone}
+		result.Document, result.RuleCount, result.Reason = describeReadOnly(raw, loc)
 	}
 	return result, nil
 }
