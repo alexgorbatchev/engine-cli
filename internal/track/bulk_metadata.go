@@ -24,8 +24,9 @@ const MaxMetadataBatch = 500
 type BatchMetadataEdit struct {
 	Identifiers []string `json:"identifiers"`
 	MetadataFields
-	DryRun    bool   `json:"dry_run"`
-	PlanToken string `json:"plan_token"`
+	DryRun            bool             `json:"dry_run"`
+	PlanToken         string           `json:"plan_token"`
+	ExpectedRevisions map[int64]string `json:"expected_revisions"`
 }
 
 // FieldChange is one field's value before and after an edit. Values are JSON scalars; null means the field is empty
@@ -224,6 +225,9 @@ func resolveBatch(ctx context.Context, d *sql.DB, identifiers []string) ([]int64
 }
 
 func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string, ids []int64, unresolved []UnresolvedTrack) (*BatchEditPlan, error) {
+	if e.ExpectedRevisions != nil && (len(e.ExpectedRevisions) != len(ids) || len(unresolved) != 0) {
+		return nil, batchEditError("track_changed_since_view", "the track selection changed after it was opened")
+	}
 	edits := e.edits()
 	var uuid string
 	if err := q.QueryRowContext(ctx, "SELECT uuid FROM Information WHERE id=1").Scan(&uuid); err != nil {
@@ -234,6 +238,11 @@ func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string,
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if e.ExpectedRevisions != nil {
+			if err := checkMetadataRevision(ctx, q, id, e.ExpectedRevisions[id]); err != nil {
+				return nil, err
+			}
 		}
 		ev, title, err := readBatchTrack(ctx, q, id, edits)
 		if err != nil {

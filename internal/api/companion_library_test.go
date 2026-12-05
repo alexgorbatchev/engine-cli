@@ -241,7 +241,14 @@ func TestCompanionEditRequiresScopeDesktopProtectionAndReviewedUndo(t *testing.T
 			t.Fatal("edit grant exposed a system check outside its scope", resource, w.Code)
 		}
 	}
-	const rating = `{"identifier":"1","rating_stars":4}`
+	revisionResponse := requestWithCompanionGrant(app, token, http.MethodGet, library+"/tracks/1", "")
+	var shown struct {
+		Revision string `json:"metadataRevision"`
+	}
+	if revisionResponse.Code != http.StatusOK || json.Unmarshal(revisionResponse.Body.Bytes(), &shown) != nil || shown.Revision == "" {
+		t.Fatal("the edit grant did not read a track revision", revisionResponse.Code, revisionResponse.Body)
+	}
+	rating := reviewRequest(t, map[string]any{"identifier": "1", "rating_stars": 4, "expected_revision": shown.Revision})
 	if job := run("track.update", rating); job["state"] != "failed" {
 		t.Fatal("companion edit bypassed Desktop protection", job)
 	}

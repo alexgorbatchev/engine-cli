@@ -107,7 +107,7 @@ func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request,
 	request.URL.Path = "/v1/" + resource
 	_, pattern := lib.server.mux.Handler(request)
 	switch pattern {
-	case "GET /v1/tracks", "GET /v1/playlists", "GET /v1/tracks/overviews",
+	case "GET /v1/tracks", "GET /v1/playlists", "GET /v1/tracks/overviews", "GET /v1/tracks/revision",
 		"GET /v1/tracks/{id}", "GET /v1/tracks/{id}/audio", "GET /v1/tracks/{id}/artwork",
 		"GET /v1/tracks/{id}/beatgrid", "GET /v1/tracks/{id}/performance",
 		"POST /v1/tracks/{id}/pcm", "GET /v1/pcm/{generation}", "GET /v1/pcm/{generation}/windows", "DELETE /v1/pcm/{generation}",
@@ -160,7 +160,7 @@ func companionOperation(name string, allowEdits bool) (bool, []string) {
 	case "track.list", "playlist.list", "playlist.tree":
 		return true, nil
 	case "track.update":
-		return allowEdits, []string{"identifier", "rating_stars"}
+		return allowEdits, []string{"identifier", "rating_stars", "expected_revision"}
 	case "library.undo":
 		return allowEdits, []string{"id", "plan_token", "dry_run"}
 	default:

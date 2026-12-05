@@ -168,6 +168,7 @@ func New(config Config) (*Server, error) {
 	s.mux.HandleFunc("GET /v1/system/check", s.systemCheck)
 	s.mux.HandleFunc("GET /v1/tracks", s.collectionRead(s.batchDetails("track")))
 	s.mux.HandleFunc("GET /v1/tracks/overviews", s.collectionRead(s.trackOverviews))
+	s.mux.HandleFunc("GET /v1/tracks/revision", s.collectionRead(s.trackCollectionRevision))
 	s.mux.HandleFunc("GET /v1/playlists", s.collectionRead(s.batchDetails("playlist")))
 	s.mux.HandleFunc("POST /v1/operations/{operation}", s.submit)
 	if s.config.requestOwner != nil {

@@ -198,6 +198,17 @@ func getTracks(ctx context.Context, database *sql.DB, where string, args []any) 
 
 // GetTrackByID retrieves a single track by its ID.
 func GetTrackByID(ctx context.Context, database *sql.DB, id int64) (*Track, error) {
+	t, err := ReadTrackByID(ctx, database, id)
+	if err != nil || t == nil {
+		return t, err
+	}
+	populated := []Track{*t}
+	populateArtworkAvailability(ctx, database, populated)
+	return &populated[0], nil
+}
+
+// ReadTrackByID reads the stored row on the caller's existing connection or transaction.
+func ReadTrackByID(ctx context.Context, database Reader, id int64) (*Track, error) {
 	query := `
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
@@ -220,9 +231,7 @@ func GetTrackByID(ctx context.Context, database *sql.DB, id int64) (*Track, erro
 		}
 		return nil, fmt.Errorf("getting track %d: %w", id, err)
 	}
-	populated := []Track{t}
-	populateArtworkAvailability(ctx, database, populated)
-	return &populated[0], nil
+	return &t, nil
 }
 
 // UpdateTrackMetadata updates a track's metadata, path, fileBytes, and lastEditTime.

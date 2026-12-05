@@ -21,7 +21,8 @@ const MaxRatingStars = 5
 // MetadataEdit changes only supplied collection fields, preserving audio and performance data.
 // Empty optional text clears a field; zero clears year or rating and musicalkey.None clears the key. Ratings live in Engine's database.
 type MetadataEdit struct {
-	Identifier string `json:"identifier"`
+	Identifier       string `json:"identifier"`
+	ExpectedRevision string `json:"expected_revision"`
 	MetadataFields
 	ArtworkPath  *string `json:"artwork_path"`
 	ClearArtwork bool    `json:"clear_artwork"`
@@ -118,6 +119,9 @@ func EditMetadata(ctx context.Context, database *sql.DB, edit MetadataEdit, runn
 		return 0, fmt.Errorf("finding track to edit: %w", err)
 	}
 	if t == nil {
+		if edit.ExpectedRevision != "" {
+			return 0, batchEditError("track_changed_since_view", "the track is no longer in the collection")
+		}
 		return 0, fmt.Errorf("track not found; refresh the collection and try again")
 	}
 	prepared, err := prepareArtwork(ctx, edit, runner...)
@@ -129,6 +133,11 @@ func EditMetadata(ctx context.Context, database *sql.DB, edit MetadataEdit, runn
 		return 0, err
 	}
 	defer tx.Rollback()
+	if edit.ExpectedRevision != "" {
+		if err := checkMetadataRevision(ctx, tx, t.ID, edit.ExpectedRevision); err != nil {
+			return 0, err
+		}
+	}
 	columns, values := edit.fields()
 	if edit.ClearArtwork {
 		columns = append(columns, "albumArtId = NULL", "albumArt = NULL", "albumArtSourceHash = NULL")

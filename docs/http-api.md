@@ -179,6 +179,7 @@ fields; normal mutation guards, snapshots, and undo apply to that separate opera
 | `GET /v1/jobs/{id}` | Current state, latest progress, and result or error |
 | `GET /v1/jobs/{id}/events` | Server-sent events, including retained events followed by live events |
 | `POST /v1/jobs/{id}/cancel` | `202` with current status; requests cancellation |
+| `GET /v1/tracks/revision` | Opaque collection change signal for refreshing visible tracks |
 | `GET /v1/tracks/{id}` | Track metadata with JSON values and nulls |
 | `GET /v1/tracks/{id}/audio` | Original local audio; supports `HEAD` and HTTP byte ranges for seeking |
 | `GET /v1/tracks/{id}/beatgrid` | Saved Engine beat-grid anchors with `locked`, or `{"grid":null}` when analysis is absent |
@@ -1076,9 +1077,15 @@ Empty lists are omitted; a `shared` entry also lists `unavailable` libraries. Wh
 
 `track.update` accepts `identifier` plus any supplied `title`, `artist`, `album`, `genre`, `comment`, `label`, `composer`, `remixer`, `year`, `rating_stars`, and `key`. At least one editable field is required. Omitted fields remain unchanged. Optional text can be cleared with an empty string; titles must contain text. Year is an integer from 0 to 9999, with 0 clearing the year. Rating is an integer from 0 (unrated) to 5 stars. Key is Engine's musical-key index from 0 to 23, with -1 clearing the key: even indexes walk the circle of fifths from C major (0, Camelot 8B, Open Key 1d), and each odd index is the preceding major's relative minor (1 is A minor, 8A, 1m; 23 is D minor, 7A, 12m). Track responses report the same index as `key`, which is `null` without a key; analyzed tracks without a detected key can also report -1. Editing the key changes the collection's key and leaves the analysis saved in `PerformanceData` untouched. Track responses include `ratingStars`; the stored `rating` field uses Engine's 0–100 scale. These edits change collection metadata, leave audio files and saved timing untouched, and support ordinary snapshots and undo. JSON null does not clear a field.
 
+Track details and collection rows include an opaque `metadataRevision`. Pass the revision read by the editor as `expected_revision` to `track.update` or within the multipart `metadata` object. Engine compares it inside the write transaction. A missing or changed track fails with `track_changed_since_view` without saving any part of the edit. To overwrite deliberately, read the current track and submit its revision with the new edit.
+
+`GET /v1/tracks/revision` returns `{"revision":"…"}` for the current library, including when called through a library-scoped route. A changed signal tells clients to refresh visible data. Use individual track revisions to guard writes.
+
 The matching CLI command is `engine-cli track update <tr|id|path>` with `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating`, `--key`, `--artwork <path>`, and `--clear-artwork` flags. `--key` takes a key in Camelot (`8A`), Open Key (`1m`), or by name (`Am`, `F#m`, `Bb`, `A minor`); `none` clears it. `--json` prints `{"track_id":<id>}`. Only supplied flags change fields.
 
 `track.batch.update` accepts `identifiers` (1–500 track IDs, stable references, or exact stored paths) plus the same scalar metadata fields. It applies the supplied values to the selected tracks in one transaction, with one safety snapshot and one undo record. All selectors resolve before writing; aliases are deduplicated in first-seen order. A missing track fails with `not_found` before any snapshot; any failed write rolls the entire transaction back. Desktop protection and cancellation apply through the ordinary collection-write pipeline. Omitted or null fields stay unchanged, empty text clears optional text, and numeric clearing uses the values above. Only fields whose value changes are written, so a track that already has every value keeps its edit time; empty text, year 0, unrated and no key all count as empty. Batch artwork edits are not supported.
+
+To guard a batch against changes since it was opened, pass `expected_revisions` with the numeric ID of each resolved track mapped to its `metadataRevision`. A missing or mismatched revision rejects the complete batch with `track_changed_since_view`. The comparison also applies to dry runs and repeats inside the write transaction.
 
 Review a batch edit before applying it, or apply it at once for an in-place edit:
 

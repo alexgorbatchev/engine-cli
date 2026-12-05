@@ -41,6 +41,7 @@ func Track(t *db.Track, playlistIDs []int64, history History) map[string]any {
 	playCount, lastPlayed := history.values(t.ID)
 	return map[string]any{
 		"id":                 t.ID,
+		"metadataRevision":   track.MetadataRevision(t),
 		"playOrder":          valueOrNull(t.PlayOrder.Int64, t.PlayOrder.Valid),
 		"length":             valueOrNull(t.Length.Int64, t.Length.Valid),
 		"bpm":                valueOrNull(t.BPM.Int64, t.BPM.Valid),
