@@ -215,11 +215,8 @@ func TestSmartlistPreviewMatchesTheRulesThatWouldBeSaved(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		job := runAPIJob(t, s, "smartlist.preview", string(body))
-		if _, ok := job["history_id"]; ok {
-			t.Fatalf("preview recorded history: %v", job)
-		}
-		return job["result"].(map[string]any)
+		result := requestAPI(t, s, http.MethodPost, "/v1/smartlists/preview", string(body))
+		return decodeRequestResponse[map[string]any](t, result, http.StatusOK)
 	}
 	result := check(smartlist.PreviewOptions{Document: doc})
 	if result["track_count"] != float64(1) || result["library_count"] != float64(2) || result["total_seconds"] != float64(217) ||
@@ -251,11 +248,12 @@ func TestSmartlistPreviewMatchesTheRulesThatWouldBeSaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	failed := awaitAPIJob(t, s, submitAPIJob(t, s, "smartlist.preview", string(stale)))
-	if failed["state"] != "failed" || failed["error"].(map[string]any)["code"] != "smartlist_changed" {
+	response := requestAPI(t, s, http.MethodPost, "/v1/smartlists/preview", string(stale))
+	failed := decodeRequestResponse[map[string]any](t, response, http.StatusConflict)
+	if failed["error"].(map[string]any)["code"] != "smartlist_changed" {
 		t.Fatalf("stale preview %v", failed)
 	}
-	if !reflect.DeepEqual(before, mixedNativeState(t, d)) {
-		t.Fatal("preview changed native rows")
+	if len(s.jobs) != 0 || !reflect.DeepEqual(before, mixedNativeState(t, d)) {
+		t.Fatal("preview created jobs or changed native rows")
 	}
 }

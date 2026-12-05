@@ -91,10 +91,11 @@ func previewDocument(ctx context.Context, d db.Reader, opts PreviewOptions) (sto
 	if err != nil {
 		return storedDocument{}, err
 	}
-	if opts.Match != "" || opts.Rules != nil {
-		if opts.Revision != revision(name, raw) {
-			return storedDocument{}, failure("smartlist_changed")
-		}
+	hasDraft := opts.Match != "" || opts.Rules != nil
+	if (hasDraft || opts.Revision != "") && opts.Revision != revision(name, raw) {
+		return storedDocument{}, failure("smartlist_changed")
+	}
+	if hasDraft {
 		raw, err = updatedRules(raw, opts.Document)
 		if err != nil {
 			return storedDocument{}, err

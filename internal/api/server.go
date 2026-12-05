@@ -191,6 +191,7 @@ func New(config Config) (*Server, error) {
 	s.mux.HandleFunc("GET /v1/tracks/{id}/beatgrid", s.collectionRead(s.trackBeatGrid))
 	s.mux.HandleFunc("POST /v1/tracks/{id}/beatgrid/edits", s.collectionRead(s.trackGridEdit))
 	s.mux.HandleFunc("GET /v1/tracks/{id}/performance", s.collectionRead(s.trackSavedPerformance))
+	s.mux.HandleFunc("POST /v1/smartlists/preview", s.collectionRead(s.smartlistPreview))
 	s.mux.HandleFunc("GET /v1/sessions", s.collectionRead(s.playedSessions))
 	s.mux.HandleFunc("GET /v1/sessions/{id}", s.collectionRead(s.playedSession))
 	paths := slices.Clone(config.LibraryPaths)

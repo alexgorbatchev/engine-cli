@@ -1,11 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"mime"
+	"net/http"
+
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/details"
-
+	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/smartlist"
 )
 
@@ -16,15 +22,6 @@ type getSmartlistParams struct {
 
 func (s *Server) smartlistRuleOperations() []operation {
 	return []operation{
-		defineCollectionRead("smartlist.preview", nil, func(ctx context.Context, p smartlist.PreviewOptions) (any, error) {
-			return s.withDatabase(ctx, true, func(d *sql.DB) (any, error) {
-				result, err := smartlist.Preview(ctx, d, s.config.LibraryDir, p)
-				if err != nil {
-					return refusedRule(err), err
-				}
-				return result, nil
-			})
-		}),
 		defineCollectionRead("smartlist.convert.preview", []string{"uuid"}, func(ctx context.Context, p getSmartlistParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				return smartlist.PreviewConversion(ctx, d, p.UUID, s.config.LibraryDir)
@@ -87,4 +84,45 @@ func refusedRule(err error) any {
 		return map[string]*smartlist.RuleError{"invalid_rule": refused}
 	}
 	return nil
+}
+
+// smartlistPreview uses the request lifetime so a superseded editor draft
+// stops waiting for the read barrier and does not create a background job.
+func (s *Server) smartlistPreview(w http.ResponseWriter, r *http.Request) {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "invalid_content_type", "use application/json")
+		return
+	}
+	raw, err := decodeRequest(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Provide one Smartlist preview document.")
+		return
+	}
+	var opts smartlist.PreviewOptions
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&opts); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_parameters", "Check the Smartlist preview parameters.")
+		return
+	}
+	result, err := history.ReadSmartlistSafe(r.Context(), s.config.LibraryDir, func(ctx context.Context) (any, error) {
+		return s.withDatabase(ctx, true, func(d *sql.DB) (any, error) {
+			return smartlist.Preview(ctx, d, s.config.LibraryDir, opts)
+		})
+	})
+	if err != nil {
+		switch code := progress.ErrorCode(err); code {
+		case "smartlist_changed", "smartlist_rules_read_only", "smartlist_rules_unsupported":
+			writeError(w, http.StatusConflict, code, "These rules cannot be previewed.")
+		case "smartlist_not_found":
+			writeError(w, http.StatusNotFound, code, "This Smartlist is no longer in the library.")
+		case "smartlist_rules_invalid":
+			writeError(w, http.StatusBadRequest, code, "Check the rules and try again.")
+		default:
+			writeCollectionReadError(w, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
