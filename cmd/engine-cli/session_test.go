@@ -1,6 +1,7 @@
 package main
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,18 @@ func TestSessionCommandsListInspectAndImport(t *testing.T) {
 	data := inspected["items"].([]any)[0].(map[string]any)["data"].(map[string]any)
 	if data["playCount"] != float64(2) || data["lastPlayed"] != float64(1700000300) {
 		t.Fatalf("track plays: %+v", data)
+	}
+}
+
+func TestSessionCommandsReviewSelectedPlay(t *testing.T) {
+	root := playedLibrary(t)
+	output, err := executeCommand("-l", root, "session", "import", "1", "--play", "1:2", "--dry-run")
+	if err != nil || !strings.Contains(output, "select one available play per track") || !strings.Contains(output, "1:2") {
+		t.Fatalf("blocked selection: %s %v", output, err)
+	}
+	plan := runJSON(t, root, "session", "import", "1", "--play", "1:3", "--dry-run", "--json")
+	if !reflect.DeepEqual(plan["plays"], []any{"1:3"}) || plan["can_apply"] != true {
+		t.Fatalf("selected review: %+v", plan)
 	}
 }
 

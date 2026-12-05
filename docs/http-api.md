@@ -346,7 +346,7 @@ Progress events, acquisition results (including per-track, tag-file, and depende
 | `session_not_found` | The played session is no longer in the history. Refresh the session list. |
 | `session_import_target` | The new name or parent is invalid, or that parent already contains a playlist with the explicitly chosen name. |
 | `session_import_stale` | The reviewed plan no longer matches the session, selected options, or collection. Review again before applying. |
-| `session_import_unresolved` | No played track is in the library, or plays of missing tracks remain without explicit skip permission. Review with `skip_missing:true`. |
+| `session_import_unresolved` | No played track is in the library, or the whole-session review has missing tracks without `skip_missing:true`, or an exact selection is empty, missing, or selects a track twice. |
 | `playlist_export_target` | Choose an existing playlist and a new absolute destination in an existing server folder, or for a folder export an existing folder with existing playlists, or tracks and a name. |
 | `playlist_export_exists` | The destination already exists, including a directory or symbolic link. Choose a new filename; nothing is overwritten. |
 | `playlist_export_resume_changed` | The remaining playlist filenames changed since the export stopped. Open a new export review. |
@@ -1332,7 +1332,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `playlist.export` | `identifier` and `path`, or `folder` with `identifiers?`, `tracks?`, `name?`, `source?` and `resume_names?`; `encoding?`, `path_mode?`, `skip_unavailable?`, `dry_run?`, `plan_token?`; see the reviewed export contract below |
 | `session.list` | `{}`; see play history below |
 | `session.inspect` | `session` (positive numeric session ID) |
-| `session.import` | `session`, `name?`, `parent?`, `skip_missing?`, `dry_run?`, `plan_token?`; see play history below |
+| `session.import` | `session`, `name?`, `parent?`, `plays?`, `skip_missing?`, `dry_run?`, `plan_token?`; see play history below |
 | `playlist.rename` | `identifier`, `title` |
 | `smartlist.rename` | `uuid`, `title` |
 | `smartlist.rm` | `uuid` |
@@ -1479,6 +1479,15 @@ Play counts count history entries, because Engine keeps no play-count column; it
 2. Review `entries`, in play order (start time, then ID), the order Engine's history track list numbers them. Engine's own import reads entries without an explicit order. Playlists hold each track once, so a repeated play keeps the track's first position and is marked `duplicate`. Plays of tracks no longer in the library are `missing` and block application unless reviewed with `skip_missing:true`; a session with no library track always blocks. Engine instead keeps such plays as references to their origin database; Engine CLI creates memberships only for tracks in the library. The preview returns `session`, `session_title`, `name`, `parent_id` (zero for root), `skip_missing`, `entries`, ordered `track_ids`, `duplicate_count`, `missing_count`, `can_apply`, and `plan_token`.
 3. Apply the same options with `dry_run:false` and the returned `plan_token`, only when `can_apply:true`. The token binds the session's plays, options, destination, and library identity. Validation runs before Desktop checks, snapshots, and history, then repeats inside the apply transaction. Fresh Desktop protection, one safety snapshot, and one undo record cover the new playlist and its memberships; undo removes the playlist.
 
+With `plays`, send the exact ordered selection as an array of `session:position` strings, for example
+`["12:1","14:3","14:6"]`. `session` still supplies the default name. All listed sessions are reviewed in one
+history read. Every reviewed entry identifies its `session_id`; the preview echoes the supplied selection and
+marks available plays outside it as `excluded`. Unselected missing plays may be shown in the results but do
+not block the write. A write requires at least one selected play and cannot apply if any selected play is
+missing or if two selected plays resolve to the same track. Choose the later play's position if it belongs
+later in the playlist. The plan token binds every pair and their order, even when changing a position would
+produce the same track IDs. Omit `plays` to use the whole-session behavior.
+
 The CLI shares these reads and the reviewed import:
 
 ```sh
@@ -1488,7 +1497,7 @@ engine-cli session import 12 --dry-run
 engine-cli session import 12 --plan-token <reviewed-token>
 ```
 
-Keep `--name`, `--parent`, and `--skip-missing` identical between review and apply. Human output prints tables and counts; `--json` emits the structured HTTP results.
+Use a separate `--play SESSION:POSITION` flag for each selected play, in playlist order. Keep `--name`, `--parent`, `--play`, and `--skip-missing` identical between review and apply. Human output prints tables and counts; `--json` emits the structured HTTP results.
 
 
 `smartlist.move` moves a saved definition identified by required `uuid`. Optional `to` is an ordinary playlist ID; omitted, empty or `0` means the library root. Optional `before` is a sibling ordinary playlist ID or `smart:<UUID>`; omitted or empty appends after every sibling. Smartlists cannot be parents. The native transaction parks the source outside its parent, joins its predecessor to its old successor, inserts it at the destination slot and restores its parent. Rules and edit time remain byte-identical, and no ordinary playlist, track or membership row is written. The original and final native graphs must validate. The operation uses fresh Desktop protection, snapshot and exact Undo, and returns held `{uuid,parent_id}` values without a post-commit read.

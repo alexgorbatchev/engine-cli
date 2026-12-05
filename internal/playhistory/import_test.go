@@ -219,3 +219,65 @@ func TestUntitledUndatedSessionsNeedAName(t *testing.T) {
 		t.Fatalf("named plan = %+v, %v", plan, err)
 	}
 }
+
+func TestImportSelectionBindsSessionPositionsAndOrder(t *testing.T) {
+	ctx := context.Background()
+	root, opts, preview := importFixture(t)
+	library := openLibrary(t, root)
+	writeHistory(t, root, `INSERT INTO Historylist(id,title,startTime,timezone,isDeleted) VALUES(2,'Early',1699999000,'UTC',0);
+		INSERT INTO HistorylistEntity(listId,trackId,startTime) VALUES(2,11,50);`)
+	opts.Plays = []string{"2:1", "1:3"}
+	plan := preview()
+	if !plan.CanApply || !reflect.DeepEqual(plan.TrackIDs, []int64{2, 1}) || plan.MissingCount != 1 ||
+		plan.Entries[0].Status != importExcluded || plan.Entries[2].Status != statusAvailable ||
+		plan.Entries[4].SessionID != 2 {
+		t.Fatalf("subset plan = %+v", plan)
+	}
+
+	opts.DryRun, opts.PlanToken = false, plan.PlanToken
+	for _, changed := range [][]string{{"1:3", "2:1"}, {"2:1", "1:1"}, {"1:2", "1:3"}, {}} {
+		opts.Plays = changed
+		if err := CheckImport(ctx, root, library, *opts); code(err) != "session_import_stale" {
+			t.Fatalf("review accepted %v: %v", changed, err)
+		}
+	}
+	opts.Plays = []string{"2:1", "1:3"}
+	result, err := ApplyImport(ctx, root, library, *opts)
+	if err != nil || result.Name != "Friday" || result.ImportedCount != 2 {
+		t.Fatalf("apply = %+v, %v", result, err)
+	}
+	tracks, err := db.GetPlaylistTracks(ctx, library, result.PlaylistID)
+	if err != nil || len(tracks) != 2 || tracks[0].ID != 2 || tracks[1].ID != 1 {
+		t.Fatalf("playlist tracks = %+v, %v", tracks, err)
+	}
+}
+
+func TestImportSelectionRejectsAnUnavailableOrRepeatedTrack(t *testing.T) {
+	root, opts, preview := importFixture(t)
+	library := openLibrary(t, root)
+	for _, plays := range [][]string{{"1:4", "1:2"}, {"1:1", "1:3"}, {}} {
+		opts.Plays, opts.SkipMissing = plays, true
+		plan := preview()
+		if plan.CanApply {
+			t.Fatalf("accepted %v: %+v", plays, plan)
+		}
+		opts.PlanToken = plan.PlanToken
+		if err := CheckImport(context.Background(), root, library, *opts); code(err) != "session_import_unresolved" {
+			t.Fatalf("check %v: %v", plays, err)
+		}
+	}
+	for _, plays := range [][]string{{"1:0"}, {"bad"}, {"1:1", "01:1"}} {
+		opts.Plays = plays
+		if err := opts.Validate(); code(err) != "session_import_unresolved" {
+			t.Fatalf("validate %v: %v", plays, err)
+		}
+	}
+	opts.Plays = []string{"1:20"}
+	if _, err := PreviewImport(context.Background(), root, library, *opts); code(err) != "session_import_stale" {
+		t.Fatalf("removed position: %v", err)
+	}
+	opts.Plays = []string{"99:1"}
+	if _, err := PreviewImport(context.Background(), root, library, *opts); code(err) != "session_not_found" {
+		t.Fatalf("removed session: %v", err)
+	}
+}

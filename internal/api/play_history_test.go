@@ -214,3 +214,37 @@ func TestSessionImportProtectionAndRejectedReviewAreSideEffectFree(t *testing.T)
 		t.Fatal("accepted an invalid session")
 	}
 }
+
+func TestSessionImportSelectionUsesOneSnapshotAndUndo(t *testing.T) {
+	s, root := playedAPI(t)
+	s.config.NoBackup = false
+	preview := runAPIJob(t, s, "session.import", `{"session":1,"plays":["1:3"],"dry_run":true}`)
+	plan := preview["result"].(map[string]any)
+	if plan["can_apply"] != true || preview["history_id"] != nil {
+		t.Fatalf("selected preview = %+v", preview)
+	}
+	token := plan["plan_token"]
+	if _, id, err := s.RunOperation(context.Background(), "session.import",
+		[]byte(fmt.Sprintf(`{"session":1,"plays":["1:1"],"plan_token":%q}`, token))); progress.ErrorCode(err) != "session_import_stale" || id != "" {
+		t.Fatalf("different position of the same track accepted: %s, %v", id, err)
+	}
+	job := runAPIJob(t, s, "session.import", fmt.Sprintf(`{"session":1,"plays":["1:3"],"plan_token":%q}`, token))
+	if job["result"].(map[string]any)["imported_count"] != float64(1) || job["history_id"] == nil {
+		t.Fatalf("selected import = %+v", job)
+	}
+	snapshots, err := backup.ListBackups(root, "")
+	if err != nil || len(snapshots) != 1 {
+		t.Fatalf("snapshots: %+v, %v", snapshots, err)
+	}
+	undo, _ := json.Marshal(map[string]any{"id": job["history_id"]})
+	runAPIJob(t, s, "library.undo", string(undo))
+	d, err := db.Open(filepath.Join(root, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var playlists int
+	if err := d.QueryRow("SELECT COUNT(*) FROM Playlist WHERE title='Friday'").Scan(&playlists); err != nil || playlists != 0 {
+		t.Fatalf("undo left the playlist: %d, %v", playlists, err)
+	}
+}

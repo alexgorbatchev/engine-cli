@@ -51,10 +51,11 @@ type Sessions struct {
 
 // Entry is one recorded play in session order.
 type Entry struct {
-	Position int    `json:"position"`
-	Title    string `json:"title"`
-	Artist   string `json:"artist"`
-	Length   *int64 `json:"length"`
+	SessionID int64  `json:"session_id,omitempty"`
+	Position  int    `json:"position"`
+	Title     string `json:"title"`
+	Artist    string `json:"artist"`
+	Length    *int64 `json:"length"`
 	// PlayedAt is in Unix seconds; null when the session has no timezone, which Engine shows as no time.
 	PlayedAt *int64 `json:"played_at"`
 	// TrackID is the library track this play resolves to, when it still exists.

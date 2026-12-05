@@ -62,7 +62,8 @@ func newSessionImportCommand() *cobra.Command {
 		Long: `Create a new playlist holding a played session's tracks in play order.
 
 Review first with --dry-run, then apply the reviewed plan with --plan-token. Repeated plays keep their first position.
-Plays whose track is no longer in the library block the import until --skip-missing is reviewed. Without --name the
+Use repeated --play SESSION:POSITION to import only those plays in the given order. Otherwise plays
+whose track is no longer in the library block the import until --skip-missing is reviewed. Without --name the
 playlist takes the session's title, numbered like Engine DJ's import when taken. Close Engine DJ first; one undo
 removes the playlist.`,
 		Example: `  engine-cli session import 12 --name "Friday warm-up" --dry-run
@@ -72,6 +73,7 @@ removes the playlist.`,
 	}
 	c.Flags().StringVar(&o.Name, "name", "", "Name for the new playlist; an existing playlist with this name is never replaced")
 	c.Flags().StringVar(&o.Parent, "parent", "", "Destination parent playlist ID or opaque reference; omitted uses the collection root")
+	c.Flags().StringArrayVar(&o.Plays, "play", nil, "Select a play as session:position; repeat in playlist order")
 	c.Flags().BoolVar(&o.SkipMissing, "skip-missing", false, "Explicitly omit reviewed plays whose track is no longer in the library")
 	c.Flags().BoolVar(&o.DryRun, "dry-run", false, "Review the playlist without changing the collection")
 	c.Flags().StringVar(&o.PlanToken, "plan-token", "", "Apply the exact reviewed plan; required without --dry-run")
@@ -158,12 +160,19 @@ func printSessionImportPlan(w io.Writer, p *playhistory.ImportPlan) error {
 	t := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(t, "#\tTRACK\tARTIST\tOUTCOME")
 	for _, e := range p.Entries {
-		fmt.Fprintf(t, "%d\t%s\t%s\t%s\n", e.Position, e.Title, e.Artist, e.Status)
+		position := strconv.Itoa(e.Position)
+		if e.SessionID != 0 {
+			position = fmt.Sprintf("%d:%d", e.SessionID, e.Position)
+		}
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\n", position, e.Title, e.Artist, e.Status)
 	}
 	if err := t.Flush(); err != nil {
 		return err
 	}
 	switch {
+	case !p.CanApply && p.Plays != nil:
+		_, err := fmt.Fprintln(w, "Not applicable as reviewed: select one available play per track with --play.")
+		return err
 	case len(p.TrackIDs) == 0:
 		_, err := fmt.Fprintln(w, "Not applicable: none of this session's tracks are in the library.")
 		return err

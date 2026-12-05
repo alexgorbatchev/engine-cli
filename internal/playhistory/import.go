@@ -15,7 +15,7 @@ import (
 
 const importDuplicate = "duplicate"
 
-// ImportOptions creates a new playlist from one played session.
+// ImportOptions creates a new playlist from played sessions.
 type ImportOptions struct {
 	Session int64 `json:"session"`
 	// Name defaults to the session's title, numbered like Engine's import when taken.
@@ -24,6 +24,8 @@ type ImportOptions struct {
 	SkipMissing bool   `json:"skip_missing"`
 	DryRun      bool   `json:"dry_run"`
 	PlanToken   string `json:"plan_token"`
+	// Plays names the exact ordered selection as session:position pairs. Omission keeps the whole-session import.
+	Plays []string `json:"plays,omitempty"`
 }
 
 // Validate rejects options that cannot name a session.
@@ -31,22 +33,24 @@ func (o ImportOptions) Validate() error {
 	if o.Session <= 0 {
 		return fmt.Errorf("session must be a positive history session ID")
 	}
-	return nil
+	_, err := parsePlaySelection(o.Plays)
+	return err
 }
 
 // ImportPlan is a read-only review; its token binds the exact session, options, and collection.
 type ImportPlan struct {
-	Session        int64   `json:"session"`
-	SessionTitle   string  `json:"session_title"`
-	Name           string  `json:"name"`
-	ParentID       int64   `json:"parent_id"`
-	SkipMissing    bool    `json:"skip_missing"`
-	Entries        []Entry `json:"entries"`
-	TrackIDs       []int64 `json:"track_ids"`
-	DuplicateCount int     `json:"duplicate_count"`
-	MissingCount   int     `json:"missing_count"`
-	CanApply       bool    `json:"can_apply"`
-	PlanToken      string  `json:"plan_token"`
+	Session        int64    `json:"session"`
+	SessionTitle   string   `json:"session_title"`
+	Name           string   `json:"name"`
+	ParentID       int64    `json:"parent_id"`
+	SkipMissing    bool     `json:"skip_missing"`
+	Entries        []Entry  `json:"entries"`
+	TrackIDs       []int64  `json:"track_ids"`
+	DuplicateCount int      `json:"duplicate_count"`
+	MissingCount   int      `json:"missing_count"`
+	CanApply       bool     `json:"can_apply"`
+	PlanToken      string   `json:"plan_token"`
+	Plays          []string `json:"plays,omitempty"`
 }
 
 // ImportResult reports the committed playlist.
@@ -123,14 +127,21 @@ func checkPlan(plan *ImportPlan, token string) error {
 		return historyError("session_import_stale", "review the played session again before creating its playlist")
 	}
 	if !plan.CanApply {
+		if plan.Plays != nil {
+			return historyError("session_import_unresolved", "select one available play per track and review again")
+		}
 		return historyError("session_import_unresolved", "review skipping tracks that are no longer in the library")
 	}
 	return nil
 }
 
 func planImport(ctx context.Context, libraryDir string, library db.Executor, opts ImportOptions) (*ImportPlan, error) {
-	if err := opts.Validate(); err != nil {
-		return nil, historyError("session_not_found", err.Error())
+	if opts.Session <= 0 {
+		return nil, historyError("session_not_found", "session must be a positive history session ID")
+	}
+	selected, err := parsePlaySelection(opts.Plays)
+	if err != nil {
+		return nil, err
 	}
 	history, err := Open(libraryDir)
 	if err != nil {
@@ -163,6 +174,19 @@ func planImport(ctx context.Context, libraryDir string, library db.Executor, opt
 		return nil, err
 	}
 	plan := &ImportPlan{Session: session.ID, SessionTitle: session.Title, Name: name, ParentID: parentID, SkipMissing: opts.SkipMissing, Entries: session.Entries, TrackIDs: []int64{}}
+	if selected != nil {
+		plan.Plays = opts.Plays
+		if err := selectImportPlays(ctx, read, tracks, plan, selected); err != nil {
+			return nil, err
+		}
+	} else {
+		selectWholeSession(plan)
+	}
+	plan.PlanToken, err = fingerprint(ctx, library, plan)
+	return plan, err
+}
+
+func selectWholeSession(plan *ImportPlan) {
 	seen := map[int64]bool{}
 	// Playlists hold each track once, so repeated plays keep their first position.
 	for i := range plan.Entries {
@@ -179,8 +203,6 @@ func planImport(ctx context.Context, libraryDir string, library db.Executor, opt
 		}
 	}
 	plan.CanApply = len(plan.TrackIDs) > 0 && (plan.SkipMissing || plan.MissingCount == 0)
-	plan.PlanToken, err = fingerprint(ctx, library, plan)
-	return plan, err
 }
 
 func importParent(ctx context.Context, library db.Executor, parent string) (int64, error) {
