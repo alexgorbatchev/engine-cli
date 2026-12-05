@@ -23,24 +23,25 @@ type Failure struct {
 }
 
 type Event struct {
-	JobID      string          `json:"job_id"`
-	Sequence   uint64          `json:"sequence"`
-	Timestamp  time.Time       `json:"timestamp"`
-	Type       string          `json:"type"`
-	Phase      string          `json:"phase,omitempty"`
-	Subphase   string          `json:"subphase,omitempty"`
-	Step       int             `json:"step,omitempty"`
-	TotalSteps int             `json:"total_steps,omitempty"`
-	Percent    float64         `json:"percent"`
-	Processed  *int            `json:"processed,omitempty"`
-	Total      *int            `json:"total,omitempty"`
-	Message    string          `json:"message,omitempty"`
-	Source     *Source         `json:"source,omitempty"`
-	Candidate  json.RawMessage `json:"candidate,omitempty"`
-	Metadata   json.RawMessage `json:"metadata,omitempty"`
-	Result     json.RawMessage `json:"result,omitempty"`
-	Error      string          `json:"error,omitempty"`
-	ErrorCode  string          `json:"error_code,omitempty"`
+	JobID        string          `json:"job_id"`
+	Sequence     uint64          `json:"sequence"`
+	Timestamp    time.Time       `json:"timestamp"`
+	Type         string          `json:"type"`
+	Phase        string          `json:"phase,omitempty"`
+	Subphase     string          `json:"subphase,omitempty"`
+	Step         int             `json:"step,omitempty"`
+	TotalSteps   int             `json:"total_steps,omitempty"`
+	Percent      float64         `json:"percent"`
+	Processed    *int            `json:"processed,omitempty"`
+	Total        *int            `json:"total,omitempty"`
+	FilesWritten *int            `json:"files_written,omitempty"`
+	Message      string          `json:"message,omitempty"`
+	Source       *Source         `json:"source,omitempty"`
+	Candidate    json.RawMessage `json:"candidate,omitempty"`
+	Metadata     json.RawMessage `json:"metadata,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	ErrorCode    string          `json:"error_code,omitempty"`
 }
 
 type reporterKey struct{}
@@ -163,9 +164,20 @@ func PublicError(err error) string {
 // Item reports completed items in the work portion after the safety backup,
 // with the processed and total counts clients show beside the phase.
 func Item(ctx context.Context, phase string, completed, total int) {
+	Emit(ctx, itemEvent(phase, completed, total))
+}
+
+// FileWrite reports completed attempts and separately counts confirmed writes.
+func FileWrite(ctx context.Context, phase string, completed, total, written int) {
+	event := itemEvent(phase, completed, total)
+	event.FilesWritten = &written
+	Emit(ctx, event)
+}
+
+func itemEvent(phase string, completed, total int) Event {
 	percent := 10.0
 	if total > 0 {
 		percent += 85 * float64(completed) / float64(total)
 	}
-	Emit(ctx, Event{Phase: phase, Percent: percent, Processed: &completed, Total: &total})
+	return Event{Phase: phase, Percent: percent, Processed: &completed, Total: &total}
 }

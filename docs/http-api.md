@@ -187,6 +187,8 @@ fields; normal mutation guards, snapshots, and undo apply to that separate opera
 | `GET /v1/sessions` | Played sessions from Engine's play history, newest first; see [Play history](#play-history) |
 | `GET /v1/sessions/{id}` | One played session with its plays in recorded order |
 
+Stopping a collection file-tag write (`track.tags.edit`) lets the current file finish and skips later files. While the stop is pending, the job reports `stop_requested: true`. Its `progress.files_written` counts confirmed writes from zero and stays available through child progress and terminal events. The separate `processed` count includes failed attempts. Completed writes remain undoable.
+
 Every operation, including reads, runs as a job. Submit a JSON object with `Content-Type: application/json`; use `{}` when there are no parameters. Unknown fields and missing required parameters are rejected before the job starts. Requests are limited to 1 MiB. A list parameter longer than its catalog `limits` entry, for example 501 `identifiers` for `track.batch.update`, is refused with `400` and `batch_limit_exceeded`, so a client can split the selection into consecutive jobs. A `track.batch.find-replace` with `mode: "regex"` whose `find` is not a valid Go regular expression is refused with `400` and `metadata_find_pattern_invalid`; in literal mode the same characters are text. Other invalid requests use `invalid_parameters`.
 
 ```sh

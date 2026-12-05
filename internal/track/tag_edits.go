@@ -380,10 +380,6 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 		if len(file.Changes) == 0 {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			result.Status = "cancelled"
-			return result, err
-		}
 		// Taken values are reported once they are saved, after the file writes.
 		file.TrackChanges = []TagChange{}
 		options := acquire.TagOptions{Lookup: acquire.LookupNone, AutoInstall: opts.AutoInstall}
@@ -405,7 +401,13 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 			}
 		}
 		itemCtx := progress.Range(ctx, 10+85*float64(done)/float64(changed), 10+85*float64(done+1)/float64(changed))
-		_, err := UpdateFileTags(itemCtx, d, opts.Library, file.Identifier, FileTagOptions{Options: options, Runner: opts.Runner})
+		finish, err := startTagEditFile(ctx)
+		if err != nil {
+			result.Status = "cancelled"
+			return result, err
+		}
+		_, err = UpdateFileTags(itemCtx, d, opts.Library, file.Identifier, FileTagOptions{Options: options, Runner: opts.Runner})
+		finish()
 		if err != nil {
 			file.Error, file.ErrorCode = err.Error(), progress.ErrorCode(err)
 			result.Failed++
@@ -415,7 +417,7 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 		}
 		result.Files = append(result.Files, file)
 		done++
-		progress.Item(ctx, "track.tags.edit", done, changed)
+		progress.FileWrite(ctx, "track.tags.edit", done, changed, result.Succeeded)
 	}
 	saveErr := takeTrackValues(ctx, d, plan, result)
 	switch {

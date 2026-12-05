@@ -14,6 +14,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
+	"github.com/alexgorbatchev/engine-cli/internal/track"
 )
 
 type Job struct {
@@ -26,6 +27,7 @@ type Job struct {
 	RequestID         string                         `json:"request_id,omitempty"`
 	Operation         string                         `json:"operation"`
 	State             string                         `json:"state"`
+	StopRequested     bool                           `json:"stop_requested,omitempty"`
 	Progress          progress.Event                 `json:"progress"`
 	Result            any                            `json:"result,omitempty"`
 	Error             *progress.Failure              `json:"error,omitempty"`
@@ -39,6 +41,7 @@ type job struct {
 	events           []progress.Event
 	changed          chan struct{}
 	cancel           context.CancelFunc
+	stop             func()
 	terminal         *progress.Event
 	reduceResult     func(any, json.RawMessage) any
 	preview          bool
@@ -135,14 +138,19 @@ func (s *Server) startJob(op operation, run *boundOperation, id string, requestI
 		}
 	}()
 	parameters, omitted := jobParameters(op, run.parameters)
-	j := &job{view: Job{ID: id, Operation: op.Name, State: "queued", CreatedAt: time.Now().UTC(), Parameters: parameters, ParametersOmitted: omitted}, changed: make(chan struct{}), cancel: cancel, reduceResult: op.reduceResult, preview: run.preview, companionSession: run.companionSession}
+	j := &job{view: Job{ID: id, Operation: op.Name, State: "queued", CreatedAt: time.Now().UTC(), Parameters: parameters, ParametersOmitted: omitted}, changed: make(chan struct{}), cancel: cancel, stop: cancel, reduceResult: op.reduceResult, preview: run.preview, companionSession: run.companionSession}
 	if requestID != nil {
 		j.requestID = requestID
 		j.view.RequestID = requestID.String()
 	}
 	ctx = progress.WithJobReporter(ctx, id, func(e progress.Event) { s.record(j, e) })
 	// Initialize the event stream before publishing the job to request handlers.
-	progress.Emit(ctx, progress.Event{Type: "queued", Phase: op.Name})
+	queued := progress.Event{Type: "queued", Phase: op.Name}
+	if op.Name == "track.tags.edit" && !run.preview {
+		ctx, j.stop = track.WithTagEditStop(ctx, cancel)
+		queued.FilesWritten = new(0)
+	}
+	progress.Emit(ctx, queued)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -187,6 +195,12 @@ func (s *Server) evictFinished() bool {
 }
 
 func (j *job) append(event progress.Event) {
+	// Child tool and terminal events do not replace the file-tag batch counts.
+	if previous := j.view.Progress; previous.FilesWritten != nil && event.FilesWritten == nil {
+		event.FilesWritten = previous.FilesWritten
+		event.Processed = previous.Processed
+		event.Total = previous.Total
+	}
 	j.view.Progress = event
 	if len(j.events) == maxEvents {
 		copy(j.events, j.events[1:])
@@ -227,6 +241,7 @@ func (s *Server) work(ctx context.Context, j *job, op operation, run *boundOpera
 	}
 	j.view.HistoryID = historyID
 	j.view.FinishedAt = new(time.Now().UTC())
+	j.view.StopRequested = false
 	j.view.State = "succeeded"
 	if err != nil {
 		j.view.State = "failed"
@@ -304,7 +319,8 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	j, ok := s.requestJob(r)
 	var view Job
 	if ok {
-		j.cancel()
+		j.stop()
+		j.view.StopRequested = j.view.Progress.FilesWritten != nil && !terminal(j.view.State)
 		view = j.view
 	}
 	s.mu.Unlock()
