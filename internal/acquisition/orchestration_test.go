@@ -51,25 +51,39 @@ func TestMixDoesNotStageIncompleteNativeOutput(t *testing.T) {
 	}
 }
 
-func TestRetryEnablesInstallationOverSavedOptOut(t *testing.T) {
+func TestRetryUsesExplicitInstallationPermissionOrSavedDefault(t *testing.T) {
 	for _, kind := range []string{"track", "mix"} {
 		t.Run(kind, func(t *testing.T) {
-			lib := t.TempDir()
-			store := staging.New(lib)
-			item, err := store.Create(t.Context(), staging.Item{Kind: kind, Status: "failed", Request: json.RawMessage(`{"query":"song","options":{"auto_install":false}}`)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			called := false
-			service := Service{Library: lib, Client: acquire.Client{Runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
-				called = true
-				if !contains(args, "--auto-install") {
-					t.Fatalf("retry omitted installation: %v", args)
-				}
-				return nil, errors.New("download unavailable")
-			}}}
-			if _, err := service.Retry(t.Context(), item.ID, true); err == nil || !called {
-				t.Fatalf("retry err=%v called=%v", err, called)
+			for _, mode := range []string{"saved", "enable", "disable"} {
+				t.Run(mode, func(t *testing.T) {
+					lib := t.TempDir()
+					store := staging.New(lib)
+					saved := mode != "enable"
+					request, err := json.Marshal(TrackRequest{Query: "song", Options: acquire.TrackOptions{AutoInstall: saved}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					item, err := store.Create(t.Context(), staging.Item{Kind: kind, Status: "failed", Request: request})
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantInstall := mode != "disable"
+					var override *bool
+					if mode != "saved" {
+						override = &wantInstall
+					}
+					called := false
+					service := Service{Library: lib, Client: acquire.Client{Runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+						called = true
+						if contains(args, "--auto-install") != wantInstall {
+							t.Fatalf("installation flag want %v, args: %v", wantInstall, args)
+						}
+						return nil, errors.New("download unavailable")
+					}}}
+					if _, err := service.Retry(t.Context(), item.ID, override); err == nil || !called {
+						t.Fatalf("retry err=%v called=%v", err, called)
+					}
+				})
 			}
 		})
 	}
@@ -90,12 +104,15 @@ func TestMixRetryOnlyFailedChildren(t *testing.T) {
 			writeFixture(t, filepath.Join(work, "upstream-manifest.json"), "{}")
 			return json.Marshal(acquire.MixResult{Status: "partial", Title: "Mix", SourceURL: "https://example.org/mix", Tracks: []acquire.MixTrack{{Index: 1, Artist: "Artist", Title: "First", Status: "completed", OutputFile: path}, {Index: 2, Artist: "Artist", Title: "Second", Status: "error", Error: "offline"}}})
 		}
+		if contains(args, "--auto-install") {
+			t.Fatalf("failed mix child retained saved installation permission: %v", args)
+		}
 		queries = append(queries, args[len(args)-1])
 		path := filepath.Join(work, "retry.flac")
 		writeFixture(t, path, "second")
 		return json.Marshal(acquire.TrackResult{Status: "success", OutputFile: path, Metadata: &acquire.Metadata{Title: "Second", Artist: "Artist"}})
 	}}}
-	report, err := service.FetchMix(ctx, MixRequest{Query: "Artist mix", Options: acquire.MixOptions{Sources: "bandcamp"}})
+	report, err := service.FetchMix(ctx, MixRequest{Query: "Artist mix", Options: acquire.MixOptions{Sources: "bandcamp", AutoInstall: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +121,8 @@ func TestMixRetryOnlyFailedChildren(t *testing.T) {
 	}
 	first := report.Item.Items[0]
 	failed := report.Item.Items[1]
-	result, err := service.Retry(ctx, report.Item.ID, false)
+	noInstall := false
+	result, err := service.Retry(ctx, report.Item.ID, &noInstall)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +163,7 @@ func TestRetryEmptyMixKeepsIdentity(t *testing.T) {
 	if err == nil {
 		t.Fatal("failed mix reported success")
 	}
-	retried, err := service.Retry(ctx, report.Item.ID, false)
+	retried, err := service.Retry(ctx, report.Item.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

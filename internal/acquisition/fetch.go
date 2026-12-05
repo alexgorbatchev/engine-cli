@@ -268,8 +268,9 @@ func encodeRequest(request any) json.RawMessage {
 	return data
 }
 
-// Retry preserves the original request and only retries unfinished mix children.
-func (s Service) Retry(ctx context.Context, id string, autoInstall bool) (any, error) {
+// Retry preserves the original request unless installation is explicitly overridden.
+// A mix retries only its unfinished children.
+func (s Service) Retry(ctx context.Context, id string, autoInstall *bool) (any, error) {
 	store := staging.New(s.Library)
 	item, err := store.Inspect(ctx, id)
 	if err != nil {
@@ -280,7 +281,9 @@ func (s Service) Retry(ctx context.Context, id string, autoInstall bool) (any, e
 		if err := json.Unmarshal(item.Request, &request); err != nil {
 			return nil, fmt.Errorf("staged item has no valid acquisition request: %w", err)
 		}
-		request.Options.AutoInstall = request.Options.AutoInstall || autoInstall
+		if autoInstall != nil {
+			request.Options.AutoInstall = *autoInstall
+		}
 		if err := request.Options.Validate(); err != nil {
 			return nil, err
 		}
@@ -291,7 +294,9 @@ func (s Service) Retry(ctx context.Context, id string, autoInstall bool) (any, e
 		if err := json.Unmarshal(item.Request, &request); err != nil {
 			return nil, err
 		}
-		request.Options.AutoInstall = request.Options.AutoInstall || autoInstall
+		if autoInstall != nil {
+			request.Options.AutoInstall = *autoInstall
+		}
 		if err := request.Options.Validate(); err != nil {
 			return nil, err
 		}

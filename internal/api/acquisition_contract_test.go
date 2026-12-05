@@ -371,6 +371,27 @@ func TestEmbeddedMediaEditsUseTargetMutationScope(t *testing.T) {
 	}
 }
 
+func TestStagingRetryCanBlockSavedInstallation(t *testing.T) {
+	s, lib := testAPI(t)
+	request := json.RawMessage(`{"query":"song","options":{"auto_install":true}}`)
+	item, err := staging.New(lib).Create(t.Context(), staging.Item{Kind: "track", Status: "failed", Request: request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	s.config.ToolRunner = func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		calls++
+		if tool != "fetch-track" || slices.Contains(args, "--auto-install") {
+			t.Fatalf("retry ran %s with %v", tool, args)
+		}
+		return nil, errors.New("download unavailable")
+	}
+	parameters := mustJSON(t, map[string]any{"id": item.ID, "auto_install": true, "skip_install": true})
+	if _, _, err := s.RunOperation(t.Context(), "staging.retry", parameters); err == nil || calls != 1 {
+		t.Fatalf("retry err=%v calls=%d", err, calls)
+	}
+}
+
 func TestAcquisitionFetchStagesAndOptionallyImports(t *testing.T) {
 	for _, kind := range []string{"track", "mix"} {
 		for _, imported := range []bool{false, true} {

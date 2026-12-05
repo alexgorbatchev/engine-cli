@@ -257,7 +257,7 @@ func TestMediaCatalogReportsCompoundEffects(t *testing.T) {
 	}
 	retry := s.operations["staging.retry"]
 	bound, err := retry.bind(json.RawMessage(`{"id":"saved"}`))
-	if err != nil || bound.effect != "staging" || !slices.Equal(retry.AdditionalEffects, []string{"system"}) {
+	if err != nil || bound.effect != "staging" || retry.Parameters["skip_install"] != "bool" || !slices.Equal(retry.AdditionalEffects, []string{"system"}) {
 		t.Fatalf("retry effects %#v %#v %v", retry, bound, err)
 	}
 }

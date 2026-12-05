@@ -153,13 +153,21 @@ func (s *Server) mediaPath(ctx context.Context, p mediaParams) (string, error) {
 type stagedRetryParams struct {
 	ID          string `json:"id"`
 	AutoInstall bool   `json:"auto_install"`
+	SkipInstall bool   `json:"skip_install"`
 }
 
 func (s *Server) mediaOperations() []operation {
 	client := s.toolClient()
 	ops := []operation{
 		defineEffect("staging.retry", "staging", []string{"id"}, func(ctx context.Context, p stagedRetryParams) (any, error) {
-			return s.acquisitionService().Retry(ctx, p.ID, p.AutoInstall)
+			if p.SkipInstall {
+				noInstall := false
+				return s.acquisitionService().Retry(ctx, p.ID, &noInstall)
+			}
+			if p.AutoInstall {
+				return s.acquisitionService().Retry(ctx, p.ID, &p.AutoInstall)
+			}
+			return s.acquisitionService().Retry(ctx, p.ID, nil)
 		}),
 		define("track.verify", false, nil, func(ctx context.Context, p mediaParams) (any, error) {
 			opts := acquire.VerifyOptions{MinBandwidthKHz: p.MinBandwidthKHz, AutoInstall: p.AutoInstall}
