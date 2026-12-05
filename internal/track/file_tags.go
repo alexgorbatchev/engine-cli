@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	enginesync "github.com/alexgorbatchev/engine-cli/internal/sync"
 )
 
@@ -22,6 +24,7 @@ type FileTagOptions struct {
 	Options     acquire.TagOptions
 	ArtworkOnly bool
 	Runner      enginesync.CommandRunner
+	syncDir     func(string) error
 }
 type FileTagResult struct {
 	TrackID int64 `json:"track_id"`
@@ -164,16 +167,29 @@ func UpdateFileTags(ctx context.Context, d *sql.DB, lib, identifier string, opts
 	if count != 1 {
 		return report, fmt.Errorf("track changed while tagging; retry")
 	}
-	// The file is replaced only once the row is ready to commit, so a refused
-	// update leaves both alone; a failed commit after it stays undoable.
-	if err := publishInPlace(ctx, path, original, before); err != nil {
+	// Replace the file only once the row is ready to commit. Once replaced,
+	// retain the original file and database snapshot for reviewed recovery if
+	// either durable publication step fails.
+	syncDir := opts.syncDir
+	if syncDir == nil {
+		syncDir = syncAudioDirectory
+	}
+	replaced, err := replaceInPlace(ctx, path, original, before, syncDir)
+	if replaced && err != nil {
+		return report, incompleteFileTagPublication(ctx, fmt.Errorf("syncing the tagged file's directory: %w", err))
+	}
+	if err != nil {
 		return report, err
 	}
 	if err := tx.Commit(); err != nil {
-		return report, err
+		return report, incompleteFileTagPublication(ctx, fmt.Errorf("committing track info for the tagged file: %w", err))
 	}
 	report.Path = t.PathString()
 	return report, nil
+}
+
+func incompleteFileTagPublication(ctx context.Context, err error) error {
+	return &progress.Error{Code: history.RecoveryRequiredCode, Cause: errors.Join(err, history.RequireRecovery(ctx))}
 }
 
 // VerifyAudioPreserved hashes compressed audio packets with stream copying,

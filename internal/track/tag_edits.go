@@ -15,6 +15,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
@@ -122,6 +123,7 @@ type TagEditOptions struct {
 	Library     string
 	AutoInstall bool
 	Runner      func(context.Context, string, ...string) ([]byte, error)
+	syncDir     func(string) error
 }
 
 // ValidateTagEdits checks the request before any file is read.
@@ -359,7 +361,8 @@ func checkTagEditPlan(plan *TagEditPlan, token string) error {
 
 // ApplyTagEdits plans again, refuses a token that no longer matches, and
 // writes each changed file in place with only its changed fields and no
-// online lookup. A file that fails is reported and the others still write.
+// online lookup. Ordinary file failures leave the remaining writes eligible.
+// An incomplete publication stops the batch so recovery can restore consistency.
 func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string, opts TagEditOptions) (*TagEditResult, error) {
 	plan, err := PreviewTagEdits(ctx, d, edits, opts)
 	if err != nil {
@@ -406,7 +409,7 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 			result.Status = "cancelled"
 			return result, err
 		}
-		_, err = UpdateFileTags(itemCtx, d, opts.Library, file.Identifier, FileTagOptions{Options: options, Runner: opts.Runner})
+		_, err = UpdateFileTags(itemCtx, d, opts.Library, file.Identifier, FileTagOptions{Options: options, Runner: opts.Runner, syncDir: opts.syncDir})
 		finish()
 		if err != nil {
 			file.Error, file.ErrorCode = err.Error(), progress.ErrorCode(err)
@@ -418,6 +421,13 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 		result.Files = append(result.Files, file)
 		done++
 		progress.FileWrite(ctx, "track.tags.edit", done, changed, result.Succeeded)
+		if file.ErrorCode == history.RecoveryRequiredCode {
+			result.Status = "failed"
+			if result.Succeeded > 0 {
+				result.Status = "partial"
+			}
+			return result, err
+		}
 	}
 	saveErr := takeTrackValues(ctx, d, plan, result)
 	switch {

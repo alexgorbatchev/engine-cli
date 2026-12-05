@@ -133,6 +133,13 @@ func (s *Server) tagSelection(ctx context.Context, p mediaSelection, action stri
 		}
 		batch.Results = append(batch.Results, entry)
 		progress.Item(ctx, mediaBatchPhases[action], i+1, len(items))
+		if entry["error_code"] == history.RecoveryRequiredCode {
+			batch.Status = "failed"
+			if batch.Succeeded > 0 {
+				batch.Status = "partial"
+			}
+			return batch, err
+		}
 	}
 	switch {
 	case batch.Failed == len(batch.Results):

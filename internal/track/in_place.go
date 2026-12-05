@@ -15,31 +15,42 @@ import (
 // path. before is the original's observation when its bytes were preserved; a
 // file that changed since then is refused and left alone.
 func publishInPlace(ctx context.Context, output, original string, before os.FileInfo) error {
+	_, err := replaceInPlace(ctx, output, original, before, syncAudioDirectory)
+	return err
+}
+
+// replaceInPlace reports whether the original path was replaced even if its
+// directory could not be synced afterwards.
+func replaceInPlace(ctx context.Context, output, original string, before os.FileInfo, syncDir func(string) error) (bool, error) {
 	installed, err := installUpgrade(ctx, output, original)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(installed) // Published by rename; remove only an unpublished copy.
 	if err := os.Chmod(installed, before.Mode().Perm()); err != nil {
-		return err
+		return false, err
 	}
 	if err := keepOwner(installed, before); err != nil {
-		return fmt.Errorf("keeping the file's owner: %w", err)
+		return false, fmt.Errorf("keeping the file's owner: %w", err)
 	}
 	after, err := os.Stat(original)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return fmt.Errorf("audio changed while tagging; original retained")
+		return false, fmt.Errorf("audio changed while tagging; original retained")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(installed, original); err != nil {
-		return err
+		return false, err
 	}
-	dir, err := os.Open(filepath.Dir(original))
+	return true, syncDir(filepath.Dir(original))
+}
+
+func syncAudioDirectory(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
