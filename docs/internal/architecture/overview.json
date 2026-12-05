@@ -861,6 +861,16 @@
       ]
     },
     {
+      "dot": "cyan",
+      "title": "Batched audio quality reads",
+      "items": [
+        "Engine CLI owns track.verify input resolution and audio inspection. The existing operation accepts one file, collection track or staged item, or up to 200 of one selection type. Each file keeps its own verdict or failure.",
+        "Verification uses the existing API job and read scheduler. Optional dependency installation follows the existing system serialization path; playback and collection metadata are unchanged. Verification creates no collection snapshot or Undo.",
+        "Stop retains completed verdicts in the terminal job result. The browser can ask for unchecked tracks without resubmitting finished files.",
+        "Committed evidence: d04eebc623295bc79cc5aa301faf9f54e4fd6179; internal/api/media_tools.go:164\u2013182; internal/api/media_batch.go:122\u2013162; internal/api/jobs.go:233\u2013258. The historical diagram sources and topology retain their original scope."
+      ]
+    },
+    {
       "dot": "amber",
       "title": "Supplemental evidence scope",
       "items": [

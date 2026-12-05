@@ -207,3 +207,7 @@ The overview's library-count supplement reviews committed CLI `deebcfb055d6356bb
 The [overview](overview.html) documents the paired companion ingress at committed CLI `37feed453bec63a3b828619d9c5b3739f04e31a6`. An optional Engine CLI child runs on the library owner's device. The desktop controller approves and revokes in-memory grants over private process pipes. The browser uses the loopback listener with the approved origin and library grant. Existing Engine CLI ownership covers collection reads, audio, protected rating edits and reviewed Undo. The hosted asset server stays outside the library data path.
 
 Companion startup leaves standalone intake and library discovery preferences under their existing owners. A two-library test verifies that already enrolled queues resume in standalone startup and remain untouched by the companion at committed CLI `a44588d41e91d1d0e6dd125cb8711b173a6ada81`.
+
+## Batched audio quality reads
+
+The [overview](overview.html) records the Engine-owned verification path at CLI `d04eebc623295bc79cc5aa301faf9f54e4fd6179`. A job verifies up to 200 collection tracks, files or staged items per request with per-file verdicts and failures. Its terminal result retains completed reads after cancellation. The API uses the existing scheduler and job owner; verification creates no collection snapshot or Undo.
