@@ -132,10 +132,18 @@ type metadataTransform struct {
 	Identifiers []string
 	Fields      []string
 	Options     any
+	Select      func(context.Context, db.Querier) ([]int64, error)
 	Replace     func(context.Context, string, int) (string, error)
 }
 
 func (t metadataTransform) plan(ctx context.Context, q db.Executor, root string, ids []int64) (*MetadataTransformPlan, error) {
+	if t.Select != nil {
+		var err error
+		ids, err = t.Select(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var uuidBytes int64
 	if err := q.QueryRowContext(ctx, "SELECT COALESCE(length(CAST(uuid AS BLOB)),0) FROM Information WHERE id=1").Scan(&uuidBytes); err != nil {
 		return nil, err
@@ -249,11 +257,19 @@ func applyMetadataTransform(ctx context.Context, tx *sql.Tx, plan *MetadataTrans
 	return result, nil
 }
 
+func (t metadataTransform) resolve(ctx context.Context, d *sql.DB) ([]int64, string, error) {
+	if t.Select != nil {
+		root, err := identity.LibraryPath(ctx, d)
+		return nil, root, err
+	}
+	return resolveTransformIdentifiers(ctx, d, t.Identifiers)
+}
+
 func (t metadataTransform) preview(ctx context.Context, d *sql.DB) (*MetadataTransformPlan, error) {
 	if d == nil {
 		return nil, fmt.Errorf("database cannot be nil")
 	}
-	ids, root, err := resolveTransformIdentifiers(ctx, d, t.Identifiers)
+	ids, root, err := t.resolve(ctx, d)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +285,7 @@ func (t metadataTransform) apply(ctx context.Context, d *sql.DB, token string) (
 	if d == nil {
 		return nil, fmt.Errorf("database cannot be nil")
 	}
-	ids, root, err := resolveTransformIdentifiers(ctx, d, t.Identifiers)
+	ids, root, err := t.resolve(ctx, d)
 	if err != nil {
 		return nil, err
 	}

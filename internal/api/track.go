@@ -123,6 +123,7 @@ func (p upgradeParams) acquisitionOptions() acquire.TrackOptions {
 func (s *Server) trackOperations() []operation {
 	return []operation{
 		s.findReplaceOperation(),
+		s.genreMergeOperation(),
 		s.capitalizationOperation(),
 		s.suggestionOperation(),
 		s.detailOperation("track"),
