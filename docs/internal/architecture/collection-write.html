@@ -7142,6 +7142,19 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
       <div class="card">
         <div class="card-header">
+          <div class="card-dot amber"></div>
+          <h3>Revision-bound track metadata edits</h3>
+        </div>
+        <ul>
+          <li>Track details expose an opaque revision of the stored metadata, rating and artwork references. Identical timestamps do not mask different stored values. Callers that supply a revision request a guarded edit.</li>
+          <li>A guarded single edit validates the revision inside its native transaction before publishing fields or artwork. A guarded batch requires one revision per selected track and validates the group before applying changes. A stale or missing row returns track_changed_since_view, with no committed metadata change.</li>
+          <li>The track-list revision route fingerprints the main database and WAL file metadata for refresh. The write guard uses the actual track row, independently of that polling marker.</li>
+          <li>Committed source evidence 4a49aa18abb51c5758816b30ffca2a81d34fbfac: internal/track/metadata_revision.go:12–33; internal/track/metadata.go:113–158; internal/track/bulk_metadata.go:228–247; internal/api/track_collection_revision.go:13–34. API verification covers stale single and batch edits, preservation of the other writer’s values and History, and saving with the new revision.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <div class="card-dot cyan"></div>
           <h3>Reviewed mix import and playlist placement</h3>
         </div>
