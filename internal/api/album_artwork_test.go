@@ -38,11 +38,15 @@ func TestApplyAlbumArtworkReviewsAlbumArtistAndPreservesFiles(t *testing.T) {
 	if err := os.WriteFile(coverPath, imageData.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE Track SET album=?, albumArtId=1, albumArt='image://planck/1', albumArtSourceHash=x'1234' WHERE id=1;
-		INSERT INTO AlbumArt(id,hash) VALUES(1,?);
-		INSERT INTO Track(id,title,album,path) VALUES
+	if _, err := d.Exec(`UPDATE Track SET album=?, albumArtId=1, albumArt='image://planck/1', albumArtSourceHash=x'1234' WHERE id=1`, album); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO AlbumArt(id,hash) VALUES(1,?)`, hash[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO Track(id,title,album,path) VALUES
 		(2,'Match','Same title','match.mp3'),(3,'Same title, other release','Same title','other.mp3'),
-		(4,'No album artist','Same title','unknown.mp3'),(5,'Other album','Different title','other-album.mp3')`, album, hash[:]); err != nil {
+		(4,'No album artist','Same title','unknown.mp3'),(5,'Other album','Different title','other-album.mp3')`); err != nil {
 		t.Fatal(err)
 	}
 	artists := map[string]string{"song.mp3": "Album Artist", "match.mp3": " album artist ", "other.mp3": "Other Artist"}
@@ -58,6 +62,10 @@ func TestApplyAlbumArtworkReviewsAlbumArtistAndPreservesFiles(t *testing.T) {
 		}
 		return []byte(fmt.Sprintf(`{"format":{"tags":{"ALBUMARTIST":%q}},"streams":[{"codec_type":"audio","codec_name":"mp3"}]}`,
 			artists[filepath.Base(args[len(args)-1])])), nil
+	}
+	sourceCover := requestAPI(t, s, http.MethodGet, "/v1/tracks/1/artwork", "")
+	if sourceCover.Code != http.StatusOK || !bytes.Equal(sourceCover.Body.Bytes(), imageData.Bytes()) {
+		t.Fatalf("the source cache-only cover is unavailable: %d", sourceCover.Code)
 	}
 	const op = "track.artwork.apply-album"
 	invalid := requestAPI(t, s, http.MethodPost, "/v1/operations/"+op, `{"source_id":1}`)
