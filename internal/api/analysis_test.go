@@ -128,6 +128,75 @@ func TestTrackAnalyzeWritesUndoableResults(t *testing.T) {
 	}
 }
 
+func TestTrackAnalyzePreviewReportsReplacementWithoutDecodingOrWriting(t *testing.T) {
+	s, lib, d := nativeAPI(t)
+	if _, err := d.Exec("UPDATE Track SET key=-1 WHERE id=1; UPDATE Track SET isBeatGridLocked=1 WHERE id=2"); err != nil {
+		t.Fatal(err)
+	}
+	s.config.CheckSystem = func(context.Context, []string) (*systemcheck.Report, error) {
+		return &systemcheck.Report{Checks: map[string]systemcheck.Result{systemcheck.EngineDesktop: {Status: "ok", Running: new(true)}}}, nil
+	}
+	t.Setenv("PATH", t.TempDir())
+	job := runAPIJob(t, s, "track.analyze", `{"identifiers":["1","2","1"],"bpm":true,"key":true,"grid":true,"missing_only":true,"dry_run":true}`)
+	tracks := job["result"].(map[string]any)["tracks"].([]any)
+	if len(tracks) != 2 {
+		t.Fatalf("tracks=%+v", tracks)
+	}
+	first := tracks[0].(map[string]any)
+	if first["track_id"] != 1.0 || first["replaces_bpm"] != true ||
+		first["before"].(map[string]any)["bpm"] != 90.0 ||
+		first["bpm"].(map[string]any)["status"] != "kept" ||
+		first["key"].(map[string]any)["status"] != "planned" ||
+		first["grid"].(map[string]any)["status"] != "planned" {
+		t.Fatalf("grid replacement=%+v", first)
+	}
+	second := tracks[1].(map[string]any)
+	if second["track_id"] != 2.0 || second["replaces_bpm"] != nil ||
+		second["key"].(map[string]any)["status"] != "kept" ||
+		second["grid"].(map[string]any)["status"] != "locked" {
+		t.Fatalf("locked grid=%+v", second)
+	}
+	if bpm, key := storedTempo(t, d, 1); bpm != 90 || key != -1 {
+		t.Fatalf("preview wrote bpm=%d key=%d", bpm, key)
+	}
+	if grid := requestAPI(t, s, http.MethodGet, "/v1/tracks/1/beatgrid", ""); grid.Body.String() != "{\"grid\":null}\n" {
+		t.Fatalf("preview wrote grid %s", grid.Body)
+	}
+	if entries, err := history.List(lib); err != nil || len(entries) != 0 || job["history_id"] != nil {
+		t.Fatalf("preview history: %+v / %v, job=%+v", entries, err, job)
+	}
+}
+
+func TestTrackAnalyzeRefusesChangedReviewAndAppliesFreshReview(t *testing.T) {
+	s, _, d := nativeAPI(t)
+	review := func() string {
+		job := runAPIJob(t, s, "track.analyze", `{"identifiers":["1"],"key":true,"dry_run":true}`)
+		return job["result"].(map[string]any)["plan_token"].(string)
+	}
+	apply := func(token string) map[string]any {
+		request := fmt.Sprintf(`{"identifiers":["1"],"key":true,"plan_token":%q}`, token)
+		return awaitAPIJob(t, s, submitAPIJob(t, s, "track.analyze", request))
+	}
+	token := review()
+	if _, err := d.Exec("UPDATE Track SET key=8 WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	stale := apply(token)
+	if stale["error"].(map[string]any)["code"] != "track_analyze_plan_stale" || stale["history_id"] != nil {
+		t.Fatalf("stale review=%+v", stale)
+	}
+	if _, key := storedTempo(t, d, 1); key != 8 {
+		t.Fatalf("stale review wrote key=%d", key)
+	}
+	fresh := apply(review())
+	if fresh["history_id"] == nil {
+		t.Fatalf("reviewed write=%+v", fresh)
+	}
+	if _, key := storedTempo(t, d, 1); key != 1 {
+		t.Fatalf("reviewed write key=%d", key)
+	}
+}
+
 func TestTrackAnalyzeRechecksDesktopBeforeEachTrack(t *testing.T) {
 	s, lib, d := nativeAPI(t)
 	var checks atomic.Int32

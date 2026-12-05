@@ -15,9 +15,19 @@ import (
 	"github.com/nateranda/djtools/engine"
 )
 
-type analyzeParams track.AnalysisRequest
+type analyzeParams struct {
+	track.AnalysisRequest
+	DryRun bool `json:"dry_run"`
+}
 
-func (p analyzeParams) validate() error { return track.AnalysisRequest(p).Validate() }
+func (p analyzeParams) validate() error {
+	if p.DryRun && p.PlanToken != "" {
+		return errors.New("review without a plan token, then apply with it")
+	}
+	return p.AnalysisRequest.Validate()
+}
+func (p analyzeParams) operationPreview() bool        { return p.DryRun }
+func (p analyzeParams) operationCollectionRead() bool { return p.DryRun }
 
 type gridUpdateParams struct {
 	Identifier string              `json:"identifier"`
@@ -35,7 +45,10 @@ func (s *Server) analysisOperations() []operation {
 	return []operation{
 		define("track.analyze", true, []string{"identifiers"}, func(ctx context.Context, p analyzeParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
-				return track.Analyze(ctx, d, s.config.LibraryDir, track.AnalysisRequest(p), s.writeGuard)
+				if p.DryRun {
+					return track.PreviewAnalysis(ctx, d, s.config.LibraryDir, p.AnalysisRequest)
+				}
+				return track.Analyze(ctx, d, s.config.LibraryDir, p.AnalysisRequest, s.writeGuard)
 			})
 		}),
 		define("track.grid.update", true, []string{"identifier", "anchors"}, func(ctx context.Context, p gridUpdateParams) (any, error) {

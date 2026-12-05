@@ -474,7 +474,9 @@ The API reads the adjusted grid Engine plays and edits from `PerformanceData.bea
 
 ## Track analysis
 
-`track.analyze` analyzes 1–500 `identifiers` from their audio and writes the selected results: `bpm`, `key`, and `grid` booleans, at least one required. `missing_only:true` keeps a BPM (`bpmAnalyzed` above zero), a key (zero or above), or a usable saved grid a track already has. Tracks with `isBeatGridLocked` keep their grids. `bpm_range` folds tempos into `58-115`, `68-135`, `78-155`, `88-175` (default), or `98-195`.
+`track.analyze` analyzes 1–500 `identifiers` from their audio and writes the selected results: `bpm`, `key`, and `grid` booleans, at least one required. `missing_only:true` keeps a BPM (`bpmAnalyzed` above zero), a key (zero or above), or a usable saved grid a track already has. Writing a new grid also sets the BPM to the grid tempo. Tracks with `isBeatGridLocked` keep their grids. `bpm_range` folds tempos into `58-115`, `68-135`, `78-155`, `88-175` (default), or `98-195`.
+
+With `dry_run:true`, Engine reports the saved values and whether each selected analysis is `planned`, `kept`, or `locked`. `replaces_bpm:true` means a planned grid would set the tempo of a track that already has an analyzed BPM, including in fill-missing mode. This preview reads the collection without decoding audio, writing results, or creating history. It can run while Desktop is open. Planned values are unknown until audio is analyzed. Submitting a write evaluates the current library again. Submit the returned `plan_token` with the same options to require the reviewed result scope. Engine refuses with `track_analyze_plan_stale` if the saved values or eligible analyses changed.
 
 Audio decodes once through FFmpeg as 22.05 kHz mono. Tempo candidates come from `tactus` and key candidates from `mixedkey`, each over 30-second windows. The beat period and phase are fitted to a spectral-flux onset envelope of the whole track; the bar phase is the one whose beats bring the most spectral change. Windows that agree on a different tempo for at least a minute become tempo-change anchors at the change point between the two fitted grids. Analyzed grids follow Engine's analyzer layout: one anchor a bar before the first downbeat, one per tempo change, and a final anchor at least one second past the end of the audio, written to both the default and adjusted grids so Engine's reset returns to the analysis.
 
@@ -1302,7 +1304,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `playlist.track.move` | `from`, `to`, `tracks` array |
 | `playlist.reorder` | `playlist`, `rows` array, `drop`; optional `view` array, `descending`, `dry_run`, `plan_token`; see reviewed track ordering below |
 | `track.add` | `paths` array, `to_playlist?`, `move?`, `analyze?`, `bpm_range?` |
-| `track.analyze` | `identifiers` (1–500), at least one of `bpm`, `key`, `grid`, plus `missing_only?`, `bpm_range?`; see track analysis above |
+| `track.analyze` | `identifiers` (1–500), at least one of `bpm`, `key`, `grid`, plus `missing_only?`, `bpm_range?`, `dry_run?`, `plan_token?`; see track analysis above |
 | `track.grid.update` | `identifier`, `anchors`; see beat-grid edits above |
 | `track.list` | `{}` |
 | `track.update` | `identifier`, plus at least one metadata field; see collection editing above |

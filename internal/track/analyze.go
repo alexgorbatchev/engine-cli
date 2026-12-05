@@ -2,8 +2,10 @@ package track
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -32,6 +34,7 @@ const (
 	AnalysisKept    = "kept"
 	AnalysisLocked  = "locked"
 	AnalysisFailed  = "failed"
+	AnalysisPlanned = "planned"
 )
 
 // AnalysisSelection chooses which analysis results to write. MissingOnly keeps values a track already has; locked
@@ -65,6 +68,7 @@ func (s AnalysisSelection) bpmRange() string {
 // AnalysisRequest analyzes 1–500 tracks.
 type AnalysisRequest struct {
 	Identifiers []string `json:"identifiers"`
+	PlanToken   string   `json:"plan_token"`
 	AnalysisSelection
 }
 
@@ -113,11 +117,14 @@ type AnalyzedTrack struct {
 	BPM     *AnalysisOutcome `json:"bpm,omitempty"`
 	Key     *AnalysisOutcome `json:"key,omitempty"`
 	Grid    *AnalysisOutcome `json:"grid,omitempty"`
+	// ReplacesBPM is reported by a preview when the proposed grid would set an existing BPM.
+	ReplacesBPM bool `json:"replaces_bpm,omitempty"`
 }
 
 // AnalysisReport lists tracks in request order.
 type AnalysisReport struct {
-	Tracks []AnalyzedTrack `json:"tracks"`
+	Tracks    []AnalyzedTrack `json:"tracks"`
+	PlanToken string          `json:"plan_token,omitempty"`
 }
 
 // WriteGuard runs immediately before each track's analysis is written; Desktop protection uses it so a long batch
@@ -128,6 +135,59 @@ type WriteGuard func(context.Context) error
 // transaction as soon as they are ready. Cancellation stops further work; tracks already written stay written and
 // remain covered by the operation's undo record. Per-track analysis failures are reported, not fatal.
 func Analyze(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest, guard WriteGuard) (*AnalysisReport, error) {
+	ids, err := analysisIDs(ctx, d, r)
+	if err != nil {
+		return nil, err
+	}
+	if r.PlanToken != "" {
+		review, err := previewAnalysis(ctx, d, libDir, ids, r.AnalysisSelection)
+		if err != nil {
+			return nil, err
+		}
+		if review.PlanToken != r.PlanToken {
+			return nil, &progress.Error{Code: "track_analyze_plan_stale", Cause: errors.New("analysis inputs changed after review")}
+		}
+	}
+	return analyzeIDs(ctx, d, libDir, ids, r.AnalysisSelection, guard)
+}
+
+// PreviewAnalysis reviews what analysis can fill or replace from the stored values without decoding or writing.
+func PreviewAnalysis(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest) (*AnalysisReport, error) {
+	ids, err := analysisIDs(ctx, d, r)
+	if err != nil {
+		return nil, err
+	}
+	return previewAnalysis(ctx, d, libDir, ids, r.AnalysisSelection)
+}
+
+func previewAnalysis(ctx context.Context, d *sql.DB, libDir string, ids []int64, selection AnalysisSelection) (*AnalysisReport, error) {
+	report := &AnalysisReport{Tracks: make([]AnalyzedTrack, 0, len(ids))}
+	for _, id := range ids {
+		saved, err := readSavedAnalysis(ctx, d, libDir, id)
+		if err != nil {
+			return report, err
+		}
+		outcome := savedAnalysisOutcome(id, saved, selection)
+		outcome.ReplacesBPM = outcome.Before.BPM != nil && isPendingAnalysis(outcome.Grid)
+		for _, analysis := range []*AnalysisOutcome{outcome.BPM, outcome.Key, outcome.Grid} {
+			if isPendingAnalysis(analysis) {
+				analysis.Status = AnalysisPlanned
+			}
+		}
+		report.Tracks = append(report.Tracks, outcome)
+	}
+	inputs, err := json.Marshal(struct {
+		Selection AnalysisSelection
+		Tracks    []AnalyzedTrack
+	}{selection, report.Tracks})
+	if err != nil {
+		return nil, err
+	}
+	report.PlanToken = fmt.Sprintf("%x", sha256.Sum256(inputs))
+	return report, nil
+}
+
+func analysisIDs(ctx context.Context, d *sql.DB, r AnalysisRequest) ([]int64, error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
@@ -146,7 +206,7 @@ func Analyze(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest, g
 			seen[t.ID] = true
 		}
 	}
-	return analyzeIDs(ctx, d, libDir, ids, r.AnalysisSelection, guard)
+	return ids, nil
 }
 
 // AnalyzeImported analyzes BPM, key, and beat grid for newly imported tracks. Tempos read from file tags are replaced
@@ -228,12 +288,11 @@ func analyzeIDs(ctx context.Context, d *sql.DB, libDir string, ids []int64, s An
 
 // analysisPlan holds one track's computed results until the writer stores them.
 type analysisPlan struct {
-	trackID  int64
-	selected AnalysisSelection
-	outcome  AnalyzedTrack
-	grid     *engine.BeatData
-	bpm      *float64
-	key      *int64
+	trackID int64
+	outcome AnalyzedTrack
+	grid    *engine.BeatData
+	bpm     *float64
+	key     *int64
 }
 
 type savedAnalysis struct {
@@ -296,13 +355,9 @@ func readSavedAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64) 
 	return saved, nil
 }
 
-func prepareAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64, s AnalysisSelection) (*analysisPlan, error) {
-	saved, err := readSavedAnalysis(ctx, d, libDir, id)
-	if err != nil {
-		return nil, err
-	}
+func savedAnalysisOutcome(id int64, saved savedAnalysis, s AnalysisSelection) AnalyzedTrack {
 	hasGrid := saved.beatData != nil && engine.ValidateBeatAnchors(saved.beatData.Adjusted) == nil
-	plan := &analysisPlan{trackID: id, selected: s, outcome: AnalyzedTrack{TrackID: id, Title: saved.title, Before: saved.values(hasGrid)}}
+	outcome := AnalyzedTrack{TrackID: id, Title: saved.title, Before: saved.values(hasGrid)}
 	wantBPM := s.BPM && !(s.MissingOnly && saved.bpm.Valid && saved.bpm.Float64 > 0)
 	wantKey := s.Key && !(s.MissingOnly && saved.key.Valid && saved.key.Int64 >= 0)
 	wantGrid := s.Grid && !saved.locked.Bool && !(s.MissingOnly && hasGrid)
@@ -315,16 +370,33 @@ func prepareAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64, s 
 		}
 		return &AnalysisOutcome{Status: AnalysisKept}
 	}
-	plan.outcome.BPM, plan.outcome.Key, plan.outcome.Grid = kept(wantBPM, s.BPM), kept(wantKey, s.Key), kept(wantGrid, s.Grid)
+	outcome.BPM, outcome.Key, outcome.Grid = kept(wantBPM, s.BPM), kept(wantKey, s.Key), kept(wantGrid, s.Grid)
 	if s.Grid && saved.locked.Bool {
-		plan.outcome.Grid.Status = AnalysisLocked
+		outcome.Grid.Status = AnalysisLocked
 	}
+	return outcome
+}
+
+func isPendingAnalysis(outcome *AnalysisOutcome) bool {
+	return outcome != nil && outcome.Status == ""
+}
+
+func prepareAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64, s AnalysisSelection) (*analysisPlan, error) {
+	saved, err := readSavedAnalysis(ctx, d, libDir, id)
+	if err != nil {
+		return nil, err
+	}
+	outcome := savedAnalysisOutcome(id, saved, s)
+	plan := &analysisPlan{trackID: id, outcome: outcome}
+	wantBPM := isPendingAnalysis(outcome.BPM)
+	wantKey := isPendingAnalysis(outcome.Key)
+	wantGrid := isPendingAnalysis(outcome.Grid)
 	if !wantBPM && !wantKey && !wantGrid {
 		return plan, nil
 	}
 	fail := func(code, message string) (*analysisPlan, error) {
 		for _, o := range []*AnalysisOutcome{plan.outcome.BPM, plan.outcome.Key, plan.outcome.Grid} {
-			if o != nil && o.Status == "" {
+			if isPendingAnalysis(o) {
 				o.Status, o.Error = AnalysisFailed, &AnalysisError{Code: code, Message: message}
 			}
 		}
