@@ -55,6 +55,7 @@ func (s Service) DownloadMixSelection(ctx context.Context, mix *acquire.MixResul
 			break
 		}
 		track := download.Track
+		progress.Emit(ctx, progress.Event{Type: "phase_start", Phase: "mix.find", TrackIndex: track.Index, Processed: new(position), Total: new(len(downloads))})
 		request := download.Request
 		row := MixDownloadResult{Index: track.Index, Title: track.Title, Artist: track.Artist, Status: "failed"}
 		child, err := store.Create(ctx, staging.Item{Kind: "track", ParentID: item.ID, Index: track.Index,
@@ -65,13 +66,25 @@ func (s Service) DownloadMixSelection(ctx context.Context, mix *acquire.MixResul
 			start := 100 * float64(position) / float64(len(downloads))
 			end := 100 * float64(position+1) / float64(len(downloads))
 			trackCtx := progress.Range(ctx, start, end)
+			if progress.Enabled(trackCtx) {
+				parent := trackCtx
+				trackCtx = progress.WithReporter(parent, func(event progress.Event) {
+					event.TrackIndex = track.Index
+					event.Processed = new(position)
+					event.Total = new(len(downloads))
+					if event.Phase == "acquire" {
+						event.Phase = mixDownloadPhase(event.Subphase)
+					}
+					progress.Emit(parent, event)
+				})
+			}
 			row.Report, err = s.fetchTrack(trackCtx, store, child, request)
 			if row.Report != nil && row.Report.Result != nil {
 				row.Quality = row.Report.Result.Verification
 			}
 			item.Items = append(item.Items, *child)
 		}
-		if child != nil && child.Status == "ready" {
+		if err == nil && child != nil && child.Status == "ready" {
 			row.Status = "staged"
 			ready++
 		} else {
@@ -103,4 +116,17 @@ func (s Service) DownloadMixSelection(ctx context.Context, mix *acquire.MixResul
 		return result, errors.Join(firstError, fmt.Errorf("mix did not download any selected tracks"))
 	}
 	return result, nil
+}
+
+func mixDownloadPhase(subphase string) string {
+	switch subphase {
+	case "resolve", "search", "candidates":
+		return "mix.find"
+	case "download":
+		return "mix.download"
+	case "verify", "check", "metadata":
+		return "mix.check"
+	default:
+		return "mix.working"
+	}
 }

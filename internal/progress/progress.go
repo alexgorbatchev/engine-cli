@@ -34,6 +34,7 @@ type Event struct {
 	Percent      float64         `json:"percent"`
 	Processed    *int            `json:"processed,omitempty"`
 	Total        *int            `json:"total,omitempty"`
+	TrackIndex   int             `json:"track_index,omitempty"`
 	FilesWritten *int            `json:"files_written,omitempty"`
 	Message      string          `json:"message,omitempty"`
 	Source       *Source         `json:"source,omitempty"`

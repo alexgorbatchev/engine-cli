@@ -128,24 +128,78 @@ func unidentifiedMixTitle(text string) bool {
 }
 
 func (s *Server) fetchMixPlan(ctx context.Context, p mixParams) (any, error) {
-	service := s.acquisitionService()
-	request, mix, err := service.MixPlan(ctx, p.PlanToken)
+	mix, downloads, err := s.mixPlanDownloads(ctx, p)
 	if err != nil {
 		return nil, err
 	}
+	if !p.Import {
+		return s.acquisitionService().DownloadMixSelection(ctx, mix, downloads)
+	}
+	return s.applyReviewedMix(ctx, p, mix, &acquisition.ReviewedMixReport{}, 0)
+}
+
+func (s *Server) prepareReviewedMix(p mixParams, bound *boundOperation) {
+	if p.PlanToken == "" || !p.Import || len(p.Tracks) == 0 {
+		return
+	}
+	var mix *acquire.MixResult
+	var report *acquisition.ReviewedMixReport
+	var playlistID int64
+	bound.prepare = func(ctx context.Context) (any, error) {
+		var downloads []acquisition.MixDownload
+		var err error
+		mix, downloads, err = s.mixPlanDownloads(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.writeGuard(ctx); err != nil {
+			return nil, err
+		}
+		if p.ToPlaylist != "" {
+			if err := s.collection.Acquire(ctx, 1); err != nil {
+				return nil, err
+			}
+			placement, err := s.reviewedMixPlacement(ctx, p, mix)
+			s.collection.Release(1)
+			if err != nil {
+				return nil, err
+			}
+			playlistID = placement.PlaylistID
+		}
+		// Downloaded files precede the collection snapshot. Undo of the import
+		// restores them to Staging, even when the collection closed mid-download.
+		report, err = s.acquisitionService().DownloadMixSelection(progress.Range(ctx, 0, acquisitionProgressEnd), mix, downloads)
+		if err != nil {
+			return report, err
+		}
+		progress.Stage(ctx, "mix.waiting", acquisitionProgressEnd)
+		return report, nil
+	}
+	bound.run = func(ctx context.Context) (any, error) {
+		return s.applyReviewedMix(ctx, p, mix, report, playlistID)
+	}
+}
+
+func (s *Server) mixPlanDownloads(ctx context.Context, p mixParams) (*acquire.MixResult, []acquisition.MixDownload, error) {
+	service := s.acquisitionService()
+	request, mix, err := service.MixPlan(ctx, p.PlanToken)
+	if err != nil {
+		return nil, nil, err
+	}
 	if p.Query != "" && p.Query != request.Query {
-		return nil, mixPlanSelectionError("the query changed after the tracklist was reviewed")
+		return nil, nil, mixPlanSelectionError("the query changed after the tracklist was reviewed")
 	}
 	selected := make(map[int]bool, len(p.Tracks))
 	for _, index := range p.Tracks {
-		if index <= 0 || selected[index] || p.Owned[index] != 0 {
-			return nil, mixPlanSelectionError("select each mix position for either fetching or placement")
+		_, placing := p.Owned[index]
+		if index <= 0 || selected[index] || placing {
+			return nil, nil, mixPlanSelectionError("select each mix position for either fetching or placement")
 		}
 		selected[index] = true
 	}
 	for index := range p.Candidates {
 		if !selected[index] {
-			return nil, mixPlanSelectionError("a retry source must target a position selected for fetching")
+			return nil, nil, mixPlanSelectionError("a retry source must target a position selected for fetching")
 		}
 	}
 	opts := acquire.TrackOptions{Sources: request.Options.Sources, NoCache: request.Options.NoCache,
@@ -156,7 +210,7 @@ func (s *Server) fetchMixPlan(ctx context.Context, p mixParams) (any, error) {
 			continue
 		}
 		if unidentifiedMixTitle(track.Title) {
-			return nil, mixPlanSelectionError("an unidentified track needs a source before it can be fetched")
+			return nil, nil, mixPlanSelectionError("an unidentified track needs a source before it can be fetched")
 		}
 		query := track.Title
 		if track.Artist != "" {
@@ -165,48 +219,52 @@ func (s *Server) fetchMixPlan(ctx context.Context, p mixParams) (any, error) {
 		request := acquisition.TrackRequest{Query: query, Options: opts}
 		if source, ok := p.Candidates[track.Index]; ok {
 			if err := service.ValidateSelection(ctx, source.SelectionToken, "track", request, source.URL); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			request.Options.CandidateURL = source.URL
 		}
 		downloads = append(downloads, acquisition.MixDownload{Track: track, Request: request})
 	}
 	if len(downloads) != len(selected) {
-		return nil, mixPlanSelectionError("a selected position is missing from the reviewed tracklist")
+		return nil, nil, mixPlanSelectionError("a selected position is missing from the reviewed tracklist")
 	}
+	return mix, downloads, nil
+}
 
+func (s *Server) applyReviewedMix(ctx context.Context, p mixParams, mix *acquire.MixResult, report *acquisition.ReviewedMixReport, playlistID int64) (any, error) {
 	placement, err := s.reviewedMixPlacement(ctx, p, mix)
 	if err != nil {
-		return nil, err
+		return report, err
 	}
-	report := &acquisition.ReviewedMixReport{}
-	if len(downloads) > 0 {
-		report, err = service.DownloadMixSelection(p.acquisitionProgress(ctx), mix, downloads)
-		if err != nil || !p.Import {
-			return report, err
-		}
-		if err := s.importReviewedMix(ctx, p, report); err != nil {
+	if playlistID > 0 && playlistID != placement.PlaylistID {
+		return report, mixPlanSelectionError("the destination playlist changed while downloading")
+	}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	progress.Stage(ctx, "mix.import", acquisitionProgressEnd)
+	commitCtx := context.WithoutCancel(ctx)
+	if report.Item != nil {
+		importCtx := progress.Range(commitCtx, acquisitionProgressEnd, 75)
+		if err := s.importReviewedMix(importCtx, p, report); err != nil {
 			return report, err
 		}
 	}
 	report.Tracks = append(report.Tracks, placement.Tracks...)
 	slices.SortFunc(report.Tracks, func(a, b acquisition.MixDownloadResult) int { return a.Index - b.Index })
-	if placement.PlaylistID == 0 {
-		return report, nil
-	}
 	ids := make([]int64, 0, len(report.Tracks))
 	for _, row := range report.Tracks {
 		if row.TrackID > 0 {
 			ids = append(ids, row.TrackID)
 		}
 	}
-	if len(ids) == 0 {
-		return report, nil
-	}
-	_, err = s.database(ctx, func(d *sql.DB) (any, error) {
-		return nil, playlist.AppendOrdered(ctx, d, placement.PlaylistID, ids)
-	})
-	if err == nil {
+	if placement.PlaylistID != 0 && len(ids) != 0 {
+		_, err = s.database(commitCtx, func(d *sql.DB) (any, error) {
+			return nil, playlist.AppendOrdered(commitCtx, d, placement.PlaylistID, ids)
+		})
+		if err != nil {
+			return report, err
+		}
 		report.PlaylistID = placement.PlaylistID
 		for i := range report.Tracks {
 			if report.Tracks[i].Status == "collection" {
@@ -214,7 +272,10 @@ func (s *Server) fetchMixPlan(ctx context.Context, p mixParams) (any, error) {
 			}
 		}
 	}
-	return report, err
+	if !p.Analyze {
+		return report, nil
+	}
+	return report, s.analyzeReviewedMix(commitCtx, p.BPMRange, report)
 }
 
 func (s *Server) reviewedMixPlacement(ctx context.Context, p mixParams, mix *acquire.MixResult) (*acquisition.ReviewedMixReport, error) {
@@ -268,11 +329,18 @@ func (s *Server) importReviewedMix(ctx context.Context, p mixParams, report *acq
 		return err
 	}
 	collection := found.(*duplicate.CollectionIndex)
+	store := staging.New(s.config.LibraryDir)
 	ids := make([]string, 0, len(report.Tracks))
 	byID := make(map[string]*acquisition.MixDownloadResult, len(report.Tracks))
 	for i := range report.Tracks {
 		row := &report.Tracks[i]
 		if row.Status != "staged" {
+			continue
+		}
+		current, err := store.Inspect(ctx, row.StagedID)
+		if err != nil || current.Status != "ready" || current.AudioPath != row.Report.Item.AudioPath ||
+			current.Title != row.Report.Item.Title || current.Artist != row.Report.Item.Artist {
+			row.Status, row.ErrorCode = "failed", "staging_import_stale"
 			continue
 		}
 		if matches := matchingDownload(collection, row.Report); len(matches) != 0 {
@@ -288,13 +356,9 @@ func (s *Server) importReviewedMix(ctx context.Context, p mixParams, report *acq
 		}
 		return nil
 	}
-	if p.Analyze {
-		ctx = progress.Range(ctx, acquisitionProgressEnd, 100)
-	}
-	store := staging.New(s.config.LibraryDir)
 	value, err := s.importStagedTracks(ctx, store, staging.ImportOptions{
 		IDs: ids, Runner: s.config.ToolRunner,
-	}, p.importAnalysis)
+	}, importAnalysis{})
 	if imported, ok := value.(*staging.ImportReport); ok && imported != nil {
 		for _, item := range imported.Imported {
 			row := byID[item.ID]
@@ -318,6 +382,24 @@ func (s *Server) importReviewedMix(ctx context.Context, p mixParams, report *acq
 			_, err = store.Remove(ctx, []string{report.Item.ID})
 		}
 	}
+	return err
+}
+
+func (s *Server) analyzeReviewedMix(ctx context.Context, bpmRange string, report *acquisition.ReviewedMixReport) error {
+	var ids []int64
+	for _, row := range report.Tracks {
+		if row.Status == "imported" {
+			ids = append(ids, row.TrackID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	progress.Stage(ctx, "mix.analyze", 75)
+	ctx = progress.Range(ctx, 75, 100)
+	_, err := s.database(ctx, func(d *sql.DB) (any, error) {
+		return s.analyzeImports(ctx, d, ids, bpmRange)
+	})
 	return err
 }
 

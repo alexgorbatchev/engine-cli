@@ -43,6 +43,7 @@ type boundOperation struct {
 	companionSession   string
 	parameters         map[string]json.RawMessage
 	before             func(context.Context) error
+	prepare            func(context.Context) (any, error)
 	run                func(context.Context) (any, error)
 	preview            bool
 	library            string
@@ -148,6 +149,14 @@ func defineEffect[P any](name, effect string, required []string, run func(contex
 // defineChecked adds an optional before check that runs inside the job, ahead of
 // snapshots and history, with the decoded parameters and their bound operation.
 func defineChecked[P any](name, effect string, required []string, before func(context.Context, P, *boundOperation) error, run func(context.Context, P) (any, error)) operation {
+	return defineBound(name, effect, required, func(p P, bound *boundOperation) {
+		if before != nil {
+			bound.before = func(ctx context.Context) error { return before(ctx, p, bound) }
+		}
+	}, run)
+}
+
+func defineBound[P any](name, effect string, required []string, setup func(P, *boundOperation), run func(context.Context, P) (any, error)) operation {
 	params := make(map[string]string)
 	allowEmpty := make(map[string]bool)
 	typ := reflect.TypeFor[P]()
@@ -259,9 +268,7 @@ func defineChecked[P any](name, effect string, required []string, before func(co
 					return nil, err
 				}
 			}
-			if before != nil {
-				bound.before = func(ctx context.Context) error { return before(ctx, p, bound) }
-			}
+			setup(p, bound)
 			return bound, nil
 		}}
 }
@@ -294,6 +301,13 @@ func (s *Server) database(ctx context.Context, run func(*sql.DB) (any, error)) (
 // boundary. A committed result and History ID survive a cleanup failure.
 func (s *Server) executeOwned(ctx context.Context, op operation, bound *boundOperation, acquire func(context.Context) (func() error, error)) (result any, historyID string, err error) {
 	err = progress.Run(ctx, op.Name, func(ctx context.Context) (runErr error) {
+		if bound.prepare != nil {
+			// Preparation can leave a useful receipt even when the write never starts.
+			result, runErr = bound.prepare(ctx)
+			if runErr != nil {
+				return runErr
+			}
+		}
 		finish, runErr := acquire(ctx)
 		if finish != nil {
 			defer func() { runErr = errors.Join(runErr, finish()) }()
@@ -301,7 +315,11 @@ func (s *Server) executeOwned(ctx context.Context, op operation, bound *boundOpe
 		if runErr != nil {
 			return runErr
 		}
-		result, historyID, runErr = s.execute(ctx, op, bound)
+		var committed any
+		committed, historyID, runErr = s.execute(ctx, op, bound)
+		if committed != nil {
+			result = committed
+		}
 		return runErr
 	})
 	return result, historyID, err

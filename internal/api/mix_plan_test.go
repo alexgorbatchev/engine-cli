@@ -334,3 +334,97 @@ func TestMixPlanPlacesExistingTracksInSourceOrder(t *testing.T) {
 	}
 	checkOrder([]int64{2, 3})
 }
+
+func TestMixPlanImportLetsOtherWritesFinishAndUndoRestagesDownload(t *testing.T) {
+	s, lib := testAPI(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	downloading := make(chan struct{})
+	finish := make(chan struct{})
+	metadata := testaudio.Metadata(`{"format":{"tags":{"title":"New song","artist":"New artist"}},"streams":[]}`)
+	s.config.ToolRunner = func(ctx context.Context, tool string, args ...string) ([]byte, error) {
+		switch tool {
+		case "ffprobe":
+			return metadata(ctx, tool, args...)
+		case "fetch-mix":
+			return []byte(`{"status":"preview","title":"Mix","tracks":[{"index":1,"title":"New song","artist":"New artist"}]}`), nil
+		case "fetch-track":
+			close(downloading)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-finish:
+			}
+			out := slices.Index(args, "--out-dir")
+			if out < 0 {
+				return nil, fmt.Errorf("missing download destination: %v", args)
+			}
+			path := filepath.Join(args[out+1], "song.mp3")
+			testaudio.Write(t, path)
+			return fmt.Appendf(nil, `{"status":"success","output_file":%q}`, path), nil
+		default:
+			return nil, fmt.Errorf("unexpected tool %s", tool)
+		}
+	}
+	preview, _, err := s.RunOperation(ctx, "mix.inspect", json.RawMessage(`{"query":"Mix","with_plan":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := fmt.Sprintf(`{"plan_token":%q,"tracks":[1],"import":true,"to_playlist":"1"}`, preview.(mixPlanReport).PlanToken)
+	type outcome struct {
+		value any
+		id    string
+		err   error
+	}
+	fetched := make(chan outcome, 1)
+	go func() {
+		value, id, err := s.RunOperation(ctx, "mix.fetch", json.RawMessage(request))
+		fetched <- outcome{value, id, err}
+	}()
+	select {
+	case result := <-fetched:
+		t.Fatalf("fetch ended before the download: %v", result.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-downloading:
+	}
+	writeCtx, stopWrite := context.WithTimeout(ctx, 3*time.Second)
+	_, _, err = s.RunOperation(writeCtx, "track.update", json.RawMessage(`{"identifier":"1","title":"Changed during download"}`))
+	stopWrite()
+	if err != nil {
+		t.Fatalf("another collection write could not finish during download: %v", err)
+	}
+	close(finish)
+	result := <-fetched
+	if result.err != nil || result.id == "" {
+		t.Fatalf("fetch: %q %v", result.id, result.err)
+	}
+	receipt := result.value.(*acquisition.ReviewedMixReport)
+	row := receipt.Tracks[0]
+	if row.Status != "imported" || row.TrackID == 0 || receipt.PlaylistID != 1 {
+		t.Fatalf("import receipt: %+v", receipt)
+	}
+	if _, err := history.Undo(ctx, lib, result.id, history.UndoOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	file, err := staging.New(lib).Open(ctx, row.StagedID, false)
+	if err != nil {
+		t.Fatalf("undo did not restore the staged audio: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	var title string
+	if err := database.QueryRow("SELECT title FROM Track WHERE id=1").Scan(&title); err != nil || title != "Changed during download" {
+		t.Fatalf("undo changed the earlier write: %q %v", title, err)
+	}
+	var count int
+	if err := database.QueryRow("SELECT COUNT(*) FROM Track WHERE id=?", row.TrackID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("undo left imported track %d in the collection: %d %v", row.TrackID, count, err)
+	}
+}

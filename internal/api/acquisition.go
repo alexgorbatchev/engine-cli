@@ -218,7 +218,7 @@ func (s *Server) acquisitionOperations() []operation {
 			}
 			return map[string]any{"selection_token": r.SelectionToken, "result": r.Result, "parameters": p}, nil
 		}),
-		defineEffect("mix.fetch", "staging", nil, func(ctx context.Context, p mixParams) (any, error) {
+		defineBound("mix.fetch", "staging", nil, s.prepareReviewedMix, func(ctx context.Context, p mixParams) (any, error) {
 			if p.PlanToken != "" {
 				return s.fetchMixPlan(ctx, p)
 			}

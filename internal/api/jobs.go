@@ -273,6 +273,9 @@ func (s *Server) runOperation(ctx context.Context, j *job, op operation, run *bo
 		// both native and API collection owners have been released.
 		defer s.intake.wake(s.config.LibraryDir)
 	}
+	if run.prepare != nil {
+		s.markJobRunning(j)
+	}
 	return s.executeOwned(ctx, op, run, func(ctx context.Context) (func() error, error) {
 		resume, err := s.replacementIntake(ctx, op, run)
 		var release func()
@@ -289,14 +292,23 @@ func (s *Server) runOperation(ctx context.Context, j *job, op operation, run *bo
 			}
 			return nil
 		}
-		if err == nil && j != nil {
-			s.mu.Lock()
-			j.view.State = "running"
-			j.view.StartedAt = new(time.Now().UTC())
-			s.mu.Unlock()
+		if err == nil {
+			s.markJobRunning(j)
 		}
 		return finish, err
 	})
+}
+
+func (s *Server) markJobRunning(j *job) {
+	if j == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j.view.StartedAt == nil {
+		j.view.State = "running"
+		j.view.StartedAt = new(time.Now().UTC())
+	}
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
