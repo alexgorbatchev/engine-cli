@@ -7,22 +7,26 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/track"
 )
 
-// batchMetadataOperation reviews a batch edit with dry_run, and applies it either bound to a reviewed plan_token or
-// at once for an in-place edit. Selection and review checks run before Desktop checks, snapshots and history.
+// batchMetadataOperation checks selection, artwork and review before Desktop checks, snapshots and history.
 func (s *Server) batchMetadataOperation() operation {
-	before := func(ctx context.Context, p batchMetadataParams, _ *boundOperation) error {
-		if p.DryRun {
-			return nil
-		}
-		_, err := s.database(ctx, func(d *sql.DB) (any, error) { return nil, track.CheckMetadataBatch(ctx, d, track.BatchMetadataEdit(p)) })
-		return err
-	}
-	return defineChecked("track.batch.update", "collection", []string{"identifiers"}, before, func(ctx context.Context, p batchMetadataParams) (any, error) {
-		return s.database(ctx, func(d *sql.DB) (any, error) {
-			if p.DryRun {
-				return track.PreviewMetadataBatch(ctx, d, track.BatchMetadataEdit(p))
+	return defineBound("track.batch.update", "collection", []string{"identifiers"}, func(p batchMetadataParams, bound *boundOperation) {
+		edit := track.BatchMetadataEdit(p)
+		bound.before = func(ctx context.Context) error {
+			if err := edit.PrepareArtwork(ctx, s.config.ArtworkRunner); err != nil || edit.DryRun {
+				return err
 			}
-			return track.EditMetadataBatch(ctx, d, track.BatchMetadataEdit(p))
-		})
-	})
+			_, err := s.withDatabase(ctx, true, func(d *sql.DB) (any, error) {
+				return nil, track.CheckMetadataBatch(ctx, d, edit)
+			})
+			return err
+		}
+		bound.run = func(ctx context.Context) (any, error) {
+			return s.withDatabase(ctx, edit.DryRun, func(d *sql.DB) (any, error) {
+				if edit.DryRun {
+					return track.PreviewMetadataBatch(ctx, d, edit)
+				}
+				return track.EditMetadataBatch(ctx, d, edit)
+			})
+		}
+	}, nil)
 }

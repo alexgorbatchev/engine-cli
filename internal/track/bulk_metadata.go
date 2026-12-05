@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
@@ -20,13 +22,16 @@ import (
 const MaxMetadataBatch = 500
 
 // BatchMetadataEdit applies the supplied values to every selected track atomically. DryRun reviews the per-track
-// changes without writing; PlanToken binds an apply to that exact review, and an apply without one writes at once.
+// changes without writing; PlanToken binds an apply to that exact review. Changes to artwork always require review.
 type BatchMetadataEdit struct {
 	Identifiers []string `json:"identifiers"`
 	MetadataFields
 	DryRun            bool             `json:"dry_run"`
 	PlanToken         string           `json:"plan_token"`
 	ExpectedRevisions map[int64]string `json:"expected_revisions"`
+	ArtworkImage      []byte           `json:"artwork_image"`
+	ClearArtwork      bool             `json:"clear_artwork"`
+	preparedArtwork   *artwork.Prepared
 }
 
 // FieldChange is one field's value before and after an edit. Values are JSON scalars; null means the field is empty
@@ -82,12 +87,35 @@ func (e BatchMetadataEdit) Validate() error {
 	if err := e.MetadataFields.validate(); err != nil {
 		return err
 	}
-	if len(e.edits()) == 0 {
+	if e.ArtworkImage != nil && (len(e.ArtworkImage) == 0 || len(e.ArtworkImage) > artwork.MaxUploadBytes) {
+		return fmt.Errorf("choose an image no larger than 8 MiB")
+	}
+	if e.ClearArtwork && e.ArtworkImage != nil {
+		return fmt.Errorf("choose either an artwork image or clear artwork")
+	}
+	changesArtwork := e.ArtworkImage != nil || e.ClearArtwork
+	if len(e.MetadataFields.edits()) == 0 && !changesArtwork {
 		return fmt.Errorf("choose at least one field to update")
+	}
+	if changesArtwork && !e.DryRun && e.PlanToken == "" {
+		return fmt.Errorf("review changes to artwork before applying them")
 	}
 	if e.DryRun && e.PlanToken != "" {
 		return fmt.Errorf("review without a plan token, then apply with it")
 	}
+	return nil
+}
+
+// PrepareArtwork normalizes the upload ahead of previews and write enrollment, without modifying the library.
+func (e *BatchMetadataEdit) PrepareArtwork(ctx context.Context, runner artwork.CommandRunner) error {
+	if e.ArtworkImage == nil {
+		return nil
+	}
+	prepared, err := artwork.Prepare(ctx, e.ArtworkImage, runner)
+	if err != nil {
+		return batchEditError("invalid_artwork", err.Error())
+	}
+	e.preparedArtwork = prepared
 	return nil
 }
 
@@ -137,6 +165,17 @@ func (e MetadataFields) edits() []fieldEdit {
 	return edits
 }
 
+func (e BatchMetadataEdit) artworkEdit() (fieldEdit, error) {
+	edit := fieldEdit{Field: "artwork", Column: "albumArt"}
+	if e.ArtworkImage != nil {
+		if e.preparedArtwork == nil {
+			return edit, fmt.Errorf("prepare the artwork image before planning the batch")
+		}
+		edit.After, edit.Store = e.preparedArtwork.Hash, e.preparedArtwork.Hash
+	}
+	return edit, nil
+}
+
 func emptyNumber(value, empty int64) any {
 	if value == empty {
 		return nil
@@ -152,6 +191,25 @@ type batchEvidence struct {
 	Path     sql.NullString
 	LastEdit sql.NullString
 	Before   []any
+	Artwork  *batchArtworkEvidence `json:",omitempty"`
+}
+
+type batchArtworkEvidence struct {
+	ID     sql.NullInt64
+	URI    sql.NullString
+	Source sql.NullString
+	Hash   sql.NullString
+}
+
+// reviewedValue reports an intact image by its normalized hash. A broken reference still needs to be cleared.
+func (a batchArtworkEvidence) reviewedValue() any {
+	if a.ID.Int64 > 0 && a.Hash.String != "" && a.Source.String == a.Hash.String && a.URI.String == fmt.Sprintf("image://planck/%d", a.ID.Int64) {
+		return a.Hash.String
+	}
+	if a.ID.Int64 > 0 || a.URI.String != "" || a.Source.String != "" {
+		return true
+	}
+	return nil
 }
 
 // readBatchTrack reads the evidence and the reviewed value of every edited field.
@@ -164,7 +222,13 @@ func readBatchTrack(ctx context.Context, q db.Executor, id int64, edits []fieldE
 	for i := range text {
 		args = append(args, &text[i])
 	}
-	query := "SELECT originTrackId,originDatabaseUuid,path,CAST(lastEditTime AS TEXT),filename,year,rating,key," + strings.Join(transformFields, ",") + " FROM Track WHERE id=?"
+	query := "SELECT originTrackId,originDatabaseUuid,path,CAST(lastEditTime AS TEXT),filename,year,rating,key," + strings.Join(transformFields, ",")
+	if slices.ContainsFunc(edits, func(edit fieldEdit) bool { return edit.Field == "artwork" }) {
+		e.Artwork = new(batchArtworkEvidence)
+		args = append(args, &e.Artwork.ID, &e.Artwork.URI, &e.Artwork.Source, &e.Artwork.Hash)
+		query += ",albumArtId,albumArt,albumArtSourceHash,(SELECT hash FROM AlbumArt WHERE AlbumArt.id=Track.albumArtId)"
+	}
+	query += " FROM Track WHERE id=?"
 	if err := q.QueryRowContext(ctx, query, id).Scan(args...); err != nil {
 		return e, "", err
 	}
@@ -173,6 +237,8 @@ func readBatchTrack(ctx context.Context, q db.Executor, id int64, edits []fieldE
 	for _, edit := range edits {
 		var before any
 		switch edit.Field {
+		case "artwork":
+			before = e.Artwork.reviewedValue()
 		case "year":
 			before = emptyNumber(year.Int64, 0)
 		case "rating_stars":
@@ -228,7 +294,14 @@ func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string,
 	if e.ExpectedRevisions != nil && (len(e.ExpectedRevisions) != len(ids) || len(unresolved) != 0) {
 		return nil, batchEditError("track_changed_since_view", "the track selection changed after it was opened")
 	}
-	edits := e.edits()
+	edits := e.MetadataFields.edits()
+	if e.ClearArtwork || e.ArtworkImage != nil {
+		cover, err := e.artworkEdit()
+		if err != nil {
+			return nil, err
+		}
+		edits = append(edits, cover)
+	}
 	var uuid string
 	if err := q.QueryRowContext(ctx, "SELECT uuid FROM Information WHERE id=1").Scan(&uuid); err != nil {
 		return nil, err
@@ -366,7 +439,25 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 	if err := checkBatchPlan(plan, edit.PlanToken); err != nil {
 		return nil, err
 	}
-	edits := edit.edits()
+	edits := edit.MetadataFields.edits()
+	if edit.ClearArtwork {
+		edits = append(edits, artworkBatchColumns(nil, nil, nil)...)
+	} else if edit.preparedArtwork != nil && slices.ContainsFunc(plan.Tracks, func(row TrackEdit) bool {
+		return slices.ContainsFunc(row.Changes, func(change FieldChange) bool { return change.Field == "artwork" })
+	}) {
+		// Store the shared image once, after the review has been rechecked inside the transaction.
+		var result *BatchEditResult
+		err := edit.preparedArtwork.CommitBatch(ctx, tx, root, func(id int64) error {
+			edits = append(edits, artworkBatchColumns(id, fmt.Sprintf("image://planck/%d", id), edit.preparedArtwork.Hash)...)
+			var err error
+			result, err = applyMetadataRows(ctx, tx, plan, func(int64) []fieldEdit { return edits })
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
 	result, err := applyMetadataRows(ctx, tx, plan, func(int64) []fieldEdit { return edits })
 	if err != nil {
 		return nil, err
@@ -375,6 +466,14 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 		return nil, err
 	}
 	return result, nil
+}
+
+func artworkBatchColumns(id, uri, source any) []fieldEdit {
+	return []fieldEdit{
+		{Field: "artwork", Column: "albumArtId", Store: id},
+		{Field: "artwork", Column: "albumArt", Store: uri},
+		{Field: "artwork", Column: "albumArtSourceHash", Store: source},
+	}
 }
 
 func applyMetadataRows(ctx context.Context, tx *sql.Tx, plan *BatchEditPlan, editsForTrack func(int64) []fieldEdit) (*BatchEditResult, error) {

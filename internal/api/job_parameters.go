@@ -17,6 +17,10 @@ func jobParameters(op operation, values map[string]json.RawMessage) (map[string]
 		if _, admitted := op.Parameters[name]; !admitted {
 			continue
 		}
+		if name == "artwork_image" {
+			omitted = append(omitted, name)
+			continue
+		}
 		var value any
 		if err := json.Unmarshal(raw, &value); err != nil || privateJobParameter(name, value) {
 			omitted = append(omitted, name)

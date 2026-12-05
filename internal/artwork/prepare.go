@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -67,6 +68,59 @@ func Prepare(ctx context.Context, data []byte, runnerOpt ...CommandRunner) (*Pre
 
 // Store joins the caller's track transaction and preserves the cache file for undo.
 func (p *Prepared) Store(ctx context.Context, tx *sql.Tx, library string) (int64, error) {
+	id, err := p.storeThumbnail(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	path, err := p.cachePath(library)
+	if err != nil {
+		return 0, err
+	}
+	if err := history.Preserve(ctx, path); err != nil {
+		return 0, err
+	}
+	if err := p.storeCache(path); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// CommitBatch links the thumbnail to the selected rows before publishing the
+// cache. A commit failure restores the previous cache entry while the caller
+// still owns collection exclusion and History has the before-image.
+func (p *Prepared) CommitBatch(ctx context.Context, tx *sql.Tx, library string, link func(int64) error) error {
+	id, err := p.storeThumbnail(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := link(id); err != nil {
+		return err
+	}
+	path, err := p.cachePath(library)
+	if err != nil {
+		return err
+	}
+	if err := history.Preserve(ctx, path); err != nil {
+		return err
+	}
+	restore, discard, err := saveCacheBefore(path)
+	if err != nil {
+		return err
+	}
+	defer discard()
+	if err := p.storeCache(path); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		if restoreErr := restore(); restoreErr != nil {
+			return errors.Join(err, restoreErr, history.RequireRecovery(ctx))
+		}
+		return err
+	}
+	return nil
+}
+
+func (p *Prepared) storeThumbnail(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var id int64
 	err := tx.QueryRowContext(ctx, "SELECT id FROM AlbumArt WHERE hash=?", p.Hash).Scan(&id)
 	if err == sql.ErrNoRows {
@@ -81,32 +135,63 @@ func (p *Prepared) Store(ctx context.Context, tx *sql.Tx, library string) (int64
 	} else if err != nil {
 		return 0, err
 	}
+	return id, nil
+}
+
+func (p *Prepared) cachePath(library string) (string, error) {
 	hash, err := hex.DecodeString(p.Hash)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	dir := filepath.Join(library, "Artwork")
+	return filepath.Join(library, "Artwork", base64.RawURLEncoding.EncodeToString(hash)+".jpg"), nil
+}
+
+func (p *Prepared) storeCache(path string) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return 0, err
-	}
-	path := filepath.Join(dir, base64.RawURLEncoding.EncodeToString(hash)+".jpg")
-	if err := history.Preserve(ctx, path); err != nil {
-		return 0, err
+		return err
 	}
 	file, err := os.CreateTemp(dir, ".cover-*")
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer os.Remove(file.Name())
 	if _, err := file.Write(p.Image); err != nil {
 		file.Close()
-		return 0, err
+		return err
 	}
 	if err := file.Close(); err != nil {
-		return 0, err
+		return err
 	}
-	if err := os.Rename(file.Name(), path); err != nil {
-		return 0, err
+	return os.Rename(file.Name(), path)
+}
+
+// saveCacheBefore copies only the one cache file this write can replace.
+func saveCacheBefore(path string) (restore func() error, discard func(), err error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return func() error { return os.Remove(path) }, func() {}, nil
 	}
-	return id, nil
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("the artwork cache destination is not a regular file")
+	}
+	before, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer before.Close()
+	backup, err := os.CreateTemp(filepath.Dir(path), ".cover-before-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { _ = os.Remove(backup.Name()) }
+	_, copyErr := backup.ReadFrom(before)
+	if err := errors.Join(copyErr, backup.Chmod(info.Mode().Perm()), backup.Close()); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return func() error { return os.Rename(backup.Name(), path) }, cleanup, nil
 }

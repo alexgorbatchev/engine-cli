@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
@@ -88,7 +90,11 @@ func (s *Server) bindSubmission(w http.ResponseWriter, r *http.Request) (operati
 		writeError(w, http.StatusUnsupportedMediaType, "invalid_content_type", "use application/json")
 		return operation{}, nil
 	}
-	raw, err := decodeRequest(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+	limit := int64(maxRequestBytes)
+	if name == "track.batch.update" {
+		limit += int64(base64.StdEncoding.EncodedLen(artwork.MaxUploadBytes))
+	}
+	raw, err := decodeRequest(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return operation{}, nil

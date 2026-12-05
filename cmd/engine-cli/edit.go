@@ -43,7 +43,7 @@ func newTrackEditCommand(batch bool) *cobra.Command {
 		// The shared API operation reviews, protects and records the edit exactly as HTTP does.
 		c.Annotations = map[string]string{"engine-api-operation": "true"}
 		c.Flags().BoolVar(&dryRun, "dry-run", false, "Review each track's changes without changing the collection")
-		c.Flags().StringVar(&planToken, "plan-token", "", "Apply only the exact reviewed plan; without it the edit applies at once")
+		c.Flags().StringVar(&planToken, "plan-token", "", "Apply only the exact reviewed plan (required for artwork)")
 	}
 	for _, name := range []string{"title", "artist", "album", "genre", "comment", "label", "composer", "remixer"} {
 		text[name] = c.Flags().String(name, "", "Update the track's "+name)
@@ -56,10 +56,8 @@ func newTrackEditCommand(batch bool) *cobra.Command {
 		jsonHelp = "Print the review or the per-track changes as JSON"
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, jsonHelp)
-	if !batch {
-		c.Flags().StringVar(&artworkPath, "artwork", "", "Set cover artwork from a PNG, JPEG, or GIF image")
-		c.Flags().BoolVar(&edit.ClearArtwork, "clear-artwork", false, "Remove the track's artwork association")
-	}
+	c.Flags().StringVar(&artworkPath, "artwork", "", "Set cover artwork from a PNG, JPEG, or GIF image")
+	c.Flags().BoolVar(&edit.ClearArtwork, "clear-artwork", false, "Remove the selected artwork associations")
 	c.RunE = func(c *cobra.Command, args []string) error {
 		edit.Identifier = args[0]
 		if c.Flags().Changed("artwork") {
@@ -90,7 +88,9 @@ func newTrackEditCommand(batch bool) *cobra.Command {
 			return err
 		}
 		if batch {
-			return runBatchMetadataEdit(c, track.BatchMetadataEdit{Identifiers: args, MetadataFields: edit.MetadataFields, DryRun: dryRun, PlanToken: planToken}, asJSON)
+			return runBatchMetadataEdit(c, track.BatchMetadataEdit{
+				Identifiers: args, MetadataFields: edit.MetadataFields, DryRun: dryRun, PlanToken: planToken, ClearArtwork: edit.ClearArtwork,
+			}, edit.ArtworkPath, asJSON)
 		}
 		d, err := editDatabase(c)
 		if err != nil {

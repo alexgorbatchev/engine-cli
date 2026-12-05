@@ -4,14 +4,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/alexgorbatchev/engine-cli/internal/agent"
+	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
 	"github.com/spf13/cobra"
 )
 
 // runBatchMetadataEdit runs the shared track.batch.update operation with the command's selection and fields.
-func runBatchMetadataEdit(c *cobra.Command, edit track.BatchMetadataEdit, asJSON bool) error {
+func runBatchMetadataEdit(c *cobra.Command, edit track.BatchMetadataEdit, artworkPath *string, asJSON bool) error {
+	if artworkPath != nil {
+		file, err := os.Open(*artworkPath)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		edit.ArtworkImage, err = io.ReadAll(io.LimitReader(file, artwork.MaxUploadBytes+1))
+		if err != nil {
+			return err
+		}
+	}
+	if err := edit.Validate(); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(edit)
 	if err != nil {
 		return err
