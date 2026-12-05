@@ -49,6 +49,7 @@ type Session struct {
 type Sessions struct {
 	Available bool      `json:"available"`
 	Sessions  []Session `json:"sessions"`
+	TrackID   int64     `json:"track_id,omitempty"`
 }
 
 // Entry is one recorded play in session order.
@@ -110,9 +111,18 @@ func List(ctx context.Context, libraryDir string) (*Sessions, error) {
 
 // Search reads sets by saved title or a track's recorded title and artist without resolving library tracks.
 func Search(ctx context.Context, libraryDir, query string) (*Sessions, error) {
+	return search(ctx, libraryDir, query, nil, 0)
+}
+
+// SearchTrack finds the visible sets in which the given library track was played.
+func SearchTrack(ctx context.Context, libraryDir, query string, library db.Querier, trackID int64) (*Sessions, error) {
+	return search(ctx, libraryDir, query, library, trackID)
+}
+
+func search(ctx context.Context, libraryDir, query string, library db.Querier, trackID int64) (*Sessions, error) {
 	history, err := Open(libraryDir)
 	if err != nil || history == nil {
-		return &Sessions{Sessions: []Session{}}, err
+		return &Sessions{Sessions: []Session{}, TrackID: trackID}, err
 	}
 	defer history.Close()
 	sessions, err := readSessions(ctx, history, 0)
@@ -125,7 +135,17 @@ func Search(ctx context.Context, libraryDir, query string) (*Sessions, error) {
 			return nil, unreadable(err)
 		}
 	}
-	return &Sessions{Available: true, Sessions: sessions}, nil
+	if trackID > 0 && len(sessions) > 0 {
+		tracks, err := readLibraryTracks(ctx, library)
+		if err != nil {
+			return nil, err
+		}
+		sessions, err = filterSessionsByTrack(ctx, history, sessions, tracks, trackID)
+		if err != nil {
+			return nil, unreadable(err)
+		}
+	}
+	return &Sessions{Available: true, Sessions: sessions, TrackID: trackID}, nil
 }
 
 // Inspect reads one session's plays and resolves each to a library track.

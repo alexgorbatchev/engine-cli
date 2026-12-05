@@ -63,6 +63,38 @@ func TestPlayedSessionSearchMatchesSavedTitlesAndRecordedTracks(t *testing.T) {
 	}
 }
 
+func TestPlayedSessionTrackFilterUsesResolvedIdentityAndLatestMatchingPlay(t *testing.T) {
+	s, root := playedAPI(t)
+	historytest.Write(t, root, `
+		INSERT INTO Historylist(id,title,startTime,timezone,isDeleted) VALUES
+		(3,'Earlier start',1699999900,'UTC',0),(4,'Later start',1700000200,'UTC',0),
+		(5,'Untimed',1700010000,NULL,0),(6,'Other track',1700020000,'UTC',0);
+		INSERT INTO HistorylistEntity(listId,trackId,startTime) VALUES
+		(3,10,1700000500),(4,10,1700000400),(4,11,1700000600),(5,10,1700010050),(6,11,1700020060);`)
+	for query, want := range map[string][]int64{
+		"track=1": {3, 4, 1, 5}, "track=1&q=friday": {1}, "track=1&q=other+track": {}, "track=10": {},
+	} {
+		w := requestAPI(t, s, http.MethodGet, "/v1/sessions?"+query, "")
+		var got playhistory.Sessions
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.Available || fmt.Sprintf("track=%d", got.TrackID) != strings.Split(query, "&")[0] {
+			t.Fatalf("search %q: %d %s", query, w.Code, w.Body)
+		}
+		ids := make([]int64, 0, len(got.Sessions))
+		for _, set := range got.Sessions {
+			ids = append(ids, set.ID)
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("search %q: got %v, want %v", query, ids, want)
+		}
+	}
+	for _, id := range []string{"", "0", "-1", "abc", "9223372036854775808"} {
+		w := requestAPI(t, s, http.MethodGet, "/v1/sessions?track="+id, "")
+		if w.Code != http.StatusBadRequest || errorCode(t, w.Body.Bytes()) != "invalid_track" {
+			t.Fatalf("invalid track %q: %d %s", id, w.Code, w.Body)
+		}
+	}
+}
+
 func errorCode(t *testing.T, body []byte) any {
 	t.Helper()
 	failure, _ := decodeBody(t, body)["error"].(map[string]any)

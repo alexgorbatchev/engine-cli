@@ -90,15 +90,26 @@ func (s *Server) openLibrary() (*sql.DB, error) {
 }
 
 func (s *Server) playedSessions(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	var trackID int64
+	if query.Has("track") {
+		id, err := strconv.ParseInt(query.Get("track"), 10, 64)
+		if err != nil || id <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_track", "Use a positive numeric track ID.")
+			return
+		}
+		trackID = id
+	}
 	result, err := history.ReadSmartlistSafe(r.Context(), s.config.LibraryDir, func(ctx context.Context) (*playhistory.Sessions, error) {
 		library, err := s.openLibrary()
 		if err != nil {
 			return nil, err
 		}
-		if err := library.Close(); err != nil {
-			return nil, err
+		defer library.Close()
+		if trackID > 0 {
+			return playhistory.SearchTrack(ctx, s.config.LibraryDir, query.Get("q"), library, trackID)
 		}
-		return playhistory.Search(ctx, s.config.LibraryDir, r.URL.Query().Get("q"))
+		return playhistory.Search(ctx, s.config.LibraryDir, query.Get("q"))
 	})
 	if err != nil {
 		writeHistoryError(w, err)

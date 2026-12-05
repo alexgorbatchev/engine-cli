@@ -1,6 +1,7 @@
 package playhistory
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -48,4 +49,37 @@ func filterSessions(ctx context.Context, history db.Querier, sessions []Session,
 		return nil, err
 	}
 	return slices.DeleteFunc(sessions, func(session Session) bool { return !matched[session.ID] }), nil
+}
+
+func filterSessionsByTrack(ctx context.Context, history db.Querier, sessions []Session, tracks libraryTracks, trackID int64) ([]Session, error) {
+	rows, err := history.QueryContext(ctx, `SELECT l.id, t.path, t.originTrackId, t.originDatabaseUuid,
+		COALESCE(MAX(CASE WHEN l.timezone IS NOT NULL AND e.startTime > 0 THEN e.startTime END), 0)
+		FROM Historylist l JOIN HistorylistEntity e ON e.listId = l.id JOIN Track t ON t.id = e.trackId
+		WHERE l.isDeleted = 0 AND l.startTime IS NOT NULL
+		GROUP BY l.id, t.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	latest := make(map[int64]int64)
+	for rows.Next() {
+		var setID, last int64
+		var copy historyTrack
+		if err := rows.Scan(&setID, &copy.path, &copy.originID, &copy.originUUID, &last); err != nil {
+			return nil, err
+		}
+		if id, ok := tracks.resolve(copy); ok && id == trackID {
+			latest[setID] = max(latest[setID], last)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sessions = slices.DeleteFunc(sessions, func(session Session) bool {
+		_, matched := latest[session.ID]
+		return !matched
+	})
+	// Equal or unknown play times retain the normal set order.
+	slices.SortStableFunc(sessions, func(a, b Session) int { return cmp.Compare(latest[b.ID], latest[a.ID]) })
+	return sessions, nil
 }
