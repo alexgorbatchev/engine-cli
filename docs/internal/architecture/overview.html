@@ -7389,6 +7389,18 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       <div class="card">
         <div class="card-header">
           <div class="card-dot cyan"></div>
+          <h3>Read-only Smartlist rule preview</h3>
+        </div>
+        <ul>
+          <li>The editor posts unsaved rules to the library Smartlist preview route. Engine CLI uses the saved-membership compiler and the same new-rule encoding or saved-rule preservation path as a write. A draft over saved rules must name its exact saved revision.</li>
+          <li>One read-only transaction measures collection size, cumulative matches in editor order, matching duration and the first 20 tracks. The read shares one observation of saved Stems across rule prefixes. The HTTP request owns the read lifetime. It works with Desktop open and creates no job, saved playlist, snapshot or History entry.</li>
+          <li>Committed CLI evidence b8d36e30e32edab09b094651beafa364513884de: internal/api/smartlist_rules.go; internal/smartlist/preview.go; internal/api/smartlist_rules_test.go. The API test covers no History with Desktop running, saved and draft equality, cumulative All and Any counts, and a stale revision refusal.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
           <h3>Protected Smartlist removal</h3>
         </div>
         <ul>

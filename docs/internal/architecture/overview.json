@@ -928,6 +928,15 @@
     },
     {
       "dot": "cyan",
+      "title": "Read-only Smartlist rule preview",
+      "items": [
+        "The editor posts unsaved rules to the library Smartlist preview route. Engine CLI uses the saved-membership compiler and the same new-rule encoding or saved-rule preservation path as a write. A draft over saved rules must name its exact saved revision.",
+        "One read-only transaction measures collection size, cumulative matches in editor order, matching duration and the first 20 tracks. The read shares one observation of saved Stems across rule prefixes. The HTTP request owns the read lifetime. It works with Desktop open and creates no job, saved playlist, snapshot or History entry.",
+        "Committed CLI evidence b8d36e30e32edab09b094651beafa364513884de: internal/api/smartlist_rules.go; internal/smartlist/preview.go; internal/api/smartlist_rules_test.go. The API test covers no History with Desktop running, saved and draft equality, cumulative All and Any counts, and a stale revision refusal."
+      ]
+    },
+    {
+      "dot": "cyan",
       "title": "Protected Smartlist removal",
       "items": [
         "smartlist.rm owns one native transaction: park the target under its own UUID, relink its predecessor using unchanged nullable successor values, then delete only the saved definition. Native unique-link constraints stay enabled. Track, Playlist and PlaylistEntity rows are untouched; malformed or future rule bytes remain opaque.",
