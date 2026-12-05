@@ -26,10 +26,11 @@ Usage: `engine-cli session import <id> [flags]`.
 
 Create a new playlist holding a played session's tracks in play order.
 
-Review first with --dry-run, then apply the reviewed plan with --plan-token. Repeated plays keep their first position.
-Plays whose track is no longer in the library block the import until --skip-missing is reviewed. Without --name the
-playlist takes the session's title, numbered like Engine DJ's import when taken. Close Engine DJ first; one undo
-removes the playlist.
+Review first with `--dry-run`, then apply with the same selection and `--plan-token`. Without `--play`, each track
+keeps its first play and missing tracks block import until you review with `--skip-missing`. With `--play`, list
+the available plays in playlist order, using at most one play per track. Plays can come from multiple sessions.
+Without `--name` the playlist takes the session's title, numbered like Engine DJ's import when taken.
+Close Engine DJ first. One undo removes the playlist.
 
 - `--dry-run` (bool; default `false`): Review the playlist without changing the collection.
 - `--help, -h` (bool; default `false`): help for import.
@@ -37,6 +38,7 @@ removes the playlist.
 - `--name` (string; default ``): Name for the new playlist; an existing playlist with this name is never replaced.
 - `--parent` (string; default ``): Destination parent playlist ID or opaque reference; omitted uses the collection root.
 - `--plan-token` (string; default ``): Apply the exact reviewed plan; required without --dry-run.
+- `--play` (stringArray; default `[]`): Select a play as `session:position`. Repeat in playlist order.
 - `--skip-missing` (bool; default `false`): Explicitly omit reviewed plays whose track is no longer in the library.
 
 ## `engine-cli session inspect`
