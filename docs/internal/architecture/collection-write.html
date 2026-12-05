@@ -6628,6 +6628,18 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
       <div class="card">
         <div class="card-header">
+          <div class="card-dot rose"></div>
+          <h3>File tags and Track info publication</h3>
+        </div>
+        <ul>
+          <li>History preserves the original audio before a verified replacement. The write prepares matching Track columns in SQLite, replaces the original path, syncs the parent directory, and commits the database.</li>
+          <li>If directory sync or database commit fails after the rename, Engine reports history_recovery_required on the file and operation. It stops the batch and keeps the pending history entry with its originals. Reviewed recovery restores the audio and Track info before any other collection write can run.</li>
+          <li>Committed evidence 40088316d5a74a3818f2cd3edbd823a90e1ea65c: internal/track/in_place.go:24–59; internal/track/file_tags.go:119–193; internal/track/tag_edits.go:366–441; internal/api/media_batch.go:113–147; internal/track/tag_publication_test.go:16–125; internal/api/tag_publication_test.go:20–110.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <div class="card-dot emerald"></div>
           <h3>Undo is a separate operation</h3>
         </div>
