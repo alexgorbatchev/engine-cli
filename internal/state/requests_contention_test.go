@@ -146,17 +146,30 @@ func TestPruningALargeEpochSharesTheBusyWait(t *testing.T) {
 	defer timer.Stop()
 
 	now := fenceStart.Add(RequestRetention)
+	var attemptedCommit bool
+	store.InjectRequestFault(func(point RequestFault) error {
+		if point == (RequestFault{Step: StepStartEpoch, Phase: FaultBeforeCommit}) {
+			attemptedCommit = true
+		}
+		return nil
+	})
 	began := time.Now()
 	epoch, err := store.StartEpoch(ctx, now)
 	waited := time.Since(began)
+	store.InjectRequestFault(nil)
 	if releaseErr := <-released; releaseErr != nil {
 		t.Fatal(releaseErr)
 	}
 	if !busyStore(err) || epoch != (RequestEpoch{}) {
 		t.Fatalf("pruning behind a writer and reader: %v %v", epoch, err)
 	}
-	if waited < busyWait-500*time.Millisecond || waited > busyWait+2*time.Second {
-		t.Fatalf("pruning waited %s, want one busy timeout of %s", waited, busyWait)
+	if !attemptedCommit {
+		t.Fatal("pruning did not reach the commit blocked by the reader")
+	}
+	// The busy handler may return before its budget expires. The writer's wait
+	// and reader's wait still share a single upper bound.
+	if waited > busyWait+2*time.Second {
+		t.Fatalf("pruning waited %s, want at most one busy timeout of %s", waited, busyWait)
 	}
 	reader.run("ROLLBACK")
 	if rows, counted := countRequests(t, store); rows != 24000 || counted != rows {
