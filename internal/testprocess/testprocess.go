@@ -99,6 +99,10 @@ func Start(t testing.TB, command *exec.Cmd) *Process {
 	if command.Stderr == nil {
 		command.Stderr = os.Stderr
 	}
+	// A descendant may inherit a captured stderr even after stdout closed.
+	if command.WaitDelay <= 0 || command.WaitDelay > StopTimeout {
+		command.WaitDelay = StopTimeout
+	}
 	// A failed start closes both pipes itself.
 	if err = command.Start(); err != nil {
 		t.Fatalf("starting helper process: %v", err)
@@ -184,7 +188,9 @@ func (p *Process) Kill() error {
 		// Something the process started still holds its output open. Stop
 		// reading it; the process itself is dead and can be reaped.
 		_ = p.output.Close()
-		<-p.exited
+		if !p.join(p.patient) {
+			return errors.Join(err, fmt.Errorf("%w: it did not exit after being killed", ErrStalled))
+		}
 	}
 	return err
 }

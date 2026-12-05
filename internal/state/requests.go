@@ -245,8 +245,8 @@ func (s *Store) requestFault(step RequestStep, phase FaultPhase) error {
 // only by a nil return; after any error the caller knows nothing about
 // whether its write stands and must not repeat it.
 //
-// The transaction waits for other processes' locks once: what BEGIN used of
-// the busy wait, COMMIT cannot use again.
+// BEGIN and COMMIT share the lock wait. Pruning may otherwise try to take
+// the commit lock early when SQLite spills dirty pages out of its cache.
 func (s *Store) requestTx(ctx context.Context, step RequestStep, work func(*sql.Conn) error) (err error) {
 	conn, err := s.database.Conn(ctx)
 	if err != nil {
@@ -259,6 +259,7 @@ func (s *Store) requestTx(ctx context.Context, step RequestStep, work func(*sql.
 	}()
 	committed := false
 	restoreTimeout := false
+	restoreSpill := false
 	// Armed before BEGIN: the driver reports a cancelled context even for a
 	// statement SQLite completed, so a BEGIN that returned an error may have
 	// opened the transaction. The connection must leave it whatever failed.
@@ -273,14 +274,26 @@ func (s *Store) requestTx(ctx context.Context, step RequestStep, work func(*sql.
 		if restoreTimeout {
 			if _, restoreErr := conn.ExecContext(context.WithoutCancel(ctx), busyTimeout(busyWait)); restoreErr != nil {
 				err = errors.Join(err, fmt.Errorf("restore request store timeout: %w", restoreErr), discardRequestConnection(conn))
+				return
+			}
+		}
+		if restoreSpill {
+			if _, restoreErr := conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA cache_spill=ON"); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restore request store cache spill: %w", restoreErr), discardRequestConnection(conn))
 			}
 		}
 	}()
+	if step == StepStartEpoch {
+		// This is the one transaction that may dirty an entire request table.
+		restoreSpill = true
+		if _, err = conn.ExecContext(ctx, "PRAGMA cache_spill=OFF"); err != nil {
+			return fmt.Errorf("request store %s: %w", step, err)
+		}
+	}
 	began := time.Now()
 	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
-	wait := busyWait - time.Since(began)
 	if !s.requestTables.Load() {
 		if _, err = conn.ExecContext(ctx, requestSchema); err != nil {
 			return fmt.Errorf("request store %s: create the request tables: %w", step, err)
@@ -293,7 +306,7 @@ func (s *Store) requestTx(ctx context.Context, step RequestStep, work func(*sql.
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
 	restoreTimeout = true
-	if _, err = conn.ExecContext(ctx, busyTimeout(max(wait, 0))); err != nil {
+	if _, err = conn.ExecContext(ctx, busyTimeout(max(busyWait-time.Since(began), 0))); err != nil {
 		return fmt.Errorf("request store %s: %w", step, err)
 	}
 	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {

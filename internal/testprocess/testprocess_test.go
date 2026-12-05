@@ -35,11 +35,16 @@ func TestHelperProcess(t *testing.T) {
 			// of this process ends it.
 			fmt.Println("deaf")
 			select {}
-		case "heir":
+		case "heir", "stderr-heir":
 			// Leave a process behind that keeps this one's output open.
 			heir := CommandWithin(5*time.Second, "^TestHelperProcess$")
 			heir.Env = append(os.Environ(), helperMode+"=lingering")
-			heir.Stdin, heir.Stdout = os.Stdin, os.Stdout
+			heir.Stdin = os.Stdin
+			if line == "stderr-heir" {
+				heir.Stderr = os.Stderr
+			} else {
+				heir.Stdout = os.Stdout
+			}
 			if err := heir.Start(); err != nil {
 				fmt.Println("error", err)
 				continue
@@ -262,6 +267,28 @@ func TestKillDoesNotWaitForWhatTheHelperLeftBehind(t *testing.T) {
 	// The heir holds the output open until its own time limit, five seconds.
 	if waited := time.Since(began); waited > 3*time.Second {
 		t.Fatalf("Kill waited %s for a process the helper left behind", waited)
+	}
+	if !gone(p) {
+		t.Fatal("the helper outlived Kill")
+	}
+}
+
+func TestKillDoesNotWaitForInheritedCapturedStderr(t *testing.T) {
+	command := Command(t, "^TestHelperProcess$")
+	command.Stderr = io.Discard
+	command.WaitDelay = 200 * time.Millisecond
+	p := startHelperAs(t, "1", command)
+	reply, err := p.Call("stderr-heir")
+	if err != nil || !strings.HasPrefix(reply, "heir ") {
+		t.Fatalf("%q, %v", reply, err)
+	}
+	p.patient = 300 * time.Millisecond
+	began := time.Now()
+	if err = p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if waited := time.Since(began); waited > time.Second {
+		t.Fatalf("Kill waited %s for captured stderr", waited)
 	}
 	if !gone(p) {
 		t.Fatal("the helper outlived Kill")

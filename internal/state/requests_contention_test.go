@@ -112,6 +112,59 @@ func TestABusyStoreIsWaitedForOnceAcrossBeginAndCommit(t *testing.T) {
 	}
 }
 
+func TestPruningALargeEpochSharesTheBusyWait(t *testing.T) {
+	ctx := context.Background()
+	path := fencePath(t)
+	store := openFence(t, path)
+	expired := startEpoch(t, store, fenceStart)
+	// Dirty more pages than the default SQLite cache can hold, so a large
+	// deletion would spill while the reader is still holding the file.
+	if _, err := store.database.Exec(`
+		WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<24000)
+		INSERT INTO requests(id, state, job_id)
+		SELECT unhex(? || printf('%032x', n)), 1, hex(zeroblob(256)) FROM ids`, expired.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.database.Exec("UPDATE request_epochs SET row_count=24000 WHERE epoch=?", expired[:]); err != nil {
+		t.Fatal(err)
+	}
+	writer, reader := holdLocks(t, path), holdLocks(t, path)
+	writer.run("BEGIN IMMEDIATE")
+	reader.read()
+	released := make(chan error, 1)
+	timer := time.AfterFunc(3*time.Second, func() {
+		_, err := writer.conn.ExecContext(ctx, "ROLLBACK")
+		released <- err
+	})
+	defer timer.Stop()
+
+	now := fenceStart.Add(RequestRetention)
+	began := time.Now()
+	epoch, err := store.StartEpoch(ctx, now)
+	waited := time.Since(began)
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if !busyStore(err) || epoch != (RequestEpoch{}) {
+		t.Fatalf("pruning behind a writer and reader: %v %v", epoch, err)
+	}
+	if waited < busyWait-500*time.Millisecond || waited > busyWait+2*time.Second {
+		t.Fatalf("pruning waited %s, want one busy timeout of %s", waited, busyWait)
+	}
+	reader.run("ROLLBACK")
+	if rows, counted := countRequests(t, store); rows != 24000 || counted != rows {
+		t.Fatalf("a failed prune changed the old epoch: %d stored, %d counted", rows, counted)
+	}
+	var spill int
+	if err := store.database.QueryRow("PRAGMA cache_spill").Scan(&spill); err != nil || spill == 0 {
+		t.Fatalf("the connection did not restore cache spill: %d (%v)", spill, err)
+	}
+	startEpoch(t, store, now)
+	if rows, counted := countRequests(t, store); rows != 0 || counted != 0 {
+		t.Fatalf("pruning after readers released the file left %d stored, %d counted", rows, counted)
+	}
+}
+
 // The driver reports a cancelled context for a statement even when SQLite
 // completed it. A call cancelled while it waits to begin can therefore own a
 // transaction it was told it does not have.
