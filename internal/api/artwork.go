@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/alexgorbatchev/engine-cli/internal/artworkcache"
@@ -26,13 +25,13 @@ func (s *Server) trackArtwork(w http.ResponseWriter, r *http.Request) {
 			return nil, &collectionReadError{http.StatusServiceUnavailable, "artwork_unavailable", "Could not read this track's cover artwork."}
 		}
 		if len(data) == 0 {
-			data, err = s.cachedArtwork(hash, []byte(t.AlbumArtSourceHash.String))
+			data, err = artworkcache.Read(s.config.LibraryDir, hash, []byte(t.AlbumArtSourceHash.String))
 			if err != nil {
 				return nil, &collectionReadError{http.StatusServiceUnavailable, "artwork_unavailable", "Could not read this track's cached cover artwork."}
 			}
 		}
 		if r.URL.Query().Get("size") == "full" && len(data) > 0 {
-			full, cacheErr := s.cachedArtwork(hash, []byte(t.AlbumArtSourceHash.String))
+			full, cacheErr := artworkcache.Read(s.config.LibraryDir, hash, []byte(t.AlbumArtSourceHash.String))
 			if cacheErr == nil && len(full) > 0 {
 				data = full
 			}
@@ -65,22 +64,4 @@ func serveRevalidatedContent(w http.ResponseWriter, r *http.Request, name string
 	digest := sha256.Sum256(data)
 	w.Header().Set("ETag", `"`+hex.EncodeToString(digest[:])+`"`)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
-}
-
-// Engine stores cache-backed SHA-1 hashes as binary BLOBs as well as hexadecimal
-// text. Generate filenames from decoded hashes, never from database paths.
-func (s *Server) cachedArtwork(hashes ...[]byte) ([]byte, error) {
-	for _, path := range artworkcache.Paths(s.config.LibraryDir, hashes...) {
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if len(data) > 0 {
-			return data, nil
-		}
-	}
-	return nil, nil
 }

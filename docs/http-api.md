@@ -388,6 +388,12 @@ Progress events, acquisition results (including per-track, tag-file, and depende
 | `library_busy` | Another connection, such as Engine DJ Desktop or another write, kept an Engine database busy or locked past its busy timeout. Nothing was changed; retry when it is free. |
 | `undo_conflict` | A non-forced undo found a later change to the same data. Nothing was undone; preview the undo to see the later changes. |
 | `metadata_find_pattern_invalid` | `find` of a `track.batch.find-replace` with `mode:"regex"` is not a valid Go regular expression. Nothing started; correct the pattern, or match literal text. |
+| `album_artwork_missing_album` | The source track has no album title. |
+| `album_artwork_missing_cover` | The source track has no stored library cover. |
+| `album_artwork_missing_artist` | The source file has no readable, unambiguous album-artist tag. |
+| `album_artwork_too_many_tracks` | More than 500 other library tracks have this album title. |
+| `album_artwork_plan_stale` | Review the current album and cover again before applying. |
+| `album_artwork_unchanged` | None of the verified tracks need this cover. |
 | `metadata_edit_stale` | The tracks or the edit changed since the reviewed `track.batch.update` plan. Review again before applying; nothing was changed. |
 | `metadata_edit_unchanged` | The reviewed `track.batch.update` plan changes nothing: the tracks already have these values. Nothing was changed. |
 | `invalid_artwork` | The artwork could not be read or prepared. Choose a supported image within the size and pixel limits. Nothing was changed. |
@@ -1028,6 +1034,8 @@ Each file and its track row are saved in separate steps: the new file replaces t
 
 `track.artwork.import` sets each track's library cover from the art embedded in its own audio file, without rewriting the audio, for `identifiers` (1–200 tracks). `dry_run:true` is a read that returns `{tracks,changed,replaced,can_apply,plan_token}`, where each track has `identifier`, `track_id`, `title`, `replaces` (the library shows another cover now), `unchanged` (the library cover already is the file's cover), and `error` and `error_code` for a track it cannot use, such as `file_no_artwork`, `file_not_found` or `not_found`. The import requires the same `identifiers` with that `plan_token`: a file or library cover that changed since review is refused with `artwork_import_plan_stale`, and a plan with nothing to change with `artwork_import_unchanged`, both before Desktop checks, snapshots or history. It stores each cover the way an uploaded cover is stored (cropped to a centered square) and returns `{track_ids,changed}`; one undo restores every library cover it changed. The CLI is `track artwork import [identifier...] [--dry-run] [--plan-token <token>]`.
 
+`track.artwork.apply-album` reviews the library cover on `source_id` for other tracks with the same library album title and embedded album artist. `dry_run:true` returns the batch metadata plan, `album`, `album_artist`, and an `unverified_tracks` count for candidates with unreadable or absent album-artist tags. A different album artist is excluded. Apply with the same `source_id`, `dry_run:false`, and the returned `plan_token`. The token binds the source cover and reviewed tracks to the library. Engine rechecks the plan before enrolling history and inside the write transaction. One Undo restores the changed library references. The operation uses existing artwork and reads audio tags without rewriting any audio or artwork files.
+
 `library.folders` lists the folders a track's audio may move into: `{roots,path,parent?,folders}`, where `roots` are the library's own folder (`Library`) and the computer's Music folder (`Music`) when they exist, `path` the listed folder (the first root when `path` is omitted), `parent` the folder above it while still inside a root, and `folders` its visible child folders by name. A path outside every root is refused with `folder_outside_roots`. It is a read.
 
 Raw file mutations resolve collection ownership, including symlink and hard-link aliases, before execution. Collection files use the normal desktop guard, snapshot, metadata update, and undo workflow. Staged files update their manifests and retain staging undo. Other files use durable file history. Collection and other files are rewritten in place, only after verifying compressed audio packets are unchanged: the new bytes go to a temporary file in the same folder that takes the original's mode and owner, then rename over it atomically, so the path and file name never change and no second copy is left behind. History keeps the original bytes, and undo restores them at the same path. A file that changed since its bytes were preserved is refused and left alone. Native outputs must remain inside a private workspace and preserve the file extension. A failed validation retains the original file; undo restores completed replacements.
@@ -1359,6 +1367,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `track.move` | `identifier`, `destination`, `dry_run?`, `plan_token?`; see reviewed track moves below |
 | `library.folders` | `path?`; the folders a track's audio may move into |
 | `track.artwork.import` | `identifiers` (1–200), `dry_run?`, `plan_token?`; library covers from each file's embedded art |
+| `track.artwork.apply-album` | `source_id`, `dry_run?`, `plan_token?` |
 | `track.relocate` | `from`, `to` |
 | `track.upgrade` | `identifier`, `query?`, `keep_timing?`, `clear_timing?`, acquisition options, `selection_token?`, `candidate_url?`; `dry_run:true` prepares a selected source or `staging_id`; apply with `plan_token`; see upgrade workflow above |
 | `track.artwork.normalize` | `{}` |

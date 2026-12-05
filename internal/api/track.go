@@ -146,6 +146,7 @@ func (s *Server) trackOperations() []operation {
 		s.applyLookupTagsOperation(),
 		s.detailOperation("track"),
 		s.batchMetadataOperation(),
+		s.albumArtworkOperation(),
 		define("track.update", true, []string{"identifier"}, func(ctx context.Context, p metadataParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				id, err := track.EditMetadata(ctx, d, track.MetadataEdit(p), s.config.ArtworkRunner)

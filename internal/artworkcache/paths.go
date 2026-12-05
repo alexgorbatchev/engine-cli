@@ -4,6 +4,8 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
+	"os"
 	"path/filepath"
 )
 
@@ -26,4 +28,21 @@ func Paths(library string, hashes ...[]byte) []string {
 		}
 	}
 	return paths
+}
+
+// Read returns the first available image in Engine's hash-addressed cache.
+func Read(library string, hashes ...[]byte) ([]byte, error) {
+	for _, path := range Paths(library, hashes...) {
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > 0 {
+			return data, nil
+		}
+	}
+	return nil, nil
 }
