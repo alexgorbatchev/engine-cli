@@ -126,6 +126,8 @@ func (s *Server) trackOperations() []operation {
 		s.genreMergeOperation(),
 		s.capitalizationOperation(),
 		s.suggestionOperation(),
+		s.lookupTagsOperation(),
+		s.applyLookupTagsOperation(),
 		s.detailOperation("track"),
 		s.batchMetadataOperation(),
 		define("track.update", true, []string{"identifier"}, func(ctx context.Context, p metadataParams) (any, error) {

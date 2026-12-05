@@ -358,6 +358,17 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 		return nil, err
 	}
 	edits := edit.edits()
+	result, err := applyMetadataRows(ctx, tx, plan, func(int64) []fieldEdit { return edits })
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func applyMetadataRows(ctx context.Context, tx *sql.Tx, plan *BatchEditPlan, editsForTrack func(int64) []fieldEdit) (*BatchEditResult, error) {
 	result := &BatchEditResult{TrackIDs: []int64{}, ChangedFields: plan.ChangedFields, Tracks: []TrackEdit{}}
 	for _, tr := range plan.Tracks {
 		if err := ctx.Err(); err != nil {
@@ -367,6 +378,7 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 			continue
 		}
 		update := metadataUpdate{ID: tr.TrackID}
+		edits := editsForTrack(tr.TrackID)
 		for _, change := range tr.Changes {
 			for _, e := range edits {
 				if e.Field != change.Field {
@@ -385,9 +397,6 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 		}
 		result.TrackIDs = append(result.TrackIDs, tr.TrackID)
 		result.Tracks = append(result.Tracks, tr)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
 	}
 	return result, nil
 }
