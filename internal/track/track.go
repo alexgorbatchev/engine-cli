@@ -111,6 +111,22 @@ func AddTrack(
 		}
 	}
 
+	return addTrack(ctx, database, libDir, filePath, targetPlaylist, moveFile, runnerOpt...)
+}
+
+// AddInstalledTrack records a file already installed in the library in the caller's transaction.
+func AddInstalledTrack(ctx context.Context, tx *sql.Tx, libDir, filePath string, targetPlaylist *db.Playlist, runner sync.CommandRunner) (*AddTrackResult, error) {
+	return addTrack(ctx, tx, libDir, filePath, targetPlaylist, false, runner)
+}
+
+func addTrack(
+	ctx context.Context,
+	database db.Executor,
+	libDir, filePath string,
+	targetPlaylist *db.Playlist,
+	moveFile bool,
+	runnerOpt ...sync.CommandRunner,
+) (*AddTrackResult, error) {
 	runner := defaultRunner
 	if len(runnerOpt) > 0 && runnerOpt[0] != nil {
 		runner = runnerOpt[0]
@@ -238,7 +254,7 @@ func AddTrack(
 	}
 
 	// Check if track already exists in database
-	existing, err := db.FindTrack(ctx, database, storedPath)
+	existing, err := db.ReadTrackByPath(ctx, database, storedPath)
 	if err != nil {
 		return nil, fmt.Errorf("checking existing track: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
@@ -27,11 +28,12 @@ type ImportReviewItem struct {
 }
 
 type ImportReview struct {
-	Items      []ImportReviewItem `json:"items"`
-	ToPlaylist string             `json:"to_playlist"`
-	Ready      int                `json:"ready"`
-	Skipped    int                `json:"skipped"`
-	PlanToken  string             `json:"plan_token"`
+	Items       []ImportReviewItem `json:"items"`
+	ToPlaylist  string             `json:"to_playlist"`
+	NewPlaylist string             `json:"new_playlist,omitempty"`
+	Ready       int                `json:"ready"`
+	Skipped     int                `json:"skipped"`
+	PlanToken   string             `json:"plan_token"`
 }
 
 type importObservation struct {
@@ -107,6 +109,19 @@ func (s *Store) reviewImport(ctx context.Context, d *sql.DB, opts ImportOptions)
 	if err != nil {
 		return nil, nil, err
 	}
+	name := strings.TrimSpace(opts.NewPlaylist)
+	if opts.NewPlaylist != "" && (name == "" || opts.ToPlaylist != "") {
+		return nil, nil, fmt.Errorf("choose either an existing playlist or a name for a new playlist")
+	}
+	if name != "" {
+		var occupied bool
+		if err := d.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM Playlist WHERE parentListId = 0 AND title = ?)", name).Scan(&occupied); err != nil {
+			return nil, nil, err
+		}
+		if occupied {
+			return nil, nil, &progress.Error{Code: "intake_playlist_exists", Cause: fmt.Errorf("a top-level playlist already has that name")}
+		}
+	}
 	var playlist *db.Playlist
 	if opts.ToPlaylist != "" {
 		playlist, err = db.FindPlaylist(ctx, d, opts.ToPlaylist)
@@ -130,7 +145,7 @@ func (s *Store) reviewImport(ctx context.Context, d *sql.DB, opts ImportOptions)
 		return nil, nil, err
 	}
 	defer root.Close()
-	review := &ImportReview{Items: []ImportReviewItem{}, ToPlaylist: opts.ToPlaylist}
+	review := &ImportReview{Items: []ImportReviewItem{}, ToPlaylist: opts.ToPlaylist, NewPlaylist: name}
 	observations := make([]importObservation, 0, len(selected))
 	for _, item := range selected {
 		observation := importObservation{Item: item}
@@ -173,7 +188,8 @@ func (s *Store) reviewImport(ctx context.Context, d *sql.DB, opts ImportOptions)
 		Playlist     *db.Playlist
 		Selection    []string
 		Observations []importObservation
-	}{library, collection, playlist, opts.IDs, observations})
+		NewPlaylist  string `json:",omitempty"`
+	}{library, collection, playlist, opts.IDs, observations, name})
 	if err != nil {
 		return nil, nil, err
 	}

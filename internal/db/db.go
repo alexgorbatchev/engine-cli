@@ -235,7 +235,7 @@ func ReadTrackByID(ctx context.Context, database Reader, id int64) (*Track, erro
 }
 
 // UpdateTrackMetadata updates a track's metadata, path, fileBytes, and lastEditTime.
-func UpdateTrackMetadata(ctx context.Context, database *sql.DB, t *Track) error {
+func UpdateTrackMetadata(ctx context.Context, database Executor, t *Track) error {
 	nowISO := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	query := `
 		UPDATE Track
@@ -817,7 +817,17 @@ func FindTrack(ctx context.Context, database *sql.DB, idOrPath string) (*Track, 
 		return t, nil
 	}
 
-	// Paths match exactly; titles, basenames, and path prefixes are not selectors.
+	t, err := ReadTrackByPath(ctx, database, idOrPath)
+	if err != nil || t == nil {
+		return t, err
+	}
+	populated := []Track{*t}
+	populateArtworkAvailability(ctx, database, populated)
+	return &populated[0], nil
+}
+
+// ReadTrackByPath reads the stored row by exact path on the caller's connection or transaction.
+func ReadTrackByPath(ctx context.Context, database Reader, path string) (*Track, error) {
 	query := `
 		SELECT id, playOrder, length, bpm, year, path, filename, bitrate, bpmAnalyzed,
 		       albumArtId, fileBytes, title, artist, album, genre, comment, label,
@@ -826,7 +836,7 @@ func FindTrack(ctx context.Context, database *sql.DB, idOrPath string) (*Track, 
 		FROM Track
 		WHERE path = ?;
 	`
-	row := database.QueryRowContext(ctx, query, idOrPath)
+	row := database.QueryRowContext(ctx, query, path)
 	var t Track
 	err := row.Scan(
 		&t.ID, &t.PlayOrder, &t.Length, &t.BPM, &t.Year, &t.Path, &t.Filename, &t.Bitrate, &t.BPMAnalyzed,
@@ -838,11 +848,9 @@ func FindTrack(ctx context.Context, database *sql.DB, idOrPath string) (*Track, 
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("finding track %q: %w", idOrPath, err)
+		return nil, fmt.Errorf("finding track %q: %w", path, err)
 	}
-	populated := []Track{t}
-	populateArtworkAvailability(ctx, database, populated)
-	return &populated[0], nil
+	return &t, nil
 }
 
 // DeleteAlbumArt removes an AlbumArt row by ID.

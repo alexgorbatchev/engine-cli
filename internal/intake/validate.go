@@ -27,7 +27,7 @@ func ValidateDatabase(ctx context.Context, path string) (err error) {
 	if err := tx.QueryRowContext(ctx, `SELECT application_id,user_version FROM pragma_application_id,pragma_user_version`).Scan(&application, &version); err != nil {
 		return err
 	}
-	if application != applicationID || version != schemaVersion {
+	if application != applicationID || (version != 1 && version != schemaVersion) {
 		return fmt.Errorf("not a supported Engine intake database")
 	}
 	var integrity string

@@ -15,7 +15,7 @@ import (
 )
 
 const applicationID = 0x454E4749
-const schemaVersion = 1
+const schemaVersion = 2
 
 // Store is opened by a library owner and closed after its intake worker joins.
 // Individual state changes use short transactions; worker ownership must never
@@ -77,6 +77,16 @@ func initialize(ctx context.Context, d *sql.DB) error {
 	if err != nil {
 		return err
 	}
+	if application == applicationID && version == 1 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE ImportIntent RENAME TO PreviousImportIntent;
+`+importIntentSchema+`
+INSERT INTO ImportIntent SELECT item_id,history_id,plan_token,to_playlist,track_id FROM PreviousImportIntent;
+DROP TABLE PreviousImportIntent;
+PRAGMA user_version=2;`); err != nil {
+			return err
+		}
+		version = schemaVersion
+	}
 	if application == applicationID && version == schemaVersion {
 		// Query the full projection before accepting an existing queue. A valid
 		// header cannot turn a truncated or foreign schema into an empty queue.
@@ -128,11 +138,13 @@ const schema = `CREATE TABLE Item (
  error_code TEXT NOT NULL DEFAULT '',
  history_id TEXT NOT NULL DEFAULT '',
  UNIQUE(source_path,source_identity,source_size,source_modified)
-) STRICT;
-CREATE TABLE ImportIntent (
+) STRICT;` + importIntentSchema
+
+const importIntentSchema = `CREATE TABLE ImportIntent (
  item_id INTEGER PRIMARY KEY REFERENCES Item(id),
- history_id TEXT NOT NULL UNIQUE,
+ history_id TEXT NOT NULL,
  plan_token TEXT NOT NULL,
  to_playlist TEXT NOT NULL,
  track_id INTEGER CHECK(track_id>0)
-) STRICT;`
+) STRICT;
+CREATE INDEX ImportIntentHistoryID ON ImportIntent(history_id);`

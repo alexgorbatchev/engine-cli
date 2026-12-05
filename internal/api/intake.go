@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/alexgorbatchev/engine-cli/internal/history"
@@ -29,9 +30,11 @@ type intakeID struct {
 }
 
 type intakeImport struct {
-	ID         int64  `json:"id"`
-	ToPlaylist string `json:"to_playlist"`
-	PlanToken  string `json:"plan_token"`
+	ID          int64   `json:"id,omitempty"`
+	IDs         []int64 `json:"ids,omitempty"`
+	ToPlaylist  string  `json:"to_playlist"`
+	NewPlaylist string  `json:"new_playlist,omitempty"`
+	PlanToken   string  `json:"plan_token"`
 }
 
 type intakeApply struct {
@@ -39,7 +42,39 @@ type intakeApply struct {
 	importAnalysis
 }
 
-func (p intakeApply) validate() error { return p.importAnalysis.validate() }
+func (p intakeImport) validate() error {
+	if p.IDs == nil && p.ID <= 0 {
+		return fmt.Errorf("id or ids is required")
+	}
+	if p.IDs != nil && p.ID != 0 {
+		return fmt.Errorf("choose either id or ids")
+	}
+	if p.IDs != nil {
+		return p.batchOptions().Validate()
+	}
+	if p.NewPlaylist != "" {
+		return fmt.Errorf("use ids to create a destination playlist")
+	}
+	return nil
+}
+
+func (intakeImport) operationLimits() map[string]int {
+	return itemLimits(intake.MaxImportItems, "ids")
+}
+
+func (p intakeImport) batchOptions() intake.BatchImportOptions {
+	return intake.BatchImportOptions{
+		ImportOptions: intake.ImportOptions{ToPlaylist: p.ToPlaylist, PlanToken: p.PlanToken},
+		IDs:           p.IDs, NewPlaylist: p.NewPlaylist,
+	}
+}
+
+func (p intakeApply) validate() error {
+	if err := p.intakeImport.validate(); err != nil {
+		return err
+	}
+	return p.importAnalysis.validate()
+}
 
 func (s *Server) intakeOperations() []operation {
 	ops := []operation{
@@ -87,24 +122,38 @@ func (s *Server) intakeOperations() []operation {
 		defineEffect("intake.resume", "system", nil, func(ctx context.Context, _ emptyParams) (any, error) {
 			return s.intakeControl(ctx, true)
 		}),
-		define("intake.import.review", false, []string{"id"}, func(ctx context.Context, p intakeImport) (any, error) {
+		define("intake.import.review", false, nil, func(ctx context.Context, p intakeImport) (any, error) {
 			return s.intakeImport(ctx, p, false)
 		}),
-		define("intake.import", true, []string{"id", "plan_token"}, func(ctx context.Context, p intakeApply) (any, error) {
+		define("intake.import", true, []string{"plan_token"}, func(ctx context.Context, p intakeApply) (any, error) {
 			result, err := s.intakeImport(ctx, p.intakeImport, true)
-			receipt, ok := result.(*intake.ImportReceipt)
-			if err != nil || !ok || !p.Analyze {
+			if err != nil || !p.Analyze {
 				return result, err
+			}
+			var receipts []*intake.ImportReceipt
+			switch receipt := result.(type) {
+			case *intake.ImportReceipt:
+				receipts = []*intake.ImportReceipt{receipt}
+			case *intake.BatchImportReceipt:
+				for i := range receipt.Items {
+					receipts = append(receipts, &receipt.Items[i])
+				}
 			}
 			progress.Stage(ctx, "analyze", 50)
 			_, analysisErr := s.database(ctx, func(d *sql.DB) (any, error) {
-				analyzed, err := s.analyzeImports(ctx, d, []int64{receipt.TrackID}, p.BPMRange)
-				if outcome, ok := analyzed[receipt.TrackID]; ok {
-					receipt.Analysis = &outcome
+				trackIDs := make([]int64, 0, len(receipts))
+				for _, receipt := range receipts {
+					trackIDs = append(trackIDs, receipt.TrackID)
+				}
+				analyzed, err := s.analyzeImports(ctx, d, trackIDs, p.BPMRange)
+				for _, receipt := range receipts {
+					if outcome, ok := analyzed[receipt.TrackID]; ok {
+						receipt.Analysis = &outcome
+					}
 				}
 				return nil, err
 			})
-			return receipt, stopAfterHistory(ctx, analysisErr)
+			return result, stopAfterHistory(ctx, analysisErr)
 		}),
 	}
 	return append(ops, s.intakeWatchOperations()...)
@@ -219,10 +268,22 @@ func (s *Server) intakeImport(ctx context.Context, p intakeImport, apply bool) (
 		run := func(ctx context.Context) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				opts := intake.ImportOptions{ID: p.ID, ToPlaylist: p.ToPlaylist, PlanToken: p.PlanToken, Runner: s.config.ToolRunner}
-				if apply {
-					return q.ApplyImport(ctx, d, opts)
+				if p.IDs == nil {
+					if apply {
+						return q.ApplyImport(ctx, d, opts)
+					}
+					return q.ReviewImport(ctx, d, opts)
 				}
-				return q.ReviewImport(ctx, d, opts)
+				batch := p.batchOptions()
+				batch.Runner = opts.Runner
+				if !apply {
+					return q.ReviewBatchImport(ctx, d, batch)
+				}
+				result, err := q.ApplyBatchImport(ctx, d, batch)
+				if err != nil {
+					return nil, err
+				}
+				return result, nil
 			})
 		}
 		if apply {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/intakecontrol"
 	"github.com/alexgorbatchev/engine-cli/internal/intakestate"
@@ -59,6 +60,10 @@ func (s *Store) stagedImport(ctx context.Context, id int64) (*Item, error) {
 	if err := s.requireActive(ctx); err != nil {
 		return nil, err
 	}
+	return s.stagedItem(ctx, id)
+}
+
+func (s *Store) stagedItem(ctx context.Context, id int64) (*Item, error) {
 	item, err := scanItem(s.database.QueryRowContext(ctx, "SELECT "+itemColumns+" FROM Item WHERE id=?", id))
 	if err != nil {
 		return nil, err
@@ -116,7 +121,11 @@ func (s *Store) recordImport(ctx context.Context, itemID int64, historyID string
 }
 
 func (s *Store) recordImportHeld(ctx context.Context, itemID int64, historyID string, trackID int64) error {
-	result, err := s.database.ExecContext(ctx, `UPDATE ImportIntent SET track_id=? WHERE item_id=? AND history_id=? AND track_id IS NULL`, trackID, itemID, historyID)
+	return recordImport(ctx, s.database, itemID, historyID, trackID)
+}
+
+func recordImport(ctx context.Context, d db.Executor, itemID int64, historyID string, trackID int64) error {
+	result, err := d.ExecContext(ctx, `UPDATE ImportIntent SET track_id=? WHERE item_id=? AND history_id=? AND track_id IS NULL`, trackID, itemID, historyID)
 	if err != nil {
 		return err
 	}
@@ -142,6 +151,13 @@ func (s *Store) beginImportHeld(ctx context.Context, item *Item, historyID strin
 		return err
 	}
 	defer tx.Rollback()
+	if err := beginImport(ctx, tx, item, historyID, opts); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func beginImport(ctx context.Context, tx *sql.Tx, item *Item, historyID string, opts ImportOptions) error {
 	result, err := tx.ExecContext(ctx, `UPDATE Item SET status='importing',history_id=? WHERE id=? AND status='staged' AND cancel_requested=0 AND stage_id=? AND content_hash=?`, historyID, item.ID, item.StageID, item.ContentHash)
 	if err != nil {
 		return err
@@ -156,7 +172,7 @@ func (s *Store) beginImportHeld(ctx context.Context, item *Item, historyID strin
 	if _, err := tx.ExecContext(ctx, `INSERT INTO ImportIntent(item_id,history_id,plan_token,to_playlist) VALUES(?,?,?,?)`, item.ID, historyID, opts.PlanToken, opts.ToPlaylist); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ReconcileImports never submits an import. A completed exact History record
@@ -241,16 +257,28 @@ func (s *Store) reconcileImportsHeld(ctx context.Context, entries []history.Entr
 		return err
 	}
 	for _, receipt := range receipts {
-		state := "imported"
-		if undone[receipt.HistoryID] {
-			state = "cancelled"
-		} else if e, ok := byID[receipt.HistoryID]; !ok || e.State != "complete" || receipt.TrackID <= 0 {
+		e := byID[receipt.HistoryID]
+		if !undone[receipt.HistoryID] && (e.State != "complete" || receipt.TrackID <= 0) {
 			pauseErr := intakecontrol.Set(ctx, s.database, "history_unavailable")
 			return errors.Join(&progress.Error{Code: "intake_import_recovery_required", Cause: fmt.Errorf("intake import has no completed matching collection receipt")}, pauseErr)
 		}
-		if _, err := s.database.ExecContext(ctx, `UPDATE Item SET status=? WHERE id=? AND history_id=? AND status IN ('importing','imported','cancelled')`, state, receipt.ItemID, receipt.HistoryID); err != nil {
+	}
+	if len(receipts) == 0 {
+		return nil
+	}
+	tx, err := s.database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, receipt := range receipts {
+		state := "imported"
+		if undone[receipt.HistoryID] {
+			state = "cancelled"
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE Item SET status=? WHERE id=? AND history_id=? AND status IN ('importing','imported','cancelled')`, state, receipt.ItemID, receipt.HistoryID); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
