@@ -662,8 +662,16 @@ submission/result envelope. Category and value IDs are opaque UUID strings.
 | `track.custom-tags.inspect` | `track` | `{track_id,revision,values:[value_id...]}` |
 | `track.custom-tags.update` | `track`, `revision`, `values` | `{track_id,revision,values:[value_id...]}` |
 | `track.custom-tags.batch-inspect` | `tracks` | `{revision,track_ids,categories:[{id,name,values:[{id,name,selected_tracks}]}]}` |
-| `track.custom-tags.batch-update` | `tracks`, `revision`, `add`, `remove`, `dry_run`, optional `plan_token` | `{revision,track_ids,add,remove,replaced,plan_token,changed_tracks,added_assignments,removed_assignments,applied}` |
+| `track.custom-tags.batch-update` | `tracks`, `revision`, `add`, `remove`, `dry_run`, optional `plan_token`, `with_track_changes` | `{revision,track_ids,add,remove,replaced,plan_token,changed_tracks,added_assignments,removed_assignments,applied,track_changes?}` |
 | `tag.reconcile` | `revision`, `dry_run`, optional `plan_token` | `{revision,plan_token,unavailable_tracks,removed_assignments,applied}` |
+
+Set `with_track_changes` to include `track_changes` in the preview and apply
+result. Its `changed_track_ids` identify the tracks whose assignments change.
+Its opaque `effect_token` binds the exact resolved tracks, native origins and
+assignment changes independent of the companion revision. After a separate
+batch succeeds, a client can preview the next selection against the revision
+returned by that write and compare its effect token with the reviewed effect.
+Apply always requires the current revision and the new `plan_token`.
 
 `track.custom-tags.list` reads one library-wide taxonomy and assignment snapshot under
 the collection read barrier. Both parts share the same companion revision. The

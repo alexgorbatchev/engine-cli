@@ -81,7 +81,7 @@ func TestCustomTagsBatchReviewedAtomicUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	params := map[string]any{"tracks": []string{"2", "1", "2"}, "revision": stored.Revision, "add": []string{"warm"}, "remove": []string{}, "dry_run": true}
+	params := map[string]any{"tracks": []string{"2", "1", "2"}, "revision": stored.Revision, "add": []string{"warm"}, "remove": []string{}, "dry_run": true, "with_track_changes": true}
 	preview, historyID, err := s.RunOperation(ctx, "track.custom-tags.batch-update", mustJSON(t, params))
 	if err != nil || historyID != "" {
 		t.Fatalf("preview=%+v history=%q error=%v", preview, historyID, err)
@@ -90,10 +90,17 @@ func TestCustomTagsBatchReviewedAtomicUndo(t *testing.T) {
 	if impact.ChangedTracks != 2 || impact.AddedAssignments != 2 || !slices.Equal(impact.TrackIDs, []int64{2, 1}) || impact.Applied {
 		t.Fatalf("impact=%+v", impact)
 	}
+	if impact.TrackChanges == nil || impact.TrackChanges.EffectToken == "" || !slices.Equal(impact.TrackChanges.ChangedTrackIDs, []int64{2, 1}) {
+		t.Fatalf("exact impact=%+v", impact.TrackChanges)
+	}
 	params["dry_run"], params["plan_token"] = false, impact.PlanToken
 	applied, historyID, err := s.RunOperation(ctx, "track.custom-tags.batch-update", mustJSON(t, params))
 	if err != nil || historyID == "" || !applied.(*tags.BatchChange).Applied {
 		t.Fatalf("apply=%+v history=%q error=%v", applied, historyID, err)
+	}
+	changes := applied.(*tags.BatchChange).TrackChanges
+	if changes == nil || changes.EffectToken != impact.TrackChanges.EffectToken || !slices.Equal(changes.ChangedTrackIDs, impact.TrackChanges.ChangedTrackIDs) {
+		t.Fatalf("applied exact impact=%+v", changes)
 	}
 	entries, err := history.List(library)
 	if err != nil || len(entries) != 1 {

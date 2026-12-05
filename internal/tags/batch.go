@@ -17,12 +17,13 @@ import (
 const MaxBatchTracks = 500
 
 type BatchOptions struct {
-	Tracks    []string `json:"tracks"`
-	Revision  string   `json:"revision"`
-	Add       []string `json:"add" allowempty:"true"`
-	Remove    []string `json:"remove" allowempty:"true"`
-	DryRun    bool     `json:"dry_run"`
-	PlanToken string   `json:"plan_token,omitempty"`
+	Tracks           []string `json:"tracks"`
+	Revision         string   `json:"revision"`
+	Add              []string `json:"add" allowempty:"true"`
+	Remove           []string `json:"remove" allowempty:"true"`
+	DryRun           bool     `json:"dry_run"`
+	PlanToken        string   `json:"plan_token,omitempty"`
+	WithTrackChanges bool     `json:"with_track_changes,omitempty"`
 }
 
 type BatchValue struct {
@@ -53,13 +54,26 @@ type BatchChange struct {
 	AddedAssignments   int      `json:"added_assignments"`
 	RemovedAssignments int      `json:"removed_assignments"`
 	// Replaced lists the other values of single-choice categories an added value takes the place of.
-	Replaced []string `json:"replaced"`
-	Applied  bool     `json:"applied"`
+	Replaced     []string           `json:"replaced"`
+	Applied      bool               `json:"applied"`
+	TrackChanges *BatchTrackChanges `json:"track_changes,omitempty"`
+}
+
+type BatchTrackChanges struct {
+	ChangedTrackIDs []int64 `json:"changed_track_ids"`
+	// EffectToken describes this selection's effects without binding the library revision.
+	// Applying a batch still requires a current revision and PlanToken.
+	EffectToken string `json:"effect_token"`
 }
 
 type batchTrack struct {
 	ID     int64            `json:"id"`
 	Origin companion.Origin `json:"origin"`
+}
+
+type batchTrackEffect struct {
+	Track          batchTrack
+	Added, Removed []string
 }
 
 func resolveBatch(ctx context.Context, engine *sql.DB, selectors []string) ([]batchTrack, error) {
@@ -166,20 +180,33 @@ func batchPlan(state State, tracks []batchTrack, options BatchOptions) (*BatchCh
 	}
 	result := &BatchChange{Revision: revision(state), TrackIDs: batchTrackIDs(tracks), Add: add, Remove: remove, Replaced: replaced}
 	assigned, counted := batchAssignments(state), map[companion.Origin]bool{}
+	removals := append(slices.Clone(remove), replaced...)
+	var effects []batchTrackEffect
+	if options.WithTrackChanges {
+		effects = make([]batchTrackEffect, 0, len(tracks))
+		result.TrackChanges = &BatchTrackChanges{ChangedTrackIDs: []int64{}}
+	}
 	for _, track := range tracks {
-		added, removed := 0, 0
+		effect := batchTrackEffect{Track: track}
 		for _, id := range add {
 			if !assigned[track.Origin][id] {
-				added++
+				effect.Added = append(effect.Added, id)
 			}
 		}
-		for _, id := range append(slices.Clone(remove), replaced...) {
+		for _, id := range removals {
 			if assigned[track.Origin][id] {
-				removed++
+				effect.Removed = append(effect.Removed, id)
 			}
 		}
+		added, removed := len(effect.Added), len(effect.Removed)
 		if added+removed > 0 {
 			result.ChangedTracks++
+			if result.TrackChanges != nil {
+				result.TrackChanges.ChangedTrackIDs = append(result.TrackChanges.ChangedTrackIDs, track.ID)
+			}
+		}
+		if options.WithTrackChanges {
+			effects = append(effects, effect)
 		}
 		if !counted[track.Origin] {
 			counted[track.Origin] = true
@@ -198,6 +225,14 @@ func batchPlan(state State, tracks []batchTrack, options BatchOptions) (*BatchCh
 	}
 	hash := sha256.Sum256(data)
 	result.PlanToken = hex.EncodeToString(hash[:])
+	if result.TrackChanges != nil {
+		data, err := json.Marshal(effects)
+		if err != nil {
+			return nil, fmt.Errorf("encode custom-tag batch effects: %w", err)
+		}
+		hash := sha256.Sum256(data)
+		result.TrackChanges.EffectToken = hex.EncodeToString(hash[:])
+	}
 	return result, nil
 }
 

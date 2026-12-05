@@ -74,6 +74,50 @@ func TestBatchCountsResolvedSelectionAndRejectsInvalidSelectors(t *testing.T) {
 	}
 }
 
+func TestBatchTrackEffectsSurviveOnlyUnrelatedRevisionChanges(t *testing.T) {
+	ctx := t.Context()
+	library, engine := tagLibrary(t)
+	category, err := EditCategory(ctx, library, Edit{Name: "Energy", Revision: currentRevision(t, library)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := EditValue(ctx, library, Edit{Category: category.ID, Name: "Warm", Revision: category.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	laterOptions := BatchOptions{Tracks: []string{"2"}, Revision: value.Revision, Add: []string{value.ID}, Remove: []string{}, DryRun: true, WithTrackChanges: true}
+	later, err := AssignBatch(ctx, engine, library, laterOptions)
+	if err != nil || later.TrackChanges == nil || !slices.Equal(later.TrackChanges.ChangedTrackIDs, []int64{2}) {
+		t.Fatalf("later preview=%+v error=%v", later, err)
+	}
+	firstOptions := laterOptions
+	firstOptions.Tracks = []string{"1"}
+	first, err := AssignBatch(ctx, engine, library, firstOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstOptions.DryRun, firstOptions.PlanToken = false, first.PlanToken
+	saved, err := AssignBatch(ctx, engine, library, firstOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	laterOptions.Revision = saved.Revision
+	fresh, err := AssignBatch(ctx, engine, library, laterOptions)
+	if err != nil || fresh.PlanToken == later.PlanToken || fresh.TrackChanges.EffectToken != later.TrackChanges.EffectToken {
+		t.Fatalf("later effect should be stable across disjoint writes: %+v error=%v", fresh, err)
+	}
+	laterOptions.DryRun, laterOptions.PlanToken = false, fresh.PlanToken
+	saved, err = AssignBatch(ctx, engine, library, laterOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	laterOptions.Revision, laterOptions.DryRun = saved.Revision, true
+	unchanged, err := AssignBatch(ctx, engine, library, laterOptions)
+	if err != nil || len(unchanged.TrackChanges.ChangedTrackIDs) != 0 || unchanged.TrackChanges.EffectToken == later.TrackChanges.EffectToken {
+		t.Fatalf("changed effect should require review: %+v error=%v", unchanged, err)
+	}
+}
+
 func TestBatchMixedKeepAddRemoveAndDeduplication(t *testing.T) {
 	ctx := context.Background()
 	library, engine := tagLibrary(t)
