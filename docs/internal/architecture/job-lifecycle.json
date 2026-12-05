@@ -164,9 +164,11 @@
       "dot": "amber",
       "title": "Cancellation is cooperative",
       "items": [
-        "POST /v1/jobs/{id}/cancel cancels the job context and returns HTTP 202 with its current state; it does not immediately set cancelled.",
+        "POST /v1/jobs/{id}/cancel requests cancellation and returns HTTP 202 with the current job state.",
+        "For collection file-tag writes, Stop finishes the active file before cancelling. The job reports stop_requested while it waits, and files_written counts confirmed writes separately from attempts.",
         "A running operation that returns no error still succeeds even if cancellation raced with completion. An error with a cancelled context produces cancelled.",
-        "The scheduler observes cancellation while waiting. Shutdown cancels jobs and waits for workers. Retrying creates a new job; terminal jobs never return to queued."
+        "The scheduler observes cancellation while waiting. Shutdown cancels jobs and waits for workers. Retrying creates a new job; terminal jobs never return to queued.",
+        "Committed file-tag Stop evidence 1a304febbd341eb2cb6b56b94f56210df4a71ce1: internal/api/jobs.go:132–154,197–205,317–333; internal/track/tag_edit_stop.go; internal/track/tag_edits.go:363–438. The HTTP regression verifies the current file, retained count, untouched next file, and Undo."
       ]
     },
     {
