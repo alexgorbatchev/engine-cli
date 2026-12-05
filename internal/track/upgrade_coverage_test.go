@@ -184,7 +184,7 @@ func TestCommitUpgradeRollsBackTimingFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = commitUpgrade(context.Background(), database, original, upgradedFile{Path: "replacement.m4a", Bytes: 10, Duration: 300, Bitrate: 256}, UpgradeOptions{ClearTiming: true})
+	_, err = commitUpgrade(context.Background(), database, original, upgradedFile{Path: "replacement.m4a", Bytes: 10, Duration: 300, Bitrate: 256}, UpgradeOptions{ClearTiming: true}, nil)
 	if err == nil || !strings.Contains(err.Error(), "clearing old timing data") {
 		t.Fatalf("error = %v", err)
 	}
@@ -210,7 +210,7 @@ func TestCommitUpgradeDetectsConcurrentEdit(t *testing.T) {
 	if _, err := database.Exec("UPDATE Track SET path='moved.mp3' WHERE id=1"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = commitUpgrade(context.Background(), database, original, upgradedFile{Path: "replacement.m4a"}, UpgradeOptions{KeepTiming: true})
+	_, err = commitUpgrade(context.Background(), database, original, upgradedFile{Path: "replacement.m4a"}, UpgradeOptions{KeepTiming: true}, nil)
 	if err == nil || !strings.Contains(err.Error(), "changed during acquisition") {
 		t.Fatalf("error = %v", err)
 	}
@@ -291,7 +291,7 @@ func TestCommitUpgradeTimingModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			opts := UpgradeOptions{KeepTiming: mode == "keep", ClearTiming: mode == "clear"}
-			cleared, err := commitUpgrade(context.Background(), database, original, upgradedFile{Path: "replacement.m4a", Bytes: 42, Duration: 360, Bitrate: 256}, opts)
+			cleared, err := commitUpgrade(context.Background(), database, original, upgradedFile{Path: "replacement.m4a", Bytes: 42, Duration: 360, Bitrate: 256}, opts, nil)
 			if err != nil || cleared != (mode == "clear") {
 				t.Fatalf("cleared=%v error=%v", cleared, err)
 			}
@@ -329,7 +329,7 @@ func TestCommitUpgradePreservesTimingAddedDuringAcquisition(t *testing.T) {
 	if _, err := database.Exec("INSERT INTO PerformanceData VALUES(1,x'010203')"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = commitUpgrade(ctx, database, original, upgradedFile{Path: "replacement.m4a", Bytes: 42, Duration: 360, Bitrate: 256}, UpgradeOptions{})
+	_, err = commitUpgrade(ctx, database, original, upgradedFile{Path: "replacement.m4a", Bytes: 42, Duration: 360, Bitrate: 256}, UpgradeOptions{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "--keep-timing") || !strings.Contains(err.Error(), "--clear-timing") {
 		t.Fatalf("expected timing decision error, got %v", err)
 	}

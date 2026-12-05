@@ -8,11 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/staging"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 )
 
@@ -166,5 +170,176 @@ func TestUpgradeRefusalsThroughHTTP(t *testing.T) {
 				t.Fatalf("refused upgrade changed the track: %+v %v", kept, err)
 			}
 		})
+	}
+}
+
+func TestUpgradeReviewedStagedAudioThroughHTTP(t *testing.T) {
+	const replacementName = "song (2).m4a"
+	s, lib := testAPI(t)
+	ctx := context.Background()
+	originalPath := filepath.Join(lib, "song.mp3")
+	if err := os.WriteFile(originalPath, []byte("original"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	collision := filepath.Join(lib, "song.m4a")
+	if err := os.WriteFile(collision, []byte("unrelated audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if _, err := database.Exec(`CREATE TABLE PerformanceData (trackId INTEGER, beatData BLOB, quickCues BLOB, loops BLOB, activeOnLoadLoops INTEGER);
+		INSERT INTO PerformanceData (trackId, quickCues) VALUES (1,x'0102')`); err != nil {
+		t.Fatal(err)
+	}
+	var running atomic.Bool
+	running.Store(true)
+	s.config.CheckSystem = func(ctx context.Context, names []string) (*systemcheck.Report, error) {
+		if running.Load() {
+			return desktopRunning(), nil
+		}
+		return desktopClosed(ctx, names)
+	}
+	store := staging.New(lib)
+	item, err := store.Create(ctx, staging.Item{Kind: "track", Title: "Chosen source", Status: "ready"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := store.Directory(ctx, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.AudioPath = item.ID + "/audio.m4a"
+	stagedPath := filepath.Join(dir, "audio.m4a")
+	if err := os.WriteFile(stagedPath, []byte("selected recording"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(ctx, *item); err != nil {
+		t.Fatal(err)
+	}
+	s.config.ToolRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		path := args[len(args)-1]
+		switch name {
+		case "fetch-track":
+			if args[0] != "verify" {
+				return nil, fmt.Errorf("staged preparation must never acquire another recording: %v", args)
+			}
+			if path == originalPath {
+				return json.Marshal(map[string]any{"status": "success", "verification": (upgradeFile{16700, false, "240"}).verdict(-1)})
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != "selected recording" {
+				return nil, fmt.Errorf("staged verification got %q (%v)", got, err)
+			}
+			return json.Marshal(map[string]any{"status": "success", "verification": (upgradeFile{20200, false, "240"}).verdict(-1)})
+		case "ffprobe":
+			codec := "aac"
+			if path == originalPath {
+				codec = "mp3"
+			}
+			return fmt.Appendf(nil, `{"format":{"duration":"240","bit_rate":"256000"},"streams":[{"codec_type":"audio","codec_name":%q}]}`, codec), nil
+		case "ffmpeg":
+			return nil, os.WriteFile(path, []byte("prepared selected recording"), 0o600)
+		}
+		return nil, fmt.Errorf("unexpected command %s %v", name, args)
+	}
+	prepare := func() string {
+		t.Helper()
+		job := runAPIJob(t, s, "track.upgrade", fmt.Sprintf(`{"identifier":"1","dry_run":true,"staging_id":%q}`, item.ID))
+		plan := job["result"].(map[string]any)
+		token, _ := plan["plan_token"].(string)
+		if token == "" || plan["track_id"] != float64(1) || plan["same_length"] != true || plan["file_type"] != ".m4a" || plan["target_name"] != replacementName || job["history_id"] != nil {
+			t.Fatalf("unexpected preparation result %v", job)
+		}
+		return token
+	}
+	assertTrack := func(wantPath string, wantCues []byte) {
+		t.Helper()
+		current, err := db.GetTrackByID(ctx, database, 1)
+		if err != nil || current.Path.String != wantPath || current.Title.String != "Curated title" {
+			t.Fatalf("unexpected track %v (%v), expected path %s", current, err, wantPath)
+		}
+		var cues []byte
+		if err := database.QueryRow(`SELECT quickCues FROM PerformanceData WHERE trackId=1`).Scan(&cues); err != nil || !slices.Equal(cues, wantCues) {
+			t.Fatalf("cues %v (%v), want %v", cues, err, wantCues)
+		}
+	}
+	request := func(token string) string {
+		return fmt.Sprintf(`{"identifier":"1","plan_token":%q,"keep_timing":true}`, token)
+	}
+	assertRefuses := func(token, code string) {
+		t.Helper()
+		job := awaitAPIJob(t, s, submitAPIJob(t, s, "track.upgrade", request(token)))
+		failure, _ := job["error"].(map[string]any)
+		if job["state"] != "failed" || failure["code"] != code || job["history_id"] != nil {
+			t.Fatalf("expected %s without history, got %v", code, job)
+		}
+	}
+	token := prepare()
+	assertTrack("song.mp3", []byte{1, 2})
+	assertRefuses(token, "engine_desktop_running")
+	running.Store(false)
+	if _, err := database.Exec(`UPDATE PerformanceData SET quickCues=x'0304' WHERE trackId=1`); err != nil {
+		t.Fatal(err)
+	}
+	assertRefuses(token, "upgrade_plan_stale")
+	assertTrack("song.mp3", []byte{3, 4})
+
+	token = prepare()
+	lateCollision := filepath.Join(lib, replacementName)
+	if err := os.WriteFile(lateCollision, []byte("late arrival"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertRefuses(token, "upgrade_plan_stale")
+	if contents, err := os.ReadFile(lateCollision); err != nil || string(contents) != "late arrival" {
+		t.Fatalf("apply changed an unreviewed destination: %q (%v)", contents, err)
+	}
+	if err := os.Remove(lateCollision); err != nil {
+		t.Fatal(err)
+	}
+	token = prepare()
+	if _, err := database.Exec(`INSERT INTO Track(id,title,path) VALUES(2,'Another track','song.mp3')`); err != nil {
+		t.Fatal(err)
+	}
+	assertRefuses(token, "upgrade_shared_audio")
+	if _, err := database.Exec(`DELETE FROM Track WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
+
+	token = prepare()
+	job := runAPIJob(t, s, "track.upgrade", request(token))
+	current, err := db.GetTrackByID(ctx, database, 1)
+	if err != nil || current.Path.String != replacementName {
+		t.Fatalf("replacement missing from collection: %v (%v)", current, err)
+	}
+	assertTrack(current.Path.String, []byte{3, 4})
+	installed := filepath.Join(lib, current.Path.String)
+	if got, err := os.ReadFile(installed); err != nil || string(got) != "prepared selected recording" {
+		t.Fatalf("installed audio %q (%v)", got, err)
+	}
+	if _, err := os.Stat(originalPath); !os.IsNotExist(err) {
+		t.Fatalf("original audio still visible outside undo history: %v", err)
+	}
+	if info, err := os.Stat(installed); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o640 {
+		t.Fatalf("installed file did not keep the original mode: %v (%v)", info, err)
+	}
+	assertRefuses(token, "upgrade_plan_stale")
+	historyID, _ := job["history_id"].(string)
+	if historyID == "" {
+		t.Fatalf("missing undo receipt: %v", job)
+	}
+	if _, err := history.Undo(ctx, lib, historyID, history.UndoOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	assertTrack("song.mp3", []byte{3, 4})
+	if _, err := os.Stat(installed); !os.IsNotExist(err) {
+		t.Fatalf("undo left replacement: %v", err)
+	}
+	for path, expected := range map[string]string{originalPath: "original", stagedPath: "selected recording", collision: "unrelated audio"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != expected {
+			t.Fatalf("source audio %q (%v), want %q", got, err, expected)
+		}
 	}
 }

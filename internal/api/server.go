@@ -61,6 +61,7 @@ type Server struct {
 	order      []string
 	gate       chan struct{}
 	collection *semaphore.Weighted
+	upgrades   upgradePlans
 	closed     bool
 	workers    sync.WaitGroup
 	libraries  map[string]openedLibrary
@@ -273,6 +274,7 @@ func (s *Server) Close() {
 		s.pcm.Close()
 	}
 	s.workers.Wait()
+	s.upgrades.close()
 	if s.config.requestOwner == s {
 		s.sealRequestEpoch()
 	}

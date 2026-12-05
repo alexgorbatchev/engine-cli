@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
-	"github.com/alexgorbatchev/engine-cli/internal/acquisition"
 	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/details"
@@ -81,6 +80,9 @@ type relocateParams struct {
 	To   string `json:"to"`
 }
 type upgradeParams struct {
+	DryRun             bool    `json:"dry_run"`
+	PlanToken          string  `json:"plan_token"`
+	StagingID          string  `json:"staging_id"`
 	SelectionToken     string  `json:"selection_token"`
 	CandidateURL       string  `json:"candidate_url"`
 	Sources            string  `json:"sources"`
@@ -113,8 +115,22 @@ func (p upgradeParams) validate() error {
 	if p.KeepTiming && p.ClearTiming {
 		return fmt.Errorf("choose keep_timing or clear_timing, not both")
 	}
+	if p.DryRun && (p.AutoInstall || p.PlanToken != "" || p.SkipVerify) {
+		return fmt.Errorf("prepare a verified replacement without auto_install, skip_verify or plan_token")
+	}
+	if p.StagingID != "" && (!p.DryRun || p.Query != "" || p.CandidateURL != "" || p.SelectionToken != "") {
+		return fmt.Errorf("prepare one staged or online replacement")
+	}
+	if p.DryRun && p.StagingID == "" && (p.SelectionToken == "" || p.CandidateURL == "") {
+		return fmt.Errorf("prepare a staged item or a specifically selected online candidate")
+	}
+	if p.PlanToken != "" && (p.Query != "" || p.CandidateURL != "" || p.SelectionToken != "" || p.acquisitionOptions() != (acquire.TrackOptions{})) {
+		return fmt.Errorf("applying a prepared upgrade only accepts the reviewed source and timing choice")
+	}
 	return p.acquisitionOptions().Validate()
 }
+
+func (p upgradeParams) operationPreview() bool { return p.DryRun }
 
 func (p upgradeParams) acquisitionOptions() acquire.TrackOptions {
 	return acquire.TrackOptions{Sources: p.Sources, SkipVerify: p.SkipVerify, SkipMetadata: p.SkipMetadata, NoCache: p.NoCache, AutoInstall: p.AutoInstall, MinBandwidthKHz: p.MinBandwidthKHz, ConfirmFingerprint: p.ConfirmFingerprint, JSRuntime: p.JSRuntime}
@@ -220,27 +236,7 @@ func (s *Server) trackOperations() []operation {
 				return map[string]int{"updated": n}, err
 			})
 		}),
-		define("track.upgrade", true, []string{"identifier"}, func(ctx context.Context, p upgradeParams) (any, error) {
-			options := p.acquisitionOptions()
-			if p.SelectionToken != "" || p.CandidateURL != "" {
-				if err := s.acquisitionService().ValidateSelection(ctx, p.SelectionToken, "track", acquisition.TrackRequest{Query: p.Query, Options: options}, p.CandidateURL); err != nil {
-					return nil, err
-				}
-				options.CandidateURL = p.CandidateURL
-			}
-			return s.database(ctx, func(d *sql.DB) (any, error) {
-				r, err := track.UpgradeTrack(ctx, d, s.config.LibraryDir, p.Identifier, track.UpgradeOptions{Query: p.Query, KeepTiming: p.KeepTiming, ClearTiming: p.ClearTiming, Acquisition: options, Runner: s.config.ToolRunner, Tools: s.toolClient()})
-				// A refusal that compared both files reports that comparison
-				// as the failed job's result.
-				if refusal, ok := errors.AsType[*track.UpgradeRefusal](err); ok {
-					return refusal, err
-				}
-				if err != nil {
-					return nil, err
-				}
-				return newUpgradedTrack(r), nil
-			})
-		}),
+		s.upgradeOperation(),
 		define("track.artwork.normalize", true, nil, func(ctx context.Context, _ emptyParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				return artwork.NormalizeArtwork(ctx, d, s.config.LibraryDir, filepath.Join(s.config.LibraryDir, "Artwork"))

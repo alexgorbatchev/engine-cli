@@ -176,19 +176,19 @@ func UpdateFileTags(ctx context.Context, d *sql.DB, lib, identifier string, opts
 	}
 	replaced, err := replaceInPlace(ctx, path, original, before, syncDir)
 	if replaced && err != nil {
-		return report, incompleteFileTagPublication(ctx, fmt.Errorf("syncing the tagged file's directory: %w", err))
+		return report, incompleteAudioPublication(ctx, fmt.Errorf("syncing the tagged file's directory: %w", err))
 	}
 	if err != nil {
 		return report, err
 	}
 	if err := tx.Commit(); err != nil {
-		return report, incompleteFileTagPublication(ctx, fmt.Errorf("committing track info for the tagged file: %w", err))
+		return report, incompleteAudioPublication(ctx, fmt.Errorf("committing track info for the tagged file: %w", err))
 	}
 	report.Path = t.PathString()
 	return report, nil
 }
 
-func incompleteFileTagPublication(ctx context.Context, err error) error {
+func incompleteAudioPublication(ctx context.Context, err error) error {
 	return &progress.Error{Code: history.RecoveryRequiredCode, Cause: errors.Join(err, history.RequireRecovery(ctx))}
 }
 

@@ -209,10 +209,23 @@ type upgradeQualityInput struct {
 	MinimumBandwidth int
 }
 
+// UpgradeComparison describes exactly what Engine measured before installation.
+type UpgradeComparison struct {
+	Original       UpgradeAudio `json:"original"`
+	Replacement    UpgradeAudio `json:"replacement"`
+	MinBandwidthHz int          `json:"min_bandwidth_hz"`
+	SameLength     bool         `json:"same_length"`
+}
+
 func compareUpgradeQuality(ctx context.Context, runner sync.CommandRunner, input upgradeQualityInput) error {
+	_, err := measureUpgradeQuality(ctx, runner, input)
+	return err
+}
+
+func measureUpgradeQuality(ctx context.Context, runner sync.CommandRunner, input upgradeQualityInput) (UpgradeComparison, error) {
 	data, err := runner(ctx, "fetch-track", "verify", "--json", "--min-bandwidth-khz", upgradeMinimumArgument(input.MinimumBandwidth), "--", input.OriginalPath)
 	if err != nil {
-		return fmt.Errorf("checking original audio quality with fetch-track: %w", err)
+		return UpgradeComparison{}, fmt.Errorf("checking original audio quality with fetch-track: %w", err)
 	}
 	var result struct {
 		Status       string `json:"status"`
@@ -222,15 +235,19 @@ func compareUpgradeQuality(ctx context.Context, runner sync.CommandRunner, input
 		} `json:"verification"`
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
-		return fmt.Errorf("fetch-track verify did not return valid JSON: %w", err)
+		return UpgradeComparison{}, fmt.Errorf("fetch-track verify did not return valid JSON: %w", err)
 	}
 	if result.Status != "success" || result.Verification == nil || result.Verification.BandwidthHz == nil || *result.Verification.BandwidthHz < 0 {
-		return fmt.Errorf("fetch-track could not measure the original audio quality")
+		return UpgradeComparison{}, fmt.Errorf("fetch-track could not measure the original audio quality")
 	}
 	meets, err := meetsUpgradeBar(result.Verification.upgradeVerdict, input.MinimumBandwidth)
 	if err != nil {
-		return fmt.Errorf("checking original audio quality: %w", err)
+		return UpgradeComparison{}, fmt.Errorf("checking original audio quality: %w", err)
 	}
 	original := UpgradeAudio{Seconds: input.OriginalSeconds, BandwidthHz: *result.Verification.BandwidthHz, MeetsBar: meets, Reasons: result.Verification.LowQualityReasons}
-	return decideUpgrade(original, input.Replacement, input.MinimumBandwidth)
+	comparison := UpgradeComparison{
+		Original: original, Replacement: input.Replacement, MinBandwidthHz: input.MinimumBandwidth,
+		SameLength: sameUpgradeLength(original.Seconds, input.Replacement.Seconds),
+	}
+	return comparison, decideUpgrade(original, input.Replacement, input.MinimumBandwidth)
 }

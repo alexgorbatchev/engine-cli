@@ -23,9 +23,10 @@ type upgradeJob struct {
 }
 
 type preparedUpgrade struct {
-	path     string
-	duration int64
-	bitrate  int64
+	path       string
+	duration   int64
+	bitrate    int64
+	comparison UpgradeComparison
 }
 
 func (j *upgradeJob) resolve(ctx context.Context, identifier string) error {
@@ -39,8 +40,10 @@ func (j *upgradeJob) resolve(ctx context.Context, identifier string) error {
 	if j.opts.KeepTiming && j.opts.ClearTiming {
 		return fmt.Errorf("choose either --keep-timing or --clear-timing")
 	}
-	if err := checkUpgradeTiming(ctx, j.database, t.ID, j.opts); err != nil {
-		return err
+	if !j.opts.prepareOnly {
+		if err := checkUpgradeTiming(ctx, j.database, t.ID, j.opts); err != nil {
+			return err
+		}
 	}
 	j.track = t
 	j.original, err = originalUpgradePath(t, j.libDir)
@@ -48,7 +51,7 @@ func (j *upgradeJob) resolve(ctx context.Context, identifier string) error {
 		return err
 	}
 	j.query = strings.TrimSpace(j.opts.Query)
-	if j.query == "" {
+	if j.query == "" && j.opts.StagedAudio == nil {
 		if strings.TrimSpace(t.Artist.String) == "" || strings.TrimSpace(t.Title.String) == "" {
 			return fmt.Errorf("track needs an artist and title; supply --query to search")
 		}
@@ -90,7 +93,7 @@ func originalUpgradePath(t *db.Track, libDir string) (string, error) {
 
 func (j *upgradeJob) prepare(ctx context.Context, work string) (*preparedUpgrade, error) {
 	progress.Stage(ctx, "acquire", 15)
-	acquired, err := fetchUpgrade(ctx, j.opts.Runner, j.query, work, j.opts.Acquisition)
+	acquired, err := j.acquire(ctx, work)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +106,8 @@ func (j *upgradeJob) prepare(ctx context.Context, work string) (*preparedUpgrade
 	if err != nil {
 		return nil, fmt.Errorf("reading replacement audio: %w", err)
 	}
-	if err := j.checkQuality(ctx, acquired, oldProbe, newProbe); err != nil {
+	comparison, err := j.checkQuality(ctx, acquired, oldProbe, newProbe)
+	if err != nil {
 		return nil, err
 	}
 	progress.Stage(ctx, "metadata", 80)
@@ -120,27 +124,32 @@ func (j *upgradeJob) prepare(ctx context.Context, work string) (*preparedUpgrade
 	if err != nil {
 		return nil, err
 	}
-	return j.inspectPrepared(ctx, staged)
+	prepared, err := j.inspectPrepared(ctx, staged)
+	if err != nil {
+		return nil, err
+	}
+	prepared.comparison = comparison
+	return prepared, nil
 }
 
-func (j *upgradeJob) checkQuality(ctx context.Context, acquired *acquiredUpgrade, original, replacement *upgradeProbe) error {
+func (j *upgradeJob) checkQuality(ctx context.Context, acquired *acquiredUpgrade, original, replacement *upgradeProbe) (UpgradeComparison, error) {
 	if err := replacement.engineCompatible(acquired.Path); err != nil {
-		return err
+		return UpgradeComparison{}, err
 	}
 	oldSeconds, err := original.durationSeconds()
 	if err != nil {
-		return fmt.Errorf("original audio duration: %w", err)
+		return UpgradeComparison{}, fmt.Errorf("original audio duration: %w", err)
 	}
 	newSeconds, err := replacement.durationSeconds()
 	if err != nil {
-		return err
+		return UpgradeComparison{}, err
 	}
 	quality := upgradeQualityInput{
 		OriginalPath: j.original, OriginalSeconds: oldSeconds,
 		Replacement:      UpgradeAudio{Seconds: newSeconds, BandwidthHz: acquired.BandwidthHz, MeetsBar: acquired.MeetsBar, Reasons: acquired.Reasons},
 		MinimumBandwidth: upgradeMinimumHz(j.opts.Acquisition.MinBandwidthKHz),
 	}
-	return compareUpgradeQuality(ctx, j.opts.Runner, quality)
+	return measureUpgradeQuality(ctx, j.opts.Runner, quality)
 }
 
 func (j *upgradeJob) inspectPrepared(ctx context.Context, path string) (*preparedUpgrade, error) {
@@ -177,7 +186,7 @@ func (j *upgradeJob) publish(ctx context.Context, prepared *preparedUpgrade) (*U
 	}
 	file := upgradedFile{Path: stored, Bytes: info.Size(), Duration: prepared.duration, Bitrate: prepared.bitrate}
 	progress.Stage(ctx, "commit", 95)
-	cleared, err := commitUpgrade(ctx, j.database, j.track, file, j.opts)
+	cleared, err := commitUpgrade(ctx, j.database, j.track, file, j.opts, nil)
 	if err != nil {
 		return nil, err
 	}

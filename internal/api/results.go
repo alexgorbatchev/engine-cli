@@ -44,13 +44,14 @@ type membershipMove struct {
 
 // UpgradedTrack reports where replacement audio was installed and what it cleared.
 type UpgradedTrack struct {
-	TrackID            int64  `json:"track_id"`
-	Path               string `json:"path"`
-	OriginalPath       string `json:"original_path"`
-	TimingCleared      bool   `json:"timing_cleared"`
-	ReanalysisRequired bool   `json:"reanalysis_required"`
+	TrackID            int64                    `json:"track_id"`
+	Path               string                   `json:"path"`
+	OriginalPath       string                   `json:"original_path"`
+	TimingCleared      bool                     `json:"timing_cleared"`
+	ReanalysisRequired bool                     `json:"reanalysis_required"`
+	Comparison         *track.UpgradeComparison `json:"comparison,omitempty"`
 }
 
 func newUpgradedTrack(r *track.UpgradeResult) UpgradedTrack {
-	return UpgradedTrack{TrackID: r.Track.ID, Path: r.Track.PathString(), OriginalPath: r.OriginalPath, TimingCleared: r.TimingCleared, ReanalysisRequired: true}
+	return UpgradedTrack{TrackID: r.Track.ID, Path: r.Track.PathString(), OriginalPath: r.OriginalPath, TimingCleared: r.TimingCleared, ReanalysisRequired: true, Comparison: r.Comparison}
 }

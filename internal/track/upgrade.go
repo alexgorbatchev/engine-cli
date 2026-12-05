@@ -34,13 +34,19 @@ type UpgradeOptions struct {
 	// Runner stands in for the tool and skips the check.
 	Tools       acquire.Client
 	Acquisition acquire.TrackOptions
+	// StagedAudio opens the exact staged source without handing a filesystem path to a request.
+	StagedAudio func(context.Context) (*os.File, error)
+	// KnownMedia checks other libraries before replacing their potentially shared audio.
+	KnownMedia  MediaLookup
+	prepareOnly bool
 }
 
-// UpgradeResult describes the replacement and the retained original audio file.
+// UpgradeResult describes the replacement and the original audio path.
 type UpgradeResult struct {
 	Track         *db.Track
 	OriginalPath  string
 	TimingCleared bool
+	Comparison    *UpgradeComparison
 }
 
 // UpgradeTrack acquires replacement audio through Fetch Track without deleting the original.
@@ -112,6 +118,29 @@ type acquiredUpgrade struct {
 	Reasons []string
 }
 
+type upgradeVerification struct {
+	BandwidthHz int      `json:"bandwidth_hz"`
+	PeakDbFS    *float64 `json:"peak_dbfs"`
+	upgradeVerdict
+}
+
+func (v upgradeVerification) replacement(path string, minimumHz int) (*acquiredUpgrade, error) {
+	if v.BandwidthHz < minimumUpgradeBandwidth {
+		return nil, &progress.Error{Code: "upgrade_replacement_below_floor", Cause: fmt.Errorf("replacement measures %d Hz, under the %d Hz every replacement needs; original retained", v.BandwidthHz, minimumUpgradeBandwidth)}
+	}
+	if v.PeakDbFS == nil {
+		return nil, fmt.Errorf("fetch-track returned no usable signal measurement; original retained")
+	}
+	if *v.PeakDbFS <= silentUpgradePeakDbFS {
+		return nil, &progress.Error{Code: "upgrade_replacement_silent", Cause: fmt.Errorf("fetch-track returned silent audio; original retained")}
+	}
+	meets, err := meetsUpgradeBar(v.upgradeVerdict, minimumHz)
+	if err != nil {
+		return nil, fmt.Errorf("checking replacement audio quality: %w", err)
+	}
+	return &acquiredUpgrade{Path: path, BandwidthHz: v.BandwidthHz, MeetsBar: meets, Reasons: v.LowQualityReasons}, nil
+}
+
 func fetchUpgrade(ctx context.Context, runner sync.CommandRunner, query, work string, options acquire.TrackOptions) (*acquiredUpgrade, error) {
 	if err := options.Validate(); err != nil {
 		return nil, err
@@ -123,13 +152,9 @@ func fetchUpgrade(ctx context.Context, runner sync.CommandRunner, query, work st
 		return nil, fmt.Errorf("fetch-track acquisition failed (install fetch-track and its dependencies): %w", err)
 	}
 	var result struct {
-		Status       string `json:"status"`
-		OutputFile   string `json:"output_file"`
-		Verification *struct {
-			BandwidthHz int      `json:"bandwidth_hz"`
-			PeakDbFS    *float64 `json:"peak_dbfs"`
-			upgradeVerdict
-		} `json:"verification"`
+		Status       string               `json:"status"`
+		OutputFile   string               `json:"output_file"`
+		Verification *upgradeVerification `json:"verification"`
 	}
 	if err := json.Unmarshal(output, &result); err != nil {
 		return nil, fmt.Errorf("fetch-track did not return valid JSON; use a version with working --json output: %w", err)
@@ -152,20 +177,11 @@ func fetchUpgrade(ctx context.Context, runner sync.CommandRunner, query, work st
 	if result.Status != "success" || result.Verification == nil {
 		return nil, fmt.Errorf("fetch-track did not return a verified replacement (status %q)", result.Status)
 	}
-	if result.Verification.BandwidthHz < minimumUpgradeBandwidth {
-		return nil, &progress.Error{Code: "upgrade_replacement_below_floor", Cause: fmt.Errorf("replacement measures %d Hz, under the %d Hz every replacement needs; original retained", result.Verification.BandwidthHz, minimumUpgradeBandwidth)}
-	}
-	if result.Verification.PeakDbFS == nil {
-		return nil, fmt.Errorf("fetch-track returned no usable signal measurement; original retained")
-	}
-	if *result.Verification.PeakDbFS <= silentUpgradePeakDbFS {
-		return nil, &progress.Error{Code: "upgrade_replacement_silent", Cause: fmt.Errorf("fetch-track returned silent audio; original retained")}
-	}
-	meets, err := meetsUpgradeBar(result.Verification.upgradeVerdict, upgradeMinimumHz(options.MinBandwidthKHz))
+	replacement, err := result.Verification.replacement(result.OutputFile, upgradeMinimumHz(options.MinBandwidthKHz))
 	if err != nil {
-		return nil, fmt.Errorf("checking replacement audio quality: %w", err)
+		return nil, err
 	}
-	path, err := filepath.EvalSymlinks(result.OutputFile)
+	path, err := filepath.EvalSymlinks(replacement.Path)
 	if err != nil {
 		return nil, fmt.Errorf("opening downloaded audio: %w", err)
 	}
@@ -184,7 +200,8 @@ func fetchUpgrade(ctx context.Context, runner sync.CommandRunner, query, work st
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, fmt.Errorf("downloaded audio is empty or not a regular file")
 	}
-	return &acquiredUpgrade{Path: path, BandwidthHz: result.Verification.BandwidthHz, MeetsBar: meets, Reasons: result.Verification.LowQualityReasons}, nil
+	replacement.Path = path
+	return replacement, nil
 }
 
 func outsideUpgradeDir(path string) bool {
@@ -233,7 +250,7 @@ type upgradedFile struct {
 	Bitrate  int64
 }
 
-func commitUpgrade(ctx context.Context, database *sql.DB, t *db.Track, file upgradedFile, opts UpgradeOptions) (bool, error) {
+func commitUpgrade(ctx context.Context, database *sql.DB, t *db.Track, file upgradedFile, opts UpgradeOptions, publish func() (bool, error)) (bool, error) {
 	tx, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -252,6 +269,9 @@ func commitUpgrade(ctx context.Context, database *sql.DB, t *db.Track, file upgr
 		return false, err
 	}
 	if n != 1 {
+		if publish != nil {
+			return false, staleUpgradePlan()
+		}
 		return false, fmt.Errorf("track changed during acquisition; retry the upgrade")
 	}
 	cleared := false
@@ -272,8 +292,22 @@ func commitUpgrade(ctx context.Context, database *sql.DB, t *db.Track, file upgr
 			cleared = count > 0
 		}
 	}
+	applied := false
+	if publish != nil {
+		applied, err = publish()
+		if applied && err != nil {
+			return false, incompleteAudioPublication(ctx, err)
+		}
+		if err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("committing upgraded track: %w", err)
+		err = fmt.Errorf("committing upgraded track: %w", err)
+		if applied {
+			err = incompleteAudioPublication(ctx, err)
+		}
+		return false, err
 	}
 	return cleared, nil
 }

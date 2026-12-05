@@ -274,6 +274,10 @@ func defineBound[P any](name, effect string, required []string, setup func(P, *b
 }
 
 func (s *Server) database(ctx context.Context, run func(*sql.DB) (any, error)) (any, error) {
+	return s.withDatabase(ctx, false, run)
+}
+
+func (s *Server) withDatabase(ctx context.Context, readOnly bool, run func(*sql.DB) (any, error)) (any, error) {
 	path := filepath.Join(s.config.LibraryDir, "Database2", "m.db")
 	// Never let a misspelled library create a new empty database.
 	if _, err := os.Stat(path); err != nil {
@@ -286,7 +290,7 @@ func (s *Server) database(ctx context.Context, run func(*sql.DB) (any, error)) (
 		}
 		return nil, &progress.Error{Code: code, Cause: err}
 	}
-	database, err := db.Open(path)
+	database, err := db.Open(path, readOnly)
 	if err != nil {
 		return nil, &progress.Error{Code: "library_unavailable", Cause: err}
 	}

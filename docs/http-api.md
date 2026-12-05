@@ -1047,6 +1047,16 @@ Mutation results contain `status` (`success`, `partial`, or `error`) and `receip
 
 To upgrade from a reviewed source, first call `track.candidates`, then supply its `selection_token`, a listed `candidate_url`, and the exact original `query` and acquisition options to `track.upgrade`, together with the collection `identifier` and timing choice. Tokens bind the original request and permitted candidate URLs; an arbitrary URL without a matching token is rejected before acquisition. The equivalent CLI supports `track upgrade <id|path> --query <query> --selection-token <token> --candidate-url <url>` and the corresponding hyphenated acquisition flags. `--json` writes the same upgrade result as the API to stdout: `track_id`, the replacement `path`, `original_path`, `timing_cleared`, and `reanalysis_required`. A refusal that compared both files writes that comparison instead and exits unsuccessfully. Progress and the undo operation ID go to stderr in JSON mode.
 
+#### Preparing and applying exact replacement audio
+
+`track.upgrade` with `dry_run:true` and the track's `identifier` prepares one replacement. Supply a `staging_id` or the exact `query`, `selection_token`, `candidate_url` and acquisition options used to choose an online source. The staged file stays in Staging. Preparation verifies the audio and prepares its curated tags in a private workspace. It runs as a read, including while Engine DJ Desktop is running. It creates no collection snapshot or undo and refuses `auto_install` and `skip_verify`.
+
+The result contains `track_id`, the replacement `file_type`, its proposed `target_name`, and `plan_token`, plus `original`, `replacement`, `min_bandwidth_hz`, and `same_length` from the same quality rule described above. Only that library and track can apply the token. A server retains up to 32 unexpired replacements for 30 minutes each and frees them when applied, expired or shut down. `upgrade_review_limit` means the library already holds 32 reviews.
+
+Apply by sending `identifier` as the reviewed track's numeric ID, `plan_token`, and either `keep_timing` or `clear_timing` when timing exists. Apply checks Desktop first and then the track metadata, saved timing, original audio and reviewed name before installing the prepared bytes. A Desktop refusal keeps the plan. A consumed, expired or changed plan fails with `upgrade_plan_stale`. Use the keyed request API to recover an unobserved apply without resubmitting the write.
+
+Reviewed apply installs the replacement beside the original under the same stem, with the reviewed extension and a numbered name if a file already used it during preparation. It keeps the original file mode and ownership where supported. The original bytes move into Undo history, alongside the database changes and the new audio path. Undo restores the original and removes the replacement. Apply refuses shared original audio with `upgrade_shared_audio` and uncertain references with `upgrade_shared_unknown`. A symbolic link or other unsupported original is refused with `upgrade_source_unsupported`, and inability to find a free replacement name is `upgrade_destination_unavailable`. The apply result includes the measured `comparison`. The original one-step request keeps its existing file naming and retention behavior.
+
 ### Removing tracks with their audio
 
 `track.rm` with `delete_file:true` deletes a track's audio file only when nothing left uses it: no track of this library that stays after the request, and no other known library (the shared-file check of `library.delete` and `library.media.aggregate`, hidden libraries included). Symbolic links, hard links and other spellings of one file count as the same file. Every removed track leaves the collection either way. A known library that cannot be read, such as one on a disconnected drive, might use the file, so the file stays. So does it while the audio path of a track that stays, here or in another known library, cannot be resolved for any reason other than that nothing exists there, such as a folder without access. Another folder holding this library's own `m.db` is this library. When several removed tracks share a file, it is deleted, under each name those tracks stored, once the last of them left; a request that stops before that track keeps the file.
@@ -1340,13 +1350,13 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `library.folders` | `path?`; the folders a track's audio may move into |
 | `track.artwork.import` | `identifiers` (1–200), `dry_run?`, `plan_token?`; library covers from each file's embedded art |
 | `track.relocate` | `from`, `to` |
-| `track.upgrade` | `identifier`, `query?`, `keep_timing?`, `clear_timing?`, acquisition options, `selection_token?`, `candidate_url?`; see upgrade workflow above |
+| `track.upgrade` | `identifier`, `query?`, `keep_timing?`, `clear_timing?`, acquisition options, `selection_token?`, `candidate_url?`; `dry_run:true` prepares a selected source or `staging_id`; apply with `plan_token`; see upgrade workflow above |
 | `track.artwork.normalize` | `{}` |
 | `track.duplicate.list` | `type?`: `all` (default), `metadata`, or `filename-len` |
 | `track.duplicate.inspect` | Either `ids` array of positive integers or `refs` array of stable references |
 | `track.duplicate.merge` | `keep`, `remove` array, `performance_from?` |
 
-Upgrade timing options are mutually exclusive. When saved cues, loops, or beat grids exist, choose whether to keep or clear them. Upgrades retain the original audio and curated metadata; analyze the replacement with `track.analyze` or in Engine DJ.
+Upgrade timing options are mutually exclusive. When saved cues, loops, or beat grids exist, choose whether to keep or clear them. Upgrades retain the original audio and curated metadata. The one-step request keeps the original on disk and reviewed apply keeps it in Undo history. Analyze the replacement with `track.analyze` or in Engine DJ.
 
 HTTP validation errors use `{ "error": { "code": "...", "message": "..." } }`. Failures after acceptance appear in job status and terminal events; a successful submission alone does not mean the operation succeeded.
 
