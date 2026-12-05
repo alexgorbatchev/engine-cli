@@ -1,9 +1,11 @@
 package acquisition
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
@@ -25,6 +27,7 @@ func (s Service) PlanMix(ctx context.Context, request MixRequest) (*Selection[*a
 	if len(result.Tracks) == 0 && len(result.Skipped) == 0 {
 		return nil, selectionError("mix_tracklist_unavailable", "No tracklist found for this mix")
 	}
+	result.Title = cmp.Or(strings.TrimSpace(result.Title), request.Query)
 	seen := make(map[int]bool, len(result.Tracks))
 	for i := range result.Tracks {
 		track := &result.Tracks[i]
@@ -36,6 +39,7 @@ func (s Service) PlanMix(ctx context.Context, request MixRequest) (*Selection[*a
 		track.Title = strings.TrimSpace(track.Title)
 		track.OutputFile = ""
 	}
+	slices.SortFunc(result.Tracks, func(a, b acquire.MixTrack) int { return cmp.Compare(a.Index, b.Index) })
 	token, err := s.writeSelection(ctx, "mix.plan", request, nil, result)
 	if err != nil {
 		return nil, err

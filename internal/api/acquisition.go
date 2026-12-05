@@ -55,6 +55,8 @@ func (p fetchParams) operationEffect() string {
 }
 
 type mixParams struct {
+	PlanToken      string `json:"plan_token"`
+	Tracks         []int  `json:"tracks"`
 	SelectionToken string `json:"selection_token"`
 	CandidateURL   string `json:"candidate_url"`
 	Query          string `json:"query"`
@@ -77,6 +79,21 @@ func (p mixParams) options() acquire.MixOptions {
 func (p mixParams) validate() error {
 	if err := validateAcquisitionImport(p.Import, p.ToPlaylist, p.importAnalysis); err != nil {
 		return err
+	}
+	if p.PlanToken == "" {
+		if p.Tracks != nil {
+			return fmt.Errorf("tracks require plan_token")
+		}
+		if strings.TrimSpace(p.Query) == "" {
+			return fmt.Errorf("query is required")
+		}
+	} else {
+		if len(p.Tracks) == 0 {
+			return fmt.Errorf("select at least one track from the mix plan")
+		}
+		if p.SelectionToken != "" || p.CandidateURL != "" || p.AutoInstall {
+			return fmt.Errorf("a mix plan already fixes the source and cannot install tools")
+		}
 	}
 	return p.options().Validate()
 }
@@ -196,7 +213,10 @@ func (s *Server) acquisitionOperations() []operation {
 			}
 			return map[string]any{"selection_token": r.SelectionToken, "result": r.Result, "parameters": p}, nil
 		}),
-		defineEffect("mix.fetch", "staging", []string{"query"}, func(ctx context.Context, p mixParams) (any, error) {
+		defineEffect("mix.fetch", "staging", nil, func(ctx context.Context, p mixParams) (any, error) {
+			if p.PlanToken != "" {
+				return s.fetchMixPlan(ctx, p)
+			}
 			request := acquisition.MixRequest{Query: p.Query, Options: p.options()}
 			if p.SelectionToken != "" || p.CandidateURL != "" {
 				if err := s.acquisitionService().ValidateSelection(ctx, p.SelectionToken, "mix", request, p.CandidateURL); err != nil {
@@ -244,6 +264,20 @@ func matchCandidates(ctx context.Context, d *sql.DB, query string, candidates []
 // length within the same-length tolerance. Another edit of the title, with
 // another length, is not an owned copy.
 func (s *Server) ownedCopies(ctx context.Context, r *acquisition.TrackReport) ([]duplicate.CollectionMatch, error) {
+	matched, err := s.database(ctx, func(d *sql.DB) (any, error) {
+		index, err := duplicate.ReadCollectionIndex(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		return matchingDownload(index, r), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return matched.([]duplicate.CollectionMatch), nil
+}
+
+func matchingDownload(index *duplicate.CollectionIndex, r *acquisition.TrackReport) []duplicate.CollectionMatch {
 	artist, title := r.Item.Artist, r.Item.Title
 	duration := 0.0
 	if r.Result != nil {
@@ -254,23 +288,13 @@ func (s *Server) ownedCopies(ctx context.Context, r *acquisition.TrackReport) ([
 			duration = r.Result.Verification.DurationSeconds
 		}
 	}
-	matched, err := s.database(ctx, func(d *sql.DB) (any, error) {
-		index, err := duplicate.ReadCollectionIndex(ctx, d)
-		if err != nil {
-			return nil, err
+	owned := []duplicate.CollectionMatch{}
+	for _, match := range index.Match(artist, title, duration) {
+		if match.SameLength {
+			owned = append(owned, match)
 		}
-		owned := []duplicate.CollectionMatch{}
-		for _, match := range index.Match(artist, title, duration) {
-			if match.SameLength {
-				owned = append(owned, match)
-			}
-		}
-		return owned, nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	return matched.([]duplicate.CollectionMatch), nil
+	return owned
 }
 
 func (s *Server) importAcquisition(ctx context.Context, id, playlist string, analysis importAnalysis, result any) (any, error) {

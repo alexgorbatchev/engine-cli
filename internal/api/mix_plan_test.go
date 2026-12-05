@@ -4,16 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/alexgorbatchev/engine-cli/internal/acquisition"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/testaudio"
 )
 
 func TestMixPlanRetainsReviewedTracksAndSource(t *testing.T) {
@@ -117,5 +122,129 @@ func TestMixPlanUnavailableHasStableCode(t *testing.T) {
 		if _, _, err := s.RunOperation(t.Context(), "mix.inspect", json.RawMessage(`{"query":"Mix","with_plan":true}`)); progress.ErrorCode(err) != "mix_tracklist_unavailable" {
 			t.Fatalf("preview %s: %v", body, err)
 		}
+	}
+}
+
+func TestMixPlanHoldsAnAcquiredCollectionCopy(t *testing.T) {
+	s, lib := testAPI(t)
+	database, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Exec("UPDATE Track SET length=200 WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	metadata := testaudio.Metadata(`{"format":{"tags":{"title":"Curated title", "artist":"Artist"}},"streams":[]}`)
+	s.config.ToolRunner = func(ctx context.Context, tool string, args ...string) ([]byte, error) {
+		switch tool {
+		case "ffprobe":
+			return metadata(ctx, tool, args...)
+		case "fetch-mix":
+			return []byte(`{"status":"preview","title":"Mix","tracks":[{"index":1,"title":"Curated title","artist":"Artist"}]}`), nil
+		case "fetch-track":
+			out := slices.Index(args, "--out-dir")
+			target := slices.Index(args, "--progress-target")
+			if out < 0 || target < 0 {
+				return nil, fmt.Errorf("missing download destination or progress target: %v", args)
+			}
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(args[target+1], "tcp://"))
+			if err != nil {
+				return nil, err
+			}
+			if err := conn.Close(); err != nil {
+				return nil, err
+			}
+			path := filepath.Join(args[out+1], "song.mp3")
+			testaudio.Write(t, path)
+			return fmt.Appendf(nil, `{"status":"success","output_file":%q,"verification":{"duration_seconds":200,"meets_minimum":true}}`, path), nil
+		default:
+			return nil, fmt.Errorf("unexpected tool %s", tool)
+		}
+	}
+	ctx := t.Context()
+	preview, _, err := s.RunOperation(ctx, "mix.inspect", json.RawMessage(`{"query":"Mix","with_plan":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := fmt.Sprintf(`{"plan_token":%q,"tracks":[1],"import":true}`, preview.(mixPlanReport).PlanToken)
+	job := runAPIJob(t, s, "mix.fetch", request)
+	result := job["result"].(map[string]any)
+	row := result["tracks"].([]any)[0].(map[string]any)
+	if row["status"] != "held" || row["staging_id"] == "" || row["track_id"] != nil || row["quality"].(map[string]any)["meets_minimum"] != true {
+		t.Fatalf("held receipt: %+v", result)
+	}
+	var tracks int
+	if err := database.QueryRow("SELECT COUNT(*) FROM Track").Scan(&tracks); err != nil || tracks != 1 {
+		t.Fatalf("collection contains %d tracks after hold: %v", tracks, err)
+	}
+}
+
+func TestMixPlanFetchDownloadsOnlyReviewedPositions(t *testing.T) {
+	s, lib := testAPI(t)
+	previews := 0
+	var downloads []string
+	s.config.ToolRunner = func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		switch tool {
+		case "fetch-mix":
+			previews++
+			if !slices.Contains(args, "--dry-run") {
+				t.Fatalf("full mix download: %v", args)
+			}
+			return []byte(`{"status":"preview","title":"Harbour Sessions","tracks":[
+				{"index":1,"artist":"One","title":"Opening"},
+				{"index":2,"artist":"Two","title":"Skip me"},
+				{"index":3,"artist":"Three","title":"Closing"}]}`), nil
+		case "ffprobe":
+			return []byte(`{"streams":[]}`), nil
+		case "fetch-track":
+			out := slices.Index(args, "--out-dir")
+			if out < 0 || !slices.Contains(args, "youtube") || slices.Contains(args, "--auto-install") {
+				t.Fatalf("reviewed track options: %v", args)
+			}
+			downloads = append(downloads, args[len(args)-1])
+			path := filepath.Join(args[out+1], "fixture.flac")
+			if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+				return nil, err
+			}
+			return fmt.Appendf(nil, `{"status":"success","output_file":%q}`, path), nil
+		default:
+			return nil, fmt.Errorf("unexpected tool %s", tool)
+		}
+	}
+	ctx := t.Context()
+	value, _, err := s.RunOperation(ctx, "mix.inspect", json.RawMessage(`{"query":"Mix","sources":"youtube","with_plan":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := value.(mixPlanReport).PlanToken
+	for _, change := range []string{`[4]`, `[1,1]`} {
+		input := json.RawMessage(fmt.Sprintf(`{"plan_token":%q,"tracks":%s}`, token, change))
+		if _, id, err := s.RunOperation(ctx, "mix.fetch", input); progress.ErrorCode(err) != "mix_plan_selection_invalid" || id != "" {
+			t.Fatalf("invalid selection accepted: %s %q %v", input, id, err)
+		}
+	}
+	if previews != 1 || len(downloads) != 0 {
+		t.Fatalf("invalid requests called tools: %d previews, %v", previews, downloads)
+	}
+	input := json.RawMessage(fmt.Sprintf(`{"plan_token":%q,"tracks":[3,1]}`, token))
+	value, id, err := s.RunOperation(ctx, "mix.fetch", input)
+	if err != nil || id == "" || previews != 1 || !slices.Equal(downloads, []string{"One - Opening", "Three - Closing"}) {
+		t.Fatalf("subset download: %q %v, %d previews, %v", id, err, previews, downloads)
+	}
+	report := value.(*acquisition.ReviewedMixReport)
+	if len(report.Tracks) != 2 || report.Tracks[0].Index != 1 || report.Tracks[1].Index != 3 {
+		t.Fatalf("receipt: %+v", report.Tracks)
+	}
+	store := staging.New(lib)
+	group, err := store.Inspect(ctx, report.Item.ID)
+	if err != nil || len(group.Items) != 2 || group.Items[1].Index != 3 || group.Items[1].Status != "ready" {
+		t.Fatalf("staged group: %+v %v", group, err)
+	}
+	if _, err := history.Undo(ctx, lib, id, history.UndoOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if items, err := store.List(ctx); err != nil || len(items) != 0 {
+		t.Fatalf("Undo left staged items: %+v %v", items, err)
 	}
 }
