@@ -2,6 +2,7 @@ package testprocess
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -217,15 +218,19 @@ func TestAHelperEndsByItselfWhenItsTimeIsUp(t *testing.T) {
 	// The parent's watchdog would end the parent without killing this helper.
 	// Nothing here stops it either: its own limit does.
 	command := CommandWithin(time.Second, "^TestHelperProcess$")
-	command.Stderr = io.Discard // The helper reports its limit as a test timeout.
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
 	p := startHelperAs(t, "lingering", command)
 	if reply, err := p.Call("deaf"); err != nil || reply != "deaf" {
 		t.Fatalf("%q, %v", reply, err)
 	}
-	_, err := p.Receive(ReplyTimeout)
+	// The coverage runtime can print a report on stdout before the watchdog panics.
+	if !p.join(ReplyTimeout) {
+		t.Fatal("the helper outlived its time limit")
+	}
 	var exit *exec.ExitError
-	if !errors.Is(err, io.EOF) || !errors.As(err, &exit) {
-		t.Fatalf("a helper past its time limit: %v", err)
+	if !errors.As(p.waitErr, &exit) || !strings.Contains(stderr.String(), "test timed out after 1s") {
+		t.Fatalf("a helper past its time limit: %v\n%s", p.waitErr, stderr.String())
 	}
 
 	limited := Command(t, "^TestHelperProcess$")
