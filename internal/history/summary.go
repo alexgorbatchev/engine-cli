@@ -33,13 +33,14 @@ type Summary struct {
 	RemovedPlaylists int `json:"removed_playlists,omitempty"`
 	Memberships      int `json:"memberships,omitempty"`
 	// TrackIDs lists every changed track's library ID, uncapped, so a track's history can be found.
-	TrackIDs      []int64        `json:"track_ids,omitempty"`
-	TrackNames    []string       `json:"track_names,omitempty"`
-	PlaylistNames []string       `json:"playlist_names,omitempty"`
-	Fields        []SummaryField `json:"fields,omitempty"`
-	Stores        []string       `json:"stores,omitempty"`
-	Files         int            `json:"files,omitempty"`
-	Moves         int            `json:"moves,omitempty"`
+	TrackIDs         []int64        `json:"track_ids,omitempty"`
+	TrackNames       []string       `json:"track_names,omitempty"`
+	PlaylistNames    []string       `json:"playlist_names,omitempty"`
+	ImportedPlaylist string         `json:"imported_playlist,omitempty"`
+	Fields           []SummaryField `json:"fields,omitempty"`
+	Stores           []string       `json:"stores,omitempty"`
+	Files            int            `json:"files,omitempty"`
+	Moves            int            `json:"moves,omitempty"`
 }
 
 // changeTally collects the tracks, playlists and fields a set of row changes touch.
@@ -163,6 +164,31 @@ func limitedNames(ids []int64, byID map[int64]string) []string {
 	return result
 }
 
+// importedPlaylist finds the root created by an import. Other playlists can
+// appear in the same changeset as children or modified siblings of the root.
+func importedPlaylist(changes []rowChange) string {
+	added := make(map[int64]rowChange)
+	for _, change := range changes {
+		if change.table == "Playlist" && change.op == sqlite.OpInsert {
+			added[change.rowID()] = change
+		}
+	}
+	var name string
+	for _, change := range added {
+		if _, isChild := added[change.integer("parentListId")]; isChild {
+			continue
+		}
+		if name != "" {
+			return ""
+		}
+		name = change.text("title")
+		if name == "" {
+			return ""
+		}
+	}
+	return name
+}
+
 // summarize describes a completed operation from its before and after snapshots.
 func summarize(ctx context.Context, e *Entry) (*Summary, error) {
 	summary := &Summary{Moves: len(e.Moves), Files: len(changedKeys(e.Before.Files, e.After.Files))}
@@ -190,6 +216,9 @@ func summarize(ctx context.Context, e *Entry) (*Summary, error) {
 		changes, err := rowChanges(ctx, before, after)
 		if err != nil {
 			return nil, err
+		}
+		if e.Operation == "migrate.import" || e.Operation == "playlist.import" {
+			summary.ImportedPlaylist = importedPlaylist(changes)
 		}
 		for _, change := range changes {
 			tally.add(change)

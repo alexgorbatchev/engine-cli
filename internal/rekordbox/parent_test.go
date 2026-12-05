@@ -97,6 +97,9 @@ func TestImportUnderParentTakesTheFreeNameInNativeOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if result.Name != "Gig (2)" || entry.Summary == nil || entry.Summary.ImportedPlaylist != result.Name {
+		t.Fatalf("receipt and history must name the created root: %+v, %+v", result, entry.Summary)
+	}
 	if got := fmt.Sprint(childTitles(t, d, crates)); got != "[Gig Warmup Gig (2)]" {
 		t.Fatalf("new root is not the parent's last child: %s", got)
 	}

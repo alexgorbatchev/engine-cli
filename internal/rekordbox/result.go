@@ -9,6 +9,7 @@ import (
 // publication succeed. ReusedCount includes retained and explicitly reused tracks.
 type Result struct {
 	RootID       int64  `json:"root_id"`
+	Name         string `json:"name"`
 	DocumentID   string `json:"document_id"`
 	CreatedCount int    `json:"created_count"`
 	ReusedCount  int    `json:"reused_count"`
@@ -27,6 +28,7 @@ func finishImport(ctx context.Context, tx *sql.Tx, completion importCompletion) 
 	}
 	return Result{
 		RootID:       completion.native.rootID,
+		Name:         completion.native.rootName,
 		DocumentID:   completion.documentID,
 		CreatedCount: completion.native.created,
 		ReusedCount:  completion.native.reused,

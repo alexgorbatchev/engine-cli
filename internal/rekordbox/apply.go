@@ -25,6 +25,7 @@ type nativePlan struct {
 
 type nativeResult struct {
 	rootID                   int64
+	rootName                 string
 	created, reused, skipped int
 	archive                  importsource.State
 }
@@ -56,6 +57,7 @@ func writeReviewed(ctx context.Context, tx *sql.Tx, plan nativePlan) (nativeResu
 	if err != nil {
 		return nativeResult{}, err
 	}
+	result.rootName = plan.name
 	ids := make(map[string]int64, len(tracks))
 	for selector, track := range tracks {
 		ids[selector] = track.id

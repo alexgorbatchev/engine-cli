@@ -83,7 +83,7 @@ func TestRekordboxImportAPIUsesOneSnapshotHistoryAndUndo(t *testing.T) {
 	}
 	job := runAPIJob(t, s, "migrate.import", string(raw))
 	result := job["result"].(map[string]any)
-	if result["root_id"].(float64) <= 0 || result["created_count"] != float64(0) || result["skipped_count"] != float64(1) {
+	if result["root_id"].(float64) <= 0 || result["name"] != opts.Name || result["created_count"] != float64(0) || result["skipped_count"] != float64(1) {
 		t.Fatalf("incorrect import receipt: %+v", job)
 	}
 	snapshots, err := backup.ListBackups(root, "")
@@ -93,6 +93,9 @@ func TestRekordboxImportAPIUsesOneSnapshotHistoryAndUndo(t *testing.T) {
 	entries, err := history.List(root)
 	if err != nil || len(entries) != 1 || entries[0].ID != job["history_id"] {
 		t.Fatalf("history=%+v error=%v", entries, err)
+	}
+	if entries[0].Summary == nil || entries[0].Summary.ImportedPlaylist != opts.Name {
+		t.Fatalf("history did not retain the created name: %+v", entries[0].Summary)
 	}
 	undo, err := json.Marshal(map[string]any{"id": job["history_id"]})
 	if err != nil {
