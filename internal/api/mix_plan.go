@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/acquisition"
+	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/duplicate"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/playlist"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
 )
@@ -55,6 +58,11 @@ type mixPlanReport struct {
 	Tracks    []mixPlanTrack `json:"tracks"`
 	Source    mixPlanSource  `json:"source"`
 	PlanToken string         `json:"plan_token"`
+}
+
+type mixTrackCandidate struct {
+	SelectionToken string `json:"selection_token"`
+	URL            string `json:"candidate_url"`
 }
 
 func (s *Server) inspectMix(ctx context.Context, p mixInspectParams) (any, error) {
@@ -130,10 +138,15 @@ func (s *Server) fetchMixPlan(ctx context.Context, p mixParams) (any, error) {
 	}
 	selected := make(map[int]bool, len(p.Tracks))
 	for _, index := range p.Tracks {
-		if index <= 0 || selected[index] {
-			return nil, mixPlanSelectionError("select each mix position only once")
+		if index <= 0 || selected[index] || p.Owned[index] != 0 {
+			return nil, mixPlanSelectionError("select each mix position for either fetching or placement")
 		}
 		selected[index] = true
+	}
+	for index := range p.Candidates {
+		if !selected[index] {
+			return nil, mixPlanSelectionError("a retry source must target a position selected for fetching")
+		}
 	}
 	opts := acquire.TrackOptions{Sources: request.Options.Sources, NoCache: request.Options.NoCache,
 		SkipVerify: request.Options.SkipVerify, SkipMetadata: request.Options.SkipMetadata}
@@ -149,24 +162,110 @@ func (s *Server) fetchMixPlan(ctx context.Context, p mixParams) (any, error) {
 		if track.Artist != "" {
 			query = track.Artist + " - " + track.Title
 		}
-		downloads = append(downloads, acquisition.MixDownload{Track: track, Request: acquisition.TrackRequest{Query: query, Options: opts}})
+		request := acquisition.TrackRequest{Query: query, Options: opts}
+		if source, ok := p.Candidates[track.Index]; ok {
+			if err := service.ValidateSelection(ctx, source.SelectionToken, "track", request, source.URL); err != nil {
+				return nil, err
+			}
+			request.Options.CandidateURL = source.URL
+		}
+		downloads = append(downloads, acquisition.MixDownload{Track: track, Request: request})
 	}
 	if len(downloads) != len(selected) {
 		return nil, mixPlanSelectionError("a selected position is missing from the reviewed tracklist")
 	}
-	report, err := service.DownloadMixSelection(p.acquisitionProgress(ctx), mix, downloads)
-	if err != nil || !p.Import {
-		return report, err
+
+	placement, err := s.reviewedMixPlacement(ctx, p, mix)
+	if err != nil {
+		return nil, err
 	}
-	return s.importReviewedMix(ctx, p, report)
+	report := &acquisition.ReviewedMixReport{}
+	if len(downloads) > 0 {
+		report, err = service.DownloadMixSelection(p.acquisitionProgress(ctx), mix, downloads)
+		if err != nil || !p.Import {
+			return report, err
+		}
+		if err := s.importReviewedMix(ctx, p, report); err != nil {
+			return report, err
+		}
+	}
+	report.Tracks = append(report.Tracks, placement.Tracks...)
+	slices.SortFunc(report.Tracks, func(a, b acquisition.MixDownloadResult) int { return a.Index - b.Index })
+	if placement.PlaylistID == 0 {
+		return report, nil
+	}
+	ids := make([]int64, 0, len(report.Tracks))
+	for _, row := range report.Tracks {
+		if row.TrackID > 0 {
+			ids = append(ids, row.TrackID)
+		}
+	}
+	if len(ids) == 0 {
+		return report, nil
+	}
+	_, err = s.database(ctx, func(d *sql.DB) (any, error) {
+		return nil, playlist.AppendOrdered(ctx, d, placement.PlaylistID, ids)
+	})
+	if err == nil {
+		report.PlaylistID = placement.PlaylistID
+		for i := range report.Tracks {
+			if report.Tracks[i].Status == "collection" {
+				report.Tracks[i].Status = "placed"
+			}
+		}
+	}
+	return report, err
 }
 
-func (s *Server) importReviewedMix(ctx context.Context, p mixParams, report *acquisition.ReviewedMixReport) (any, error) {
+func (s *Server) reviewedMixPlacement(ctx context.Context, p mixParams, mix *acquire.MixResult) (*acquisition.ReviewedMixReport, error) {
+	result := &acquisition.ReviewedMixReport{}
+	if p.ToPlaylist == "" {
+		return result, nil
+	}
+	_, err := s.database(ctx, func(d *sql.DB) (any, error) {
+		target, err := db.FindPlaylist(ctx, d, p.ToPlaylist)
+		if err != nil {
+			return nil, err
+		}
+		if target == nil {
+			return nil, mixPlanSelectionError("the destination playlist no longer exists")
+		}
+		result.PlaylistID = target.ID
+		if len(p.Owned) == 0 {
+			return nil, nil
+		}
+		collection, err := duplicate.ReadCollectionIndex(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		for _, track := range mix.Tracks {
+			id, selected := p.Owned[track.Index]
+			if !selected {
+				continue
+			}
+			matches := collection.Match(track.Artist, track.Title, track.Duration)
+			isCurrent := slices.ContainsFunc(matches, func(match duplicate.CollectionMatch) bool { return match.TrackID == id })
+			if unidentifiedMixTitle(track.Title) || !isCurrent {
+				return nil, mixPlanSelectionError("a collection match changed after the tracklist was reviewed")
+			}
+			result.Tracks = append(result.Tracks, acquisition.MixDownloadResult{
+				Index: track.Index, Artist: track.Artist, Title: track.Title, Status: "collection", TrackID: id,
+			})
+		}
+		if len(result.Tracks) != len(p.Owned) {
+			return nil, mixPlanSelectionError("a placement is missing from the reviewed tracklist")
+		}
+		return nil, nil
+	})
+	return result, err
+}
+
+func (s *Server) importReviewedMix(ctx context.Context, p mixParams, report *acquisition.ReviewedMixReport) error {
 	found, err := s.database(ctx, func(d *sql.DB) (any, error) {
 		return duplicate.ReadCollectionIndex(ctx, d)
 	})
 	if err != nil {
-		return report, err
+		return err
 	}
 	collection := found.(*duplicate.CollectionIndex)
 	ids := make([]string, 0, len(report.Tracks))
@@ -184,15 +283,17 @@ func (s *Server) importReviewedMix(ctx context.Context, p mixParams, report *acq
 		byID[row.StagedID] = row
 	}
 	if len(ids) == 0 {
-		history.LeaveCollection(ctx)
-		return report, nil
+		if len(p.Owned) == 0 {
+			history.LeaveCollection(ctx)
+		}
+		return nil
 	}
 	if p.Analyze {
 		ctx = progress.Range(ctx, acquisitionProgressEnd, 100)
 	}
 	store := staging.New(s.config.LibraryDir)
 	value, err := s.importStagedTracks(ctx, store, staging.ImportOptions{
-		IDs: ids, ToPlaylist: p.ToPlaylist, Runner: s.config.ToolRunner,
+		IDs: ids, Runner: s.config.ToolRunner,
 	}, p.importAnalysis)
 	if imported, ok := value.(*staging.ImportReport); ok && imported != nil {
 		for _, item := range imported.Imported {
@@ -211,13 +312,13 @@ func (s *Server) importReviewedMix(ctx context.Context, p mixParams, report *acq
 		// The import selects individual children because held downloads must stay in Staging.
 		remaining, inspectErr := store.Inspect(ctx, report.Item.ID)
 		if inspectErr != nil {
-			return report, inspectErr
+			return inspectErr
 		}
 		if len(remaining.Items) == 0 {
 			_, err = store.Remove(ctx, []string{report.Item.ID})
 		}
 	}
-	return report, err
+	return err
 }
 
 func mixPlanSelectionError(message string) error {

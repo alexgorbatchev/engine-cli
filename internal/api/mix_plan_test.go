@@ -198,11 +198,18 @@ func TestMixPlanFetchDownloadsOnlyReviewedPositions(t *testing.T) {
 		case "ffprobe":
 			return []byte(`{"streams":[]}`), nil
 		case "fetch-track":
+			if slices.Contains(args, "--list-candidates") {
+				return []byte(`{"status":"candidates","candidates":[{"title":"Three - Closing","webpage_url":"https://example.test/alternative"}]}`), nil
+			}
 			out := slices.Index(args, "--out-dir")
 			if out < 0 || !slices.Contains(args, "youtube") || slices.Contains(args, "--auto-install") {
 				t.Fatalf("reviewed track options: %v", args)
 			}
 			downloads = append(downloads, args[len(args)-1])
+			candidate := slices.Index(args, "--candidate-url")
+			if args[len(args)-1] == "Three - Closing" && (candidate < 0 || args[candidate+1] != "https://example.test/alternative") {
+				t.Fatalf("retry did not use the reviewed source: %v", args)
+			}
 			path := filepath.Join(args[out+1], "fixture.flac")
 			if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
 				return nil, err
@@ -224,10 +231,20 @@ func TestMixPlanFetchDownloadsOnlyReviewedPositions(t *testing.T) {
 			t.Fatalf("invalid selection accepted: %s %q %v", input, id, err)
 		}
 	}
+	options, _, err := s.RunOperation(ctx, "track.candidates", json.RawMessage(`{"query":"Three - Closing","sources":"youtube"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := options.(map[string]any)["selection_token"].(string)
+	source := fmt.Sprintf(`{"selection_token":%q,"candidate_url":"https://example.test/alternative"}`, selection)
+	invalid := json.RawMessage(fmt.Sprintf(`{"plan_token":%q,"tracks":[1],"candidates":{"1":%s}}`, token, source))
+	if _, id, err := s.RunOperation(ctx, "mix.fetch", invalid); progress.ErrorCode(err) != "selection_mismatch" || id != "" {
+		t.Fatalf("retry source used for a different position: %q %v", id, err)
+	}
 	if previews != 1 || len(downloads) != 0 {
 		t.Fatalf("invalid requests called tools: %d previews, %v", previews, downloads)
 	}
-	input := json.RawMessage(fmt.Sprintf(`{"plan_token":%q,"tracks":[3,1]}`, token))
+	input := json.RawMessage(fmt.Sprintf(`{"plan_token":%q,"tracks":[3,1],"candidates":{"3":%s}}`, token, source))
 	value, id, err := s.RunOperation(ctx, "mix.fetch", input)
 	if err != nil || id == "" || previews != 1 || !slices.Equal(downloads, []string{"One - Opening", "Three - Closing"}) {
 		t.Fatalf("subset download: %q %v, %d previews, %v", id, err, previews, downloads)
@@ -247,4 +264,73 @@ func TestMixPlanFetchDownloadsOnlyReviewedPositions(t *testing.T) {
 	if items, err := store.List(ctx); err != nil || len(items) != 0 {
 		t.Fatalf("Undo left staged items: %+v %v", items, err)
 	}
+}
+
+func TestMixPlanPlacesExistingTracksInSourceOrder(t *testing.T) {
+	s, lib := testAPI(t)
+	ctx := t.Context()
+	database, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Exec(`UPDATE Track SET originTrackId=1,originDatabaseUuid='local' WHERE id=1;
+		INSERT INTO Track(id,originTrackId,originDatabaseUuid,title,artist,path) VALUES
+			(2,2,'local','Second','Second Artist','second.mp3'),
+			(3,3,'local','Unrelated','Other Artist','third.mp3')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{2, 3} {
+		if _, err := db.AddTrackToPlaylist(ctx, database, 1, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.config.ToolRunner = func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		if tool != "fetch-mix" || !slices.Contains(args, "--dry-run") {
+			return nil, fmt.Errorf("placement called %s", tool)
+		}
+		return []byte(`{"status":"preview","title":"Mix","tracks":[
+			{"index":1,"artist":"Artist","title":"Curated title"},
+			{"index":2,"artist":"Second Artist","title":"Second"}]}`), nil
+	}
+	preview, _, err := s.RunOperation(ctx, "mix.inspect", json.RawMessage(`{"query":"Mix","with_plan":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := preview.(mixPlanReport).PlanToken
+	apply := func(owned string) (any, string, error) {
+		request := fmt.Sprintf(`{"plan_token":%q,"owned":%s,"import":true,"to_playlist":"1"}`, token, owned)
+		return s.RunOperation(ctx, "mix.fetch", json.RawMessage(request))
+	}
+	if _, id, err := apply(`{"1":3}`); progress.ErrorCode(err) != "mix_plan_selection_invalid" || id != "" {
+		t.Fatalf("unreviewed match applied: history %q, error %v", id, err)
+	}
+	result, undoID, err := apply(`{"2":2,"1":1}`)
+	if err != nil || undoID == "" {
+		t.Fatalf("placement: history %q, error %v", undoID, err)
+	}
+	receipt := result.(*acquisition.ReviewedMixReport)
+	if receipt.Item != nil || receipt.PlaylistID != 1 || len(receipt.Tracks) != 2 ||
+		receipt.Tracks[0].Status != "placed" || receipt.Tracks[0].TrackID != 1 || receipt.Tracks[1].TrackID != 2 {
+		t.Fatalf("placement receipt: %+v", receipt)
+	}
+	checkOrder := func(want []int64) {
+		t.Helper()
+		tracks, err := db.GetPlaylistTracks(ctx, database, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]int64, 0, len(tracks))
+		for _, track := range tracks {
+			ids = append(ids, track.ID)
+		}
+		if !slices.Equal(ids, want) {
+			t.Fatalf("playlist order: got %v, want %v", ids, want)
+		}
+	}
+	checkOrder([]int64{3, 1, 2})
+	if _, err := history.Undo(ctx, lib, undoID, history.UndoOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	checkOrder([]int64{2, 3})
 }

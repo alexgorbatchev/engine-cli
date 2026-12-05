@@ -30,8 +30,9 @@ type MixDownloadResult struct {
 }
 
 type ReviewedMixReport struct {
-	Item   *staging.Item       `json:"item"`
-	Tracks []MixDownloadResult `json:"tracks"`
+	Item       *staging.Item       `json:"item,omitempty"`
+	Tracks     []MixDownloadResult `json:"tracks"`
+	PlaylistID int64               `json:"playlist_id,omitempty"`
 }
 
 // DownloadMixSelection stages exactly the reviewed tracks, grouped by mix.

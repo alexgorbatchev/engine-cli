@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"time"
+
+	"github.com/alexgorbatchev/engine-cli/internal/db"
 )
 
 // ApplyReorder rechecks the exact review and updates only membership links and
@@ -34,6 +37,51 @@ func ApplyReorder(ctx context.Context, d *sql.DB, root string, opts ReorderOptio
 		return nil, err
 	}
 	return &ReorderResult{PlaylistID: id, TrackIDs: plan.TrackIDs}, nil
+}
+
+// AppendOrdered puts the supplied tracks at the end, moving existing
+// memberships if needed and keeping every other membership in its prior order.
+func AppendOrdered(ctx context.Context, d *sql.DB, playlistID int64, trackIDs []int64) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	before, err := reorderMembers(ctx, tx, playlistID)
+	if err != nil {
+		return err
+	}
+	var block []int64
+	inBlock := make(map[int64]bool, len(trackIDs))
+	for _, id := range trackIDs {
+		entity, err := db.AddTrackToPlaylist(ctx, tx, playlistID, id)
+		if err != nil {
+			return err
+		}
+		if !inBlock[entity] {
+			block = append(block, entity)
+			inBlock[entity] = true
+		}
+	}
+	members, err := reorderMembers(ctx, tx, playlistID)
+	if err != nil {
+		return err
+	}
+	current := make([]int64, 0, len(members))
+	order := make([]int64, 0, len(members))
+	for _, member := range members {
+		current = append(current, member.ID)
+		if !inBlock[member.ID] {
+			order = append(order, member.ID)
+		}
+	}
+	order = append(order, block...)
+	if len(before) != len(current) || !slices.Equal(current, order) {
+		if err := writeReorder(ctx, tx, &ReorderPlan{PlaylistID: playlistID, members: members, entities: order}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func writeReorder(ctx context.Context, tx *sql.Tx, plan *ReorderPlan) error {

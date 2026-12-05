@@ -55,21 +55,23 @@ func (p fetchParams) operationEffect() string {
 }
 
 type mixParams struct {
-	PlanToken      string `json:"plan_token"`
-	Tracks         []int  `json:"tracks"`
-	SelectionToken string `json:"selection_token"`
-	CandidateURL   string `json:"candidate_url"`
-	Query          string `json:"query"`
-	Extractor      string `json:"extractor"`
-	LLMProvider    string `json:"llm_provider"`
-	LLMModel       string `json:"llm_model"`
-	Sources        string `json:"sources"`
-	NoCache        bool   `json:"no_cache"`
-	AutoInstall    bool   `json:"auto_install"`
-	SkipVerify     bool   `json:"skip_verify"`
-	SkipMetadata   bool   `json:"skip_metadata"`
-	Import         bool   `json:"import"`
-	ToPlaylist     string `json:"to_playlist"`
+	PlanToken      string                    `json:"plan_token"`
+	Tracks         []int                     `json:"tracks"`
+	Owned          map[int]int64             `json:"owned"`
+	Candidates     map[int]mixTrackCandidate `json:"candidates"`
+	SelectionToken string                    `json:"selection_token"`
+	CandidateURL   string                    `json:"candidate_url"`
+	Query          string                    `json:"query"`
+	Extractor      string                    `json:"extractor"`
+	LLMProvider    string                    `json:"llm_provider"`
+	LLMModel       string                    `json:"llm_model"`
+	Sources        string                    `json:"sources"`
+	NoCache        bool                      `json:"no_cache"`
+	AutoInstall    bool                      `json:"auto_install"`
+	SkipVerify     bool                      `json:"skip_verify"`
+	SkipMetadata   bool                      `json:"skip_metadata"`
+	Import         bool                      `json:"import"`
+	ToPlaylist     string                    `json:"to_playlist"`
 	importAnalysis
 }
 
@@ -81,15 +83,18 @@ func (p mixParams) validate() error {
 		return err
 	}
 	if p.PlanToken == "" {
-		if p.Tracks != nil {
-			return fmt.Errorf("tracks require plan_token")
+		if p.Tracks != nil || p.Owned != nil || p.Candidates != nil {
+			return fmt.Errorf("tracks, owned and candidates require plan_token")
 		}
 		if strings.TrimSpace(p.Query) == "" {
 			return fmt.Errorf("query is required")
 		}
 	} else {
-		if len(p.Tracks) == 0 {
-			return fmt.Errorf("select at least one track from the mix plan")
+		if len(p.Tracks) == 0 && len(p.Owned) == 0 {
+			return fmt.Errorf("select at least one track to fetch or place from the mix plan")
+		}
+		if len(p.Owned) > 0 && (!p.Import || p.ToPlaylist == "") {
+			return fmt.Errorf("placing collection tracks requires import and a destination playlist")
 		}
 		if p.SelectionToken != "" || p.CandidateURL != "" || p.AutoInstall {
 			return fmt.Errorf("a mix plan already fixes the source and cannot install tools")
