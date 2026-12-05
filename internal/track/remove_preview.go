@@ -1,0 +1,119 @@
+package track
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+
+	"github.com/alexgorbatchev/engine-cli/internal/fileidentity"
+)
+
+// RemovalPreview describes the distinct existing audio files eligible for
+// deletion. File sizes are read from disk rather than the collection.
+type RemovalPreview struct {
+	FileCount  int    `json:"file_count"`
+	TotalBytes int64  `json:"total_bytes"`
+	PlanToken  string `json:"plan_token"`
+}
+
+type removalFile struct {
+	Identity string
+	Size     int64
+	Modified int64
+}
+
+// Preview reads what would be deleted if every requested track were removed.
+// A reviewed write uses the same observations to keep any file that changes
+// between the check and removal.
+func (r *Remover) Preview(ctx context.Context, identifiers []string, expectedToken string) (*RemovalPreview, error) {
+	selected := make(map[int64]bool, len(identifiers))
+	selectedByFile := make(map[*media]int)
+	unresolved := len(r.unresolved)
+	for _, identifier := range identifiers {
+		t, err := r.findTrack(ctx, identifier)
+		if err != nil {
+			return nil, err
+		}
+		if selected[t.ID] {
+			continue
+		}
+		selected[t.ID] = true
+		if m := r.media[t.ID]; m != nil {
+			selectedByFile[m]++
+		}
+		if r.unresolved[t.ID] {
+			unresolved--
+		}
+	}
+
+	preview := &RemovalPreview{}
+	files := make(map[string]removalFile)
+	ids := make([]int64, 0, len(selected))
+	for id := range selected {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	counted := make(map[*media]bool)
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m := r.media[id]
+		if m == nil || selectedByFile[m] != len(m.retained) || len(m.libraries) != 0 ||
+			unresolved != 0 || r.otherUnresolved || len(r.unavailable) != 0 {
+			continue
+		}
+		path := r.paths[id]
+		file, ok := observeRemovalFile(path)
+		if !ok {
+			continue
+		}
+		files[directoryEntry(path)] = file
+		if !counted[m] {
+			counted[m] = true
+			preview.FileCount++
+			preview.TotalBytes += file.Size
+		}
+	}
+	data, err := json.Marshal(struct {
+		Tracks []int64
+		Files  map[string]removalFile
+	}{ids, files})
+	if err != nil {
+		return nil, err
+	}
+	preview.PlanToken = fmt.Sprintf("%x", sha256.Sum256(data))
+	if expectedToken != "" && preview.PlanToken == expectedToken {
+		r.reviewed = files
+	}
+	return preview, nil
+}
+
+// Use Lstat because history preserves regular files only. A symbolic link
+// participates in sharing checks but its name cannot be deleted.
+func observeRemovalFile(path string) (removalFile, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return removalFile{}, false
+	}
+	identity, err := fileidentity.Identity(path, info)
+	if err != nil {
+		return removalFile{}, false
+	}
+	return removalFile{identity, info.Size(), info.ModTime().UnixNano()}, true
+}
+
+func (r *Remover) matchesReview(path string, entry string) bool {
+	if r.reviewed == nil {
+		return true
+	}
+	expected, planned := r.reviewed[entry]
+	if !planned {
+		return false
+	}
+	current, ok := observeRemovalFile(path)
+	return ok && current == expected
+}

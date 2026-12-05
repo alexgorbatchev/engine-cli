@@ -50,7 +50,23 @@ func (p importAnalysis) importProgress(ctx context.Context) context.Context {
 type removeTrackParams struct {
 	Tracks     []string `json:"tracks"`
 	DeleteFile bool     `json:"delete_file"`
+	DryRun     bool     `json:"dry_run"`
+	PlanToken  string   `json:"plan_token"`
 }
+
+func (p removeTrackParams) operationPreview() bool        { return p.DryRun }
+func (p removeTrackParams) operationCollectionRead() bool { return p.DryRun }
+
+func (p removeTrackParams) validate() error {
+	if !p.DeleteFile && (p.DryRun || p.PlanToken != "") {
+		return fmt.Errorf("a removal review requires delete_file")
+	}
+	if p.DryRun && p.PlanToken != "" {
+		return fmt.Errorf("a removal preview does not take a plan token")
+	}
+	return nil
+}
+
 type moveTrackParams struct {
 	Identifier  string `json:"identifier"`
 	Destination string `json:"destination"`
@@ -168,6 +184,15 @@ func (s *Server) trackOperations() []operation {
 				remover, err := track.NewRemover(ctx, d, s.config.LibraryDir, p.DeleteFile, s.knownMedia)
 				if err != nil {
 					return nil, err
+				}
+				if p.DryRun || p.PlanToken != "" {
+					preview, err := remover.Preview(ctx, p.Tracks, p.PlanToken)
+					if err != nil || p.DryRun {
+						return preview, err
+					}
+					if preview.PlanToken != p.PlanToken {
+						return nil, &progress.Error{Code: "remove_plan_stale", Cause: errors.New("the tracks or their audio files changed since removal was reviewed")}
+					}
 				}
 				removed, err := batch(ctx, "track.rm", p.Tracks, remover.Remove)
 				remover.Finish(ctx)

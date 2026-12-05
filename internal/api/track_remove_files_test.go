@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/track"
 )
 
 // restrictFolder limits access to a folder until the test ends.
@@ -223,4 +226,58 @@ func TestTrackRemovalKeepsAudioACopyOfTheLibraryUses(t *testing.T) {
 	shared := `"file":"shared","shared_with":["` + copied + `"]`
 	runRemoval(t, s, `["1","20"]`, `[{"track_id":1,`+shared+`},{"track_id":20,`+shared+`}]`)
 	requireAudio(t, song, "audio")
+}
+
+func previewRemoval(t *testing.T, s *Server, tracks string, count int, size int64) string {
+	t.Helper()
+	result, id, err := s.RunOperation(t.Context(), "track.rm", json.RawMessage(`{"tracks":`+tracks+`,"delete_file":true,"dry_run":true}`))
+	plan, ok := result.(*track.RemovalPreview)
+	if err != nil || id != "" || !ok || plan.FileCount != count || plan.TotalBytes != size || plan.PlanToken == "" {
+		t.Fatalf("preview = %+v, history = %q, error = %v, want %d files and %d bytes", plan, id, err, count, size)
+	}
+	return plan.PlanToken
+}
+
+func TestTrackRemovalPreviewCountsLiveFilesOnce(t *testing.T) {
+	s, lib, song := removalLibrary(t)
+	execAPIFixture(t, lib, `UPDATE Track SET fileBytes=999; INSERT INTO Track(id,path,title) VALUES(21,'missing.mp3','Missing')`)
+	previewRemoval(t, s, `["1","21"]`, 0, 0)
+	token := previewRemoval(t, s, `["1","20","21"]`, 1, 5)
+	requireAudio(t, song, "audio")
+	params := json.RawMessage(`{"tracks":["1","20","21"],"delete_file":true,"plan_token":"` + token + `"}`)
+	if err := os.WriteFile(song, []byte("changed audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := s.RunOperation(t.Context(), "track.rm", params)
+	if pe, ok := errors.AsType[*progress.Error](err); !ok || pe.Code != "remove_plan_stale" {
+		t.Fatalf("stale preview: %v", err)
+	}
+	requireAudio(t, song, "changed audio")
+
+	token = previewRemoval(t, s, `["1","20","21"]`, 1, 13)
+	params = json.RawMessage(`{"tracks":["1","20","21"],"delete_file":true,"plan_token":"` + token + `"}`)
+	_, id, err := s.RunOperation(t.Context(), "track.rm", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireGone(t, song)
+	if _, err := history.Undo(t.Context(), lib, id, history.UndoOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	requireAudio(t, song, "changed audio")
+}
+
+func TestTrackRemovalPreviewAccountsForHardLinksAndKnownLibraries(t *testing.T) {
+	s, lib, song := removalLibrary(t)
+	alias := filepath.Join(lib, "alias.mp3")
+	if err := os.Link(song, alias); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	execAPIFixture(t, lib, `UPDATE Track SET path='alias.mp3' WHERE id=20`)
+	previewRemoval(t, s, `["1","20"]`, 1, 5)
+
+	if err := s.state.Remember(t.Context(), peerLibrary(t, alias)); err != nil {
+		t.Fatal(err)
+	}
+	previewRemoval(t, s, `["1","20"]`, 0, 0)
 }

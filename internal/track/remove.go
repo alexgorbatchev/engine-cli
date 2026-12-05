@@ -67,6 +67,7 @@ type Remover struct {
 	unresolved      map[int64]bool
 	otherUnresolved bool
 	keys            map[string]string
+	reviewed        map[string]removalFile
 }
 
 // NewRemover reads what this library and the other known libraries refer to
@@ -167,14 +168,22 @@ func (r *Remover) key(path string) (string, bool) {
 	return key, true
 }
 
-// Remove removes one track. Its file outcome is final once Finish returned.
-func (r *Remover) Remove(ctx context.Context, identifier string) (*Removal, error) {
+func (r *Remover) findTrack(ctx context.Context, identifier string) (*db.Track, error) {
 	t, err := db.FindTrack(ctx, r.database, identifier)
 	if err != nil {
 		return nil, fmt.Errorf("finding track %q: %w", identifier, err)
 	}
 	if t == nil {
 		return nil, fmt.Errorf("track %q not found in collection", identifier)
+	}
+	return t, nil
+}
+
+// Remove removes one track. Its file outcome is final once Finish returned.
+func (r *Remover) Remove(ctx context.Context, identifier string) (*Removal, error) {
+	t, err := r.findTrack(ctx, identifier)
+	if err != nil {
+		return nil, err
 	}
 	removal := &Removal{TrackID: t.ID, Title: t.Title.String, path: r.paths[t.ID]}
 	if removal.Title == "" {
@@ -242,7 +251,7 @@ func (r *Remover) settle(ctx context.Context, m *media) {
 		for _, removal := range removals {
 			entry := directoryEntry(removal.path)
 			if _, tried := deleted[entry]; !tried {
-				deleted[entry] = deleteAudio(ctx, removal.path)
+				deleted[entry] = r.matchesReview(removal.path, entry) && deleteAudio(ctx, removal.path)
 			}
 			removal.File = FileNotDeleted
 			if deleted[entry] {

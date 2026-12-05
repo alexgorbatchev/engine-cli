@@ -991,6 +991,8 @@ To upgrade from a reviewed source, first call `track.candidates`, then supply it
 
 `track.rm` with `delete_file:true` deletes a track's audio file only when nothing left uses it: no track of this library that stays after the request, and no other known library (the shared-file check of `library.delete` and `library.media.aggregate`, hidden libraries included). Symbolic links, hard links and other spellings of one file count as the same file. Every removed track leaves the collection either way. A known library that cannot be read, such as one on a disconnected drive, might use the file, so the file stays. So does it while the audio path of a track that stays, here or in another known library, cannot be resolved for any reason other than that nothing exists there, such as a folder without access. Another folder holding this library's own `m.db` is this library. When several removed tracks share a file, it is deleted, under each name those tracks stored, once the last of them left; a request that stops before that track keeps the file.
 
+To review the audio files before removing tracks, send the same `tracks` with `delete_file:true,dry_run:true`. This read returns `file_count`, `total_bytes`, and `plan_token` for distinct, existing regular files eligible for deletion. The byte total is the size of those files, and undo history retains their contents. Omit `dry_run` and include the token to apply the reviewed removal. A changed plan returns `remove_plan_stale` before removing any track. If a file changes after that check or cannot be preserved for undo, it stays on disk and the track's result reports it.
+
 The track leaves the collection first and its file is deleted after that is committed. A track whose row cannot be removed keeps its file and ends the request. A file that cannot be saved for Undo or deleted stays on disk, the removal succeeds and the request continues; a request cancelled in between leaves the file too.
 
 Each result entry reports `file`:
@@ -1257,7 +1259,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `track.list` | `{}` |
 | `track.update` | `identifier`, plus at least one metadata field; see collection editing above |
 | `track.batch.update` | `identifiers` (1–500), plus at least one scalar metadata field; see collection editing above |
-| `track.rm` | `tracks` array, `delete_file?`; see removing tracks with their audio above |
+| `track.rm` | `tracks` array, `delete_file?`, `dry_run?`, `plan_token?`; see removing tracks with their audio above |
 | `track.move` | `identifier`, `destination`, `dry_run?`, `plan_token?`; see reviewed track moves below |
 | `library.folders` | `path?`; the folders a track's audio may move into |
 | `track.artwork.import` | `identifiers` (1–200), `dry_run?`, `plan_token?`; library covers from each file's embedded art |
