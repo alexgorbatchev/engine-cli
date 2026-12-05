@@ -227,6 +227,29 @@ their history record; inspect that record before retrying or undoing.
 
 The job's `result` depends on the operation. Track fields use JSON values and `null` for missing metadata. Collection tracks include `hasArtwork`: true when inline artwork bytes or a nonempty regular cache file exists, false when absent (including dangling artwork IDs), and null when availability cannot be determined. Collection lists, single/batch inspection, and playlist tracks share this field. Collection tracks also include `playlistIds`, described under [Library, playlist, and track operations](#library-playlist-and-track-operations), which also lists mutation results; those report changed IDs and paths rather than track objects. Availability checks read artwork catalogue metadata in one batch and reuse filesystem observations for shared covers; they do not load image bytes. A mutation can return a `history_id` identifying its undo record. When a terminal event becomes visible, the final job result and state are also available.
 
+### Track a write across a lost response
+
+The local `api serve` daemon exposes a request ID protocol for scheduled writes. These routes also work below an opened library's URL. All opened libraries on a daemon share its epoch, and admission records share a namespace across processes using the same state file.
+
+| Route | Response |
+| --- | --- |
+| `GET /v1/requests` | `200` with `{"version":1,"epoch":"9f2c41d07ab3e655"}`. A daemon with no usable epoch returns `503 request_store_unavailable`. Servers without this contract return the plain-text router `404`. |
+| `POST /v1/requests/{id}/operations/{operation}` | Uses the usual operation body. First admission durably records the ID before dispatching the write. The `202` job includes `request_id` and its usual `Location` header. A duplicate returns `409` with a `record` alongside `error`. An ID from a different epoch returns `409` with the current `epoch` alongside `error`. |
+| `POST /v1/requests/{id}/close` | Takes no body and returns the record for that ID. If the ID was never admitted and Engine can prove that, this permanently closes it. This never cancels an admitted job. |
+
+An ID is exactly 48 lowercase hexadecimal characters. Use the 16 characters of the current epoch followed by 32 characters from 16 cryptographically random bytes. Save the ID and its endpoint before sending the write. If a matching job or record does not come back, close that same ID on the original endpoint before deciding what happened. Match the returned ID before using the response. Treat IDs as secrets and omit them from logs and diagnostics. The ordinary unkeyed operation route still accepts jobs without an ID. Reads, pure previews and artwork uploads do not use this protocol.
+
+A record contains `id`, `status` and, when available, `job_id`, `history_id` or `error_code`.
+
+| Status | Meaning |
+| --- | --- |
+| `closed` | Engine proved that no job was admitted under this ID. The ID can never start a job. |
+| `active` | This endpoint still holds the admitted job. Read the job using `job_id` at the same endpoint. |
+| `succeeded`, `failed`, `cancelled` | Engine recorded the terminal job state. A `history_id` on a failed or cancelled job means that History recorded changes before it finished. |
+| `unknown` | Engine recorded an admission but has neither a terminal record nor the job on this endpoint. Inspect results or History before issuing another write. |
+
+A clean shutdown seals the epoch after its workers exit. A missing record in a sealed epoch proves that the ID never ran. A missing record in another daemon's unsealed epoch or in a pruned epoch is unverifiable. Engine prunes epochs untouched for at least 30 days at startup and refuses new IDs at the store's 200,000-record cap. A store error or unverifiable response cannot establish whether a previous copy was admitted.
+
 ## Metadata refresh outcomes
 
 `library.refresh` refreshes embedded tags and file sizes and scans for unindexed
@@ -257,6 +280,17 @@ Progress events, acquisition results (including per-track, tag-file, and depende
 
 | Code | Meaning and recovery |
 | --- | --- |
+| `invalid_request` | The request body is invalid. Correct it before resubmitting. |
+| `unknown_job` | This endpoint does not hold that job. Close its request ID to reconcile a tracked write. |
+| `unavailable` | The server could not start the job. Close the ID to reconcile a tracked write. |
+| `invalid_request_id` | The ID must contain 48 lowercase hexadecimal characters. |
+| `request_not_a_write` | The operation is a read or pure preview. Use the ordinary operation route for it. |
+| `request_epoch_mismatch` | The ID belongs to a different epoch. The response includes the current epoch. Reconcile the original ID. |
+| `request_closed` | The ID can never start a job. The response includes its closed record. |
+| `request_already_admitted` | Engine already admitted this ID. The response includes its record. |
+| `request_unverifiable` | The store cannot establish whether Engine ever admitted this ID. |
+| `request_store_unavailable` | Engine cannot use the request store or has no live epoch. Check again before taking another action. |
+| `request_store_full` | The store cannot record a new ID. Known records can still be reconciled. |
 | `library_not_found` | The configured library database is absent. Add or connect the library on the server computer, then refresh. No database is created by this read. |
 | `library_refresh_write_failed` | Refresh stopped because a track update could not be saved. Check library access, then review the partial result and history before retrying or undoing saved changes. |
 | `library_refresh_stat_failed` | Refresh could not inspect an audio file. Check its drive and access permissions, then review the partial result before retrying. This is not counted as a missing file. |

@@ -32,6 +32,8 @@ type Config struct {
 	pcm            *pcm.Store
 	intake         *intakeLibraries
 	companionMode  bool
+	requestOwner   *Server
+	RequestFence   bool
 	LibraryDir     string
 	LibraryPaths   []string
 	NoBackup       bool
@@ -62,6 +64,10 @@ type Server struct {
 	closed     bool
 	workers    sync.WaitGroup
 	libraries  map[string]openedLibrary
+
+	requestEpochMu sync.Mutex
+	requestEpoch   state.RequestEpoch
+	lostEpoch      state.RequestEpoch
 }
 
 func New(config Config) (*Server, error) {
@@ -94,6 +100,9 @@ func New(config Config) (*Server, error) {
 		}
 	}
 	s := &Server{config: config, mux: http.NewServeMux(), operations: make(map[string]operation), jobs: make(map[string]*job), gate: make(chan struct{}, 1), collection: semaphore.NewWeighted(collectionCapacity)}
+	if config.RequestFence && config.requestOwner == nil {
+		s.config.requestOwner = s
+	}
 	s.intake = config.intake
 	if s.intake == nil {
 		s.intake = newIntakeLibraries()
@@ -161,6 +170,11 @@ func New(config Config) (*Server, error) {
 	s.mux.HandleFunc("GET /v1/tracks/overviews", s.collectionRead(s.trackOverviews))
 	s.mux.HandleFunc("GET /v1/playlists", s.collectionRead(s.batchDetails("playlist")))
 	s.mux.HandleFunc("POST /v1/operations/{operation}", s.submit)
+	if s.config.requestOwner != nil {
+		s.mux.HandleFunc("GET /v1/requests", s.requestCapability)
+		s.mux.HandleFunc("POST /v1/requests/{id}/operations/{operation}", s.submitKeyed)
+		s.mux.HandleFunc("POST /v1/requests/{id}/close", s.closeRequest)
+	}
 	s.mux.HandleFunc("GET /v1/jobs/{id}", s.status)
 	s.mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancel)
 	s.mux.HandleFunc("GET /v1/jobs/{id}/events", s.events)
@@ -191,6 +205,9 @@ func New(config Config) (*Server, error) {
 			// library inaccessible. intake.list retries and exposes a safe code.
 			_, _ = s.intake.open(lib.Path, false)
 		}
+	}
+	if s.config.requestOwner == s {
+		_, _ = s.currentRequestEpoch(context.Background())
 	}
 	return s, nil
 }
@@ -255,6 +272,9 @@ func (s *Server) Close() {
 		s.pcm.Close()
 	}
 	s.workers.Wait()
+	if s.config.requestOwner == s {
+		s.sealRequestEpoch()
+	}
 	if s.ownsState {
 		_ = s.state.Close() /* Shutdown has no error-return channel. */
 	}

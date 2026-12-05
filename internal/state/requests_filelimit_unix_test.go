@@ -13,8 +13,17 @@ import (
 // limitFileSize makes every write past bytes fail in this process, as a full
 // disk or a quota does. Go ignores the signal that comes with the refusal, so
 // the write returns an error.
-func limitFileSize(bytes int64) error {
-	return syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: uint64(bytes), Max: uint64(bytes)})
+func limitFileSize(bytes int64) (func() error, error) {
+	var original syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &original); err != nil {
+		return nil, err
+	}
+	limited := original
+	limited.Cur = min(original.Cur, uint64(bytes))
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited); err != nil {
+		return nil, err
+	}
+	return func() error { return syscall.Setrlimit(syscall.RLIMIT_FSIZE, &original) }, nil
 }
 
 // The request tables need pages the older store does not have. On a full

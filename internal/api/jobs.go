@@ -13,6 +13,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/state"
 )
 
 type Job struct {
@@ -22,6 +23,7 @@ type Job struct {
 	Parameters        map[string]json.RawMessage     `json:"parameters"`
 	ParametersOmitted []string                       `json:"parameters_omitted,omitempty"`
 	ID                string                         `json:"id"`
+	RequestID         string                         `json:"request_id,omitempty"`
 	Operation         string                         `json:"operation"`
 	State             string                         `json:"state"`
 	Progress          progress.Event                 `json:"progress"`
@@ -40,6 +42,7 @@ type job struct {
 	terminal         *progress.Event
 	reduceResult     func(any, json.RawMessage) any
 	preview          bool
+	requestID        *state.RequestID
 }
 
 func terminal(state string) bool {
@@ -56,51 +59,74 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
+	op, run := s.bindSubmission(w, r)
+	if run == nil {
+		return
+	}
+	j, err := s.start(op, run)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
+		return
+	}
+	writeAcceptedJob(w, j)
+}
+
+func (s *Server) bindSubmission(w http.ResponseWriter, r *http.Request) (operation, *boundOperation) {
 	name := r.PathValue("operation")
 	session := companionSession(r.Context())
 	op, ok := s.operations[name]
 	allowed, fields := companionOperation(name, session.Access.AllowEdits)
 	if !ok || (session.ID != "" && !allowed) {
 		writeError(w, http.StatusNotFound, "unknown_operation", "operation not found")
-		return
+		return operation{}, nil
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "invalid_content_type", "use application/json")
-		return
+		return operation{}, nil
 	}
 	raw, err := decodeRequest(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
+		return operation{}, nil
 	}
 	if session.ID != "" && fields != nil {
 		if status, message := s.validateCompanionOperation(name, fields, raw, session.ID); status != 0 {
 			writeError(w, status, "companion_operation_denied", message)
-			return
+			return operation{}, nil
 		}
 	}
 	run, err := op.bind(raw)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, bindErrorCode(err), err.Error())
-		return
+		return operation{}, nil
 	}
 	run.companionSession = session.ID
-	j, err := s.start(op, run)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
-		return
-	}
+	return op, run
+}
+
+func writeAcceptedJob(w http.ResponseWriter, j Job) {
 	w.Header().Set("Location", "/v1/jobs/"+j.ID)
 	writeJSON(w, http.StatusAccepted, j)
 }
 
-func (s *Server) start(op operation, run *boundOperation) (Job, error) {
+func newJobID() (string, error) {
 	var idBytes [16]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(idBytes[:]), nil
+}
+
+func (s *Server) start(op operation, run *boundOperation) (Job, error) {
+	id, err := newJobID()
+	if err != nil {
 		return Job{}, err
 	}
-	id := hex.EncodeToString(idBytes[:])
+	return s.startJob(op, run, id, nil)
+}
+
+func (s *Server) startJob(op operation, run *boundOperation, id string, requestID *state.RequestID) (Job, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	started := false
 	defer func() {
@@ -110,6 +136,10 @@ func (s *Server) start(op operation, run *boundOperation) (Job, error) {
 	}()
 	parameters, omitted := jobParameters(op, run.parameters)
 	j := &job{view: Job{ID: id, Operation: op.Name, State: "queued", CreatedAt: time.Now().UTC(), Parameters: parameters, ParametersOmitted: omitted}, changed: make(chan struct{}), cancel: cancel, reduceResult: op.reduceResult, preview: run.preview, companionSession: run.companionSession}
+	if requestID != nil {
+		j.requestID = requestID
+		j.view.RequestID = requestID.String()
+	}
 	ctx = progress.WithJobReporter(ctx, id, func(e progress.Event) { s.record(j, e) })
 	// Initialize the event stream before publishing the job to request handlers.
 	progress.Emit(ctx, progress.Event{Type: "queued", Phase: op.Name})
@@ -191,7 +221,7 @@ func (s *Server) work(ctx context.Context, j *job, op operation, run *boundOpera
 	defer j.cancel()
 	result, historyID, err := s.runOperation(ctx, j, op, run)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	end := state.RequestEnd{HistoryID: historyID, State: state.RequestSucceeded}
 	if result != nil {
 		j.view.Result = result
 	}
@@ -200,12 +230,21 @@ func (s *Server) work(ctx context.Context, j *job, op operation, run *boundOpera
 	j.view.State = "succeeded"
 	if err != nil {
 		j.view.State = "failed"
+		end.State = state.RequestFailed
 		if ctx.Err() != nil {
 			j.view.State = "cancelled"
+			end.State = state.RequestCancelled
 		}
 		j.view.Error = &progress.Failure{Code: j.terminal.ErrorCode, Message: j.terminal.Error}
+		end.ErrorCode = j.terminal.ErrorCode
 	}
 	j.append(*j.terminal)
+	s.mu.Unlock()
+	if j.requestID != nil {
+		persistCtx, cancel := context.WithTimeout(context.Background(), requestCleanupTimeout)
+		defer cancel()
+		_, _ = s.state.FinishRequest(persistCtx, *j.requestID, j.view.ID, end)
+	}
 }
 
 func (s *Server) runOperation(ctx context.Context, j *job, op operation, run *boundOperation) (result any, historyID string, err error) {

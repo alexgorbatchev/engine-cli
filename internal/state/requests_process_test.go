@@ -31,9 +31,13 @@ func TestRequestFenceProcess(t *testing.T) {
 	if path == "" {
 		return
 	}
+	var restoreLimit func() error
 	if limit := os.Getenv(fenceHelperFileLimit); limit != "" {
-		bytes, _ := strconv.ParseInt(limit, 10, 64)
-		if err := limitFileSize(bytes); err != nil {
+		bytes, err := strconv.ParseInt(limit, 10, 64)
+		if err == nil {
+			restoreLimit, err = limitFileSize(bytes)
+		}
+		if err != nil {
 			fmt.Println("error", err)
 			os.Exit(1)
 		}
@@ -54,6 +58,13 @@ func TestRequestFenceProcess(t *testing.T) {
 			words = words[1:]
 		}
 		fmt.Println(helper.run(words))
+	}
+	// Coverage is emitted on exit, after the disk-failure exercise ends.
+	if restoreLimit != nil {
+		if err := restoreLimit(); err != nil {
+			fmt.Println("error", err)
+			os.Exit(1)
+		}
 	}
 	os.Exit(0) // Leave without the test binary's own summary lines.
 }

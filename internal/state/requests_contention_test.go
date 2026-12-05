@@ -68,9 +68,13 @@ func TestABusyStoreIsWaitedForOnceAcrossBeginAndCommit(t *testing.T) {
 
 	const writerHolds = 3 * time.Second
 	var began, begun time.Time
+	var attemptedCommit bool
 	store.InjectRequestFault(func(point RequestFault) error {
 		if point == (RequestFault{Step: StepAdmit, Phase: FaultRead}) {
 			begun = time.Now()
+		}
+		if point == (RequestFault{Step: StepAdmit, Phase: FaultBeforeCommit}) {
+			attemptedCommit = true
 		}
 		return nil
 	})
@@ -95,9 +99,12 @@ func TestABusyStoreIsWaitedForOnceAcrossBeginAndCommit(t *testing.T) {
 	if begun.IsZero() || begun.Sub(began) < writerHolds-500*time.Millisecond {
 		t.Fatalf("the admission began after %s, before the writer let go at %s", begun.Sub(began), writerHolds)
 	}
-	// One timeout is 5s. A second wait at the commit would end 5s after the
-	// writer let go, at 8s.
-	if waited < busyWait-500*time.Millisecond || waited > busyWait+2*time.Second {
+	if !attemptedCommit {
+		t.Fatal("the admission did not reach the commit blocked by the reader")
+	}
+	// The timeout caps SQLite's busy wait. A fresh timeout at commit would
+	// put another 5s after the writer's 3s hold.
+	if waited > busyWait+2*time.Second {
 		t.Fatalf("the admission waited %s in all, want one busy timeout of %s", waited, busyWait)
 	}
 	if busyTimeoutOf(t, store) != busyWait.Milliseconds() {

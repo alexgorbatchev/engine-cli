@@ -60,6 +60,7 @@ func serveAPI(ctx context.Context, config api.Config, port int, out io.Writer) e
 	if port < 0 || port > 65535 {
 		return fmt.Errorf("port must be between 0 and 65535")
 	}
+	config.RequestFence = true
 	app, err := api.New(config)
 	if err != nil {
 		return err
