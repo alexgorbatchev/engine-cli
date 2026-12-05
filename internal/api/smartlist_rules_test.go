@@ -181,3 +181,81 @@ func TestSmartlistTracksReadCurrentCollectionWithoutWriting(t *testing.T) {
 		t.Fatalf("unsupported result %v", failed)
 	}
 }
+
+func TestSmartlistPreviewMatchesTheRulesThatWouldBeSaved(t *testing.T) {
+	s, lib := testAPI(t)
+	d, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec(`UPDATE Track SET title='House music', artist='Ana', length=217, bpmAnalyzed=121.5, key=7 WHERE id=1;
+		INSERT INTO Track (id,title,bpm,length) VALUES (2,'Techno',132,300)`); err != nil {
+		t.Fatal(err)
+	}
+	doc := smartlist.Document{Match: "all", Rules: []smartlist.Rule{
+		{Filter: "title", Condition: "contains", Value: "house"},
+		{Filter: "artist", Condition: "contains", Value: "ana"},
+	}}
+	id, err := smartlist.Create(t.Context(), d, smartlist.CreateOptions{Title: "House", Document: doc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := smartlist.Get(t.Context(), d, id, "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := mixedNativeState(t, d)
+	s.config.CheckSystem = func(context.Context, []string) (*systemcheck.Report, error) {
+		return &systemcheck.Report{Checks: map[string]systemcheck.Result{systemcheck.EngineDesktop: {Status: "ok", Running: new(true)}}}, nil
+	}
+	check := func(opts smartlist.PreviewOptions) map[string]any {
+		t.Helper()
+		body, err := json.Marshal(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := runAPIJob(t, s, "smartlist.preview", string(body))
+		if _, ok := job["history_id"]; ok {
+			t.Fatalf("preview recorded history: %v", job)
+		}
+		return job["result"].(map[string]any)
+	}
+	result := check(smartlist.PreviewOptions{Document: doc})
+	if result["track_count"] != float64(1) || result["library_count"] != float64(2) || result["total_seconds"] != float64(217) ||
+		!reflect.DeepEqual(result["rule_counts"], []any{float64(1), float64(1)}) {
+		t.Fatalf("new rules preview %v", result)
+	}
+	sample := result["sample"].([]any)
+	if !reflect.DeepEqual(sample, []any{map[string]any{
+		"id": float64(1), "title": "House music", "artist": "Ana", "bpm": 121.5, "key": float64(7),
+	}}) {
+		t.Fatalf("preview sample %v", sample)
+	}
+	if persisted := check(smartlist.PreviewOptions{UUID: id}); !reflect.DeepEqual(persisted, result) {
+		t.Fatalf("saved rules count differs: %v", persisted)
+	}
+	saved.Rules[1].Value = "other artist"
+	draft := check(smartlist.PreviewOptions{UUID: id, Revision: saved.Revision, Document: saved.Document})
+	if draft["track_count"] != float64(0) || !reflect.DeepEqual(draft["rule_counts"], []any{float64(1), float64(0)}) {
+		t.Fatalf("edited rules preview %v", draft)
+	}
+	doc.Match = "one"
+	doc.Rules[1] = smartlist.Rule{Filter: "title", Condition: "contains", Value: "techno"}
+	either := check(smartlist.PreviewOptions{Document: doc})
+	if either["track_count"] != float64(2) || either["total_seconds"] != float64(517) ||
+		!reflect.DeepEqual(either["rule_counts"], []any{float64(1), float64(2)}) {
+		t.Fatalf("any-rule preview %v", either)
+	}
+	stale, err := json.Marshal(smartlist.PreviewOptions{UUID: id, Revision: "stale", Document: saved.Document})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := awaitAPIJob(t, s, submitAPIJob(t, s, "smartlist.preview", string(stale)))
+	if failed["state"] != "failed" || failed["error"].(map[string]any)["code"] != "smartlist_changed" {
+		t.Fatalf("stale preview %v", failed)
+	}
+	if !reflect.DeepEqual(before, mixedNativeState(t, d)) {
+		t.Fatal("preview changed native rows")
+	}
+}

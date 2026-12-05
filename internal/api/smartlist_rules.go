@@ -16,6 +16,15 @@ type getSmartlistParams struct {
 
 func (s *Server) smartlistRuleOperations() []operation {
 	return []operation{
+		defineCollectionRead("smartlist.preview", nil, func(ctx context.Context, p smartlist.PreviewOptions) (any, error) {
+			return s.withDatabase(ctx, true, func(d *sql.DB) (any, error) {
+				result, err := smartlist.Preview(ctx, d, s.config.LibraryDir, p)
+				if err != nil {
+					return refusedRule(err), err
+				}
+				return result, nil
+			})
+		}),
 		defineCollectionRead("smartlist.convert.preview", []string{"uuid"}, func(ctx context.Context, p getSmartlistParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				return smartlist.PreviewConversion(ctx, d, p.UUID, s.config.LibraryDir)

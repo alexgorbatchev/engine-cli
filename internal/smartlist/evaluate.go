@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 )
@@ -47,6 +48,14 @@ func MatchingIDs(ctx context.Context, d db.Reader, id, libraryFolder string) ([]
 // compile only accepts a document already validated by parse. Stored operators,
 // columns and numeric syntax have passed the catalog and exact encoding checks.
 func compile(doc storedDocument, libraryFolder string) (string, []any, error) {
+	return compileRules(doc, stemObservation(libraryFolder))
+}
+
+func stemObservation(libraryFolder string) func() (string, error) {
+	return sync.OnceValues(func() (string, error) { return stemFiles(libraryFolder) })
+}
+
+func compileRules(doc storedDocument, stems func() (string, error)) (string, []any, error) {
 	clauses := make([]string, 0, len(doc.Rules))
 	var args []any
 	for _, rule := range doc.Rules {
@@ -56,7 +65,7 @@ func compile(doc storedDocument, libraryFolder string) (string, []any, error) {
 			clauses = append(clauses, "("+col+" "+op+" NULL)")
 			continue
 		case col == "stemsStatus":
-			files, err := stemFiles(libraryFolder)
+			files, err := stems()
 			if err != nil {
 				return "", nil, err
 			}
