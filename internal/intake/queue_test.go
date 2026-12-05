@@ -3,6 +3,7 @@ package intake
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -147,14 +148,15 @@ func TestQueueRefusesCancelledAndForeignStorage(t *testing.T) {
 	if item, err := s.Enqueue(ctx, sourceFixture(t, "cancelled.wav")); item != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled enqueue = %+v, %v", item, err)
 	}
-	if _, err := s.database.ExecContext(t.Context(), "PRAGMA user_version=2"); err != nil {
+	unsupportedVersion := schemaVersion + 1
+	if _, err := s.database.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version=%d", unsupportedVersion)); err != nil {
 		t.Fatal(err)
 	}
 	if foreign, err := Open(t.Context(), library); err == nil || foreign != nil {
 		t.Fatalf("unsupported queue = %+v, %v", foreign, err)
 	}
 	var version int
-	if err := s.database.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+	if err := s.database.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != unsupportedVersion {
 		t.Fatalf("unsupported storage modified: %d, %v", version, err)
 	}
 }
