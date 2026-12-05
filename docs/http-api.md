@@ -174,10 +174,19 @@ fields; normal mutation guards, snapshots, and undo apply to that separate opera
 
 ## Submit, observe, cancel
 
+The active-write listing is available while a library write holds the collection barrier.
+Each entry has an opaque `activity_id`, `operation`, `state`, `created_at`, and, when
+execution begins, `started_at`. The ordinary job response provides the same `activity_id`
+for correlation. The listing omits submission parameters, results and job IDs. An activity
+ID does not authorize status, event or cancellation requests. Edit-capable Desktop
+companion sessions may read the listing for their paired library.
+
+
 | Request | Response |
 | --- | --- |
 | `GET /v1/operations` | Operation names, parameter types, required fields, whether each operation changes the library, and `limits`: the most items each list parameter accepts in one job |
 | `POST /v1/operations/{operation}` | `202` with a job object and a `Location` header pointing to its status |
+| `GET /v1/jobs/active-writes` | Queued and running collection and library-file writes for this library, in submission order |
 | `GET /v1/jobs/{id}` | Current state, latest progress, and result or error |
 | `GET /v1/jobs/{id}/events` | Server-sent events, including retained events followed by live events |
 | `POST /v1/jobs/{id}/cancel` | `202` with current status; requests cancellation |

@@ -103,6 +103,10 @@ func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request,
 		lib.server.companionDesktopStatus(w, r)
 		return
 	}
+	if session.Access.AllowEdits && r.Method == http.MethodGet && resource == "jobs/active-writes" {
+		lib.server.activeLibraryWrites(w, r)
+		return
+	}
 	request := r.Clone(r.Context())
 	request.URL.Path = "/v1/" + resource
 	_, pattern := lib.server.mux.Handler(request)

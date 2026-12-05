@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +27,7 @@ type Job struct {
 	Parameters        map[string]json.RawMessage     `json:"parameters"`
 	ParametersOmitted []string                       `json:"parameters_omitted,omitempty"`
 	ID                string                         `json:"id"`
+	ActivityID        string                         `json:"activity_id,omitempty"`
 	RequestID         string                         `json:"request_id,omitempty"`
 	Operation         string                         `json:"operation"`
 	State             string                         `json:"state"`
@@ -145,6 +147,12 @@ func (s *Server) startJob(op operation, run *boundOperation, id string, requestI
 	}()
 	parameters, omitted := jobParameters(op, run.parameters)
 	j := &job{view: Job{ID: id, Operation: op.Name, State: "queued", CreatedAt: time.Now().UTC(), Parameters: parameters, ParametersOmitted: omitted}, changed: make(chan struct{}), cancel: cancel, stop: cancel, reduceResult: op.reduceResult, preview: run.preview, companionSession: run.companionSession}
+	effect := scheduledEffect(op, run)
+	if !run.preview && (effect == "collection" || effect == "filesystem") {
+		// The observation ID cannot be used to fetch or cancel the job.
+		sum := sha256.Sum256([]byte(id))
+		j.view.ActivityID = hex.EncodeToString(sum[:])
+	}
 	if requestID != nil {
 		j.requestID = requestID
 		j.view.RequestID = requestID.String()
@@ -315,6 +323,36 @@ func (s *Server) markJobRunning(j *job) {
 		j.view.State = "running"
 		j.view.StartedAt = new(time.Now().UTC())
 	}
+}
+
+// Active library writes are visible to observers even while they hold the
+// collection barrier. The response contains no job IDs, parameters or results.
+type activeLibraryWrite struct {
+	ActivityID string     `json:"activity_id"`
+	Operation  string     `json:"operation"`
+	State      string     `json:"state"`
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+}
+
+func (s *Server) activeLibraryWrites(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	writes := make([]activeLibraryWrite, 0)
+	for _, id := range s.order {
+		view := s.jobs[id].view
+		if view.ActivityID != "" && !terminal(view.State) {
+			writes = append(writes, activeLibraryWrite{
+				ActivityID: view.ActivityID,
+				Operation:  view.Operation,
+				State:      view.State,
+				CreatedAt:  view.CreatedAt,
+				StartedAt:  view.StartedAt,
+			})
+		}
+	}
+	s.mu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, writes)
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
