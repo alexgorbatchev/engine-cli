@@ -70,6 +70,11 @@ func TestSmartlistMoveOrderAndExactUndo(t *testing.T) {
 				t.Fatal(err)
 			}
 			job := runAPIJob(t, s, "smartlist.move", string(body))
+			var movedName string
+			if err := d.QueryRow(`SELECT title FROM Smartlist WHERE listUuid=?`, tc.uuid).Scan(&movedName); err != nil {
+				t.Fatal(err)
+			}
+			assertSmartlistHistory(t, s, job, movedName, "", false)
 			tree, err := db.ReadPlaylistTree(t.Context(), d)
 			if err != nil {
 				t.Fatal(err)

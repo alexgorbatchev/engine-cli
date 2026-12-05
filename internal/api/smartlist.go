@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/playlist"
 )
 
@@ -18,6 +19,7 @@ func (s *Server) renameSmartlistOperation() operation {
 			if err := playlist.RenameSmartlist(ctx, d, p.UUID, p.Title); err != nil {
 				return nil, err
 			}
+			history.NameSmartlist(ctx, p.UUID)
 			return map[string]string{"uuid": p.UUID}, nil
 		})
 	})
@@ -34,6 +36,7 @@ func (s *Server) removeSmartlistOperation() operation {
 			if err != nil {
 				return nil, err
 			}
+			history.NameSmartlist(ctx, p.UUID)
 			return map[string]any{"uuid": p.UUID, "parent_id": parent}, nil
 		})
 	})
@@ -52,6 +55,7 @@ func (s *Server) moveSmartlistOperation() operation {
 			if err != nil {
 				return nil, err
 			}
+			history.NameSmartlist(ctx, p.UUID)
 			return map[string]any{"uuid": p.UUID, "parent_id": parent}, nil
 		})
 	})

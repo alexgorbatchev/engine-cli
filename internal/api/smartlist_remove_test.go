@@ -56,6 +56,7 @@ func TestSmartlistRemovalChainAndExactUndo(t *testing.T) {
 						}
 						before := mixedNativeState(t, d)
 						job := runAPIJob(t, s, "smartlist.rm", fmt.Sprintf(`{"uuid":"%d"}`, removed))
+						assertSmartlistHistory(t, s, job, fmt.Sprintf("Saved %d", removed), "", false)
 						result, ok := job["result"].(map[string]any)
 						if !ok || result["uuid"] != fmt.Sprint(removed) || result["parent_id"] != float64(parentID) {
 							t.Fatalf("result=%#v", job["result"])

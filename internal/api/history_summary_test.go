@@ -35,6 +35,17 @@ func historyEntry(t *testing.T, s *Server, id string) map[string]any {
 	return nil
 }
 
+func assertSmartlistHistory(t *testing.T, s *Server, job map[string]any, name, oldName string, rulesChanged bool) {
+	t.Helper()
+	entry := historyEntry(t, s, historyIdentity(t, job))
+	summary, ok := entry["summary"].(map[string]any)
+	old, _ := summary["smartlist_old_name"].(string)
+	rules, _ := summary["smartlist_rules_changed"].(bool)
+	if !ok || summary["smartlist_name"] != name || old != oldName || rules != rulesChanged {
+		t.Fatalf("Smartlist history summary = %#v, want name %q, old name %q, rules changed %t", summary, name, oldName, rulesChanged)
+	}
+}
+
 func addSummaryTrack(t *testing.T, lib string) {
 	t.Helper()
 	database, err := db.Open(filepath.Join(lib, "Database2", "m.db"))

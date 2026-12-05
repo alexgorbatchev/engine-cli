@@ -318,6 +318,7 @@ func runLocked(ctx context.Context, lib, dir, operation, undoOf string, scope Sc
 	r.mu.Lock()
 	workspaces := r.workspaces
 	leftCollection := r.leftCollection
+	smartlistUUID := r.smartlistUUID
 	r.mu.Unlock()
 	if leftCollection && scope.capturesDatabases() && sameDatabases(e.Before, e.After) {
 		if err := keepFilesOnly(e, work); err != nil {
@@ -341,7 +342,7 @@ func runLocked(ctx context.Context, lib, dir, operation, undoOf string, scope Sc
 	if err != nil {
 		return e, errors.Join(runErr, err)
 	}
-	e.Summary, err = summarize(finish, e)
+	e.Summary, err = summarize(finish, e, smartlistUUID)
 	if err != nil {
 		return e, errors.Join(runErr, err)
 	}

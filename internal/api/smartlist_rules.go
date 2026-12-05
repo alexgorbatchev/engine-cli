@@ -29,7 +29,11 @@ func (s *Server) smartlistRuleOperations() []operation {
 		}),
 		define("smartlist.convert", true, []string{"uuid", "plan_token"}, func(ctx context.Context, p smartlist.ConversionOptions) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
-				return smartlist.Convert(ctx, d, s.config.LibraryDir, p)
+				result, err := smartlist.Convert(ctx, d, s.config.LibraryDir, p)
+				if err == nil {
+					history.NameSmartlist(ctx, p.UUID)
+				}
+				return result, err
 			})
 		}),
 		defineCollectionRead("smartlist.tracks", []string{"uuid"}, func(ctx context.Context, p getSmartlistParams) (any, error) {
@@ -63,6 +67,7 @@ func (s *Server) smartlistRuleOperations() []operation {
 				if err != nil {
 					return refusedRule(err), err
 				}
+				history.NameSmartlist(ctx, id)
 				return map[string]string{"uuid": id}, nil
 			})
 		}),
@@ -71,6 +76,7 @@ func (s *Server) smartlistRuleOperations() []operation {
 				if err := smartlist.Update(ctx, d, p); err != nil {
 					return refusedRule(err), err
 				}
+				history.NameSmartlist(ctx, p.UUID)
 				return map[string]string{"uuid": p.UUID}, nil
 			})
 		}),

@@ -36,6 +36,7 @@ func TestSmartlistRulesOperationsAndUndo(t *testing.T) {
 		t.Fatalf("catalog %#v", catalog)
 	}
 	created := runAPIJob(t, s, "smartlist.create", createRulesBody)
+	assertSmartlistHistory(t, s, created, "House picks", "", false)
 	id := created["result"].(map[string]any)["uuid"].(string)
 	saved := mixedNativeState(t, d)
 	getBody, _ := json.Marshal(map[string]string{"uuid": id, "time_zone": "UTC"})
@@ -49,6 +50,7 @@ func TestSmartlistRulesOperationsAndUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated := runAPIJob(t, s, "smartlist.update", string(body))
+	assertSmartlistHistory(t, s, updated, "Techno picks", "House picks", true)
 	if updated["result"].(map[string]any)["uuid"] != id {
 		t.Fatal("update lost identity")
 	}

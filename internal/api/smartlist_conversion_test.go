@@ -43,6 +43,7 @@ func TestSmartlistConversionSnapshotAndUndo(t *testing.T) {
 				t.Fatal("preview wrote native rows")
 			}
 			job := runAPIJob(t, s, "smartlist.convert", fmt.Sprintf(`{"uuid":%q,"plan_token":%q}`, id, preview["plan_token"]))
+			assertSmartlistHistory(t, s, job, "House", "", false)
 			result := job["result"].(map[string]any)
 			created := int64(result["playlist_id"].(float64))
 			if result["uuid"] != id || result["title"] != "House 3" || result["track_count"] != float64(1) {

@@ -31,6 +31,7 @@ func TestSmartlistRenameOnlyTitleAndUndo(t *testing.T) {
 			}
 			before := mixedNativeState(t, d)
 			job := runAPIJob(t, s, "smartlist.rename", `{"uuid":"saved","title":"Favorites"}`)
+			assertSmartlistHistory(t, s, job, "Favorites", "Saved", false)
 			if result, ok := job["result"].(map[string]any); !ok || result["uuid"] != "saved" {
 				t.Fatalf("missing affected Smartlist identity: %#v", job["result"])
 			}

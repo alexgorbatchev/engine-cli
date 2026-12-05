@@ -16,6 +16,19 @@ type recorder struct {
 	workspaces       []string
 	recoveryRequired bool
 	leftCollection   bool
+	smartlistUUID    string
+}
+
+// NameSmartlist records the identity selected by the operation. History reads
+// its names from the snapshots, since saving a playlist can also change siblings.
+func NameSmartlist(ctx context.Context, uuid string) {
+	r, _ := ctx.Value(recorderKey{}).(*recorder)
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.smartlistUUID = uuid
 }
 
 // LeaveCollection reports that the running collection operation decided not

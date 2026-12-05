@@ -37,6 +37,9 @@ type Summary struct {
 	TrackNames       []string       `json:"track_names,omitempty"`
 	PlaylistNames    []string       `json:"playlist_names,omitempty"`
 	ImportedPlaylist string         `json:"imported_playlist,omitempty"`
+	SmartlistName    string         `json:"smartlist_name,omitempty"`
+	SmartlistOldName string         `json:"smartlist_old_name,omitempty"`
+	SmartlistRules   bool           `json:"smartlist_rules_changed,omitempty"`
 	Fields           []SummaryField `json:"fields,omitempty"`
 	Stores           []string       `json:"stores,omitempty"`
 	Files            int            `json:"files,omitempty"`
@@ -190,7 +193,7 @@ func importedPlaylist(changes []rowChange) string {
 }
 
 // summarize describes a completed operation from its before and after snapshots.
-func summarize(ctx context.Context, e *Entry) (*Summary, error) {
+func summarize(ctx context.Context, e *Entry, smartlistUUID string) (*Summary, error) {
 	summary := &Summary{Moves: len(e.Moves), Files: len(changedKeys(e.Before.Files, e.After.Files))}
 	engine := filepath.Join(e.Library, "Database2", "m.db")
 	tally := newChangeTally()
@@ -222,6 +225,13 @@ func summarize(ctx context.Context, e *Entry) (*Summary, error) {
 		}
 		for _, change := range changes {
 			tally.add(change)
+			if smartlistUUID != "" && change.table == "Smartlist" && change.key[0] == smartlistUUID {
+				for _, field := range change.fields {
+					if field.Field == "rules" {
+						summary.SmartlistRules = true
+					}
+				}
+			}
 		}
 	}
 	tracks, lists := sortedIDs(tally.tracks), sortedIDs(tally.playlists)
@@ -231,6 +241,11 @@ func summarize(ctx context.Context, e *Entry) (*Summary, error) {
 	summary.AddedPlaylists, summary.RemovedPlaylists = tally.addedLists, tally.removedLists
 	summary.Memberships = tally.memberships
 	summary.Fields = tally.fields()
+	if smartlistUUID != "" {
+		if err := summary.setSmartlistName(ctx, e.Before.Databases[engine].Path, e.After.Databases[engine].Path, smartlistUUID); err != nil {
+			return nil, err
+		}
+	}
 	if after != "" {
 		trackTitles, err := titles(ctx, "Track", "title", tracks, after, before)
 		if err != nil {
@@ -257,6 +272,40 @@ func summarize(ctx context.Context, e *Entry) (*Summary, error) {
 		}
 	}
 	return summary, nil
+}
+
+func (s *Summary) setSmartlistName(ctx context.Context, before, after, uuid string) error {
+	oldName, err := smartlistTitle(ctx, before, uuid)
+	if err != nil {
+		return err
+	}
+	name, err := smartlistTitle(ctx, after, uuid)
+	if err != nil {
+		return err
+	}
+	s.SmartlistName = name
+	if name == "" {
+		s.SmartlistName = oldName
+	} else if oldName != name {
+		s.SmartlistOldName = oldName
+	}
+	return nil
+}
+
+func smartlistTitle(ctx context.Context, path, uuid string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	c, err := open(ctx, path, sqlite.OpenReadOnly)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	names, err := queryStrings(c, `SELECT title FROM Smartlist WHERE listUuid=?`, uuid)
+	if err != nil || len(names) == 0 {
+		return "", err
+	}
+	return names[0], nil
 }
 
 // linkUndos reports, on each entry, the latest completed entry that undid it.
