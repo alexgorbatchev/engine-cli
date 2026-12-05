@@ -1168,9 +1168,9 @@ Same-parent Smartlist names must be unique, treating NULL and empty root paths e
 
 ### Smartlist conversion
 
-`smartlist.convert.preview` requires `uuid` and reads one snapshot. It returns `{uuid,title,parent_id,parent_path,track_count,can_apply,plan_token}`. The name starts with the source Smartlist title and uses the first free suffix starting at `2`, avoiding native path collisions across all ordinary playlists, including semicolons in titles. The destination is the same parent, at the end of its mixed sibling order. Empty matches report `can_apply:false`; unsupported rules refuse with `smartlist_rules_unsupported`.
+`smartlist.convert.preview` requires `uuid` and accepts optional `title` and `parent_id`. Omit the parent to use the source's folder, or pass 0 for the library root. Omit the title to use the source title with the first available numeric suffix when needed. Engine avoids names held by either kind of sibling and ordinary path aliases across the library, including titles containing semicolons. An explicit occupied name refuses with `smartlist_conversion_name_conflict`. The plan returns `{uuid,title,parent_id,parent_path,track_count,tracks,can_apply,plan_token}`. The tracks contain `id`, `title` and `artist` in the exact order the new playlist will use. Empty matches report `can_apply:false`. Unsupported rules refuse with `smartlist_rules_unsupported`.
 
-`smartlist.convert` requires `uuid` and the reviewed `plan_token`. It re-evaluates rules, ordered matching IDs, parent and destination name inside its write transaction. A changed plan refuses with `smartlist_conversion_changed`; empty matches refuse with `smartlist_conversion_empty`. It creates an ordinary playlist and native memberships in ascending local track-ID order, using each track's native origin identity. Source Smartlist and rule bytes remain intact; terminal sibling links are updated to precede the new ordinary tail. Final native links are validated before commit. The result is `{uuid,playlist_id,title,track_count}`, captured before commit without a post-commit read. Fresh Desktop protection, snapshot and Undo apply. Undo restores the exact ordinary rows and native links. Membership is static after creation; later track metadata changes affect only future Smartlist evaluation.
+`smartlist.convert` requires `uuid` and the reviewed `plan_token`. Pass the same requested title and parent used for the preview. Engine re-evaluates the rules, ordered matches, parent and name inside the write transaction. A changed plan refuses with `smartlist_conversion_changed`. Empty matches refuse with `smartlist_conversion_empty`. Engine appends an ordinary playlist after all siblings and inserts memberships in ascending local track-ID order using their native origin identities. The source Smartlist and rule bytes stay intact. Engine validates the final native links before commit. The result is `{uuid,playlist_id,title,track_count}`, captured before commit. Fresh Desktop protection, a snapshot and Undo apply. Undo restores the exact native rows and links. Later track metadata changes only affect future Smartlist evaluations.
 
 ### Saved Smartlist link repair
 
@@ -1351,7 +1351,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `smartlist.rename` | `uuid`, `title` |
 | `smartlist.rm` | `uuid` |
 | `smartlist.move` | `uuid`, `to`, `before` |
-| `smartlist.convert` | `uuid`, `plan_token` |
+| `smartlist.convert` | `uuid`, `plan_token`, optional `title` and `parent_id` |
 | `playlist.rm` | `identifier`, `force?` |
 | `playlist.move` | `identifier`, `to?`, `before?`; omitted destination moves to root; `before` is a destination sibling playlist identifier or `smart:<UUID>`, omitted appends after all ordinary and Smartlist siblings |
 | `playlist.track.add`, `playlist.track.rm` | `playlist`, `tracks` array |

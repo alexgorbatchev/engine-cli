@@ -25,7 +25,7 @@ func TestSmartlistConversionSnapshotAndUndo(t *testing.T) {
 			if _, err := d.Exec(`UPDATE Track SET title='House music' WHERE id=1`); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"House", "House 2"} {
+			for _, name := range []string{"House 2", "House 3"} {
 				if _, err := db.CreatePlaylist(t.Context(), d, name, parent, false); err != nil {
 					t.Fatal(err)
 				}
@@ -36,7 +36,7 @@ func TestSmartlistConversionSnapshotAndUndo(t *testing.T) {
 			}
 			before := mixedNativeState(t, d)
 			preview := runAPIJob(t, s, "smartlist.convert.preview", fmt.Sprintf(`{"uuid":%q}`, id))["result"].(map[string]any)
-			if preview["title"] != "House 3" || preview["track_count"] != float64(1) || preview["can_apply"] != true || preview["parent_id"] != float64(parent) {
+			if preview["title"] != "House 4" || preview["track_count"] != float64(1) || preview["can_apply"] != true || preview["parent_id"] != float64(parent) {
 				t.Fatalf("preview=%#v", preview)
 			}
 			if after := mixedNativeState(t, d); after != before {
@@ -46,7 +46,7 @@ func TestSmartlistConversionSnapshotAndUndo(t *testing.T) {
 			assertSmartlistHistory(t, s, job, "House", "", false)
 			result := job["result"].(map[string]any)
 			created := int64(result["playlist_id"].(float64))
-			if result["uuid"] != id || result["title"] != "House 3" || result["track_count"] != float64(1) {
+			if result["uuid"] != id || result["title"] != "House 4" || result["track_count"] != float64(1) {
 				t.Fatalf("result=%#v", result)
 			}
 			tree, err := db.ReadPlaylistTree(t.Context(), d)
@@ -87,6 +87,59 @@ func TestSmartlistConversionSnapshotAndUndo(t *testing.T) {
 	}
 }
 
+func TestSmartlistConversionReviewsNamedDestinationAndTracks(t *testing.T) {
+	s, lib := testAPI(t)
+	d, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec(`UPDATE Track SET title='House music',artist='Ada' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	doc := smartlist.Document{Match: "all", Rules: []smartlist.Rule{{Filter: "title", Condition: "contains", Value: "house"}}}
+	source, err := smartlist.Create(t.Context(), d, smartlist.CreateOptions{Title: "House", ParentID: 1, Document: doc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := smartlist.Create(t.Context(), d, smartlist.CreateOptions{Title: "Friday", Document: doc}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = s.RunOperation(t.Context(), "smartlist.convert.preview", json.RawMessage(fmt.Sprintf(`{"uuid":%q,"title":"Friday","parent_id":0}`, source)))
+	if progress.ErrorCode(err) != "smartlist_conversion_name_conflict" {
+		t.Fatalf("collision: %v", err)
+	}
+	_, _, err = s.RunOperation(t.Context(), "smartlist.convert.preview", json.RawMessage(fmt.Sprintf(`{"uuid":%q,"title":"Friday","parent_id":999}`, source)))
+	if progress.ErrorCode(err) != "smartlist_parent_not_found" {
+		t.Fatalf("missing destination: %v", err)
+	}
+	before := mixedNativeState(t, d)
+	draft := fmt.Sprintf(`{"uuid":%q,"title":"Friday set","parent_id":0}`, source)
+	preview := runAPIJob(t, s, "smartlist.convert.preview", draft)["result"].(map[string]any)
+	tracks := preview["tracks"].([]any)
+	if preview["title"] != "Friday set" || preview["parent_id"] != float64(0) || len(tracks) != 1 ||
+		tracks[0].(map[string]any)["title"] != "House music" || tracks[0].(map[string]any)["artist"] != "Ada" {
+		t.Fatalf("preview=%#v", preview)
+	}
+	apply := func(title string) string {
+		return fmt.Sprintf(`{"uuid":%q,"title":%q,"parent_id":0,"plan_token":%q}`, source, title, preview["plan_token"])
+	}
+	if _, _, err := s.RunOperation(t.Context(), "smartlist.convert", json.RawMessage(apply("Different"))); progress.ErrorCode(err) != "smartlist_conversion_changed" {
+		t.Fatalf("changed name: %v", err)
+	}
+	job := runAPIJob(t, s, "smartlist.convert", apply("Friday set"))
+	result := job["result"].(map[string]any)
+	created := int64(result["playlist_id"].(float64))
+	var parentID int64
+	if err := d.QueryRow(`SELECT parentListId FROM Playlist WHERE id=?`, created).Scan(&parentID); err != nil || parentID != 0 {
+		t.Fatalf("actual destination=%d, err=%v", parentID, err)
+	}
+	runAPIJob(t, s, "library.undo", fmt.Sprintf(`{"id":%q}`, job["history_id"]))
+	if after := mixedNativeState(t, d); after != before {
+		t.Fatal("Undo failed to restore the exact mixed sibling tree")
+	}
+}
+
 func TestSmartlistConversionProtectionAndRollback(t *testing.T) {
 	s, lib := testAPI(t)
 	d, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
@@ -101,7 +154,7 @@ func TestSmartlistConversionProtectionAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preview, err := smartlist.PreviewConversion(t.Context(), d, id, lib)
+	preview, err := smartlist.PreviewConversion(t.Context(), d, lib, smartlist.ConversionTarget{UUID: id})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +182,7 @@ func TestSmartlistConversionProtectionAndRollback(t *testing.T) {
 	if _, err := d.Exec(`UPDATE Smartlist SET rules='{"rv":99,"rules":[]}' WHERE listUuid=?`, id); err != nil {
 		t.Fatal(err)
 	}
-	_, err = smartlist.PreviewConversion(t.Context(), d, id, lib)
+	_, err = smartlist.PreviewConversion(t.Context(), d, lib, smartlist.ConversionTarget{UUID: id})
 	if progress.ErrorCode(err) != "smartlist_rules_unsupported" {
 		t.Fatalf("unknown rules guessed: %v", err)
 	}
@@ -146,7 +199,7 @@ func TestSmartlistConversionRefusesChangedAndEmptyMembership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preview, err := smartlist.PreviewConversion(t.Context(), d, id, lib)
+	preview, err := smartlist.PreviewConversion(t.Context(), d, lib, smartlist.ConversionTarget{UUID: id})
 	if err != nil || preview.CanApply {
 		t.Fatalf("preview=%#v err=%v", preview, err)
 	}

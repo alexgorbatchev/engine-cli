@@ -6,22 +6,37 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
 type ConversionPlan struct {
-	UUID       string `json:"uuid"`
-	Title      string `json:"title"`
-	ParentID   int64  `json:"parent_id"`
-	ParentPath string `json:"parent_path"`
-	TrackCount int    `json:"track_count"`
-	CanApply   bool   `json:"can_apply"`
-	PlanToken  string `json:"plan_token"`
+	UUID       string            `json:"uuid"`
+	Title      string            `json:"title"`
+	ParentID   int64             `json:"parent_id"`
+	ParentPath string            `json:"parent_path"`
+	TrackCount int               `json:"track_count"`
+	Tracks     []ConversionTrack `json:"tracks"`
+	CanApply   bool              `json:"can_apply"`
+	PlanToken  string            `json:"plan_token"`
+}
+
+type ConversionTrack struct {
+	ID     int64  `json:"id"`
+	Title  string `json:"title"`
+	Artist string `json:"artist"`
+}
+
+type ConversionTarget struct {
+	UUID     string `json:"uuid"`
+	Title    string `json:"title"`
+	ParentID *int64 `json:"parent_id"`
 }
 
 type ConversionOptions struct {
-	UUID      string `json:"uuid"`
+	ConversionTarget
 	PlanToken string `json:"plan_token"`
 }
 
@@ -34,27 +49,26 @@ type ConversionResult struct {
 
 type conversion struct {
 	plan      ConversionPlan
-	ids       []int64
 	inventory *db.SmartlistInventory
 }
 
 // PreviewConversion observes one snapshot, including the destination name and
 // membership. Applying always recomputes this plan before the first write.
-func PreviewConversion(ctx context.Context, d *sql.DB, id, libraryFolder string) (*ConversionPlan, error) {
+func PreviewConversion(ctx context.Context, d *sql.DB, libraryFolder string, target ConversionTarget) (*ConversionPlan, error) {
 	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	c, err := planConversion(ctx, tx, id, libraryFolder)
+	c, err := planConversion(ctx, tx, libraryFolder, target)
 	if err != nil {
 		return nil, err
 	}
 	return &c.plan, nil
 }
 
-func planConversion(ctx context.Context, d db.Reader, id, libraryFolder string) (*conversion, error) {
-	name, raw, err := read(ctx, d, id)
+func planConversion(ctx context.Context, d db.Reader, libraryFolder string, target ConversionTarget) (*conversion, error) {
+	name, raw, err := read(ctx, d, target.UUID)
 	if err != nil {
 		return nil, err
 	}
@@ -69,49 +83,98 @@ func planConversion(ctx context.Context, d db.Reader, id, libraryFolder string) 
 	if len(inventory.Issues) > 0 {
 		return nil, failure("smartlist_paths_damaged")
 	}
-	c := &conversion{plan: ConversionPlan{UUID: id}, inventory: inventory}
-	for _, row := range inventory.Saved {
-		if row.UUID == id {
-			c.plan.ParentPath = row.ParentPath
-			break
+	plan := ConversionPlan{UUID: target.UUID}
+	if target.ParentID == nil {
+		for _, row := range inventory.Saved {
+			if row.UUID == target.UUID {
+				plan.ParentPath = row.ParentPath
+				break
+			}
+		}
+		for _, row := range inventory.Playlists {
+			if row.Path == plan.ParentPath {
+				plan.ParentID = row.ID
+				break
+			}
+		}
+	} else {
+		plan.ParentID = *target.ParentID
+		for _, row := range inventory.Playlists {
+			if row.ID == plan.ParentID {
+				plan.ParentPath = row.Path
+				break
+			}
+		}
+		if plan.ParentID != 0 && plan.ParentPath == "" {
+			return nil, failure("smartlist_parent_not_found")
 		}
 	}
+	paths := make(map[string]bool, len(inventory.Playlists)+len(inventory.Saved))
 	for _, row := range inventory.Playlists {
-		if row.Path == c.plan.ParentPath {
-			c.plan.ParentID = row.ID
-			break
+		// Semicolons in titles can alias paths at another hierarchy depth.
+		paths[row.Path] = true
+	}
+	for _, row := range inventory.Saved {
+		if row.ParentPath == plan.ParentPath {
+			paths[row.ParentPath+row.Name+";"] = true
 		}
 	}
-	c.plan.Title = conversionName(name, c.plan.ParentPath, inventory.Playlists)
-	c.ids, err = MatchingIDs(ctx, d, id, libraryFolder)
+	plan.Title = strings.TrimSpace(target.Title)
+	if plan.Title == "" {
+		plan.Title = conversionName(name, plan.ParentPath, paths)
+	} else if paths[plan.ParentPath+plan.Title+";"] {
+		return nil, failure("smartlist_conversion_name_conflict")
+	}
+	ids, err := MatchingIDs(ctx, d, target.UUID, libraryFolder)
 	if err != nil {
 		return nil, err
 	}
-	c.plan.TrackCount = len(c.ids)
-	c.plan.CanApply = len(c.ids) > 0
+	plan.Tracks, err = conversionTracks(ctx, d, ids)
+	if err != nil {
+		return nil, err
+	}
+	plan.TrackCount = len(plan.Tracks)
+	plan.CanApply = plan.TrackCount > 0
 	encoded, err := json.Marshal(struct {
 		Plan  ConversionPlan
+		Name  string
 		Rules string
-		IDs   []int64
-	}{c.plan, raw, c.ids})
+	}{plan, name, raw})
 	if err != nil {
 		return nil, err
 	}
-	c.plan.PlanToken = fmt.Sprintf("%x", sha256.Sum256(encoded))
-	return c, nil
+	plan.PlanToken = fmt.Sprintf("%x", sha256.Sum256(encoded))
+	return &conversion{plan: plan, inventory: inventory}, nil
 }
 
-func conversionName(name, parentPath string, playlists []db.SmartlistPlaylist) string {
-	paths := make(map[string]bool, len(playlists))
-	for _, playlist := range playlists {
-		paths[playlist.Path] = true
+func conversionTracks(ctx context.Context, d db.Reader, ids []int64) ([]ConversionTrack, error) {
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
 	}
+	rows, err := d.QueryContext(ctx, `SELECT id, COALESCE(NULLIF(title, ''), filename, ''), COALESCE(artist, '')
+		FROM Track WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tracks := make([]ConversionTrack, 0, len(ids))
+	for rows.Next() {
+		var track ConversionTrack
+		if err := rows.Scan(&track.ID, &track.Title, &track.Artist); err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, track)
+	}
+	return tracks, rows.Err()
+}
+
+func conversionName(name, parentPath string, paths map[string]bool) string {
 	for suffix := 1; ; suffix++ {
 		candidate := name
 		if suffix > 1 {
 			candidate = fmt.Sprintf("%s %d", name, suffix)
 		}
-		// Semicolons in titles can alias paths at another hierarchy depth.
 		if !paths[parentPath+candidate+";"] {
 			return candidate
 		}
@@ -124,8 +187,12 @@ func Convert(ctx context.Context, d *sql.DB, libraryFolder string, opts Conversi
 		return nil, err
 	}
 	defer tx.Rollback()
-	c, err := planConversion(ctx, tx, opts.UUID, libraryFolder)
+	c, err := planConversion(ctx, tx, libraryFolder, opts.ConversionTarget)
 	if err != nil {
+		switch progress.ErrorCode(err) {
+		case "smartlist_conversion_name_conflict", "smartlist_parent_not_found":
+			return nil, failure("smartlist_conversion_changed")
+		}
 		return nil, err
 	}
 	if opts.PlanToken == "" || opts.PlanToken != c.plan.PlanToken {
@@ -147,8 +214,8 @@ func Convert(ctx context.Context, d *sql.DB, libraryFolder string, opts Conversi
 			}
 		}
 	}
-	for _, track := range c.ids {
-		if _, err := db.AddTrackToPlaylist(ctx, tx, id, track); err != nil {
+	for _, track := range c.plan.Tracks {
+		if _, err := db.AddTrackToPlaylist(ctx, tx, id, track.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -162,5 +229,5 @@ func Convert(ctx context.Context, d *sql.DB, libraryFolder string, opts Conversi
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &ConversionResult{UUID: opts.UUID, PlaylistID: id, Title: c.plan.Title, TrackCount: len(c.ids)}, nil
+	return &ConversionResult{UUID: opts.UUID, PlaylistID: id, Title: c.plan.Title, TrackCount: c.plan.TrackCount}, nil
 }

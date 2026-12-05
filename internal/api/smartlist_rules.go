@@ -22,9 +22,9 @@ type getSmartlistParams struct {
 
 func (s *Server) smartlistRuleOperations() []operation {
 	return []operation{
-		defineCollectionRead("smartlist.convert.preview", []string{"uuid"}, func(ctx context.Context, p getSmartlistParams) (any, error) {
+		defineCollectionRead("smartlist.convert.preview", []string{"uuid"}, func(ctx context.Context, p smartlist.ConversionTarget) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
-				return smartlist.PreviewConversion(ctx, d, p.UUID, s.config.LibraryDir)
+				return smartlist.PreviewConversion(ctx, d, s.config.LibraryDir, p)
 			})
 		}),
 		define("smartlist.convert", true, []string{"uuid", "plan_token"}, func(ctx context.Context, p smartlist.ConversionOptions) (any, error) {

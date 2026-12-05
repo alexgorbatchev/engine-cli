@@ -13,11 +13,11 @@ func TestConversionUsesNativeOriginsAndStableMembershipOrder(t *testing.T) {
 	if _, err := d.Exec(`INSERT INTO Track(id,title,originTrackId,originDatabaseUuid) VALUES(9,'House C',44,'other'),(2,'House B',88,'source'),(1,'House A',99,'source'),(3,'Techno',22,'other')`); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := PreviewConversion(t.Context(), d, id, t.TempDir())
+	preview, err := PreviewConversion(t.Context(), d, t.TempDir(), ConversionTarget{UUID: id})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := Convert(t.Context(), d, t.TempDir(), ConversionOptions{UUID: id, PlanToken: preview.PlanToken})
+	result, err := Convert(t.Context(), d, t.TempDir(), ConversionOptions{ConversionTarget: ConversionTarget{UUID: id}, PlanToken: preview.PlanToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,12 +45,12 @@ func TestConversionStaleNameAndRuleRevision(t *testing.T) {
 			if _, err := d.Exec(`INSERT INTO Track(id,title,originTrackId,originDatabaseUuid) VALUES(1,'House',1,'source')`); err != nil {
 				t.Fatal(err)
 			}
-			preview, err := PreviewConversion(t.Context(), d, id, t.TempDir())
+			preview, err := PreviewConversion(t.Context(), d, t.TempDir(), ConversionTarget{UUID: id})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if change == "name" {
-				if _, err := db.CreatePlaylist(t.Context(), d, "House", 0, false); err != nil {
+				if _, err := db.CreatePlaylist(t.Context(), d, preview.Title, 0, false); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -58,7 +58,7 @@ func TestConversionStaleNameAndRuleRevision(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, err = Convert(t.Context(), d, t.TempDir(), ConversionOptions{UUID: id, PlanToken: preview.PlanToken})
+			_, err = Convert(t.Context(), d, t.TempDir(), ConversionOptions{ConversionTarget: ConversionTarget{UUID: id}, PlanToken: preview.PlanToken})
 			requireCode(t, err, "smartlist_conversion_changed")
 		})
 	}
@@ -79,11 +79,11 @@ func TestConversionAmbiguousPath(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	p, e := PreviewConversion(t.Context(), d, id, t.TempDir())
+	p, e := PreviewConversion(t.Context(), d, t.TempDir(), ConversionTarget{UUID: id})
 	if e != nil {
 		t.Fatal(e)
 	}
-	result, e := Convert(t.Context(), d, t.TempDir(), ConversionOptions{UUID: id, PlanToken: p.PlanToken})
+	result, e := Convert(t.Context(), d, t.TempDir(), ConversionOptions{ConversionTarget: ConversionTarget{UUID: id}, PlanToken: p.PlanToken})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -105,14 +105,14 @@ func TestConversionRollsBackInvalidFinalLinks(t *testing.T) {
 	if _, err := d.Exec(`INSERT INTO Track(id,title,originTrackId,originDatabaseUuid) VALUES(1,'House',1,'source')`); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := PreviewConversion(t.Context(), d, id, t.TempDir())
+	preview, err := PreviewConversion(t.Context(), d, t.TempDir(), ConversionTarget{UUID: id})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Exec(`CREATE TRIGGER corrupt_conversion AFTER INSERT ON Playlist BEGIN UPDATE Smartlist SET parentPlaylistPath='missing;'; END`); err != nil {
 		t.Fatal(err)
 	}
-	_, err = Convert(t.Context(), d, t.TempDir(), ConversionOptions{UUID: id, PlanToken: preview.PlanToken})
+	_, err = Convert(t.Context(), d, t.TempDir(), ConversionOptions{ConversionTarget: ConversionTarget{UUID: id}, PlanToken: preview.PlanToken})
 	requireCode(t, err, "smartlist_paths_damaged")
 	inventory, err := db.ReadSmartlistInventoryFrom(t.Context(), d)
 	if err != nil {
