@@ -98,7 +98,7 @@ func (s *Server) playedSessions(w http.ResponseWriter, r *http.Request) {
 		if err := library.Close(); err != nil {
 			return nil, err
 		}
-		return playhistory.List(ctx, s.config.LibraryDir)
+		return playhistory.Search(ctx, s.config.LibraryDir, r.URL.Query().Get("q"))
 	})
 	if err != nil {
 		writeHistoryError(w, err)

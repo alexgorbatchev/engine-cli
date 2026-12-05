@@ -1490,6 +1490,9 @@ Engine DJ records played sets in `Database2/hm.db`, beside the library's `m.db`.
 | `timezone` | IANA zone ID Engine recorded, or empty |
 | `drive` | Name of the drive the session was played from, or empty for this computer |
 | `track_count` | Number of recorded plays, including repeats |
+| `last_play_time` | Final recorded track start in Unix seconds, or `null` when no play was recorded at or after the session start |
+
+Engine history only records the start of each play. `GET /v1/sessions?q=…` narrows the list to saved set titles or to tracks whose recorded title and artist match all search words, using case-insensitive search. A search returns ordinary session summaries and does not resolve library tracks or request individual session details.
 
 `GET /v1/sessions/{id}` and `session.inspect` add `entries` in Engine's play order (start time, then ID). Each entry has a one-based `position`, the played copy's `title`, `artist`, and `length`, `played_at` in Unix seconds, `status` (`available` or `missing`), and `track_id` for available plays. `played_at` is `null` for sessions without a timezone, which Engine shows without times. Both routes are also available under `/v1/libraries/{key}`, share the collection read barrier, and remain available while Desktop is running. Missing history returns `404 play_history_unavailable`, a missing or deleted session `404 session_not_found`, a malformed ID `400 invalid_session`, and an unreadable history database `503 play_history_unreadable`.
 

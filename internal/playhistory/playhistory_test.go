@@ -71,8 +71,8 @@ func TestListFollowsEngineHistoryOrderTitlesAndVisibility(t *testing.T) {
 	start := func(v int64) *int64 { return &v }
 	want := []Session{
 		{ID: 4, Title: local, StartTime: start(1700003600), TrackCount: 0},
-		{ID: 2, Title: "14/11/2023 15:13 (Los_Angeles)", StartTime: start(1700003600), Timezone: "America/Los_Angeles", Drive: "USB", TrackCount: 1},
-		{ID: 1, Title: "Warm-up", IsTitled: true, StartTime: start(1700000000), Timezone: "Europe/Berlin", TrackCount: 2},
+		{ID: 2, Title: "14/11/2023 15:13 (Los_Angeles)", StartTime: start(1700003600), LastPlayTime: start(1700003700), Timezone: "America/Los_Angeles", Drive: "USB", TrackCount: 1},
+		{ID: 1, Title: "Warm-up", IsTitled: true, StartTime: start(1700000000), LastPlayTime: start(1700000400), Timezone: "Europe/Berlin", TrackCount: 2},
 		{ID: 6, Timezone: "UTC"},
 		{ID: 5, Title: "Undated", IsTitled: true, Timezone: "UTC"},
 	}

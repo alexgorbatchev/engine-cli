@@ -42,6 +42,27 @@ func decodeBody(t *testing.T, body []byte) map[string]any {
 	return value
 }
 
+func TestPlayedSessionSearchMatchesSavedTitlesAndRecordedTracks(t *testing.T) {
+	s, root := playedAPI(t)
+	historytest.Write(t, root, `
+		UPDATE Track SET title = 'Écho 100%' WHERE id = 10;
+		INSERT INTO Historylist(id,title,startTime,timezone,isDeleted) VALUES(3,'Quiet night',1700010000,'UTC',0);`)
+	for query, want := range map[string]int64{
+		"friDAY": 1, "%C3%A9CHO+artist": 1, "100%25": 1, "QUIET+night": 3, "other+gone": 1,
+		"REMOVED": 0, "100_": 0, "echo+quiet": 0,
+	} {
+		w := requestAPI(t, s, http.MethodGet, "/v1/sessions?q="+query, "")
+		var got playhistory.Sessions
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.Available {
+			t.Fatalf("search %q: %d %s", query, w.Code, w.Body)
+		}
+		if want == 0 && len(got.Sessions) == 0 || want != 0 && len(got.Sessions) == 1 && got.Sessions[0].ID == want {
+			continue
+		}
+		t.Fatalf("search %q = %+v, want %d", query, got.Sessions, want)
+	}
+}
+
 func errorCode(t *testing.T, body []byte) any {
 	t.Helper()
 	failure, _ := decodeBody(t, body)["error"].(map[string]any)
@@ -71,7 +92,7 @@ func TestPlayedSessionRoutesReadHistoryWithCodedFailures(t *testing.T) {
 	w = requestAPI(t, s, http.MethodGet, "/v1/sessions", "")
 	list := decodeBody(t, w.Body.Bytes())
 	sessions := list["sessions"].([]any)
-	if w.Code != http.StatusOK || list["available"] != true || len(sessions) != 1 || sessions[0].(map[string]any)["track_count"] != float64(3) {
+	if w.Code != http.StatusOK || list["available"] != true || len(sessions) != 1 || sessions[0].(map[string]any)["track_count"] != float64(3) || sessions[0].(map[string]any)["last_play_time"] != float64(1700000300) {
 		t.Fatalf("sessions: %d %s", w.Code, w.Body)
 	}
 	w = requestAPI(t, s, http.MethodGet, "/v1/sessions/1", "")

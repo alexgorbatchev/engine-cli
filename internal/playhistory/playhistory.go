@@ -36,10 +36,12 @@ type Session struct {
 	Title    string `json:"title"`
 	IsTitled bool   `json:"is_titled"`
 	// StartTime is in Unix seconds; null when Engine recorded no start.
-	StartTime  *int64 `json:"start_time"`
-	Timezone   string `json:"timezone"`
-	Drive      string `json:"drive"`
-	TrackCount int    `json:"track_count"`
+	StartTime *int64 `json:"start_time"`
+	// LastPlayTime is the final recorded track start. The history database does not record when playback ended.
+	LastPlayTime *int64 `json:"last_play_time"`
+	Timezone     string `json:"timezone"`
+	Drive        string `json:"drive"`
+	TrackCount   int    `json:"track_count"`
 }
 
 // Sessions lists played sets newest first. Available is false when the library
@@ -103,6 +105,11 @@ func Open(libraryDir string) (*sql.DB, error) {
 
 // List reads the library's sessions without changing either database.
 func List(ctx context.Context, libraryDir string) (*Sessions, error) {
+	return Search(ctx, libraryDir, "")
+}
+
+// Search reads sets by saved title or a track's recorded title and artist without resolving library tracks.
+func Search(ctx context.Context, libraryDir, query string) (*Sessions, error) {
 	history, err := Open(libraryDir)
 	if err != nil || history == nil {
 		return &Sessions{Sessions: []Session{}}, err
@@ -111,6 +118,12 @@ func List(ctx context.Context, libraryDir string) (*Sessions, error) {
 	sessions, err := readSessions(ctx, history, 0)
 	if err != nil {
 		return nil, unreadable(err)
+	}
+	if terms := searchTerms(query); len(terms) > 0 {
+		sessions, err = filterSessions(ctx, history, sessions, terms)
+		if err != nil {
+			return nil, unreadable(err)
+		}
 	}
 	return &Sessions{Available: true, Sessions: sessions}, nil
 }
@@ -160,9 +173,10 @@ func unreadable(err error) error {
 func readSessions(ctx context.Context, history db.Querier, id int64) ([]Session, error) {
 	// Engine's list skips sessions without a start time.
 	rows, err := history.QueryContext(ctx, `SELECT l.id, l.title, l.startTime, l.timezone, COALESCE(l.originDriveName, ''),
-		(SELECT COUNT(*) FROM HistorylistEntity e WHERE e.listId = l.id)
-		FROM Historylist l WHERE l.isDeleted = 0 AND l.startTime IS NOT NULL AND (? = 0 OR l.id = ?)
-		ORDER BY l.startTime DESC, l.id DESC`, id, id)
+		COUNT(e.id), MAX(e.startTime)
+		FROM Historylist l LEFT JOIN HistorylistEntity e ON e.listId = l.id
+		WHERE l.isDeleted = 0 AND l.startTime IS NOT NULL AND (? = 0 OR l.id = ?)
+		GROUP BY l.id ORDER BY l.startTime DESC, l.id DESC`, id, id)
 	if err != nil {
 		return nil, err
 	}
@@ -172,12 +186,16 @@ func readSessions(ctx context.Context, history db.Querier, id int64) ([]Session,
 		var s Session
 		var title, zone sql.NullString
 		var start int64
-		if err := rows.Scan(&s.ID, &title, &start, &zone, &s.Drive, &s.TrackCount); err != nil {
+		var last sql.NullInt64
+		if err := rows.Scan(&s.ID, &title, &start, &zone, &s.Drive, &s.TrackCount, &last); err != nil {
 			return nil, err
 		}
 		s.Timezone = zone.String
 		if start > 0 {
 			s.StartTime = &start
+			if last.Valid && last.Int64 >= start {
+				s.LastPlayTime = &last.Int64
+			}
 		}
 		s.IsTitled = title.Valid && title.String != ""
 		s.Title = title.String
