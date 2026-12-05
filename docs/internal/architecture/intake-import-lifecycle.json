@@ -247,6 +247,16 @@
         "ObserveEntries retains exclusive ownership while handing History entries to intake reconciliation. It is not the shared read lease. Intake preparation/import states and their recovery transitions do not change.",
         "Committed source evidence d3de75b98ba479484d49b0779087f080cb641820: internal/history/smartlist_read_lock.go:26–113; internal/history/history.go:73–101; internal/history/history_lock.go:13–58; internal/history/observe_entries.go:18–58. Historical source pins and existing graph topology remain unchanged."
       ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Reviewed batch and one Undo",
+      "items": [
+        "A reviewed batch binds up to 500 ordered queue items, their retained audio and one optional destination. The destination can be an existing playlist or a new top-level playlist.",
+        "The queue records all intents before audio installation. A single Engine transaction adds the tracks, any new playlist, and its membership. A known rollback clears the installation and returns every queue item to staged. An uncertain commit retains recovery evidence.",
+        "All exact track receipts share one History ID and publish together before the After snapshot. Reconciliation applies the resulting queue statuses together. One Undo reverses the Engine changes while retaining the source versions and receipts.",
+        "Committed source evidence f0d49e699a896be9f52eb0586255134ea892162e: internal/intake/import_batch.go:76–168; internal/staging/import_retained_batch.go:22–103; internal/intake/import.go:233–285; internal/intake/store.go:67–100. Behavioral evidence: internal/api/intake_batch_import_test.go:13–91 and internal/intake/store_migration_test.go:11–75."
+      ]
     }
   ]
 }

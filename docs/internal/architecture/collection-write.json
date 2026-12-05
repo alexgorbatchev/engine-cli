@@ -686,6 +686,16 @@
         "History preserves the original before publication. A native transaction prepares the matching Track fields, publishes the audio beside the original and syncs the directory, then commits. An interrupted publication retains pending recovery. Undo restores the original audio and database fields.",
         "Committed source evidence 036e1a2bc4fe9e96742f719456e88d73d3998c37: internal/api/upgrade.go; internal/track/upgrade_review.go; internal/track/upgrade_publish.go; internal/api/upgrade_refusal_test.go."
       ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Reviewed batch and one Undo",
+      "items": [
+        "A reviewed batch binds up to 500 ordered queue items, their retained audio and one optional destination. The destination can be an existing playlist or a new top-level playlist.",
+        "The queue records all intents before audio installation. A single Engine transaction adds the tracks, any new playlist, and its membership. A known rollback clears the installation and returns every queue item to staged. An uncertain commit retains recovery evidence.",
+        "All exact track receipts share one History ID and publish together before the After snapshot. Reconciliation applies the resulting queue statuses together. One Undo reverses the Engine changes while retaining the source versions and receipts.",
+        "Committed source evidence f0d49e699a896be9f52eb0586255134ea892162e: internal/intake/import_batch.go:76\u2013168; internal/staging/import_retained_batch.go:22\u2013103; internal/intake/import.go:233\u2013285; internal/intake/store.go:67\u2013100. Behavioral evidence: internal/api/intake_batch_import_test.go:13\u201391 and internal/intake/store_migration_test.go:11\u201375."
+      ]
     }
   ]
 }
