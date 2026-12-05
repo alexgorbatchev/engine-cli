@@ -14,6 +14,9 @@ import (
 )
 
 func normalizeExport(opts ExportOptions) (ExportOptions, error) {
+	if len(opts.ResumeNames) > 0 {
+		return opts, folderResumeChanged()
+	}
 	if opts.Path == "" {
 		return opts, playlistFileError("playlist_export_target", "choose a destination file")
 	}

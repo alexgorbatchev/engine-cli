@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -26,6 +27,15 @@ type Options struct {
 	Name      string   `json:"name"`
 	DryRun    bool     `json:"dry_run"`
 	PlanToken string   `json:"plan_token"`
+	Resume    *Resume  `json:"resume,omitempty"`
+}
+
+// Resume carries the exact inputs for continuing a stopped export on its destination.
+type Resume struct {
+	Target      string  `json:"target"`
+	Remaining   []int64 `json:"remaining"`
+	Retained    []int64 `json:"retained"`
+	Fingerprint string  `json:"fingerprint"`
 }
 
 type TrackFailure struct {
@@ -53,6 +63,7 @@ type Report struct {
 	Playlists   int            `json:"playlists"`
 	LeftOut     []PlanEntry    `json:"left_out"`
 	Failures    []TrackFailure `json:"failures,omitempty"`
+	Resume      *Resume        `json:"resume,omitempty"`
 }
 
 const (
@@ -72,22 +83,27 @@ func Export(ctx context.Context, opts Options) (*Report, error) {
 		return nil, err
 	}
 	plan := r.plan
-	if opts.PlanToken != "" && opts.PlanToken != plan.PlanToken {
+	if (opts.Resume != nil || opts.PlanToken != "") && opts.PlanToken != plan.PlanToken {
 		return nil, &progress.Error{Code: staleCode, Cause: errors.New("the library or scope changed since the export was reviewed")}
 	}
-	if plan.ExportCount == 0 {
+	if plan.ExportCount <= len(plan.Retained) {
 		return nil, &progress.Error{Code: nothingCode, Cause: errors.New("nothing in this scope can be exported")}
 	}
 	if plan.FreeBytes != nil && plan.CopyBytes > *plan.FreeBytes {
 		return nil, &progress.Error{Code: spaceCode, Cause: fmt.Errorf("the export needs %d bytes; the destination has %d free", plan.CopyBytes, *plan.FreeBytes)}
 	}
 	library, entries := r.exportLibrary()
-	state, err := djsync.LoadState(filepath.Join(plan.Target, ".sync_state.json"))
+	remapped, mappings := djsync.RemapLibrary(&library, plan.Target)
+	if err := djsync.ValidateMappings(mappings); err != nil {
+		return nil, err
+	}
+	retained, err := verifyRetained(ctx, r.retained, entries, mappings)
 	if err != nil {
 		return nil, err
 	}
-	remapped, mappings := djsync.RemapLibrary(&library, plan.Target)
-	if err := djsync.ValidateMappings(mappings); err != nil {
+	included := maps.Clone(retained)
+	state, err := djsync.LoadState(filepath.Join(plan.Target, ".sync_state.json"))
+	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(plan.Target, 0755); err != nil {
@@ -99,16 +115,23 @@ func Export(ctx context.Context, opts Options) (*Report, error) {
 			report.LeftOut = append(report.LeftOut, entry)
 		}
 	}
-	included := make(map[int]bool)
+	report.Existing = len(included)
 	var failures error
 	var done int64
+	next := len(mappings)
 	for i, mapping := range mappings {
+		if included[mapping.SongID] {
+			done += mapping.Size
+			continue
+		}
 		if err := ctx.Err(); err != nil {
+			next = i
 			failures = errors.Join(failures, err)
 			break
 		}
 		status, err := copyTrack(ctx, mapping, copyProgress(ctx, mapping, copyPosition{index: i, total: len(mappings), done: done, all: plan.ExportBytes}))
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			next = i
 			state.SetTrackStatus(mapping.SourcePath, djsync.StatusPending, mapping.TargetPath, mapping.Size)
 			failures = errors.Join(failures, err)
 			break
@@ -140,7 +163,18 @@ func Export(ctx context.Context, opts Options) (*Report, error) {
 	}
 	report.Exported = report.Copied + report.Existing
 	progress.Stage(ctx, "migrate.xml", 98)
-	return report, errors.Join(failures, state.Save(), exportXML(report.XML, remapped, included))
+	saveErr := state.Save()
+	if err := checkResumeDestination(plan.XML, opts.Resume); err != nil {
+		return report, errors.Join(failures, saveErr, err)
+	}
+	fingerprint, err := exportXML(report.XML, remapped, included, retained)
+	if err != nil {
+		return report, errors.Join(failures, saveErr, err)
+	}
+	if next < len(mappings) && saveErr == nil {
+		report.Resume = continuation(plan.Target, fingerprint, entries, mappings, included, next)
+	}
+	return report, errors.Join(failures, saveErr)
 }
 
 // exportLibrary is the reviewed tracks the export carries, in plan order, with

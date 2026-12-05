@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
 	"net/url"
@@ -12,7 +13,7 @@ import (
 	"github.com/nateranda/djtools/rbxml"
 )
 
-func exportXML(path string, library lib.Library, included map[int]bool) error {
+func exportXML(path string, library lib.Library, included, retained map[int]bool) (string, error) {
 	songs := library.Songs
 	library.Songs = nil
 	locations := make(map[int]string)
@@ -23,6 +24,10 @@ func exportXML(path string, library lib.Library, included map[int]bool) error {
 		}
 		info, err := os.Stat(song.Path)
 		if err != nil || !info.Mode().IsRegular() {
+			if retained[song.SongID] {
+				return "", resumeError("a previously exported track disappeared from the destination")
+			}
+			delete(included, song.SongID)
 			continue
 		}
 		locations[song.SongID] = (&url.URL{Scheme: "file", Host: "localhost", Path: filepath.ToSlash(song.Path)}).String()
@@ -32,7 +37,7 @@ func exportXML(path string, library lib.Library, included map[int]bool) error {
 	library.Playlists = filterPlaylists(library.Playlists, available)
 	doc, err := rbxml.FromLibrary(&library, rbxml.ExportOptions{UseUTC: true})
 	if err != nil {
-		return fmt.Errorf("converting Rekordbox XML: %w", err)
+		return "", fmt.Errorf("converting Rekordbox XML: %w", err)
 	}
 	// The exporter otherwise shortens long paths independently of copied audio.
 	for i := range doc.Collection.Tracks {
@@ -42,9 +47,13 @@ func exportXML(path string, library lib.Library, included map[int]bool) error {
 	}
 	data, err := xml.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return err
+		return "", err
 	}
-	return djsync.WriteAtomic(path, append([]byte(xml.Header), data...))
+	data = append([]byte(xml.Header), data...)
+	if err := djsync.WriteAtomic(path, data); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
 func filterPlaylists(playlists []lib.Playlist, included map[int]bool) []lib.Playlist {

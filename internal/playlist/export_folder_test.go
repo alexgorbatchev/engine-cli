@@ -2,6 +2,7 @@ package playlist
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -197,5 +198,56 @@ func TestChooseFolderPathModeFallsBackToAbsoluteAcrossVolumes(t *testing.T) {
 	}
 	if got := exportFileBase(strings.Repeat("é", 300)); len([]rune(got)) != 200 {
 		t.Fatalf("long base=%d runes", len([]rune(got)))
+	}
+}
+
+func TestFolderExportContinuesOnlyTheUnwrittenPlaylists(t *testing.T) {
+	d, root, _ := exportFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	next, err := db.CreatePlaylist(ctx, d, "Next set", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddTrackToPlaylist(ctx, d, next, 2); err != nil {
+		t.Fatal(err)
+	}
+	opts := ExportOptions{Folder: t.TempDir()}
+	plan, err := PreviewFolderExport(ctx, d, root, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.PlanToken = plan.PlanToken
+	ctx = progress.WithReporter(ctx, func(event progress.Event) {
+		if event.Phase == "playlist.export" && event.Processed != nil && *event.Processed == 1 {
+			cancel()
+		}
+	})
+	stopped, err := ApplyFolderExport(ctx, d, root, opts)
+	if !errors.Is(err, context.Canceled) || stopped.FileCount != 1 ||
+		!slices.Equal(stopped.RemainingPlaylists, []int64{next}) || stopped.RemainingTrackList ||
+		!slices.Equal(stopped.RemainingNames, []string{"Next set.m3u8"}) ||
+		stopped.Source != plan.Source || stopped.Encoding != plan.Encoding || stopped.PathMode != plan.PathMode {
+		t.Fatalf("stopped result: %+v, %v", stopped, err)
+	}
+	ctx = context.Background()
+	opts.Identifiers = []string{fmt.Sprint(next)}
+	opts.ResumeNames = stopped.RemainingNames
+	opts.Encoding, opts.PathMode = stopped.Encoding, stopped.PathMode
+	plan, err = PreviewFolderExport(ctx, d, root, opts)
+	if err != nil || len(plan.Files) != 1 || plan.Files[0].Title != "Next set" {
+		t.Fatalf("resume review: %+v, %v", plan, err)
+	}
+	opts.PlanToken = plan.PlanToken
+	finished, err := ApplyFolderExport(ctx, d, root, opts)
+	if err != nil || finished.FileCount != 1 || len(finished.RemainingPlaylists) != 0 {
+		t.Fatalf("finished result: %+v, %v", finished, err)
+	}
+	if _, err := PreviewFolderExport(ctx, d, root, opts); progress.ErrorCode(err) != "playlist_export_resume_changed" {
+		t.Fatalf("replaying the stopped receipt: %v", err)
+	}
+	entries, err := os.ReadDir(opts.Folder)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("finished folder: %v, %v", entries, err)
 	}
 }

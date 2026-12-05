@@ -35,6 +35,7 @@ type ExportOptions struct {
 	SkipUnavailable bool     `json:"skip_unavailable"`
 	DryRun          bool     `json:"dry_run"`
 	PlanToken       string   `json:"plan_token"`
+	ResumeNames     []string `json:"resume_names,omitempty"`
 }
 
 // ExportEntry describes one saved membership, including unavailable media.

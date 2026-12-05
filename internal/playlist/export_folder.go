@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
 // Path mode reasons for a folder export whose path mode was left to Engine.
@@ -69,11 +70,18 @@ type ExportFolderPlan struct {
 // ExportFolderResult reports the files written, including those written before
 // a failure stopped the export.
 type ExportFolderResult struct {
-	Folder        string         `json:"folder"`
-	Files         []ExportResult `json:"files"`
-	FileCount     int            `json:"file_count"`
-	ExportedCount int            `json:"exported_count"`
-	SkippedCount  int            `json:"skipped_count"`
+	Folder             string         `json:"folder"`
+	Source             string         `json:"source"`
+	Encoding           string         `json:"encoding"`
+	PathMode           string         `json:"path_mode"`
+	SkipUnavailable    bool           `json:"skip_unavailable"`
+	Files              []ExportResult `json:"files"`
+	FileCount          int            `json:"file_count"`
+	ExportedCount      int            `json:"exported_count"`
+	SkippedCount       int            `json:"skipped_count"`
+	RemainingPlaylists []int64        `json:"remaining_playlists,omitempty"`
+	RemainingTrackList bool           `json:"remaining_track_list,omitempty"`
+	RemainingNames     []string       `json:"remaining_names,omitempty"`
 }
 
 type folderReview struct {
@@ -140,14 +148,20 @@ func buildFolderReview(ctx context.Context, tx *sql.Tx, in folderInput) (*folder
 		return nil, err
 	}
 	opts := in.opts
+	if len(opts.ResumeNames) > 0 && (len(opts.ResumeNames) != len(targets) || (len(opts.Identifiers) == 0 && len(opts.Tracks) == 0)) {
+		return nil, folderResumeChanged()
+	}
 	plan := &ExportFolderPlan{Source: in.root, Folder: opts.Folder, Encoding: opts.Encoding, PathMode: opts.PathMode, SkipUnavailable: opts.SkipUnavailable, Playlists: exportTree(in.tree, included), Files: []ExportFile{}}
 	if plan.PathMode == "" {
 		plan.PathMode, plan.PathModeReason = chooseFolderPathMode(in.root, opts.Folder, targets)
 	}
 	used := map[string]bool{}
 	var members [][]exportMember
-	for _, target := range targets {
+	for i, target := range targets {
 		name, requested := freeExportName(opts.Folder, target.title, in.ext, used)
+		if len(opts.ResumeNames) > 0 && name != opts.ResumeNames[i] {
+			return nil, folderResumeChanged()
+		}
 		file := ExportFile{PlaylistID: target.id, Title: target.title, Name: name, RequestedName: requested, Path: filepath.Join(opts.Folder, name), Entries: []ExportEntry{}}
 		fileOpts := opts
 		fileOpts.Path, fileOpts.PathMode = file.Path, plan.PathMode
@@ -184,6 +198,10 @@ func buildFolderReview(ctx context.Context, tx *sql.Tx, in folderInput) (*folder
 	}
 	plan.PlanToken = token
 	return &folderReview{plan: plan, outputs: outputs}, nil
+}
+
+func folderResumeChanged() error {
+	return playlistFileError("playlist_export_resume_changed", "the remaining playlist file names changed since the export stopped")
 }
 
 // folderTargets resolves the scope: a track list under its name, the listed
@@ -429,15 +447,29 @@ func ApplyFolderExport(ctx context.Context, d *sql.DB, root string, opts ExportO
 	if !plan.CanApply {
 		return nil, playlistFileError("playlist_export_unavailable", "resolve unavailable media or explicitly review skipping it")
 	}
-	result := &ExportFolderResult{Folder: plan.Folder, Files: []ExportResult{}}
+	result := &ExportFolderResult{
+		Folder: plan.Folder, Source: plan.Source, Encoding: plan.Encoding,
+		PathMode: plan.PathMode, SkipUnavailable: plan.SkipUnavailable, Files: []ExportResult{},
+	}
 	for i, file := range plan.Files {
 		if err := publishExport(ctx, file.Path, review.outputs[i]); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				for _, remaining := range plan.Files[i:] {
+					result.RemainingNames = append(result.RemainingNames, remaining.Name)
+					if remaining.PlaylistID == 0 {
+						result.RemainingTrackList = true
+					} else {
+						result.RemainingPlaylists = append(result.RemainingPlaylists, remaining.PlaylistID)
+					}
+				}
+			}
 			return result, err
 		}
 		result.Files = append(result.Files, ExportResult{PlaylistID: file.PlaylistID, Path: file.Path, Encoding: plan.Encoding, PathMode: plan.PathMode, ExportedCount: file.ExportedCount, SkippedCount: file.UnavailableCount})
 		result.FileCount++
 		result.ExportedCount += file.ExportedCount
 		result.SkippedCount += file.UnavailableCount
+		progress.Item(ctx, "playlist.export", i+1, len(plan.Files))
 	}
 	return result, nil
 }

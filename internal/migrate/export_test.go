@@ -221,7 +221,7 @@ func TestXMLKeepsExactLongURIsAndFiltersRemovedAudio(t *testing.T) {
 	}
 	library := lib.Library{Songs: []lib.Song{{SongID: 1, Path: audio}, {SongID: 2, Path: filepath.Join(dir, "missing.mp3")}}, Playlists: []lib.Playlist{{Name: "Set", Songs: []int{1, 2}}}}
 	path := filepath.Join(t.TempDir(), "rekordbox.xml")
-	if err := exportXML(path, library, map[int]bool{1: true, 2: true}); err != nil {
+	if _, err := exportXML(path, library, map[int]bool{1: true, 2: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	doc, err := rbxml.OpenDocument(path)
@@ -249,7 +249,7 @@ func TestXMLPreservesZeroAndSparseTrackIDsAndKeys(t *testing.T) {
 	}
 	path := filepath.Join(dir, "rekordbox.xml")
 	library := lib.Library{Songs: songs, Playlists: []lib.Playlist{{Name: "Ordered", Songs: []int{7, 0, 41}}}}
-	if err := exportXML(path, library, map[int]bool{0: true, 7: true, 41: true}); err != nil {
+	if _, err := exportXML(path, library, map[int]bool{0: true, 7: true, 41: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	doc, err := rbxml.OpenDocument(path)

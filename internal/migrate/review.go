@@ -78,9 +78,10 @@ type Plan struct {
 	PresentBytes  int64          `json:"present_bytes"`
 	CopyBytes     int64          `json:"copy_bytes"`
 	// FreeBytes is the destination volume's free space; nil when it cannot be read.
-	FreeBytes *int64 `json:"free_bytes"`
-	CanApply  bool   `json:"can_apply"`
-	PlanToken string `json:"plan_token"`
+	FreeBytes *int64  `json:"free_bytes"`
+	CanApply  bool    `json:"can_apply"`
+	PlanToken string  `json:"plan_token"`
+	Retained  []int64 `json:"retained,omitempty"`
 }
 
 type scope struct {
@@ -102,8 +103,9 @@ type review struct {
 	library lib.Library
 	songs   map[int64]*lib.Song
 	// songOf maps each in-scope track to its djtools song.
-	songOf map[int64]int64
-	scope  scope
+	songOf   map[int64]int64
+	scope    scope
+	retained map[int64]bool
 }
 
 // Review computes an export plan without writing anything.
@@ -118,6 +120,12 @@ func Review(ctx context.Context, opts Options) (*Plan, error) {
 func buildReview(ctx context.Context, opts Options) (*review, error) {
 	source, target, err := resolveLocations(opts)
 	if err != nil {
+		return nil, err
+	}
+	if opts.Resume != nil && opts.Resume.Target != target {
+		return nil, resumeError("continue the export at its original destination")
+	}
+	if err := checkResumeDestination(filepath.Join(target, "rekordbox.xml"), opts.Resume); err != nil {
 		return nil, err
 	}
 	progress.Stage(ctx, "migrate.read", 1)
@@ -151,7 +159,12 @@ func buildReview(ctx context.Context, opts Options) (*review, error) {
 	for _, track := range tracks {
 		byID[track.id] = track
 	}
-	for _, id := range scopedTracks(observed, s) {
+	ids, retained, err := resumeScope(scopedTracks(observed, s), opts.Resume)
+	if err != nil {
+		return nil, err
+	}
+	r.retained = retained
+	for _, id := range ids {
 		track := byID[id]
 		entry := PlanEntry{TrackID: id, Title: track.title, Artist: track.artist, Path: mediaPath(source, track.path), Status: StatusReady}
 		song := songs[track.songID]
@@ -169,13 +182,22 @@ func buildReview(ctx context.Context, opts Options) (*review, error) {
 				entry.Status = StatusPresent
 			}
 		}
+		if retained[id] {
+			if entry.Status != StatusPresent {
+				return nil, resumeError("a previously exported track is no longer present at the destination")
+			}
+			r.plan.Retained = append(r.plan.Retained, id)
+		}
 		r.plan.Entries = append(r.plan.Entries, entry)
 		r.songOf[id] = track.songID
 	}
 	if err := countPlan(r.plan, target); err != nil {
 		return nil, err
 	}
-	r.plan.PlanToken, err = planToken(r.plan)
+	if opts.Resume != nil {
+		r.plan.CanApply = r.plan.CanApply && r.plan.ExportCount > len(r.plan.Retained)
+	}
+	r.plan.PlanToken, err = planToken(r.plan, opts.Resume)
 	return r, err
 }
 
@@ -477,7 +499,7 @@ func existingAncestor(path string) string {
 
 // planToken binds the scope and every in-scope source file's identity. The
 // destination stays out: present tracks count as ready, free space is ignored.
-func planToken(plan *Plan) (string, error) {
+func planToken(plan *Plan, resume *Resume) (string, error) {
 	type tokenEntry struct {
 		TrackID      int64
 		Path, Status string
@@ -500,7 +522,8 @@ func planToken(plan *Plan) (string, error) {
 		Source, Target, Name string
 		Playlists            []PlanPlaylist
 		Entries              []tokenEntry
-	}{plan.Source, plan.Target, plan.Name, plan.Playlists, entries})
+		Resume               *Resume `json:",omitempty"`
+	}{plan.Source, plan.Target, plan.Name, plan.Playlists, entries, resume})
 	if err != nil {
 		return "", fmt.Errorf("fingerprinting export plan: %w", err)
 	}
