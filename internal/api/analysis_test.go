@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -339,6 +341,66 @@ func TestImportsAnalyzeAddedTracks(t *testing.T) {
 	entry := imported["result"].(map[string]any)["imported"].([]any)[0].(map[string]any)
 	if bpm := entry["analysis"].(map[string]any)["bpm"].(map[string]any)["bpm"].(float64); math.Abs(bpm-62.5) > 0.05 {
 		t.Fatalf("imported=%+v", entry)
+	}
+}
+
+func TestFetchMixAnalyzesImportedTracks(t *testing.T) {
+	s, lib, d := nativeAPI(t)
+	t.Setenv("FAKE_PCM", filepath.Join(lib, "one.mp3.pcm"))
+	metadata := testaudio.Metadata(`{"format":{"tags":{"title":"Imported mix track"}},"streams":[]}`)
+	s.config.ToolRunner = func(ctx context.Context, tool string, args ...string) ([]byte, error) {
+		if tool == "ffprobe" {
+			return metadata(ctx, tool, args...)
+		}
+		index := slices.Index(args, "--out-dir")
+		target := slices.Index(args, "--progress-target")
+		if tool != "fetch-mix" || index < 0 || target < 0 {
+			return nil, fmt.Errorf("unexpected tool %s %v", tool, args)
+		}
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(args[target+1], "tcp://"))
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.Close(); err != nil {
+			return nil, err
+		}
+		output := filepath.Join(args[index+1], "download.mp3")
+		testaudio.Write(t, output)
+		return fmt.Appendf(nil, `{"status":"success","title":"Mix","tracks":[{"index":1,"title":"Song","status":"completed","output_file":%q}]}`, output), nil
+	}
+	for _, op := range s.acquisitionOperations() {
+		s.operations[op.Name] = op
+	}
+	job := runAPIJob(t, s, "mix.fetch", `{"query":"Mix","import":true,"analyze":true}`)
+	report := job["result"].(map[string]any)["import"].(map[string]any)
+	entries := report["imported"].([]any)
+	historyID, _ := job["history_id"].(string)
+	if len(entries) != 1 || len(report["failed"].([]any)) != 0 || historyID == "" {
+		t.Fatalf("acquisition import: %+v", job)
+	}
+	entry := entries[0].(map[string]any)
+	results := entry["analysis"].(map[string]any)
+	for _, field := range []string{"bpm", "key", "grid"} {
+		if results[field].(map[string]any)["status"] != "written" {
+			t.Fatalf("%s was not saved: %+v", field, entry)
+		}
+	}
+	trackID := int(entry["track_id"].(float64))
+	if bpm, key := storedTempo(t, d, trackID); bpm != 125 || key != 1 {
+		t.Fatalf("bpm=%d key=%d", bpm, key)
+	}
+	if _, err := history.Undo(t.Context(), lib, historyID, history.UndoOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Undo replaces the database snapshot, so reopen it before checking rows.
+	restored, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	var added int
+	if err := restored.QueryRow("SELECT COUNT(*) FROM Track WHERE id=?", trackID).Scan(&added); err != nil || added != 0 {
+		t.Fatalf("undo left %d imported tracks: %v", added, err)
 	}
 }
 

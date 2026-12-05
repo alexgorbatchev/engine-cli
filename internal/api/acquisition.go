@@ -32,14 +32,15 @@ type fetchParams struct {
 	// IfOwned decides an import whose download is already in the collection:
 	// "stage" (the default) keeps it in Staging, "import" imports it anyway.
 	IfOwned string `json:"if_owned"`
+	importAnalysis
 }
 
 func (p fetchParams) options() acquire.TrackOptions {
 	return acquire.TrackOptions{Sources: p.Sources, SkipVerify: p.SkipVerify, SkipMetadata: p.SkipMetadata, NoCache: p.NoCache, AutoInstall: p.AutoInstall, MinBandwidthKHz: p.MinBandwidthKHz, ConfirmFingerprint: p.ConfirmFingerprint, JSRuntime: p.JSRuntime}
 }
 func (p fetchParams) validate() error {
-	if p.ToPlaylist != "" && !p.Import {
-		return fmt.Errorf("to_playlist requires import")
+	if err := validateAcquisitionImport(p.Import, p.ToPlaylist, p.importAnalysis); err != nil {
+		return err
 	}
 	if p.IfOwned != "" && p.IfOwned != "stage" && p.IfOwned != "import" {
 		return fmt.Errorf("if_owned must be stage or import")
@@ -67,16 +68,36 @@ type mixParams struct {
 	SkipMetadata   bool   `json:"skip_metadata"`
 	Import         bool   `json:"import"`
 	ToPlaylist     string `json:"to_playlist"`
+	importAnalysis
 }
 
 func (p mixParams) options() acquire.MixOptions {
 	return acquire.MixOptions{Extractor: p.Extractor, LLMProvider: p.LLMProvider, LLMModel: p.LLMModel, Sources: p.Sources, NoCache: p.NoCache, AutoInstall: p.AutoInstall, SkipVerify: p.SkipVerify, SkipMetadata: p.SkipMetadata}
 }
 func (p mixParams) validate() error {
-	if p.ToPlaylist != "" && !p.Import {
-		return fmt.Errorf("to_playlist requires import")
+	if err := validateAcquisitionImport(p.Import, p.ToPlaylist, p.importAnalysis); err != nil {
+		return err
 	}
 	return p.options().Validate()
+}
+
+func validateAcquisitionImport(importing bool, playlist string, analysis importAnalysis) error {
+	if !importing && playlist != "" {
+		return fmt.Errorf("to_playlist requires import")
+	}
+	if !importing && analysis.Analyze {
+		return fmt.Errorf("analyze requires import")
+	}
+	return analysis.validate()
+}
+
+const acquisitionProgressEnd = 45
+
+func (p importAnalysis) acquisitionProgress(ctx context.Context) context.Context {
+	if p.Analyze {
+		return progress.Range(ctx, 0, acquisitionProgressEnd)
+	}
+	return ctx
 }
 func (p mixParams) operationEffect() string {
 	if p.Import {
@@ -150,7 +171,7 @@ func (s *Server) acquisitionOperations() []operation {
 				}
 				request.Options.CandidateURL = p.CandidateURL
 			}
-			r, err := s.acquisitionService().FetchTrack(ctx, request)
+			r, err := s.acquisitionService().FetchTrack(p.acquisitionProgress(ctx), request)
 			if err != nil || !p.Import || r.Item.Status != "ready" {
 				return r, err
 			}
@@ -165,7 +186,7 @@ func (s *Server) acquisitionOperations() []operation {
 					return map[string]any{"acquisition": r, "import_withheld": map[string]any{"reason": "in_collection", "matches": owned}}, nil
 				}
 			}
-			return s.importAcquisition(ctx, r.Item.ID, p.ToPlaylist, r)
+			return s.importAcquisition(ctx, r.Item.ID, p.ToPlaylist, p.importAnalysis, r)
 		}),
 		defineEffect("mix.inspect", "read", []string{"query"}, func(ctx context.Context, p mixLookupParams) (any, error) {
 			return s.acquisitionService().InspectMix(ctx, acquisition.MixRequest{Query: p.Query, Options: p.options()}, false)
@@ -185,11 +206,11 @@ func (s *Server) acquisitionOperations() []operation {
 				}
 				request.Options.CandidateURL = p.CandidateURL
 			}
-			r, err := s.acquisitionService().FetchMix(ctx, request)
+			r, err := s.acquisitionService().FetchMix(p.acquisitionProgress(ctx), request)
 			if err != nil || !p.Import {
 				return r, err
 			}
-			return s.importAcquisition(ctx, r.Item.ID, p.ToPlaylist, r)
+			return s.importAcquisition(ctx, r.Item.ID, p.ToPlaylist, p.importAnalysis, r)
 		}),
 	}
 }
@@ -254,9 +275,12 @@ func (s *Server) ownedCopies(ctx context.Context, r *acquisition.TrackReport) ([
 	return matched.([]duplicate.CollectionMatch), nil
 }
 
-func (s *Server) importAcquisition(ctx context.Context, id, playlist string, result any) (any, error) {
-	imported, err := s.database(ctx, func(d *sql.DB) (any, error) {
-		return staging.New(s.config.LibraryDir).Import(ctx, d, staging.ImportOptions{IDs: []string{id}, ToPlaylist: playlist, Runner: s.config.ToolRunner})
-	})
+func (s *Server) importAcquisition(ctx context.Context, id, playlist string, analysis importAnalysis, result any) (any, error) {
+	if analysis.Analyze {
+		ctx = progress.Range(ctx, acquisitionProgressEnd, 100)
+	}
+	imported, err := s.importStagedTracks(ctx, staging.New(s.config.LibraryDir), staging.ImportOptions{
+		IDs: []string{id}, ToPlaylist: playlist, Runner: s.config.ToolRunner,
+	}, analysis)
 	return map[string]any{"acquisition": result, "import": imported}, err
 }

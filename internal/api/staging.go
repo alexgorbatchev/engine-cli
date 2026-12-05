@@ -46,26 +46,30 @@ func (s *Server) stagingOperations() []operation {
 			return map[string]any{"removed": ids}, err
 		}),
 		define("staging.import", true, []string{"ids"}, func(ctx context.Context, p stagedImportParams) (any, error) {
-			return s.database(ctx, func(d *sql.DB) (any, error) {
-				report, err := store.Import(p.importProgress(ctx), d, staging.ImportOptions{IDs: p.IDs, ToPlaylist: p.ToPlaylist})
-				if err != nil || !p.Analyze {
-					return report, err
-				}
-				ids := make([]int64, len(report.Imported))
-				for i, imported := range report.Imported {
-					ids[i] = imported.TrackID
-				}
-				analyzed, analysisErr := s.analyzeImports(ctx, d, ids, p.BPMRange)
-				for i := range report.Imported {
-					if outcome, ok := analyzed[report.Imported[i].TrackID]; ok {
-						report.Imported[i].Analysis = &outcome
-					}
-				}
-				// Imports stay committed when analysis stops early, so report them with the error.
-				return report, analysisErr
-			})
+			return s.importStagedTracks(ctx, store, staging.ImportOptions{IDs: p.IDs, ToPlaylist: p.ToPlaylist}, p.importAnalysis)
 		}),
 	}
+}
+
+func (s *Server) importStagedTracks(ctx context.Context, store *staging.Store, opts staging.ImportOptions, analysis importAnalysis) (any, error) {
+	return s.database(ctx, func(d *sql.DB) (any, error) {
+		report, err := store.Import(analysis.importProgress(ctx), d, opts)
+		if err != nil || !analysis.Analyze {
+			return report, err
+		}
+		ids := make([]int64, len(report.Imported))
+		for i, imported := range report.Imported {
+			ids[i] = imported.TrackID
+		}
+		analyzed, analysisErr := s.analyzeImports(ctx, d, ids, analysis.BPMRange)
+		for i := range report.Imported {
+			if outcome, ok := analyzed[report.Imported[i].TrackID]; ok {
+				report.Imported[i].Analysis = &outcome
+			}
+		}
+		// Imports stay committed when analysis stops early, so report them with the error.
+		return report, analysisErr
+	})
 }
 
 func (s *Server) stagedList(w http.ResponseWriter, r *http.Request) {

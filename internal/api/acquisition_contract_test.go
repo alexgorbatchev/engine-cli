@@ -97,6 +97,9 @@ func TestAcquisitionImportGuardPrecedesToolsAndHistory(t *testing.T) {
 		if _, _, err := s.RunOperation(context.Background(), operation, json.RawMessage(`{"query":"Song","to_playlist":"1"}`)); err == nil || !strings.Contains(err.Error(), "requires import") {
 			t.Fatalf("%s orphan playlist: %v", operation, err)
 		}
+		if _, _, err := s.RunOperation(context.Background(), operation, json.RawMessage(`{"query":"Song","analyze":true}`)); err == nil || !strings.Contains(err.Error(), "analyze requires import") {
+			t.Fatalf("%s analysis without import: %v", operation, err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(lib, ".engine-cli")); !os.IsNotExist(err) {
 		t.Fatalf("blocked import wrote sidecars: %v", err)
