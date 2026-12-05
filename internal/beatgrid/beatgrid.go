@@ -78,11 +78,19 @@ func Load(ctx context.Context, q interface {
 	}
 	var blob []byte
 	err := q.QueryRowContext(ctx, "SELECT beatData FROM PerformanceData WHERE trackId=?", trackID).Scan(&blob)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && len(blob) == 0 {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	return DecodeSaved(blob)
+}
+
+// DecodeSaved reads saved Engine beat data from a collection query. Empty data has no grid.
+func DecodeSaved(blob []byte) (*engine.BeatData, error) {
+	if len(blob) == 0 {
+		return nil, nil
 	}
 	data, err := engine.DecodeBeatData(blob)
 	if err != nil {

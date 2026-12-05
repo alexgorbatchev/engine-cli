@@ -30,6 +30,8 @@ Repeated `ids` query parameters are also accepted. Equivalent operations are `tr
 
 Each request accepts 1–500 positive numeric library-scoped IDs. Results are `{"items":[{"id":12,"data":{...}}]}` in request order, including repeated IDs. Missing entities return `{"id":34,"data":null,"error":{"code":"not_found","message":"..."}}` without discarding other results. Invalid IDs reject the request; database/query failures fail the whole request. Playlist data includes its track details; track fields are shared with the single-track metadata endpoint. Reads do not create backups or history. `playlist.inspect` now takes an `ids` array instead of `identifier` and returns the batch envelope even for one item.
 
+`playlist.analysis.status` takes a positive `playlist_id` and returns an array of `{"track_id":12,"bpm":true,"key":true,"grid":false,"grid_locked":false}` in saved membership order. It reports a positive analyzed BPM, a saved key, a usable adjusted grid, and the beat-grid lock separately. A missing or unreadable grid counts as missing. Unresolved member origins are omitted. A missing playlist returns `not_found`. The operation reads the current library without creating history or a backup.
+
 Use the local API to control an Engine DJ library from another CLI or a web UI. Close Engine DJ before changing the library.
 
 ```sh

@@ -34,6 +34,9 @@ type moveMembershipParams struct {
 	To     string   `json:"to"`
 	Tracks []string `json:"tracks"`
 }
+type playlistAnalysisStatusParams struct {
+	PlaylistID int64 `json:"playlist_id"`
+}
 
 func (s *Server) playlistOperations() []operation {
 	return append(s.smartlistRuleOperations(), []operation{
@@ -50,6 +53,9 @@ func (s *Server) playlistOperations() []operation {
 			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.GetTree(ctx, d) })
 		}),
 		s.detailOperation("playlist"),
+		defineCollectionRead("playlist.analysis.status", []string{"playlist_id"}, func(ctx context.Context, p playlistAnalysisStatusParams) (any, error) {
+			return s.withDatabase(ctx, true, func(d *sql.DB) (any, error) { return playlist.AnalysisStatus(ctx, d, p.PlaylistID) })
+		}),
 		define("playlist.rename", true, []string{"identifier", "title"}, func(ctx context.Context, p renamePlaylistParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.RenamePlaylist(ctx, d, p.Identifier, p.Title) })
 		}),
