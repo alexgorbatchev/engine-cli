@@ -114,16 +114,27 @@ func (s *Server) tagSelection(ctx context.Context, p mediaSelection, action stri
 	if !p.isBatch() {
 		return s.tagItem(ctx, p.field(), p.items()[0], action, opts)
 	}
+	return runMediaBatch(ctx, p, mediaBatchPhases[action], false, func(ctx context.Context, field, item string) (any, error) {
+		return s.tagItem(ctx, field, item, action, opts)
+	})
+}
+
+func runMediaBatch(ctx context.Context, p mediaSelection, phase string, stopOnReadCancellation bool, runItem func(context.Context, string, string) (any, error)) (*MediaBatchResult, error) {
 	items := p.items()
 	batch := &MediaBatchResult{Status: "success", Results: make([]map[string]any, 0, len(items))}
+	field := p.field()
 	for i, item := range items {
 		if err := ctx.Err(); err != nil {
 			batch.Status = "cancelled"
 			return batch, err
 		}
 		itemCtx := progress.Range(ctx, 10+85*float64(i)/float64(len(items)), 10+85*float64(i+1)/float64(len(items)))
-		result, err := s.tagItem(itemCtx, p.field(), item, action, opts)
-		entry := map[string]any{p.field(): item, "result": result}
+		result, err := runItem(itemCtx, field, item)
+		if stopOnReadCancellation && err != nil && ctx.Err() != nil {
+			batch.Status = "cancelled"
+			return batch, ctx.Err()
+		}
+		entry := map[string]any{field: item, "result": result}
 		if err != nil {
 			entry["error"] = err.Error()
 			entry["error_code"] = progress.ErrorCode(err)
@@ -132,7 +143,7 @@ func (s *Server) tagSelection(ctx context.Context, p mediaSelection, action stri
 			batch.Succeeded++
 		}
 		batch.Results = append(batch.Results, entry)
-		progress.Item(ctx, mediaBatchPhases[action], i+1, len(items))
+		progress.Item(ctx, phase, i+1, len(items))
 		if entry["error_code"] == history.RecoveryRequiredCode {
 			batch.Status = "failed"
 			if batch.Succeeded > 0 {

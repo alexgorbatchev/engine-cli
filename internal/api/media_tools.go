@@ -12,24 +12,28 @@ import (
 )
 
 type mediaParams struct {
-	Target          string  `json:"target"`
-	Identifier      string  `json:"identifier"`
-	StagingID       string  `json:"staging_id"`
-	MinBandwidthKHz float64 `json:"min_bandwidth_khz"`
-	AutoInstall     bool    `json:"auto_install"`
+	Target          string   `json:"target"`
+	Identifier      string   `json:"identifier"`
+	StagingID       string   `json:"staging_id"`
+	Paths           []string `json:"paths"`
+	Identifiers     []string `json:"identifiers"`
+	StagingIDs      []string `json:"staging_ids"`
+	MinBandwidthKHz float64  `json:"min_bandwidth_khz"`
+	AutoInstall     bool     `json:"auto_install"`
 }
 
 func (p mediaParams) validate() error {
-	count := 0
-	for _, value := range []string{p.Target, p.Identifier, p.StagingID} {
-		if value != "" {
-			count++
-		}
-	}
-	if count != 1 {
-		return fmt.Errorf("choose target, identifier, or staging_id")
+	if err := p.selection().validate(); err != nil {
+		return err
 	}
 	return (acquire.TrackOptions{MinBandwidthKHz: p.MinBandwidthKHz}).Validate()
+}
+
+func (p mediaParams) selection() mediaSelection {
+	return mediaSelection{
+		identifier: p.Identifier, stagingID: p.StagingID, path: p.Target,
+		identifiers: p.Identifiers, stagingIDs: p.StagingIDs, paths: p.Paths,
+	}
 }
 
 type tagInspectParams struct {
@@ -158,11 +162,23 @@ func (s *Server) mediaOperations() []operation {
 			return s.acquisitionService().Retry(ctx, p.ID, p.AutoInstall)
 		}),
 		define("track.verify", false, nil, func(ctx context.Context, p mediaParams) (any, error) {
-			path, err := s.mediaPath(ctx, p)
-			if err != nil {
-				return nil, err
+			opts := acquire.VerifyOptions{MinBandwidthKHz: p.MinBandwidthKHz, AutoInstall: p.AutoInstall}
+			selection := p.selection()
+			verify := func(ctx context.Context, field, item string) (any, error) {
+				path, err := s.mediaPath(ctx, mediaParams{
+					Identifier: mapValue(field, "identifier", item),
+					StagingID:  mapValue(field, "staging_id", item),
+					Target:     mapValue(field, "path", item),
+				})
+				if err != nil {
+					return nil, err
+				}
+				return client.Verify(ctx, path, opts)
 			}
-			return client.Verify(ctx, path, acquire.VerifyOptions{MinBandwidthKHz: p.MinBandwidthKHz, AutoInstall: p.AutoInstall})
+			if !selection.isBatch() {
+				return verify(ctx, selection.field(), selection.items()[0])
+			}
+			return runMediaBatch(ctx, selection, "track.verify", true, verify)
 		}),
 		define("track.tags.inspect", false, nil, func(ctx context.Context, p tagInspectParams) (any, error) {
 			return s.tagSelection(ctx, p.selection(), "inspect", acquire.TagOptions{AutoInstall: p.AutoInstall})

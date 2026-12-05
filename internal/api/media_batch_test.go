@@ -39,6 +39,67 @@ func TestVerifyRawTargetDoesNotRequireCollection(t *testing.T) {
 	}
 }
 
+func TestVerifyBatchKeepsEngineVerdictsAndFileFailures(t *testing.T) {
+	s, lib := testAPI(t)
+	s.config.CheckSystem = func(context.Context, []string) (*systemcheck.Report, error) { return desktopRunning(), nil }
+	s.config.ToolRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "fetch-track" || args[len(args)-1] != filepath.Join(lib, "song.mp3") {
+			t.Fatalf("unexpected verification: %s %v", name, args)
+		}
+		return []byte(`{"status":"success","verification":{"meets_minimum":false,"bandwidth_hz":16000,"min_bandwidth_hz":19000}}`), nil
+	}
+	for _, op := range s.mediaOperations() {
+		s.operations[op.Name] = op
+	}
+	var counts [][2]int
+	ctx := progress.WithReporter(context.Background(), func(e progress.Event) {
+		if e.Phase == "track.verify" && e.Processed != nil {
+			counts = append(counts, [2]int{*e.Processed, *e.Total})
+		}
+	})
+	result, id, err := s.RunOperation(ctx, "track.verify", json.RawMessage(`{"identifiers":["1","999","1"]}`))
+	batch, ok := result.(*MediaBatchResult)
+	if err != nil || id != "" || !ok || batch.Status != "partial" || batch.Succeeded != 2 || batch.Failed != 1 || len(batch.Results) != 3 {
+		t.Fatalf("quality batch: %#v, history %q, error %v", result, id, err)
+	}
+	first, missing, last := batch.Results[0], batch.Results[1], batch.Results[2]
+	if first["identifier"] != "1" || missing["identifier"] != "999" || missing["error_code"] == nil || last["identifier"] != "1" {
+		t.Fatalf("unordered or uncoded results: %#v", batch.Results)
+	}
+	if report, ok := first["result"].(*acquire.TrackResult); !ok || report.Verification == nil ||
+		!strings.Contains(string(mustJSON(t, report)), `"meets_minimum":false`) {
+		t.Fatalf("expected native low-quality verdict: %#v", first["result"])
+	}
+	if !slices.Equal(counts, [][2]int{{1, 3}, {2, 3}, {3, 3}}) {
+		t.Fatalf("quality progress: %v", counts)
+	}
+}
+
+func TestVerifyBatchCancellationKeepsCompletedReports(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls []string
+	s, err := New(Config{LibraryDir: t.TempDir(), ToolRunner: func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+		path := args[len(args)-1]
+		calls = append(calls, path)
+		if path == "cancel.mp3" {
+			cancel()
+			return nil, ctx.Err()
+		}
+		return []byte(`{"status":"success"}`), nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	value, id, err := s.RunOperation(ctx, "track.verify", json.RawMessage(`{"paths":["done.mp3","cancel.mp3","remaining.mp3"]}`))
+	batch, ok := value.(*MediaBatchResult)
+	if !errors.Is(err, context.Canceled) || id != "" || !ok || batch.Status != "cancelled" || batch.Succeeded != 1 || batch.Failed != 0 ||
+		len(batch.Results) != 1 || batch.Results[0]["path"] != "done.mp3" || !slices.Equal(calls, []string{"done.mp3", "cancel.mp3"}) {
+		t.Fatalf("cancelled quality batch: %#v, calls %v, history %q, error %v", value, calls, id, err)
+	}
+}
+
 func TestMediaSelectionValidationAndFailureResults(t *testing.T) {
 	s, _ := testAPI(t)
 	for _, raw := range []string{`{}`, `{"paths":[" "]}`, `{"identifier":"1","path":"a.mp3"}`, `{"paths":` + string(mustJSON(t, make([]string, maxMediaBatch+1))) + `}`} {

@@ -37,6 +37,7 @@ func TestCatalogPublishesBatchLimits(t *testing.T) {
 		"track.metadata.lookup-apply":     {"picks": 500},
 		"track.analyze":                   {"identifiers": 500},
 		"track.tags.inspect":              media,
+		"track.verify":                    media,
 		"track.tags.update":               media,
 		"track.artwork.import":            {"identifiers": 200},
 		"track.artwork.embed":             media,
