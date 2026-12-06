@@ -30,12 +30,28 @@ jobs:
           go-version-file: go.mod
       - uses: extractions/setup-just@v4
       - uses: ./.github/actions/setup-audio
+      - name: Install pinned Tag Track for the real-file regression
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          version=1.3.0
+          archive="tag-track_${version}_linux_amd64.tar.gz"
+          download="https://github.com/alexgorbatchev/tag-track-cli/releases/download/v${version}"
+          cd "$(mktemp -d "$RUNNER_TEMP/tag-track.XXXXXX")"
+          curl --fail --silent --show-error --location --remote-name "$download/$archive"
+          curl --fail --silent --show-error --location --remote-name "$download/checksums.txt"
+          awk -v archive="$archive" '$2 == archive { print }' checksums.txt | sha256sum --check
+          tar -xzf "$archive" tag-track
+          test "$(./tag-track --version)" = "$version"
+          printf '%s\n' "$PWD" >> "$GITHUB_PATH"
       - name: Vet native ownership and audio packages
         run: go vet ./internal/rekordbox ./internal/fileidentity ./internal/regularfile ./internal/performance ./internal/audiodecode
       - name: Diagnose native macOS concurrent anchor creation
         if: runner.os == 'macOS'
         run: go test -count=50 -timeout=5m -v ./internal/intakelease -run '^(TestReservationNativeConcurrentAnchorCreation|TestReservationReverseAcquisitionDoesNotLeakPartialOwner)$'
       - name: Collect complete host coverage and native qualification
+        env:
+          ENGINE_CLI_REQUIRE_REAL_FILE_TAG_TESTS: ${{ runner.os == 'Linux' }}
         run: go run ./scripts/coverage collect --output .tmp/coverage-native
       - name: Retain profiles and producer manifest
         if: always()

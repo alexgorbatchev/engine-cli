@@ -237,6 +237,9 @@ func TestTagEditsValidateBeforeReadingFiles(t *testing.T) {
 func TestTagEditsThreeTitlesPreserveOtherEmbeddedTagsInRealFiles(t *testing.T) {
 	for _, tool := range []string{"ffmpeg", "ffprobe", "tag-track"} {
 		if _, err := exec.LookPath(tool); err != nil {
+			if os.Getenv("ENGINE_CLI_REQUIRE_REAL_FILE_TAG_TESTS") == "true" {
+				t.Fatalf("%s is required for real-file tag tests: %v", tool, err)
+			}
 			t.Skipf("%s not available on PATH: %v", tool, err)
 		}
 	}
