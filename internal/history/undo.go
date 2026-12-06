@@ -47,6 +47,7 @@ type prepareOptions struct {
 	exclusions []exclusion
 	current    map[string]string
 	conflicts  *[]planConflict
+	provenance *trackProvenance
 }
 
 // planConflict is one later change an undo plan met, in one record.
@@ -195,6 +196,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			imageOpts := imageOptions{policy: opts.policy, conflicts: &found, review: opts.conflicts != nil}
 			if path == filepath.Join(lib, "Database2", "m.db") {
 				imageOpts.exclusions = opts.exclusions
+				imageOpts.undone, imageOpts.provenance = e.ID, opts.provenance
 			}
 			err = restoreImageWith(ctx, source, before.Path, after.Path, image, imageOpts)
 			for _, c := range found {

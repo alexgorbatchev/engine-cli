@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -209,7 +210,9 @@ type imageConflict struct {
 	table string
 	key   []any
 	// wide reports a database-wide change, which has no rows to keep.
-	wide bool
+	wide    bool
+	columns []string
+	owner   string
 }
 
 // imageOptions shape one restoration image beyond the policy itself.
@@ -219,7 +222,9 @@ type imageOptions struct {
 	conflicts  *[]imageConflict
 	// review plans a database-wide conflict as Undo anyway would, so a review
 	// can report it instead of failing.
-	review bool
+	review     bool
+	undone     string
+	provenance *trackProvenance
 }
 
 func (o imageOptions) record(c imageConflict) {
@@ -286,6 +291,18 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 	if err = sqlitex.ExecuteTransient(c, "ATTACH ? AS original", &sqlitex.ExecOptions{Args: []any{before}}); err != nil {
 		return err
 	}
+	// This is an offline restoration image. Changesets already contain trigger
+	// effects; replaying triggers a second time would corrupt the restored state.
+	// The published image always has the original trigger definitions restored.
+	if err = withoutTriggers(c, func() error { return applyInverse(ctx, c, delta, current, opts) }); err != nil {
+		return err
+	}
+	return sqlitex.ExecuteTransient(c, "PRAGMA foreign_key_check", &sqlitex.ExecOptions{ResultFunc: func(s *sqlite.Stmt) error { return fmt.Errorf("undo would break a reference in %s", s.ColumnText(0)) }})
+}
+
+// withoutTriggers runs fn with the database's triggers dropped and recreates
+// them afterwards, so offline image edits never fire them.
+func withoutTriggers(c *sqlite.Conn, fn func() error) error {
 	triggers, err := queryStrings(c, `SELECT sql FROM sqlite_schema WHERE type='trigger' ORDER BY name`)
 	if err != nil {
 		return err
@@ -294,22 +311,39 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 	if err != nil {
 		return err
 	}
-	// This is an offline restoration image. Changesets already contain trigger
-	// effects; replaying triggers a second time would corrupt the restored state.
-	// The published image always has the original trigger definitions restored.
 	for _, name := range names {
 		if err = sqlitex.ExecuteTransient(c, "DROP TRIGGER "+quote(name), nil); err != nil {
 			return err
 		}
 	}
+	if err = fn(); err != nil {
+		return err
+	}
+	for _, q := range triggers {
+		if err = sqlitex.ExecuteTransient(c, q, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyInverse applies the inverse of delta to the image open on c, which
+// started as a copy of current, under the image options' conflict policy.
+//
+// With provenance, every Track row the record updated is decided column by
+// column, and nothing else decides it: a column the record owns is restored;
+// one a later change or an outside edit owns, or whose owner history cannot
+// determine, is a conflict, which the policy refuses, keeps or overwrites.
+func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current string, opts imageOptions) error {
+	force := opts.policy == overwriteConflicts
 	var conflict error
 	var inverse bytes.Buffer
 	// v1.4.2 ApplyInverseChangeset reads its own pipe instead of its input and
 	// deadlocks. Use the separate native inversion and application APIs.
-	if err = sqlite.InvertChangeset(&inverse, bytes.NewReader(delta)); err != nil {
+	if err := sqlite.InvertChangeset(&inverse, bytes.NewReader(delta)); err != nil {
 		return err
 	}
-	err = c.ApplyChangeset(&inverse, nil, func(kind sqlite.ConflictType, it *sqlite.ChangesetIterator) sqlite.ConflictAction {
+	err := c.ApplyChangeset(&inverse, nil, func(kind sqlite.ConflictType, it *sqlite.ChangesetIterator) sqlite.ConflictAction {
 		op, e := it.Operation()
 		if e != nil {
 			conflict = e
@@ -319,6 +353,11 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 		if e != nil {
 			conflict = e
 			return sqlite.ChangesetAbort
+		}
+		if opts.provenance != nil && op.TableName == "Track" && op.Type == sqlite.OpUpdate && kind == sqlite.ChangesetData {
+			// Provenance decides every column of the row once the inverse applies.
+			conflict = nil
+			return sqlite.ChangesetReplace
 		}
 		// Constraint and foreign-key conflicts are not later edits to keep.
 		if kind == sqlite.ChangesetData || kind == sqlite.ChangesetNotFound || kind == sqlite.ChangesetConflict {
@@ -353,17 +392,87 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 	if err != nil {
 		return errors.Join(conflict, err)
 	}
-	if len(opts.exclusions) > 0 {
-		if err = keepExcluded(c, current, opts.exclusions); err != nil {
+	keep := slices.Clone(opts.exclusions)
+	if opts.provenance != nil {
+		rows, err := updatedTrackRows(delta)
+		if err != nil {
 			return err
 		}
-	}
-	for _, q := range triggers {
-		if err = sqlitex.ExecuteTransient(c, q, nil); err != nil {
+		decisions, err := opts.provenance.decide(ctx, opts.undone, current, rows)
+		if err != nil {
 			return err
 		}
+		trackExclusions := make(map[string]map[string]bool)
+		for _, ex := range opts.exclusions {
+			if ex.table != "Track" {
+				continue
+			}
+			key := keyIdentity(ex.key)
+			if trackExclusions[key] == nil {
+				trackExclusions[key] = make(map[string]bool)
+			}
+			trackExclusions[key][ex.field] = true
+		}
+		for _, d := range decisions {
+			var cols, conflicted []string
+			key := keyIdentity(d.key)
+			excluded := trackExclusions[key]
+			for _, col := range d.columns {
+				if excluded[""] || excluded[col] {
+					continue
+				}
+				if bookkeepingColumns["Track"][col] {
+					cols = append(cols, col)
+					continue
+				}
+				conflicted = append(conflicted, col)
+			}
+			if len(conflicted) > 0 {
+				opts.record(imageConflict{table: "Track", key: d.key, columns: conflicted, owner: d.sharedOwner(conflicted)})
+				switch opts.policy {
+				case refuseConflicts:
+					return undoConflict("undo conflict in Track: later changes set %v; inspect history before using --force", conflicted)
+				case keepConflicts:
+					cols = append(cols, conflicted...)
+				}
+			}
+			for _, col := range cols {
+				keep = append(keep, exclusion{table: "Track", key: d.key, field: col})
+			}
+		}
 	}
-	return sqlitex.ExecuteTransient(c, "PRAGMA foreign_key_check", &sqlitex.ExecOptions{ResultFunc: func(s *sqlite.Stmt) error { return fmt.Errorf("undo would break a reference in %s", s.ColumnText(0)) }})
+	if len(keep) > 0 {
+		return keepExcluded(c, current, keep)
+	}
+	return nil
+}
+
+// updatedTrackRows lists the key of every Track row delta updates.
+func updatedTrackRows(delta []byte) ([][]any, error) {
+	it, err := sqlite.NewChangesetIterator(bytes.NewReader(delta))
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var keys [][]any
+	for {
+		more, err := it.Next()
+		if err != nil || !more {
+			return keys, err
+		}
+		op, err := it.Operation()
+		if err != nil {
+			return nil, err
+		}
+		if op.TableName != "Track" || op.Type != sqlite.OpUpdate {
+			continue
+		}
+		key, err := changeKey(it, op)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
 }
 
 func restoreMissing(c *sqlite.Conn, it *sqlite.ChangesetIterator, op *sqlite.ChangesetOperation) error {

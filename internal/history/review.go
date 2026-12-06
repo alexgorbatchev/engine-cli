@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -62,6 +64,7 @@ type ReviewChange struct {
 
 // ReviewConflict is a later change an undo meets. Fields go from the value the
 // undone record wrote (From) to the later value now in the library (To).
+// Restores shows the net changes to those fields if the whole review is forced.
 // Kind is "row", "file", "move" or "database"; a blocking conflict cannot be
 // kept and needs Undo anyway.
 type ReviewConflict struct {
@@ -74,9 +77,11 @@ type ReviewConflict struct {
 	Title      string             `json:"title,omitempty"`
 	Path       string             `json:"path,omitempty"`
 	Fields     []FieldChange      `json:"fields,omitempty"`
+	Restores   *[]FieldChange     `json:"restores,omitempty"`
 	FileTags   *FileTagComparison `json:"file_tags,omitempty"`
 	Later      *ReviewRecord      `json:"later,omitempty"`
 	Blocking   bool               `json:"blocking,omitempty"`
+	database   string
 }
 
 // ReviewCounts counts tracks, playlists and memberships.
@@ -188,7 +193,7 @@ type chainedPlan struct {
 	cleanup   func()
 }
 
-func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req UndoRequest, review bool) (*chainedPlan, error) {
+func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, req UndoRequest, review bool) (*chainedPlan, error) {
 	exclusions, err := parseExclusions(req.Exclude)
 	if err != nil {
 		return nil, &progress.Error{Code: "invalid_parameters", Cause: err}
@@ -208,8 +213,13 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 			cleanup()
 		}
 	}
+	engine := filepath.Join(lib, "Database2", "m.db")
+	var provenance *trackProvenance
+	if targets[0].State != "pending" {
+		provenance = newTrackProvenance(engine, all, targets)
+	}
 	for i, target := range targets {
-		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current}
+		opts := prepareOptions{policy: policy, exclusions: exclusions, current: current, provenance: provenance}
 		if review {
 			opts.conflicts = &chain.conflicts
 		}
@@ -219,6 +229,16 @@ func prepareChain(ctx context.Context, lib, dir string, targets []*Entry, req Un
 			return nil, err
 		}
 		cleanups = append(cleanups, cleanup)
+		if image, ok := plan.databases[engine]; ok && i < len(targets)-1 {
+			source, chained := current[engine]
+			if !chained {
+				source = engine
+			}
+			if err := provenance.planned(ctx, target.ID, source, image); err != nil {
+				chain.cleanup()
+				return nil, err
+			}
+		}
 		if i == 0 {
 			chain.plan = plan
 		} else {
@@ -311,7 +331,7 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 		targets = []*Entry{target}
 		req.Force = true
 	}
-	chain, err := prepareChain(ctx, abs, dir, targets, req, true)
+	chain, err := prepareChain(ctx, abs, dir, all, targets, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -335,9 +355,79 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := describeConflicts(ctx, abs, dir, all, targets, chain.conflicts, review, tagPaths, probeContext); err != nil {
 		return nil, err
 	}
+	if err := describeForcedRestores(ctx, abs, dir, all, targets, req, chain, review.Conflicts); err != nil {
+		return nil, err
+	}
 	review.Coverage = ReviewCoverage{Redo: true, Changes: len(review.Changes) + len(review.Files) + len(review.Moves)}
 	review.PlanToken, err = planToken(targets, req, chain.plan)
 	return review, err
+}
+
+// describeForcedRestores diffs the live collection against the final image
+// Undo anyway applies. Intermediate images may contain a different value.
+func describeForcedRestores(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, req UndoRequest, kept *chainedPlan, conflicts []ReviewConflict) error {
+	engine := filepath.Join(lib, "Database2", "m.db")
+	needsRestores := false
+	for _, conflict := range conflicts {
+		needsRestores = needsRestores || conflict.database == engine && len(conflict.Fields) > 0
+	}
+	if !needsRestores {
+		return nil
+	}
+	forced := kept
+	if !req.Force {
+		req.Force = true
+		var err error
+		forced, err = prepareChain(ctx, lib, dir, all, targets, req, false)
+		if err != nil {
+			// Keep the valid review available even when overwriting its later
+			// changes cannot produce a valid restoration image.
+			return ctx.Err()
+		}
+		defer forced.cleanup()
+		if forced.plan.expectedDB[engine] != kept.plan.expectedDB[engine] {
+			return &progress.Error{Code: UndoPlanStaleCode, Cause: errors.New("the library changed during the undo review; review it again")}
+		}
+	}
+	image := forced.plan.databases[engine]
+	if image == "" {
+		return nil
+	}
+	changes, err := rowChanges(ctx, engine, image)
+	if err != nil {
+		return err
+	}
+	if changes == nil {
+		identical, err := sameDatabase(ctx, engine, image)
+		if err != nil || !identical {
+			return err
+		}
+	}
+	byEntity := make(map[string]rowChange, len(changes))
+	for _, change := range changes {
+		byEntity[selector(change.table, change.key)] = change
+	}
+	for i := range conflicts {
+		conflict := &conflicts[i]
+		if conflict.database != engine || len(conflict.Fields) == 0 {
+			continue
+		}
+		change, changed := byEntity[conflict.Entity]
+		if changed && change.op != sqlite.OpUpdate {
+			continue
+		}
+		fields := make([]FieldChange, 0, len(conflict.Fields))
+		for _, delta := range change.fields {
+			for _, field := range conflict.Fields {
+				if field.Field == delta.Field {
+					fields = append(fields, delta)
+					break
+				}
+			}
+		}
+		conflict.Restores = &fields
+	}
+	return nil
 }
 
 // describePlan lists what applying a plan changes, removes and restores.
@@ -534,12 +624,13 @@ func describeConflicts(ctx context.Context, lib, dir string, all []Entry, target
 				conflict.Path = ""
 			}
 		default:
+			conflict.database = pc.database
 			conflict.Table, conflict.Entity = pc.image.table, selector(pc.image.table, pc.image.key)
 			if err := describeRowConflict(ctx, lib, all, pc, &conflict); err != nil {
 				return err
 			}
 		}
-		key := conflict.Record + "\x00" + conflict.Kind + "\x00" + conflict.Entity + "\x00" + conflict.Path
+		key := conflict.Record + "\x00" + conflict.Kind + "\x00" + conflict.database + "\x00" + conflict.Entity + "\x00" + conflict.Path
 		if seen[key] {
 			continue
 		}
@@ -579,7 +670,14 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 		return err
 	}
 	for _, col := range cols {
-		if bookkeepingColumns[pc.image.table][col] || sameCell(written[col], now[col]) {
+		if bookkeepingColumns[pc.image.table][col] {
+			continue
+		}
+		if pc.image.columns != nil {
+			if !slices.Contains(pc.image.columns, col) {
+				continue
+			}
+		} else if sameCell(written[col], now[col]) {
 			continue
 		}
 		field := FieldChange{Field: col, From: written[col], To: now[col]}
@@ -617,6 +715,16 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 			return err
 		}
 		conflict.Title = names[conflict.PlaylistID]
+	}
+	if pc.image.columns != nil {
+		for i := range all {
+			if all[i].ID == pc.image.owner {
+				later := reviewRecord(&all[i])
+				conflict.Later = &later
+				break
+			}
+		}
+		return nil
 	}
 	entity, err := entityID(ctx, pc.record, pc.database, pc.current, pc.image)
 	if err != nil {

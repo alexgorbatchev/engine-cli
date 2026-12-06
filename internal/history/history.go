@@ -436,7 +436,7 @@ func Undo(ctx context.Context, lib, id string, opts UndoOptions) (result *Entry,
 		}
 	}
 	req := UndoRequest{IDs: ids, Exclude: opts.Exclude, KeepLater: opts.KeepLater || opts.PlanToken != "", Force: opts.Force}
-	chain, err := prepareChain(ctx, abs, dir, targets, req, false)
+	chain, err := prepareChain(ctx, abs, dir, all, targets, req, false)
 	if err != nil {
 		return nil, err
 	}
