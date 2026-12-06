@@ -248,6 +248,7 @@ func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*
 			for path, state := range plan.files {
 				merged.files[path] = state
 			}
+			merged.taggedAudio = append(merged.taggedAudio, plan.taggedAudio...)
 			for path, state := range plan.expectedFiles {
 				if _, ok := merged.expectedFiles[path]; !ok {
 					merged.expectedFiles[path] = state
@@ -265,6 +266,14 @@ func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*
 		for path, image := range plan.databases {
 			current[path] = image
 		}
+	}
+	cleanup, err := chain.plan.reconcileTaggedAudio(ctx, dir, engine)
+	if err != nil {
+		chain.cleanup()
+		return nil, err
+	}
+	if cleanup != nil {
+		cleanups = append(cleanups, cleanup)
 	}
 	return chain, nil
 }

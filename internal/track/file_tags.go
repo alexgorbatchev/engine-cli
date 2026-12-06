@@ -183,6 +183,9 @@ func UpdateFileTags(ctx context.Context, d *sql.DB, lib, identifier string, opts
 	if count != 1 {
 		return report, fmt.Errorf("track changed while tagging; retry")
 	}
+	if err := history.RecordTaggedAudio(ctx, tx, t.ID, original); err != nil {
+		return report, err
+	}
 	// Replace the file only once the row is ready to commit. Once replaced,
 	// retain the original file and database snapshot for reviewed recovery if
 	// either durable publication step fails.

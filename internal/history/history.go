@@ -44,10 +44,11 @@ type Entry struct {
 	GroupID string `json:"group_id,omitempty"`
 	// UndoOfIDs lists every record an undo of several records reversed;
 	// PlanToken is the reviewed plan it applied, for Check again.
-	UndoOfIDs []string   `json:"undo_of_ids,omitempty"`
-	PlanToken string     `json:"plan_token,omitempty"`
-	Entities  []Entity   `json:"entities,omitempty"`
-	Moves     []fileMove `json:"moves,omitempty"`
+	UndoOfIDs   []string      `json:"undo_of_ids,omitempty"`
+	PlanToken   string        `json:"plan_token,omitempty"`
+	Entities    []Entity      `json:"entities,omitempty"`
+	Moves       []fileMove    `json:"moves,omitempty"`
+	TaggedAudio []taggedAudio `json:"tagged_audio,omitempty"`
 	// LegacyFileChanges identifies files once described by the old tag history.
 	// Its stored before and after values can be wrong and are never used.
 	LegacyFileChanges json.RawMessage `json:"file_changes,omitempty"`

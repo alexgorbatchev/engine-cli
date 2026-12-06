@@ -27,6 +27,7 @@ type undoPlan struct {
 	moves         []fileMove
 	databases     map[string]string
 	files         map[string]fileState
+	taggedAudio   []taggedAudio
 	expectedDB    map[string]string
 	expectedFiles map[string]fileState
 }
@@ -118,6 +119,11 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			}
 		}
 	}
+	for _, audio := range e.TaggedAudio {
+		if p.files[audio.Path].Hash != "" && e.Before.Files[audio.Path].Hash != e.After.Files[audio.Path].Hash {
+			p.taggedAudio = append(p.taggedAudio, audio)
+		}
+	}
 	paths := make(map[string]bool)
 	for path := range e.Before.Databases {
 		paths[path] = true
@@ -125,6 +131,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 	for path := range e.After.Databases {
 		paths[path] = true
 	}
+	engine := filepath.Join(lib, "Database2", "m.db")
 	queue := filepath.Join(lib, ".engine-cli", companion.IntakeName)
 	watch := filepath.Join(lib, ".engine-cli", companion.WatchName)
 	p.paired = paths[queue] || paths[watch]
@@ -134,17 +141,10 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 	for path := range paths {
 		before, after := e.Before.Databases[path], e.After.Databases[path]
 		paired := p.paired && (path == queue || path == watch)
-		if before.Hash == after.Hash && !paired {
+		unchanged := before.Hash == after.Hash && !paired
+		bindAudio := path == engine && len(e.TaggedAudio) > 0
+		if unchanged && !bindAudio {
 			continue
-		}
-		for _, saved := range []databaseState{before, after} {
-			if saved.Hash == "" {
-				continue
-			}
-			digest, err := fingerprint(ctx, saved.Path)
-			if err != nil || digest != saved.Hash {
-				return fail(fmt.Errorf("saved database %s is missing or damaged", saved.Path))
-			}
 		}
 		// An earlier record of the same undo may already have replaced this
 		// database; plan against that image instead of the live file.
@@ -164,6 +164,18 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			}
 		}
 		p.expectedDB[path] = current
+		if unchanged {
+			continue
+		}
+		for _, saved := range []databaseState{before, after} {
+			if saved.Hash == "" {
+				continue
+			}
+			digest, err := fingerprint(ctx, saved.Path)
+			if err != nil || digest != saved.Hash {
+				return fail(fmt.Errorf("saved database %s is missing or damaged", saved.Path))
+			}
+		}
 		// Whole-database replacements cannot keep a later change: a review
 		// reports it as blocking and plans as Undo anyway would.
 		wholeForce := force || opts.conflicts != nil
@@ -194,7 +206,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 			}
 			var found []imageConflict
 			imageOpts := imageOptions{policy: opts.policy, conflicts: &found, review: opts.conflicts != nil}
-			if path == filepath.Join(lib, "Database2", "m.db") {
+			if path == engine {
 				imageOpts.exclusions = opts.exclusions
 				imageOpts.undone, imageOpts.provenance = e.ID, opts.provenance
 			}
@@ -245,6 +257,9 @@ func (p *undoPlan) applyHeld(ctx context.Context, objects string) (err error) {
 		if got != want {
 			return fmt.Errorf("database changed while preparing undo: %s", path)
 		}
+	}
+	if err := recordTaggedAudio(ctx, p.taggedAudio); err != nil {
+		return err
 	}
 	var fence int64
 	if p.paired {

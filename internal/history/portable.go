@@ -15,6 +15,7 @@ func portableEntry(e Entry) Entry {
 		e.After = &s
 	}
 	e.Moves = slices.Clone(e.Moves)
+	e.TaggedAudio = slices.Clone(e.TaggedAudio)
 	e.UndoneBy = ""
 	relocateEntry(&e, ".")
 	return e
@@ -56,6 +57,9 @@ func relocateEntry(e *Entry, library string) {
 	for i := range e.Moves {
 		e.Moves[i].From = relocate(e.Moves[i].From)
 		e.Moves[i].To = relocate(e.Moves[i].To)
+	}
+	for i := range e.TaggedAudio {
+		e.TaggedAudio[i].Path = relocate(e.TaggedAudio[i].Path)
 	}
 	e.Library = library
 }
