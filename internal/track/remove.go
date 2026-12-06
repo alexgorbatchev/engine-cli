@@ -47,6 +47,7 @@ type MediaLookup func(ctx context.Context) (files map[string][]string, unavailab
 
 // media is one physical file and the tracks of this library that refer to it.
 type media struct {
+	key       string
 	retained  map[int64]bool
 	libraries []string
 	removals  []*Removal // Removed in this request and not yet settled.
@@ -134,7 +135,7 @@ func (r *Remover) readTracks(ctx context.Context, libDir string) (map[string]*me
 		}
 		m := files[key]
 		if m == nil {
-			m = &media{retained: map[int64]bool{}}
+			m = &media{key: key, retained: map[int64]bool{}}
 			files[key] = m
 		}
 		m.retained[id] = true
@@ -211,7 +212,7 @@ func (r *Remover) Remove(ctx context.Context, identifier string) (*Removal, erro
 		return removal, nil
 	}
 	delete(m.retained, t.ID)
-	if _, err := os.Lstat(removal.path); os.IsNotExist(err) {
+	if _, err := os.Stat(removalPath(removal.path)); os.IsNotExist(err) {
 		removal.File = FileMissing
 	} else {
 		m.removals = append(m.removals, removal)
@@ -250,17 +251,25 @@ func (r *Remover) settle(ctx context.Context, m *media) {
 	}
 	m.removals = nil
 	if r.unused(m) && r.verified() {
-		// Once per name, so history never records one as absent because
-		// another spelling of it was just deleted.
+		// Resolve the aliases before deleting anything. Several selected tracks may point
+		// to the same entry, and their links become dangling as soon as it is removed.
+		entries := map[*Removal]string{}
+		for _, removal := range removals {
+			entry, _, ok := m.observeEntry(removal.path)
+			if ok {
+				entries[removal] = entry
+			}
+		}
 		deleted := map[string]bool{}
 		for _, removal := range removals {
 			removal.File = FileNotDeleted
-			entry := directoryEntry(removal.path)
+			entry := entries[removal]
 			if entry == "" {
 				continue
 			}
 			if _, tried := deleted[entry]; !tried {
-				deleted[entry] = r.matchesReview(entry) && deleteAudio(ctx, entry)
+				current, ok := observeRemovalFile(entry)
+				deleted[entry] = ok && m.matches(current) && r.matchesReview(entry, current) && deleteAudio(ctx, entry)
 			}
 			if deleted[entry] {
 				removal.File = FileDeleted
@@ -279,20 +288,6 @@ func (r *Remover) settle(ctx context.Context, m *media) {
 	for _, removal := range removals {
 		removal.File, removal.SharedTracks, removal.SharedWith, removal.Unavailable = outcome, tracks, m.libraries, r.unavailable
 	}
-}
-
-// directoryEntry resolves the folder before joining the leaf, which deleting
-// the path removes. Split preserves parent segments until symlinks are resolved.
-func directoryEntry(path string) string {
-	folder, name := filepath.Split(removalPath(path))
-	if name == "" || name == "." || name == ".." {
-		return ""
-	}
-	folder, err := filepath.EvalSymlinks(folder)
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(folder, name)
 }
 
 // Win32 normalizes ordinary paths before following links. Go's symlink

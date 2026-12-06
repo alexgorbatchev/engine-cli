@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/alexgorbatchev/engine-cli/internal/fileidentity"
@@ -66,11 +67,7 @@ func (r *Remover) Preview(ctx context.Context, identifiers []string, expectedTok
 			unresolved != 0 || r.otherUnresolved || len(r.unavailable) != 0 {
 			continue
 		}
-		entry := directoryEntry(r.paths[id])
-		if entry == "" {
-			continue
-		}
-		file, ok := observeRemovalFile(entry)
+		entry, file, ok := m.observeEntry(r.paths[id])
 		if !ok {
 			continue
 		}
@@ -95,8 +92,23 @@ func (r *Remover) Preview(ctx context.Context, identifiers []string, expectedTok
 	return preview, nil
 }
 
-// Use Lstat because history preserves regular files only. A symbolic link
-// participates in sharing checks but its name cannot be deleted.
+// Resolve both the folder and the leaf. The regular audio file is covered by
+// history, while a track's symbolic link stays in place through remove and Undo.
+func (m *media) observeEntry(path string) (string, removalFile, bool) {
+	entry, err := filepath.EvalSymlinks(removalPath(path))
+	if err != nil {
+		return "", removalFile{}, false
+	}
+	file, ok := observeRemovalFile(entry)
+	return entry, file, ok && m.matches(file)
+}
+
+func (m *media) matches(file removalFile) bool {
+	return m.key == "file:"+file.Identity
+}
+
+// Check the resolved entry itself. A link substituted after resolution must
+// stay untouched, as must a different regular file at that name.
 func observeRemovalFile(path string) (removalFile, bool) {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -109,14 +121,10 @@ func observeRemovalFile(path string) (removalFile, bool) {
 	return removalFile{identity, info.Size(), info.ModTime().UnixNano()}, true
 }
 
-func (r *Remover) matchesReview(entry string) bool {
+func (r *Remover) matchesReview(entry string, current removalFile) bool {
 	if r.reviewed == nil {
 		return true
 	}
 	expected, planned := r.reviewed[entry]
-	if !planned {
-		return false
-	}
-	current, ok := observeRemovalFile(entry)
-	return ok && current == expected
+	return planned && current == expected
 }

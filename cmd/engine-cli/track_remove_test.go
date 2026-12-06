@@ -119,13 +119,15 @@ func TestTrackRmKeepsAudioOtherKnownLibrariesMayUse(t *testing.T) {
 	}
 }
 
-// Undo history saves no symbolic links, so the link stays on disk.
+// A non-regular target must stay untouched, while a dangling link has no audio to delete.
 func TestTrackRmReportsAFileItCouldNotDelete(t *testing.T) {
 	t.Setenv("AGENT", "0")
 	lib, song, statePath := sharedRemovalLibrary(t)
-	links := []string{filepath.Join(lib, "link1.mp3"), filepath.Join(lib, "link2.mp3")}
+	directories := []string{t.TempDir(), t.TempDir()}
+	targets := append(directories, filepath.Join(lib, "absent.mp3"))
+	links := []string{filepath.Join(lib, "link1.mp3"), filepath.Join(lib, "link2.mp3"), filepath.Join(lib, "dangling.mp3")}
 	for i, link := range links {
-		if err := os.Symlink(filepath.Join(lib, "absent.mp3"), link); err != nil {
+		if err := os.Symlink(targets[i], link); err != nil {
 			t.Skipf("symbolic links unavailable: %v", err)
 		}
 		storeSharedSong(t, lib, link, 201+i)
@@ -141,6 +143,12 @@ func TestTrackRmReportsAFileItCouldNotDelete(t *testing.T) {
 	requireOutput(t, remove("201", "101", "102", "103"), `Removed track "Shared" [id:201]`, "Kept audio file: could not be deleted", "Deleted audio file from disk")
 	t.Setenv("AGENT", "1")
 	requireOutput(t, remove("202"), "deleted_track_id: 202", "deleted_file: false", "file: not_deleted")
+	requireOutput(t, remove("203"), "deleted_track_id: 203", "deleted_file: false", "file: missing")
+	for _, dir := range directories {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("removed the directory target: %v", err)
+		}
+	}
 	if _, err := os.Stat(song); !os.IsNotExist(err) {
 		t.Fatalf("kept unused audio: %v", err)
 	}

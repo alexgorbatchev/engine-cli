@@ -157,12 +157,12 @@ func TestTrackRemovalContinuesPastANameThatCannotBeDeleted(t *testing.T) {
 	requireAudio(t, other, "other")
 }
 
-// History keeps no symbolic links, so a linked name stays while the file it
-// points to leaves with its own track, in either order.
+// Both tracks lose their audio when their shared target is deleted. The link
+// itself stays in place and resolves again after Undo, in either order.
 func TestTrackRemovalDeletesAFileRemovedBesideASymbolicLinkToIt(t *testing.T) {
 	for tracks, want := range map[string]string{
-		`["1","20"]`: `[{"track_id":1,"file":"deleted"},{"track_id":20,"file":"not_deleted"}]`,
-		`["20","1"]`: `[{"track_id":20,"file":"not_deleted"},{"track_id":1,"file":"deleted"}]`,
+		`["1","20"]`: `[{"track_id":1,"file":"deleted"},{"track_id":20,"file":"deleted"}]`,
+		`["20","1"]`: `[{"track_id":20,"file":"deleted"},{"track_id":1,"file":"deleted"}]`,
 	} {
 		t.Run(tracks, func(t *testing.T) {
 			s, lib, song := removalLibrary(t)

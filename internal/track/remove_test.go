@@ -216,6 +216,81 @@ func TestReviewedRemovalUndoUsesPhysicalDirectoryEntry(t *testing.T) {
 	}
 }
 
+func TestReviewedRemovalOfSymlinkBackedAudio(t *testing.T) {
+	for _, tt := range []struct {
+		name, outcome string
+		present       bool
+	}{
+		{"real target", FileDeleted, true},
+		{"missing target", FileMissing, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			database, library := removalFixture(t, "link.mp3")
+			audio := filepath.Join(t.TempDir(), "song.mp3")
+			if tt.present {
+				writeRemovalAudio(t, audio)
+			}
+			link := filepath.Join(library, "link.mp3")
+			if err := os.Symlink(audio, link); err != nil {
+				t.Skipf("symbolic links unavailable: %v", err)
+			}
+			check := func(rows int, listenable bool) {
+				t.Helper()
+				if n := trackCount(t, database, 1); n != rows {
+					t.Errorf("track rows %d, want %d", n, rows)
+				}
+				if dest, err := os.Readlink(link); err != nil || dest != audio {
+					t.Errorf("link points to %q, err %v, want %q", dest, err, audio)
+				}
+				if audible := exists(audio); audible != listenable {
+					t.Errorf("target present %v, want %v", audible, listenable)
+				}
+				data, err := os.ReadFile(link)
+				if listenable && (err != nil || string(data) != "audio") || !listenable && !os.IsNotExist(err) {
+					t.Errorf("linked audio %q, err %v, want listenable %v", data, err, listenable)
+				}
+			}
+			ctx := t.Context()
+			remover, err := NewRemover(ctx, database, library, true, noOtherLibraries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := []string{"1"}
+			preview, err := remover.Preview(ctx, ids, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.present && (preview.FileCount != 1 || preview.TotalBytes != 5) || !tt.present && preview.FileCount != 0 {
+				t.Errorf("preview %+v", preview)
+			}
+			if _, err = remover.Preview(ctx, ids, preview.PlanToken); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := history.Run(ctx, library, "track.rm", history.ScopeCollection, nil, func(ctx context.Context) error {
+				removal, err := remover.Remove(ctx, ids[0])
+				remover.Finish(ctx)
+				if err == nil && removal.File != tt.outcome {
+					t.Errorf("audio outcome %q, want %q", removal.File, tt.outcome)
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(0, false)
+			undo, err := history.Undo(ctx, library, entry.ID, history.UndoOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(1, tt.present)
+			if _, err := history.Undo(ctx, library, undo.ID, history.UndoOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			check(0, false)
+		})
+	}
+}
+
 func TestRemoveChecksOtherLibrariesByPhysicalFile(t *testing.T) {
 	d, lib := removalFixture(t, "song.mp3", "own.mp3", "gone.mp3")
 	song, own := filepath.Join(lib, "song.mp3"), filepath.Join(lib, "own.mp3")
@@ -320,17 +395,6 @@ func TestRemoveReportsAFileItCannotDelete(t *testing.T) {
 		got := remove(t, d, lib, false, "1")
 		if got[0].File != FileNotDeleted || !exists(song) || trackCount(t, d, 1) != 0 {
 			t.Fatalf("removal %+v, audio kept %v, rows %d", got[0], exists(song), trackCount(t, d, 1))
-		}
-	})
-	t.Run("history cannot preserve it", func(t *testing.T) {
-		d, lib := removalFixture(t, "link.mp3")
-		link := filepath.Join(lib, "link.mp3")
-		if err := os.Symlink(filepath.Join(lib, "absent.mp3"), link); err != nil {
-			t.Skipf("symbolic links unavailable: %v", err)
-		}
-		got := remove(t, d, lib, false, "1")
-		if got[0].File != FileNotDeleted || !exists(link) || trackCount(t, d, 1) != 0 {
-			t.Fatalf("removal %+v, link kept %v, rows %d", got[0], exists(link), trackCount(t, d, 1))
 		}
 	})
 	t.Run("cancelled after the rows", func(t *testing.T) {
