@@ -269,3 +269,56 @@ func TestAPIUndoSizesAFileEvenWhenItsWriteLeftTheDatabaseIdentical(t *testing.T)
 	f.undo(params)
 	f.matches("a", 100)
 }
+
+func TestAPIUndoAndRedoSizeTheKeptTagFile(t *testing.T) {
+	f := newSizeAPI(t)
+	write := f.write("1", "b", 130)
+	f.put(f.song, "c", 160)
+	params := map[string]any{"id": write}
+	assertReviewedFileSize(t, f.review(params), 130, 160)
+	undone := f.undo(params)
+	f.matches("c", 160)
+	f.undo(map[string]any{"id": undone})
+	f.matches("c", 160)
+}
+
+func TestAPIUndoAndRedoSizeTheMovedTagFile(t *testing.T) {
+	f := newSizeAPI(t)
+	write := f.write("1", "b", 130)
+	moved := filepath.Join(f.lib, "moved.mp3")
+	f.run("track.move", map[string]any{"identifier": "1", "destination": moved})
+	params := map[string]any{"id": write, "force": true}
+	undone := f.undo(params)
+	f.expect(1, f.song, "a", 100, 130)
+	f.expect(1, moved, "b", 130, 130)
+	f.undo(map[string]any{"id": undone})
+	f.expect(1, moved, "b", 130, 130)
+}
+
+func TestAPIRedoSizesAFileWhenTheUndoDidNotChangeTheSize(t *testing.T) {
+	f := newSizeAPI(t)
+	undone := f.undo(map[string]any{"id": f.write("1", "b", 100)})
+	f.exec("UPDATE Track SET fileBytes=160 WHERE id=1")
+	f.undo(map[string]any{"id": undone})
+	f.matches("b", 100)
+}
+
+func TestAPIUndoReviewBindsTheMovedTagFile(t *testing.T) {
+	f := newSizeAPI(t)
+	write := f.write("1", "b", 130)
+	moved := filepath.Join(f.lib, "moved.mp3")
+	f.run("track.move", map[string]any{"identifier": "1", "destination": moved})
+	review := f.review(map[string]any{"id": write})
+	f.put(moved, "c", 130)
+	for _, force := range []bool{false, true} {
+		_, _, err := f.s.RunOperation(t.Context(), "library.undo", mustJSON(t, map[string]any{"id": write, "plan_token": review.PlanToken, "force": force}))
+		if progress.ErrorCode(err) != history.UndoPlanStaleCode {
+			t.Fatalf("force %v: %v", force, err)
+		}
+	}
+	params := map[string]any{"id": write}
+	params["plan_token"] = f.review(params).PlanToken
+	params["force"] = true
+	f.run("library.undo", params)
+	f.expect(1, moved, "c", 130, 130)
+}

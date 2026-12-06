@@ -203,26 +203,32 @@ func (r *contextReader) Read(b []byte) (int, error) {
 }
 
 func fileHash(path string) (fileState, error) {
+	state, _, err := fileHashWithSize(path)
+	return state, err
+}
+
+func fileHashWithSize(path string) (fileState, int64, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return fileState{}, nil
+		return fileState{}, 0, nil
 	}
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return fileState{}, fmt.Errorf("path is no longer a regular file: %s", path)
+		return fileState{}, 0, fmt.Errorf("path is no longer a regular file: %s", path)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, 0, err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err = io.Copy(h, f); err != nil {
-		return fileState{}, err
+	size, err := io.Copy(h, f)
+	if err != nil {
+		return fileState{}, 0, err
 	}
-	return fileState{Hash: hex.EncodeToString(h.Sum(nil)), Mode: info.Mode().Perm()}, nil
+	return fileState{Hash: hex.EncodeToString(h.Sum(nil)), Mode: info.Mode().Perm()}, size, nil
 }
 
 func restoreFile(ctx context.Context, path, objects string, state fileState) error {

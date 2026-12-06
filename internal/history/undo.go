@@ -120,7 +120,7 @@ func prepareUndoWith(ctx context.Context, lib, dir string, e *Entry, opts prepar
 		}
 	}
 	for _, audio := range e.TaggedAudio {
-		if p.files[audio.Path].Hash != "" && e.Before.Files[audio.Path].Hash != e.After.Files[audio.Path].Hash {
+		if audio.Reconciled || e.Before.Files[audio.Path].Hash != e.After.Files[audio.Path].Hash {
 			p.taggedAudio = append(p.taggedAudio, audio)
 		}
 	}

@@ -13,10 +13,11 @@ import (
 // taggedAudio binds a file replacement to the track that wrote it. Other tracks
 // can point to the same file and can change in the same reviewed tag edit.
 type taggedAudio struct {
-	Path     string `json:"path"`
-	Track    int64  `json:"track"`
-	OriginDB string `json:"origin_database"`
-	OriginID int64  `json:"origin_track"`
+	Path       string `json:"path"`
+	Track      int64  `json:"track"`
+	OriginDB   string `json:"origin_database"`
+	OriginID   int64  `json:"origin_track"`
+	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
 // RecordTaggedAudio saves the row identity before a tag write publishes its
@@ -50,7 +51,7 @@ func recordTaggedAudio(ctx context.Context, audio []taggedAudio) error {
 
 // reconcileTaggedAudio updates the final database image, so the preview and
 // apply see the same result even when the undone record never changed fileBytes.
-// The final row must still name the exact file restored by the plan.
+// The final row can use a restored file, a kept file, or its new location.
 func (p *undoPlan) reconcileTaggedAudio(ctx context.Context, dir, engine string) (func(), error) {
 	if len(p.taggedAudio) == 0 {
 		return nil, nil
@@ -63,7 +64,7 @@ func (p *undoPlan) reconcileTaggedAudio(ctx context.Context, dir, engine string)
 		p.taggedAudio = nil
 		return nil, nil
 	}
-	edits, err := p.taggedAudioSizes(ctx, dir, image)
+	edits, err := p.taggedAudioSizes(ctx, dir, engine, image)
 	if err != nil || len(edits) == 0 {
 		return nil, err
 	}
@@ -98,7 +99,7 @@ func (p *undoPlan) reconcileTaggedAudio(ctx context.Context, dir, engine string)
 	return cleanup, nil
 }
 
-func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, image string) (map[int64]int64, error) {
+func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, engine, image string) (map[int64]int64, error) {
 	c, err := open(ctx, image, sqlite.OpenReadOnly)
 	if err != nil {
 		return nil, err
@@ -106,30 +107,41 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, image string) (map
 	defer c.Close()
 	edits := make(map[int64]int64)
 	matched := p.taggedAudio[:0]
+	var changedTracks map[int64]bool
 	for _, audio := range p.taggedAudio {
-		info, err := os.Stat(filepath.Join(dir, "objects", p.files[audio.Path].Hash))
-		if err != nil {
-			return nil, err
-		}
-		err = sqlitex.ExecuteTransient(c, `
+		err := sqlitex.ExecuteTransient(c, `
 			SELECT path, fileBytes FROM Track
 			WHERE id=? AND originDatabaseUuid=? AND originTrackId=?
 		`, &sqlitex.ExecOptions{
 			Args: []any{audio.Track, audio.OriginDB, audio.OriginID},
 			ResultFunc: func(s *sqlite.Stmt) error {
-				stored := s.ColumnText(0)
-				if stored == "" {
+				path := s.ColumnText(0)
+				if path == "" {
 					return nil
 				}
-				if !filepath.IsAbs(stored) {
-					stored = filepath.Join(p.library, stored)
+				if !filepath.IsAbs(path) {
+					path = filepath.Join(p.library, path)
 				}
-				if filepath.Clean(stored) != audio.Path {
-					return nil
+				path = filepath.Clean(path)
+				restored := path == audio.Path && p.files[path].Hash != ""
+				size, err := p.finalAudioSize(dir, path)
+				if err != nil || size < 0 {
+					return err
 				}
-				matched = append(matched, audio)
-				if size := s.ColumnInt64(1); size > 0 && size != info.Size() {
-					edits[audio.Track] = info.Size()
+				// A restored file is part of the undo even when the tagged row had
+				// no edits. For other files, touch only rows the undo changes.
+				if !restored && changedTracks == nil {
+					changedTracks, err = changedAudioTracks(ctx, engine, image)
+					if err != nil {
+						return err
+					}
+				}
+				if restored || changedTracks[audio.Track] {
+					audio.Reconciled = true
+					matched = append(matched, audio)
+					if value := s.ColumnInt64(1); value > 0 && value != size {
+						edits[audio.Track] = size
+					}
 				}
 				return nil
 			},
@@ -140,6 +152,64 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, image string) (map
 	}
 	p.taggedAudio = matched
 	return edits, nil
+}
+
+func changedAudioTracks(ctx context.Context, engine, image string) (map[int64]bool, error) {
+	tracks := make(map[int64]bool)
+	if engine == image {
+		return tracks, nil
+	}
+	changes, err := rowChanges(ctx, engine, image)
+	if err != nil {
+		return nil, err
+	}
+	for _, change := range changes {
+		if change.table == "Track" && change.op != sqlite.OpDelete {
+			tracks[change.rowID()] = true
+		}
+	}
+	return tracks, nil
+}
+
+// finalAudioSize measures the file that will occupy path after the planned
+// file changes. A missing file has no size to record.
+func (p *undoPlan) finalAudioSize(dir, path string) (int64, error) {
+	for i := len(p.moves) - 1; i >= 0; i-- {
+		if move := p.moves[i]; move.To == path {
+			return p.bindAudioSize(move.From)
+		}
+	}
+	if state, changed := p.files[path]; changed {
+		if state.Hash == "" {
+			return -1, nil
+		}
+		info, err := os.Stat(filepath.Join(dir, "objects", state.Hash))
+		if err != nil {
+			return -1, err
+		}
+		return info.Size(), nil
+	}
+	for _, move := range p.moves {
+		if move.From == path {
+			return -1, nil
+		}
+	}
+	return p.bindAudioSize(path)
+}
+
+func (p *undoPlan) bindAudioSize(path string) (int64, error) {
+	state, size, err := fileHashWithSize(path)
+	if err != nil {
+		return -1, err
+	}
+	if expected, ok := p.expectedFiles[path]; ok && state != expected {
+		return -1, undoConflict("file changed while preparing undo: %s", path)
+	}
+	p.expectedFiles[path] = state
+	if state.Hash == "" {
+		return -1, nil
+	}
+	return size, nil
 }
 
 func setTaggedAudioSizes(ctx context.Context, image string, edits map[int64]int64) (err error) {
