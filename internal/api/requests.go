@@ -115,8 +115,8 @@ func (s *Server) requestRecord(req state.Request, r *http.Request) requestRecord
 	return record
 }
 
-func parseRequestID(w http.ResponseWriter, r *http.Request) (state.RequestID, bool) {
-	id, ok := state.ParseRequestID(r.PathValue("id"))
+func parseRequestID(w http.ResponseWriter, value string) (state.RequestID, bool) {
+	id, ok := state.ParseRequestID(value)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request_id", "request ID must be 48 lowercase hex characters")
 	}
@@ -144,22 +144,29 @@ func (s *Server) requestCapability(w http.ResponseWriter, r *http.Request) {
 		requestStoreUnavailable(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"version": 1, "epoch": epoch.String()})
+	writeJSON(w, http.StatusOK, map[string]any{"version": 1, "epoch": epoch.String(), "track_upload": true})
 }
 
-func (s *Server) submitKeyed(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseRequestID(w, r)
+func (s *Server) liveRequestID(w http.ResponseWriter, ctx context.Context, value string) (state.RequestID, state.RequestEpoch, bool) {
+	id, ok := parseRequestID(w, value)
 	if !ok {
-		return
+		return id, state.RequestEpoch{}, false
 	}
-	ctx := r.Context()
 	epoch, ok := s.currentRequestEpoch(ctx)
 	if !ok {
 		requestStoreUnavailable(w)
-		return
+		return id, epoch, false
 	}
 	if id.Epoch() != epoch {
 		requestEpochMismatch(w, epoch)
+		return id, epoch, false
+	}
+	return id, epoch, true
+}
+
+func (s *Server) submitKeyed(w http.ResponseWriter, r *http.Request) {
+	id, epoch, ok := s.liveRequestID(w, r.Context(), r.PathValue("id"))
+	if !ok {
 		return
 	}
 	op, run := s.bindSubmission(w, r)
@@ -170,6 +177,11 @@ func (s *Server) submitKeyed(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "request_not_a_write", "only scheduled writes accept a request ID")
 		return
 	}
+	s.admitJob(w, r, id, epoch, op, run)
+}
+
+func (s *Server) admitJob(w http.ResponseWriter, r *http.Request, id state.RequestID, epoch state.RequestEpoch, op operation, run *boundOperation) {
+	ctx := r.Context()
 	jobID, err := newJobID()
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "could not allocate a job")
@@ -192,12 +204,7 @@ func (s *Server) submitKeyed(w http.ResponseWriter, r *http.Request) {
 		}
 		writeAcceptedJob(w, job)
 	case state.AdmitExists:
-		record := s.requestRecord(result.Existing, r)
-		failure := progress.Failure{Code: "request_already_admitted", Message: "the request was already admitted"}
-		if result.Existing.State == state.RequestClosed {
-			failure = progress.Failure{Code: "request_closed", Message: "the request was already closed"}
-		}
-		writeJSON(w, http.StatusConflict, map[string]any{"error": failure, "record": record})
+		s.conflictingRequest(w, r, result.Existing)
 	case state.AdmitEpochLost:
 		epoch, ok := s.config.requestOwner.ensureRequestEpoch(ctx, epoch)
 		if !ok {
@@ -214,8 +221,16 @@ func (s *Server) submitKeyed(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) conflictingRequest(w http.ResponseWriter, r *http.Request, existing state.Request) {
+	failure := progress.Failure{Code: "request_already_admitted", Message: "the request was already admitted"}
+	if existing.State == state.RequestClosed {
+		failure = progress.Failure{Code: "request_closed", Message: "the request was already closed"}
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{"error": failure, "record": s.requestRecord(existing, r)})
+}
+
 func (s *Server) closeRequest(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseRequestID(w, r)
+	id, ok := parseRequestID(w, r.PathValue("id"))
 	if !ok {
 		return
 	}

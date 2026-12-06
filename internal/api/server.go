@@ -177,6 +177,7 @@ func New(config Config) (*Server, error) {
 		s.mux.HandleFunc("GET /v1/requests", s.requestCapability)
 		s.mux.HandleFunc("POST /v1/requests/{id}/operations/{operation}", s.submitKeyed)
 		s.mux.HandleFunc("POST /v1/requests/{id}/close", s.closeRequest)
+		s.mux.HandleFunc("PUT /v1/requests/{request}/tracks/{id}", s.editTrackUploadKeyed)
 	}
 	s.mux.HandleFunc("GET /v1/jobs/active-writes", s.activeLibraryWrites)
 	s.mux.HandleFunc("GET /v1/jobs/{id}", s.status)

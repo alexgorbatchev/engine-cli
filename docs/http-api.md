@@ -247,11 +247,12 @@ The local `api serve` daemon exposes a request ID protocol for scheduled writes.
 
 | Route | Response |
 | --- | --- |
-| `GET /v1/requests` | `200` with `{"version":1,"epoch":"9f2c41d07ab3e655"}`. A daemon with no usable epoch returns `503 request_store_unavailable`. Servers without this contract return the plain-text router `404`. |
+| `GET /v1/requests` | `200` with `{"version":1,"epoch":"9f2c41d07ab3e655","track_upload":true}`. The optional `track_upload` flag advertises the keyed multipart route. A daemon with no usable epoch returns `503 request_store_unavailable`. Servers without this contract return the plain-text router `404`. |
 | `POST /v1/requests/{id}/operations/{operation}` | Uses the usual operation body. First admission durably records the ID before dispatching the write. The `202` job includes `request_id` and its usual `Location` header. A duplicate returns `409` with a `record` alongside `error`. An ID from a different epoch returns `409` with the current `epoch` alongside `error`. |
+| `PUT /v1/requests/{id}/tracks/{track}` | Uses the same artwork and metadata parts as `PUT /v1/tracks/{track}`. The job and conflict responses follow the same contract as the keyed operation route. A known request returns its record before track lookup or upload parsing. |
 | `POST /v1/requests/{id}/close` | Takes no body and returns the record for that ID. If the ID was never admitted and Engine can prove that, this permanently closes it. This never cancels an admitted job. |
 
-An ID is exactly 48 lowercase hexadecimal characters. Use the 16 characters of the current epoch followed by 32 characters from 16 cryptographically random bytes. Save the ID and its endpoint before sending the write. If a matching job or record does not come back, close that same ID on the original endpoint before deciding what happened. Match the returned ID before using the response. Treat IDs as secrets and omit them from logs and diagnostics. The ordinary unkeyed operation route still accepts jobs without an ID. Reads, pure previews and artwork uploads do not use this protocol.
+An ID is exactly 48 lowercase hexadecimal characters. Use the 16 characters of the current epoch followed by 32 characters from 16 cryptographically random bytes. Save the ID and its endpoint before sending the write. If a matching job or record does not come back, close that same ID on the original endpoint before deciding what happened. Match the returned ID before using the response. Treat IDs as secrets and omit them from logs and diagnostics. The ordinary operation and upload routes still accept jobs without an ID. Reads and pure previews do not use this protocol.
 
 A record contains `id`, `status` and, when available, `job_id`, `history_id` or `error_code`.
 

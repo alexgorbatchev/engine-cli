@@ -19,12 +19,46 @@ import (
 var errArtworkUploadTooLarge = errors.New("choose an image smaller than 8 MB")
 
 func (s *Server) editTrackUpload(w http.ResponseWriter, r *http.Request) {
+	bound := s.bindTrackUpload(w, r)
+	if bound == nil {
+		return
+	}
+	job, err := s.start(s.operations["track.update"], bound)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
+		return
+	}
+	writeAcceptedJob(w, job)
+}
+
+func (s *Server) editTrackUploadKeyed(w http.ResponseWriter, r *http.Request) {
+	id, epoch, ok := s.liveRequestID(w, r.Context(), r.PathValue("request"))
+	if !ok {
+		return
+	}
+	// Resolve an already recorded upload without a live track or the image body.
+	// A concurrent close or upload can still win before the admission below.
+	existing, found, err := s.state.Request(r.Context(), id)
+	if err != nil {
+		requestStoreUnavailable(w)
+		return
+	}
+	if found {
+		s.conflictingRequest(w, r, existing)
+		return
+	}
+	if bound := s.bindTrackUpload(w, r); bound != nil {
+		s.admitJob(w, r, id, epoch, s.operations["track.update"], bound)
+	}
+}
+
+func (s *Server) bindTrackUpload(w http.ResponseWriter, r *http.Request) *boundOperation {
 	id, err := readRequestTrack(s, r, func(_ context.Context, _ *sql.DB, track *db.Track) (int64, error) {
 		return track.ID, nil
 	})
 	if err != nil {
 		writeCollectionReadError(w, err)
-		return
+		return nil
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, artwork.MaxUploadBytes+maxRequestBytes)
 	p, err := readArtworkUpload(r)
@@ -35,18 +69,18 @@ func (s *Server) editTrackUpload(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusRequestEntityTooLarge
 		}
 		writeError(w, status, "invalid_artwork", err.Error())
-		return
+		return nil
 	}
 	if p.Identifier != "" && p.Identifier != r.PathValue("id") && p.Identifier != strconv.FormatInt(id, 10) {
 		writeError(w, http.StatusBadRequest, "invalid_track", "The uploaded edit identifies a different track.")
-		return
+		return nil
 	}
 	p.Identifier = strconv.FormatInt(id, 10)
 	if err := p.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_parameters", err.Error())
-		return
+		return nil
 	}
-	bound := &boundOperation{run: func(ctx context.Context) (any, error) {
+	return &boundOperation{run: func(ctx context.Context) (any, error) {
 		return s.database(ctx, func(d *sql.DB) (any, error) {
 			id, err := track.EditMetadata(ctx, d, p, s.config.ArtworkRunner)
 			if err != nil {
@@ -55,13 +89,6 @@ func (s *Server) editTrackUpload(w http.ResponseWriter, r *http.Request) {
 			return changedTrack{TrackID: id}, nil
 		})
 	}}
-	job, err := s.start(s.operations["track.update"], bound)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
-		return
-	}
-	w.Header().Set("Location", "/v1/jobs/"+job.ID)
-	writeJSON(w, http.StatusAccepted, job)
 }
 
 func readArtworkUpload(r *http.Request) (track.MetadataEdit, error) {
