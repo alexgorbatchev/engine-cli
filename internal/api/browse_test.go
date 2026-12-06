@@ -18,7 +18,10 @@ func TestLibraryTrackListIncludesTracksOutsidePlaylists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.Exec("INSERT INTO Track(id,title,path) VALUES(2,'Outside every playlist','outside.flac')"); err != nil {
+	if _, err := database.Exec(`
+		UPDATE Track SET dateAdded = 1793343600 WHERE id = 1;
+		INSERT INTO Track(id,title,path,dateAdded) VALUES(2,'Outside every playlist','outside.flac',NULL);
+	`); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.Close(); err != nil {
@@ -29,9 +32,16 @@ func TestLibraryTrackListIncludesTracksOutsidePlaylists(t *testing.T) {
 	if !ok || len(tracks) != 2 {
 		t.Fatalf("track list = %#v", job["result"])
 	}
+	dated := tracks[0].(map[string]any)
+	if got := dated["dateAdded"]; got != float64(1793343600) {
+		t.Fatalf("dateAdded = %#v, want Unix seconds as a JSON number", got)
+	}
 	track := tracks[1].(map[string]any)
 	if track["title"] != "Outside every playlist" || track["artist"] != nil {
 		t.Fatalf("track = %#v", track)
+	}
+	if got, exists := track["dateAdded"]; !exists || got != nil {
+		t.Fatalf("dateAdded = %#v (present: %t), want JSON null", got, exists)
 	}
 }
 
