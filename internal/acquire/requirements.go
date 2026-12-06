@@ -1,6 +1,7 @@
 package acquire
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -107,6 +108,22 @@ func (c Client) RequireTool(ctx context.Context, name string, autoInstall bool) 
 		return nil
 	}
 	return c.installing(autoInstall).requireTool(ctx, name)
+}
+
+// RequirePreparedArtwork checks for the narrower cover capability without
+// changing the minimum version for ordinary tag operations.
+func (c Client) RequirePreparedArtwork(ctx context.Context) error {
+	if err := c.RequireTool(ctx, "tag-track", false); err != nil || c.Runner != nil {
+		return err
+	}
+	output, err := runCommand(ctx, "tag-track", "artwork", "embed", "--help")
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(output, []byte("--prepared-artwork")) {
+		return &progress.Error{Code: "tool_outdated", Cause: fmt.Errorf("tag-track cannot embed prepared covers; update it with `engine-cli tool upgrade tag-track`")}
+	}
+	return nil
 }
 
 // requireTool refuses to run a managed tool that is missing or older than the

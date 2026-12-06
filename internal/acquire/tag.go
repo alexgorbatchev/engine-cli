@@ -15,19 +15,20 @@ const (
 
 type TagOptions struct {
 	// Lookup is LookupReplace to replace untouched fields with an online match.
-	Lookup      string  `json:"lookup"`
-	Artist      *string `json:"artist"`
-	Title       *string `json:"title"`
-	Album       *string `json:"album"`
-	Date        *string `json:"date"`
-	Genre       *string `json:"genre"`
-	Comment     *string `json:"comment"`
-	Artwork     string  `json:"artwork"`
-	SourceURL   string  `json:"source_url"`
-	Refresh     bool    `json:"refresh"`
-	DryRun      bool    `json:"dry_run"`
-	NoCache     bool    `json:"no_cache"`
-	AutoInstall bool    `json:"auto_install"`
+	Lookup          string  `json:"lookup"`
+	Artist          *string `json:"artist"`
+	Title           *string `json:"title"`
+	Album           *string `json:"album"`
+	Date            *string `json:"date"`
+	Genre           *string `json:"genre"`
+	Comment         *string `json:"comment"`
+	Artwork         string  `json:"artwork"`
+	SourceURL       string  `json:"source_url"`
+	Refresh         bool    `json:"refresh"`
+	DryRun          bool    `json:"dry_run"`
+	NoCache         bool    `json:"no_cache"`
+	AutoInstall     bool    `json:"auto_install"`
+	PreparedArtwork bool    `json:"-"`
 }
 type Inspection struct {
 	Path            string            `json:"path"`
@@ -93,6 +94,9 @@ func (c Client) Tags(ctx context.Context, action, path, work string, opts TagOpt
 			return nil, fmt.Errorf("artwork is required")
 		}
 		args = []string{"artwork", "embed"}
+		if opts.PreparedArtwork {
+			args = append(args, "--prepared-artwork")
+		}
 	default:
 		return nil, fmt.Errorf("unknown tag action %q", action)
 	}

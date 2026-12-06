@@ -25,6 +25,7 @@ type FileTagOptions struct {
 	ArtworkOnly bool
 	Runner      enginesync.CommandRunner
 	syncDir     func(string) error
+	cover       *fileCoverWrite
 }
 type FileTagResult struct {
 	TrackID int64 `json:"track_id"`
@@ -54,6 +55,11 @@ func UpdateFileTags(ctx context.Context, d *sql.DB, lib, identifier string, opts
 	if err != nil {
 		return nil, err
 	}
+	if opts.cover != nil {
+		if err := opts.cover.target.check(t, original); err != nil {
+			return nil, err
+		}
+	}
 	work, cleanup, err := upgradeWorkspace()
 	if err != nil {
 		return nil, err
@@ -66,6 +72,14 @@ func UpdateFileTags(ctx context.Context, d *sql.DB, lib, identifier string, opts
 	action := "update"
 	if opts.ArtworkOnly {
 		action = "artwork"
+	}
+	if opts.cover != nil {
+		image := filepath.Join(work, "prepared-cover.jpg")
+		if err := os.WriteFile(image, opts.cover.embedded, 0600); err != nil {
+			return nil, err
+		}
+		opts.Options.Artwork = image
+		opts.Options.PreparedArtwork = true
 	}
 	if !opts.Options.DryRun {
 		if err := history.Preserve(ctx, original); err != nil {
@@ -103,7 +117,9 @@ func UpdateFileTags(ctx context.Context, d *sql.DB, lib, identifier string, opts
 	}
 	isLookup := !opts.ArtworkOnly && opts.Options.Lookup == acquire.LookupReplace
 	var prepared *artwork.Prepared
-	if opts.ArtworkOnly || isLookup || opts.Options.Artwork != "" {
+	if opts.cover != nil {
+		prepared = opts.cover.library
+	} else if opts.ArtworkOnly || isLookup || opts.Options.Artwork != "" {
 		if prepared, err = taggedArtwork(ctx, runner, path, probe); err != nil {
 			return report, err
 		}

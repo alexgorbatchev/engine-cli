@@ -93,7 +93,7 @@ func (s *Server) bindSubmission(w http.ResponseWriter, r *http.Request) (operati
 		return operation{}, nil
 	}
 	limit := int64(maxRequestBytes)
-	if name == "track.batch.update" {
+	if name == "track.batch.update" || name == track.FileCoverOperation {
 		limit += int64(base64.StdEncoding.EncodedLen(artwork.MaxUploadBytes))
 	}
 	raw, err := decodeRequest(http.MaxBytesReader(w, r.Body, limit))
@@ -160,7 +160,7 @@ func (s *Server) startJob(op operation, run *boundOperation, id string, requestI
 	ctx = progress.WithJobReporter(ctx, id, func(e progress.Event) { s.record(j, e) })
 	// Initialize the event stream before publishing the job to request handlers.
 	queued := progress.Event{Type: "queued", Phase: op.Name}
-	if op.Name == "track.tags.edit" && !run.preview {
+	if (op.Name == "track.tags.edit" || op.Name == track.FileCoverOperation) && !run.preview {
 		ctx, j.stop = track.WithTagEditStop(ctx, cancel)
 		queued.FilesWritten = new(0)
 	}

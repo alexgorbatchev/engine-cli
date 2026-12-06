@@ -28,14 +28,40 @@ type Prepared struct {
 	Hash      string
 }
 
+type Shape string
+
+const (
+	Crop Shape = "crop"
+	Pad  Shape = "pad"
+	Keep Shape = "keep"
+)
+
+// Valid reports whether the requested shape is supported.
+func (s Shape) Valid() bool { return s == Crop || s == Pad || s == Keep }
+
 // Prepare normalizes an uploaded still image without touching any library files.
 func Prepare(ctx context.Context, data []byte, runnerOpt ...CommandRunner) (*Prepared, error) {
+	library, _, err := prepareCover(ctx, data, Crop, runnerOpt...)
+	return library, err
+}
+
+// PrepareFileCover prepares the file image and its Engine-compatible square
+// library cover. Keep retains the file image's proportions and pads the library
+// version so the whole image stays visible in Engine DJ.
+func PrepareFileCover(ctx context.Context, data []byte, shape Shape, runner CommandRunner) (*Prepared, []byte, error) {
+	return prepareCover(ctx, data, shape, runner)
+}
+
+func prepareCover(ctx context.Context, data []byte, shape Shape, runnerOpt ...CommandRunner) (*Prepared, []byte, error) {
+	if !shape.Valid() {
+		return nil, nil, fmt.Errorf("choose Crop, Pad or Keep for the cover")
+	}
 	if len(data) == 0 || len(data) > MaxUploadBytes {
-		return nil, fmt.Errorf("choose an image smaller than 8 MB")
+		return nil, nil, fmt.Errorf("choose an image smaller than 8 MB")
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > maxImagePixels {
-		return nil, fmt.Errorf("choose a PNG, JPEG, or GIF image no larger than 40 megapixels")
+		return nil, nil, fmt.Errorf("choose a PNG, JPEG, or GIF image no larger than 40 megapixels")
 	}
 	runner := defaultRunner
 	if len(runnerOpt) > 0 && runnerOpt[0] != nil {
@@ -43,27 +69,49 @@ func Prepare(ctx context.Context, data []byte, runnerOpt ...CommandRunner) (*Pre
 	}
 	work, err := os.MkdirTemp("", "engine-artwork-upload-")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer os.RemoveAll(work)
 	input := filepath.Join(work, "image")
 	if err := os.WriteFile(input, data, 0600); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var images [][]byte
-	for _, size := range []int{1400, 256} {
-		out, err := runner(ctx, "ffmpeg", "-v", "error", "-nostdin", "-i", input, "-frames:v", "1", "-vf", fmt.Sprintf("crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d", size, size), "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2", "pipe:1")
+	encode := func(filter string) ([]byte, error) {
+		out, err := runner(ctx, "ffmpeg", "-v", "error", "-nostdin", "-i", input, "-frames:v", "1", "-vf", filter, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2", "pipe:1")
 		if err != nil {
 			return nil, fmt.Errorf("preparing cover image: %w", err)
 		}
-		shape, err := jpeg.DecodeConfig(bytes.NewReader(out))
-		if err != nil || shape.Width != size || shape.Height != size {
-			return nil, fmt.Errorf("could not prepare a square cover image")
+		return out, nil
+	}
+	var images [][]byte
+	for _, size := range []int{1400, 256} {
+		filter := fmt.Sprintf("crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d", size, size)
+		if shape != Crop {
+			filter = fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2", size, size, size, size)
+		}
+		out, err := encode(filter)
+		if err != nil {
+			return nil, nil, err
+		}
+		dimensions, err := jpeg.DecodeConfig(bytes.NewReader(out))
+		if err != nil || dimensions.Width != size || dimensions.Height != size {
+			return nil, nil, fmt.Errorf("could not prepare a square cover image")
 		}
 		images = append(images, out)
 	}
+	embedded := images[0]
+	if shape == Keep && config.Width != config.Height {
+		embedded, err = encode(`scale=min(iw\,1400):min(ih\,1400):force_original_aspect_ratio=decrease`)
+		if err != nil {
+			return nil, nil, err
+		}
+		dimensions, err := jpeg.DecodeConfig(bytes.NewReader(embedded))
+		if err != nil || dimensions.Width > 1400 || dimensions.Height > 1400 {
+			return nil, nil, fmt.Errorf("could not prepare a cover image at its original proportions")
+		}
+	}
 	hash := sha1.Sum(images[0])
-	return &Prepared{Image: images[0], Thumbnail: images[1], Hash: hex.EncodeToString(hash[:])}, nil
+	return &Prepared{Image: images[0], Thumbnail: images[1], Hash: hex.EncodeToString(hash[:])}, embedded, nil
 }
 
 // Store joins the caller's track transaction and preserves the cache file for undo.
