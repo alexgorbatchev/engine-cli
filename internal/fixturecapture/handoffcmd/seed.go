@@ -59,7 +59,7 @@ func seed(ctx context.Context, root string, in inputs, g golden) error {
 	if err := os.Mkdir(root, 0700); err != nil {
 		return fmt.Errorf("new root required (partial roots are retained): %w", err)
 	}
-	m := manifest{Status: "SYNTHETIC_SEEDED_NOT_DESKTOP_ACCEPTED", Inputs: in}
+	m := manifest{Status: "SYNTHETIC_SEEDED_NOT_DESKTOP_ACCEPTED", RowEncoding: nativeRowEncoding, Inputs: in}
 	if err := writeJSON(filepath.Join(root, "inputs.json"), in); err != nil {
 		return err
 	}

@@ -146,7 +146,19 @@ func exportDatabase(ctx context.Context, path, output string) (err error) {
 }
 
 func exportTable(ctx context.Context, database *sql.DB, table *Table) error {
-	rows, err := database.QueryContext(ctx, "SELECT * FROM \""+strings.ReplaceAll(table.Name, "\"", "\"\"")+"\"")
+	return readTable(ctx, database, table, "")
+}
+
+// ReadTableByRowID captures each value's storage class and data in rowid order.
+func ReadTableByRowID(ctx context.Context, database *sql.DB, name string) (Table, error) {
+	table := Table{Name: name}
+	err := readTable(ctx, database, &table, " ORDER BY rowid")
+	return table, err
+}
+
+func readTable(ctx context.Context, database *sql.DB, table *Table, order string) error {
+	from := " FROM \"" + strings.ReplaceAll(table.Name, "\"", "\"\"") + "\""
+	rows, err := database.QueryContext(ctx, "SELECT *"+from)
 	if err != nil {
 		return err
 	}
@@ -167,7 +179,7 @@ func exportTable(ctx context.Context, database *sql.DB, table *Table) error {
 		quoted := "\"" + strings.ReplaceAll(column, "\"", "\"\"") + "\""
 		expressions = append(expressions, "typeof("+quoted+")", "CASE WHEN typeof("+quoted+") IN ('text','blob') THEN CAST("+quoted+" AS BLOB) ELSE "+quoted+" END")
 	}
-	rows, err = database.QueryContext(ctx, "SELECT "+strings.Join(expressions, ",")+" FROM \""+strings.ReplaceAll(table.Name, "\"", "\"\"")+"\"")
+	rows, err = database.QueryContext(ctx, "SELECT "+strings.Join(expressions, ",")+from+order)
 	if err != nil {
 		return err
 	}

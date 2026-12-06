@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +12,7 @@ import (
 	"reflect"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/fixturecapture"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/google/uuid"
 )
@@ -19,42 +20,13 @@ import (
 func snapshot(ctx context.Context, d *sql.DB) (map[string]image, error) {
 	result := make(map[string]image)
 	for _, table := range []string{"Information", "Track", "Playlist", "PlaylistEntity", "Smartlist"} {
-		v, err := readTable(ctx, d, table)
+		v, err := fixturecapture.ReadTableByRowID(ctx, d, table)
 		if err != nil {
 			return nil, err
 		}
-		result[table] = v
+		result[table] = image{Columns: v.Columns, Rows: v.Rows}
 	}
 	return result, nil
-}
-
-func readTable(ctx context.Context, d *sql.DB, table string) (result image, err error) {
-	rows, err := d.QueryContext(ctx, "SELECT * FROM "+table+" ORDER BY rowid")
-	if err != nil {
-		return result, err
-	}
-	defer func() { err = errors.Join(err, rows.Close()) }()
-	result.Columns, err = rows.Columns()
-	if err != nil {
-		return result, err
-	}
-	for rows.Next() {
-		values := make([]any, len(result.Columns))
-		pointers := make([]any, len(values))
-		for i := range values {
-			pointers[i] = &values[i]
-		}
-		if err := rows.Scan(pointers...); err != nil {
-			return result, err
-		}
-		for i, value := range values {
-			if b, ok := value.([]byte); ok {
-				values[i] = bytes.Clone(b)
-			}
-		}
-		result.Rows = append(result.Rows, values)
-	}
-	return result, rows.Err()
 }
 
 func verify(ctx context.Context, root string, in inputs, g golden, name, expected string) error {
@@ -64,6 +36,15 @@ func verify(ctx context.Context, root string, in inputs, g golden, name, expecte
 	data, err := os.ReadFile(filepath.Join(root, "manifest.json"))
 	if err != nil {
 		return err
+	}
+	var header struct {
+		RowEncoding string `json:"row_encoding"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return err
+	}
+	if header.RowEncoding != nativeRowEncoding {
+		return errors.New("seed manifest lacks supported SQLite storage evidence; seed a new fixture root")
 	}
 	var m manifest
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -219,15 +200,17 @@ func expectedRows(f fixture, expected string) (map[string]image, error) {
 	if uuidIndex < 0 || parentIndex < 0 || nextIndex < 0 {
 		return nil, errors.New("missing saved-list identity/order columns")
 	}
-	var rows [][]any
+	target, tail := textCell(targetID), textCell(targetTailID)
+	renamed, leaf := textCell("Renamed;"), textCell("Renamed;Leaf;")
+	rows := saved.Rows[:0]
 	for _, row := range saved.Rows {
-		if row[uuidIndex] == targetID || row[uuidIndex] == targetTailID {
+		if row[uuidIndex] == target || row[uuidIndex] == tail {
 			if f.Name != "reconnect" {
 				continue
 			}
-			row[parentIndex] = "Renamed;"
-			if row[uuidIndex] == targetTailID {
-				row[nextIndex] = "Renamed;Leaf;"
+			row[parentIndex] = renamed
+			if row[uuidIndex] == tail {
+				row[nextIndex] = leaf
 			}
 		}
 		rows = append(rows, row)
@@ -235,6 +218,10 @@ func expectedRows(f fixture, expected string) (map[string]image, error) {
 	saved.Rows = rows
 	result["Smartlist"] = saved
 	return result, nil
+}
+
+func textCell(text string) fixturecapture.Value {
+	return fixturecapture.Value{Type: "text", Data: base64.StdEncoding.EncodeToString([]byte(text))}
 }
 
 func sameJSON(a, b any) error {

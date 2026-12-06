@@ -18,6 +18,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/alexgorbatchev/engine-cli/internal/fixturecapture"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 )
 
@@ -72,8 +73,8 @@ type golden struct {
 }
 
 type image struct {
-	Columns []string `json:"columns"`
-	Rows    [][]any  `json:"rows"`
+	Columns []string                 `json:"columns"`
+	Rows    [][]fixturecapture.Value `json:"rows"`
 }
 
 type fixture struct {
@@ -87,10 +88,13 @@ type fixture struct {
 }
 
 type manifest struct {
-	Status   string    `json:"status"`
-	Inputs   inputs    `json:"inputs"`
-	Fixtures []fixture `json:"fixtures"`
+	Status      string    `json:"status"`
+	RowEncoding string    `json:"row_encoding"`
+	Inputs      inputs    `json:"inputs"`
+	Fixtures    []fixture `json:"fixtures"`
 }
+
+const nativeRowEncoding = "sqlite-storage-v1"
 
 func digest(data []byte) string {
 	h := sha256.Sum256(data)

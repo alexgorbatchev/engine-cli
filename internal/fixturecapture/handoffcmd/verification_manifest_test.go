@@ -28,7 +28,7 @@ func TestVerificationManifestRequiresReadableMatchingSeedEvidence(t *testing.T) 
 	if err := verify(t.Context(), root, in, g, "", "seed"); err != nil {
 		t.Fatalf("intact four-case baseline: %v", err)
 	}
-	for _, damage := range []string{"missing", "malformed", "source-commit", "golden-binding"} {
+	for _, damage := range []string{"missing", "malformed", "legacy-row-encoding", "source-commit", "golden-binding"} {
 		t.Run(damage, func(t *testing.T) {
 			t.Cleanup(func() {
 				if err := os.WriteFile(path, original, 0600); err != nil {
@@ -46,6 +46,11 @@ func TestVerificationManifestRequiresReadableMatchingSeedEvidence(t *testing.T) 
 				}
 			case "malformed":
 				if err := os.WriteFile(path, []byte("{broken manifest"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "legacy-row-encoding":
+				legacy := []byte(`{"fixtures":[{"original":{"Track":{"columns":["lastEditTime"],"rows":[["2026-11-27T10:00:00.12Z"]]}}}]}`)
+				if err := os.WriteFile(path, legacy, 0600); err != nil {
 					t.Fatal(err)
 				}
 			default:
@@ -72,6 +77,10 @@ func TestVerificationManifestRequiresReadableMatchingSeedEvidence(t *testing.T) 
 			case "malformed":
 				if !errors.As(refusal, &syntax) {
 					t.Fatalf("malformed manifest refusal: %v", refusal)
+				}
+			case "legacy-row-encoding":
+				if refusal == nil || !strings.Contains(refusal.Error(), "seed a new fixture root") {
+					t.Fatalf("legacy manifest accepted: %v", refusal)
 				}
 			default:
 				if refusal == nil || !strings.Contains(refusal.Error(), "seed provenance changed") {

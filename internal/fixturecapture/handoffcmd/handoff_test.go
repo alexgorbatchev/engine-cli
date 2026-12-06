@@ -125,7 +125,7 @@ func TestNativeHandoffRepairRelocationAndUndo(t *testing.T) {
 
 func TestNativeHandoffRejectsMediaAndRulesDamage(t *testing.T) {
 	g := capturedGolden(t)
-	for _, damage := range []string{"missing", "changed", "absolute-old-root", "wrong-title", "wrong-duration", "rules", "healthy-edge"} {
+	for _, damage := range []string{"missing", "changed", "absolute-old-root", "wrong-title", "wrong-duration", "rules", "healthy-edge", "timestamp-spelling"} {
 		t.Run(damage, func(t *testing.T) {
 			root := t.TempDir()
 			lib := filepath.Join(root, "healthy")
@@ -178,10 +178,15 @@ func TestNativeHandoffRejectsMediaAndRulesDamage(t *testing.T) {
 				_, err = d.ExecContext(t.Context(), `UPDATE Track SET title='wrong' WHERE id=1`)
 			case "wrong-duration":
 				_, err = d.ExecContext(t.Context(), `UPDATE Track SET length=2 WHERE id=1`)
-			case "rules", "healthy-edge":
+			case "rules", "healthy-edge", "timestamp-spelling":
 				_, err = d.ExecContext(t.Context(), `INSERT INTO Smartlist(listUuid,title,rules) VALUES(?,?,?)`, healthyID, "T3 healthy Techno", rules(g, "T3"))
 				if err != nil {
 					t.Fatal(err)
+				}
+				if damage == "timestamp-spelling" {
+					if _, err := d.ExecContext(t.Context(), `UPDATE Track SET lastEditTime='2026-11-27T10:00:00.120Z' WHERE id=1`); err != nil {
+						t.Fatal(err)
+					}
 				}
 				before, err := snapshot(t.Context(), d)
 				if err != nil {
@@ -195,17 +200,20 @@ func TestNativeHandoffRejectsMediaAndRulesDamage(t *testing.T) {
 				if err := d.QueryRowContext(t.Context(), "SELECT uuid FROM Information").Scan(&f.UUID); err != nil {
 					t.Fatal(err)
 				}
-				if err := verifyOne(t.Context(), root, g, f, "seed"); err != nil {
+				if err := verifyOne(t.Context(), root, g, f, "repaired"); err != nil {
 					t.Fatal(err)
 				}
 				statement := `UPDATE Smartlist SET rules='{}'`
 				if damage == "healthy-edge" {
 					statement = `UPDATE Smartlist SET nextListUuid='unexpected-sibling'`
 				}
+				if damage == "timestamp-spelling" {
+					statement = `UPDATE Track SET lastEditTime='2026-11-27T10:00:00.12Z' WHERE id=1`
+				}
 				if _, err = d.ExecContext(t.Context(), statement); err != nil {
 					t.Fatal(err)
 				}
-				if err := verifyOne(t.Context(), root, g, f, "seed"); err == nil || !strings.Contains(err.Error(), "complete native rows changed") {
+				if err := verifyOne(t.Context(), root, g, f, "repaired"); err == nil || !strings.Contains(err.Error(), "complete native rows changed") {
 					t.Fatalf("full-row verifier did not identify changed %s: %v", damage, err)
 				}
 				return
