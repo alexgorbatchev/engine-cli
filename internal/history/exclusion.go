@@ -107,6 +107,83 @@ func bindKey(args []any, key []any) []any {
 	return args
 }
 
+func excludedFields(exclusions []exclusion, table string, key []any) map[string]bool {
+	if len(exclusions) == 0 {
+		return nil
+	}
+	identity := keyIdentity(key)
+	var fields map[string]bool
+	for _, ex := range exclusions {
+		if ex.table == table && keyIdentity(ex.key) == identity {
+			if fields == nil {
+				fields = make(map[string]bool)
+			}
+			fields[ex.field] = true
+		}
+	}
+	return fields
+}
+
+// applySelectedUpdate handles an inverse UPDATE with field exclusions. Write
+// only the included columns so an excluded value cannot trip a constraint
+// before keepExcluded restores it.
+func applySelectedUpdate(c *sqlite.Conn, it *sqlite.ChangesetIterator, op *sqlite.ChangesetOperation, key []any, excluded map[string]bool, force bool) (conflicts []string, handled bool, err error) {
+	if excluded[""] {
+		return nil, true, nil
+	}
+	cols, err := queryStrings(c, "SELECT name FROM pragma_table_info(?) ORDER BY cid", op.TableName)
+	if err != nil {
+		return nil, false, err
+	}
+	primaryKey, err := it.PrimaryKey()
+	if err != nil {
+		return nil, false, err
+	}
+	var assignments, conditions []string
+	var values []any
+	for i, isKey := range primaryKey {
+		col := cols[i]
+		if isKey {
+			conditions = append(conditions, quote(col)+" IS ?")
+			continue
+		}
+		if excluded[col] {
+			continue
+		}
+		old, err := it.Old(i)
+		if err != nil {
+			return nil, false, err
+		}
+		newValue, err := it.New(i)
+		if err != nil {
+			return nil, false, err
+		}
+		// An unchanged column has no old or new value. A change to or from
+		// SQL NULL has a non-null value on the other side.
+		if old.Type() == sqlite.TypeNull && newValue.Type() == sqlite.TypeNull {
+			continue
+		}
+		current, err := it.ConflictValue(i)
+		if err != nil {
+			return nil, false, err
+		}
+		if !sameCell(keyValue(old), keyValue(current)) {
+			conflicts = append(conflicts, col)
+		}
+		assignments = append(assignments, quote(col)+"=?")
+		values = append(values, keyValue(newValue))
+	}
+	if len(conflicts) != 0 && !force {
+		return conflicts, false, nil
+	}
+	if len(assignments) == 0 {
+		return conflicts, true, nil
+	}
+	q := "UPDATE main." + quote(op.TableName) + " SET " + strings.Join(assignments, ", ") + " WHERE " + strings.Join(conditions, " AND ")
+	err = sqlitex.ExecuteTransient(c, q, &sqlitex.ExecOptions{Args: bindKey(values, key)})
+	return conflicts, err == nil, err
+}
+
 // keepExcluded puts excluded rows and columns of a restoration image back to
 // their current content, read from the database at current.
 func keepExcluded(c *sqlite.Conn, current string, exclusions []exclusion) error {

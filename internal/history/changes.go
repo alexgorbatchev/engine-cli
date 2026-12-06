@@ -272,6 +272,9 @@ func sameCell(a, b any) bool {
 	case string:
 		y, ok := b.(string)
 		return ok && x == y
+	case []byte:
+		y, ok := b.([]byte)
+		return ok && bytes.Equal(x, y)
 	}
 	return false
 }

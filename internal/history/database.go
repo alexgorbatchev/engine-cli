@@ -359,8 +359,26 @@ func applyInverse(ctx context.Context, c *sqlite.Conn, delta []byte, current str
 			conflict = nil
 			return sqlite.ChangesetReplace
 		}
+		var columns []string
+		if kind == sqlite.ChangesetData && op.Type == sqlite.OpUpdate {
+			if excluded := excludedFields(opts.exclusions, op.TableName, key); len(excluded) != 0 {
+				var handled bool
+				columns, handled, e = applySelectedUpdate(c, it, op, key, excluded, force)
+				if e != nil {
+					conflict = e
+					return sqlite.ChangesetAbort
+				}
+				if len(columns) != 0 {
+					opts.record(imageConflict{table: op.TableName, key: key, columns: columns})
+				}
+				if handled {
+					conflict = nil
+					return sqlite.ChangesetOmit
+				}
+			}
+		}
 		// Constraint and foreign-key conflicts are not later edits to keep.
-		if kind == sqlite.ChangesetData || kind == sqlite.ChangesetNotFound || kind == sqlite.ChangesetConflict {
+		if columns == nil && (kind == sqlite.ChangesetData || kind == sqlite.ChangesetNotFound || kind == sqlite.ChangesetConflict) {
 			opts.record(imageConflict{table: op.TableName, key: key})
 		}
 		conflict = undoConflict("undo conflict in %s (%s); inspect history before using --force", op.TableName, kind)
