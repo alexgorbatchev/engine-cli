@@ -48,8 +48,11 @@ type Entry struct {
 	PlanToken string     `json:"plan_token,omitempty"`
 	Entities  []Entity   `json:"entities,omitempty"`
 	Moves     []fileMove `json:"moves,omitempty"`
-	Before    *snapshot  `json:"before"`
-	After     *snapshot  `json:"after,omitempty"`
+	// LegacyFileChanges identifies files once described by the old tag history.
+	// Its stored before and after values can be wrong and are never used.
+	LegacyFileChanges json.RawMessage `json:"file_changes,omitempty"`
+	Before            *snapshot       `json:"before"`
+	After             *snapshot       `json:"after,omitempty"`
 }
 
 // Entry IDs are random, hex encoded, and name the entry and its work directory.

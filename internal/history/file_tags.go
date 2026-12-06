@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// FileTagComparison reports the available tag values before and after forcing
-// the reviewed Undo. Force still restores the entire file, including its cover.
+// FileTagComparison reports the readable tag values a reviewed file replacement
+// changes. Undo and Redo still restore the complete file, including its cover.
 type FileTagComparison struct {
 	Available bool          `json:"available"`
 	Changes   []FieldChange `json:"changes,omitempty"`
@@ -27,6 +27,50 @@ func comparesFileTags(operation string) bool {
 	}
 }
 
+// reviewedTagPaths follows the records an Undo reversed. Old, retained Undo
+// records can also identify a tag path when the original record has expired.
+func reviewedTagPaths(lib string, all []Entry, targets []*Entry) map[string]bool {
+	byID := make(map[string]*Entry, len(all))
+	for i := range all {
+		byID[all[i].ID] = &all[i]
+	}
+	paths := make(map[string]bool)
+	seen := make(map[string]bool)
+	pending := slices.Clone(targets)
+	for len(pending) > 0 {
+		e := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if e == nil || seen[e.ID] {
+			continue
+		}
+		seen[e.ID] = true
+		if comparesFileTags(e.Operation) && e.After != nil {
+			for _, path := range changedKeys(e.Before.Files, e.After.Files) {
+				paths[path] = true
+			}
+		}
+		// These paths only select comparisons. The plan supplies both actual
+		// file locations, and no previously stored field value can be shown.
+		var hints []struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(e.LegacyFileChanges, &hints) == nil {
+			for _, hint := range hints {
+				path := filepath.FromSlash(hint.Path)
+				if filepath.IsLocal(path) {
+					path = filepath.Join(lib, path)
+				}
+				paths[path] = true
+			}
+		}
+		pending = append(pending, byID[e.UndoOf])
+		for _, id := range e.UndoOfIDs {
+			pending = append(pending, byID[id])
+		}
+	}
+	return paths
+}
+
 func compareFileTags(ctx context.Context, dir, path string, targets []*Entry) *FileTagComparison {
 	// A grouped Force replays the newest change first; its last snapshot
 	// for this file determines exactly which bytes it will put back.
@@ -36,7 +80,11 @@ func compareFileTags(ctx context.Context, dir, path string, targets []*Entry) *F
 			before = target.Before.Files[path]
 		}
 	}
-	if before.Hash == "" {
+	return compareFileTagBytes(ctx, dir, path, before)
+}
+
+func compareFileTagBytes(ctx context.Context, dir, path string, restoredFile fileState) *FileTagComparison {
+	if restoredFile.Hash == "" || ctx.Err() != nil {
 		return &FileTagComparison{}
 	}
 	probeContext, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -45,7 +93,7 @@ func compareFileTags(ctx context.Context, dir, path string, targets []*Entry) *F
 	if err != nil {
 		return &FileTagComparison{}
 	}
-	restored, err := readFileTags(probeContext, filepath.Join(dir, "objects", before.Hash))
+	restored, err := readFileTags(probeContext, filepath.Join(dir, "objects", restoredFile.Hash))
 	if err != nil {
 		return &FileTagComparison{}
 	}

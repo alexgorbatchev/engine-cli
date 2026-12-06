@@ -88,8 +88,9 @@ type ReviewCounts struct {
 
 // ReviewFile is a library file an undo restores or removes.
 type ReviewFile struct {
-	Path   string `json:"path"`
-	Action string `json:"action"`
+	Path     string             `json:"path"`
+	Action   string             `json:"action"`
+	FileTags *FileTagComparison `json:"file_tags,omitempty"`
 }
 
 // ReviewMove is a file an undo moves back.
@@ -322,7 +323,16 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := describePlan(ctx, abs, chain.plan, review); err != nil {
 		return nil, err
 	}
-	if err := describeConflicts(ctx, abs, dir, all, targets, chain.conflicts, review); err != nil {
+	tagPaths := reviewedTagPaths(abs, all, targets)
+	probeContext, stopProbing := context.WithTimeout(ctx, 4*time.Second)
+	defer stopProbing()
+	for i := range review.Files {
+		file := &review.Files[i]
+		if file.Action == "restore" && tagPaths[file.Path] {
+			file.FileTags = compareFileTagBytes(probeContext, dir, file.Path, chain.plan.files[file.Path])
+		}
+	}
+	if err := describeConflicts(ctx, abs, dir, all, targets, chain.conflicts, review, tagPaths, probeContext); err != nil {
 		return nil, err
 	}
 	review.Coverage = ReviewCoverage{Redo: true, Changes: len(review.Changes) + len(review.Files) + len(review.Moves)}
@@ -485,7 +495,7 @@ func describeRows(ctx context.Context, current, image string, changes []rowChang
 
 // describeConflicts names each later change an undo met: the row, its fields
 // with the value the record wrote and the later value, and the later record.
-func describeConflicts(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, found []planConflict, review *UndoReview) error {
+func describeConflicts(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, found []planConflict, review *UndoReview, tagPaths map[string]bool, probeContext context.Context) error {
 	engine := filepath.Join(lib, "Database2", "m.db")
 	seen := make(map[string]bool)
 	// A moved file's conflict is the move's; its path is not a second conflict.
@@ -509,10 +519,10 @@ func describeConflicts(ctx context.Context, lib, dir string, all []Entry, target
 		case pc.file != "":
 			conflict.Kind, conflict.Path = "file", pc.file
 			conflict.Later = laterFileChange(all, pc.record, pc.file)
-			if comparesFileTags(pc.record.Operation) {
+			if tagPaths[pc.file] {
 				comparison, compared := fileTags[pc.file]
 				if !compared {
-					comparison = compareFileTags(ctx, dir, pc.file, targets)
+					comparison = compareFileTags(probeContext, dir, pc.file, targets)
 					fileTags[pc.file] = comparison
 				}
 				conflict.FileTags = comparison
