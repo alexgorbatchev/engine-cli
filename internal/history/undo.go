@@ -28,6 +28,7 @@ type undoPlan struct {
 	databases     map[string]string
 	files         map[string]fileState
 	taggedAudio   []taggedAudio
+	taggedAliases *taggedAudioAliases
 	expectedDB    map[string]string
 	expectedFiles map[string]fileState
 }
@@ -257,6 +258,9 @@ func (p *undoPlan) applyHeld(ctx context.Context, objects string) (err error) {
 		if got != want {
 			return fmt.Errorf("database changed while preparing undo: %s", path)
 		}
+	}
+	if err := p.taggedAliases.recheck(ctx); err != nil {
+		return err
 	}
 	if err := recordTaggedAudio(ctx, p.taggedAudio); err != nil {
 		return err

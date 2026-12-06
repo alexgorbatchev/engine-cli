@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"zombiezen.com/go/sqlite"
 	"zombiezen.com/go/sqlite/sqlitex"
 )
@@ -106,9 +107,22 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, engine, image stri
 	}
 	defer c.Close()
 	edits := make(map[int64]int64)
+	restoredSizes := make(map[string]int64)
 	matched := p.taggedAudio[:0]
 	var changedTracks map[int64]bool
 	for _, audio := range p.taggedAudio {
+		if p.files[audio.Path].Hash != "" {
+			if _, known := restoredSizes[audio.Path]; !known {
+				size, err := p.finalAudioSize(dir, audio.Path)
+				if err != nil {
+					return nil, err
+				}
+				if size >= 0 {
+					restoredSizes[audio.Path] = size
+				}
+			}
+		}
+		recorded := false
 		err := sqlitex.ExecuteTransient(c, `
 			SELECT path, fileBytes FROM Track
 			WHERE id=? AND originDatabaseUuid=? AND originTrackId=?
@@ -119,10 +133,10 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, engine, image stri
 				if path == "" {
 					return nil
 				}
-				if !filepath.IsAbs(path) {
-					path = filepath.Join(p.library, path)
+				path = filepath.Clean(mediapath.Resolve(p.library, path))
+				if target := p.taggedAliases.restoreFor(path); target != "" {
+					path = target
 				}
-				path = filepath.Clean(path)
 				restored := path == audio.Path && p.files[path].Hash != ""
 				size, err := p.finalAudioSize(dir, path)
 				if err != nil || size < 0 {
@@ -139,6 +153,7 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, engine, image stri
 				if restored || changedTracks[audio.Track] {
 					audio.Reconciled = true
 					matched = append(matched, audio)
+					recorded = true
 					if value := s.ColumnInt64(1); value > 0 && value != size {
 						edits[audio.Track] = size
 					}
@@ -149,9 +164,34 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, engine, image stri
 		if err != nil {
 			return nil, err
 		}
+		// Record real file restores for Redo even if the originating row
+		// moved away and only another row still names the restored path.
+		if _, restored := restoredSizes[audio.Path]; restored && !recorded {
+			matched = append(matched, audio)
+		}
 	}
 	p.taggedAudio = matched
+	if len(restoredSizes) != 0 {
+		if err := p.addRestoredAudioSizes(c, restoredSizes, edits); err != nil {
+			return nil, err
+		}
+	}
 	return edits, nil
+}
+
+func (p *undoPlan) addRestoredAudioSizes(c *sqlite.Conn, restored map[string]int64, edits map[int64]int64) error {
+	return sqlitex.ExecuteTransient(c, `SELECT id, path, fileBytes FROM Track WHERE path <> '' AND fileBytes > 0`, &sqlitex.ExecOptions{
+		ResultFunc: func(s *sqlite.Stmt) error {
+			path := filepath.Clean(mediapath.Resolve(p.library, s.ColumnText(1)))
+			if target := p.taggedAliases.restoreFor(path); target != "" {
+				path = target
+			}
+			if size, restored := restored[path]; restored && s.ColumnInt64(2) != size {
+				edits[s.ColumnInt64(0)] = size
+			}
+			return nil
+		},
+	})
 }
 
 func changedAudioTracks(ctx context.Context, engine, image string) (map[int64]bool, error) {

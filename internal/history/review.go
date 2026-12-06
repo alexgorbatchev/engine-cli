@@ -267,6 +267,10 @@ func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*
 			current[path] = image
 		}
 	}
+	if err := chain.plan.bindTaggedAudioAliases(ctx, engine, targets); err != nil {
+		chain.cleanup()
+		return nil, err
+	}
 	cleanup, err := chain.plan.reconcileTaggedAudio(ctx, dir, engine)
 	if err != nil {
 		chain.cleanup()
@@ -287,12 +291,17 @@ func planToken(targets []*Entry, req UndoRequest, plan *undoPlan) (string, error
 	}
 	exclude := append([]string(nil), req.Exclude...)
 	sort.Strings(exclude)
+	var aliases map[string]string
+	if plan.taggedAliases != nil {
+		aliases = plan.taggedAliases.matched
+	}
 	data, err := json.Marshal(struct {
 		IDs     []string             `json:"ids"`
 		Exclude []string             `json:"exclude"`
 		DB      map[string]string    `json:"db"`
 		Files   map[string]fileState `json:"files"`
-	}{ids, exclude, plan.expectedDB, plan.expectedFiles})
+		Aliases map[string]string    `json:"audio_aliases,omitempty"`
+	}{ids, exclude, plan.expectedDB, plan.expectedFiles, aliases})
 	if err != nil {
 		return "", err
 	}

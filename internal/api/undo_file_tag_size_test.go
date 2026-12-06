@@ -213,7 +213,7 @@ func assertReviewedFileSize(t *testing.T, review *history.UndoReview, from, to i
 	}
 }
 
-func TestAPIUndoSizesOnlyTheTrackThatWroteTheFile(t *testing.T) {
+func TestAPIUndoSizesATakeOnlyRowWhenItsAudioIsRestored(t *testing.T) {
 	f := newSizeAPI(t)
 	f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Alias',?,100)", f.song)
 	f.next = strings.Repeat("b", 100)
@@ -226,10 +226,154 @@ func TestAPIUndoSizesOnlyTheTrackThatWroteTheFile(t *testing.T) {
 	f.write("1", "c", 160)
 	f.exec("UPDATE Track SET fileBytes=170 WHERE id=2")
 	params := map[string]any{"id": record, "force": true}
-	assertReviewedFileSize(t, f.review(params), 160, 100)
+	preview := f.review(params)
+	want := map[int64]history.FieldChange{
+		1: {Field: "fileBytes", From: int64(160), To: int64(100)},
+		2: {Field: "fileBytes", From: int64(170), To: int64(100)},
+	}
+	if got := reviewedAudioSizes(preview); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reviewed sizes %+v, want %+v", got, want)
+	}
 	f.undo(params)
 	f.expect(1, f.song, "a", 100, 100)
-	f.expect(2, f.song, "a", 100, 170)
+	f.expect(2, f.song, "a", 100, 100)
+}
+
+func TestAPIUndoSizesRowsThatReachTheRestoredAudio(t *testing.T) {
+	f := newSizeAPI(t)
+	record := f.write("1", "b", 100)
+	f.write("1", "c", 160)
+	if err := os.Symlink(f.song, filepath.Join(f.lib, "file-alias.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.lib, filepath.Join(f.lib, "directory-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(f.song, filepath.Join(f.lib, "hard-link.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	aliases := []string{f.song, "song.mp3", "file-alias.mp3", "directory-alias/song.mp3", "hard-link.mp3"}
+	for i, path := range aliases {
+		f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(?,'Alias',?,160)", i+2, path)
+	}
+	params := map[string]any{"id": record, "force": true}
+	preview := f.review(params)
+	want := map[int64]history.FieldChange{}
+	for id := int64(1); id <= 5; id++ {
+		want[id] = history.FieldChange{Field: "fileBytes", From: int64(160), To: int64(100)}
+	}
+	if got := reviewedAudioSizes(preview); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reviewed sizes %+v, want %+v", got, want)
+	}
+	keep := f.review(map[string]any{"id": record})
+	if got := reviewedAudioSizes(keep); len(got) != 0 || keep.PlanToken != preview.PlanToken {
+		t.Fatalf("keeping later audio changed alias sizes or review binding: %+v", got)
+	}
+	params["plan_token"] = keep.PlanToken
+	_, undone := f.run("library.undo", params)
+	for i, path := range aliases[:4] {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(f.lib, path)
+		}
+		f.expect(int64(i+2), path, "a", 100, 100)
+	}
+	f.expect(6, filepath.Join(f.lib, aliases[4]), "c", 160, 160)
+	f.undo(map[string]any{"id": undone})
+	f.expect(5, filepath.Join(f.lib, aliases[3]), "c", 160, 160)
+	f.expect(6, filepath.Join(f.lib, aliases[4]), "c", 160, 160)
+}
+
+func reviewedAudioSizes(review *history.UndoReview) map[int64]history.FieldChange {
+	sizes := map[int64]history.FieldChange{}
+	for _, change := range review.Changes {
+		for _, field := range change.Fields {
+			if field.Field == "fileBytes" {
+				sizes[change.TrackID] = field
+			}
+		}
+	}
+	return sizes
+}
+
+func TestAPIUndoSizeAliasesRespectTheVolumeCasing(t *testing.T) {
+	f := newSizeAPI(t)
+	record := f.write("1", "b", 160)
+	upper := filepath.Join(f.lib, "SONG.MP3")
+	_, err := os.Stat(upper)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	// A case-sensitive volume can have two real entries with the same
+	// letters and inode. The one Undo does not replace keeps its bytes.
+	if os.IsNotExist(err) {
+		if err := os.Link(f.song, upper); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Alias',?,160)", upper)
+	f.undo(map[string]any{"id": record})
+	if err == nil {
+		f.expect(2, upper, "a", 100, 100)
+	} else {
+		f.expect(2, upper, "b", 160, 160)
+	}
+}
+
+func TestAPIUndoSizesADanglingAliasWhenItRestoresTheMissingAudio(t *testing.T) {
+	f := newSizeAPI(t)
+	record := f.write("1", "b", 160)
+	alias := filepath.Join(f.lib, "alias.mp3")
+	if err := os.Symlink(f.song, alias); err != nil {
+		t.Fatal(err)
+	}
+	f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Alias',?,160)", alias)
+	if err := os.Remove(f.song); err != nil {
+		t.Fatal(err)
+	}
+	f.undo(map[string]any{"id": record, "force": true})
+	f.expect(2, alias, "a", 100, 100)
+}
+
+func TestAPIUndoSizesTheWritingRowWhenItNamesASymlink(t *testing.T) {
+	f := newSizeAPI(t)
+	record := f.write("1", "b", 160)
+	alias := filepath.Join(f.lib, "alias.mp3")
+	if err := os.Symlink(f.song, alias); err != nil {
+		t.Fatal(err)
+	}
+	f.exec("UPDATE Track SET path=? WHERE id=1", alias)
+	f.undo(map[string]any{"id": record})
+	f.expect(1, alias, "a", 100, 100)
+}
+
+func TestAPIUndoRejectsARepointedAudioAliasAfterReview(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(map[bool]string{false: "keep", true: "force"}[force], func(t *testing.T) {
+			f := newSizeAPI(t)
+			record := f.write("1", "b", 160)
+			other := filepath.Join(f.lib, "other.mp3")
+			f.put(other, "b", 160)
+			alias := filepath.Join(f.lib, "alias.mp3")
+			if err := os.Symlink(f.song, alias); err != nil {
+				t.Fatal(err)
+			}
+			f.exec("INSERT INTO Track(id,title,path,fileBytes) VALUES(2,'Alias',?,160)", alias)
+			params := map[string]any{"id": record, "force": force}
+			params["plan_token"] = f.review(params).PlanToken
+			if err := os.Remove(alias); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(other, alias); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := f.s.RunOperation(t.Context(), "library.undo", mustJSON(t, params))
+			if progress.ErrorCode(err) != history.UndoPlanStaleCode {
+				t.Fatalf("undo after the alias changed: %v", err)
+			}
+			f.expect(1, f.song, "b", 160, 160)
+			f.expect(2, alias, "b", 160, 160)
+		})
+	}
 }
 
 func TestAPIUndoSizesAFileEvenWhenItsWriteLeftTheDatabaseIdentical(t *testing.T) {
