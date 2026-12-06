@@ -66,12 +66,15 @@ func (r *Remover) Preview(ctx context.Context, identifiers []string, expectedTok
 			unresolved != 0 || r.otherUnresolved || len(r.unavailable) != 0 {
 			continue
 		}
-		path := r.paths[id]
-		file, ok := observeRemovalFile(path)
+		entry := directoryEntry(r.paths[id])
+		if entry == "" {
+			continue
+		}
+		file, ok := observeRemovalFile(entry)
 		if !ok {
 			continue
 		}
-		files[directoryEntry(path)] = file
+		files[entry] = file
 		if !counted[m] {
 			counted[m] = true
 			preview.FileCount++
@@ -106,7 +109,7 @@ func observeRemovalFile(path string) (removalFile, bool) {
 	return removalFile{identity, info.Size(), info.ModTime().UnixNano()}, true
 }
 
-func (r *Remover) matchesReview(path string, entry string) bool {
+func (r *Remover) matchesReview(entry string) bool {
 	if r.reviewed == nil {
 		return true
 	}
@@ -114,6 +117,6 @@ func (r *Remover) matchesReview(path string, entry string) bool {
 	if !planned {
 		return false
 	}
-	current, ok := observeRemovalFile(path)
+	current, ok := observeRemovalFile(entry)
 	return ok && current == expected
 }

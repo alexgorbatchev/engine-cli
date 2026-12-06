@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
@@ -146,6 +147,10 @@ func (r *Remover) readTracks(ctx context.Context, libDir string) (map[string]*me
 // of one file are equal. A file that does not exist is named by its path. It
 // reports false when the path cannot be resolved for any other reason.
 func (r *Remover) key(path string) (string, bool) {
+	path = removalPath(path)
+	if path == "" {
+		return "", false
+	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "path:" + filepath.Clean(path), errors.Is(err, fs.ErrNotExist)
@@ -249,11 +254,14 @@ func (r *Remover) settle(ctx context.Context, m *media) {
 		// another spelling of it was just deleted.
 		deleted := map[string]bool{}
 		for _, removal := range removals {
-			entry := directoryEntry(removal.path)
-			if _, tried := deleted[entry]; !tried {
-				deleted[entry] = r.matchesReview(removal.path, entry) && deleteAudio(ctx, removal.path)
-			}
 			removal.File = FileNotDeleted
+			entry := directoryEntry(removal.path)
+			if entry == "" {
+				continue
+			}
+			if _, tried := deleted[entry]; !tried {
+				deleted[entry] = r.matchesReview(entry) && deleteAudio(ctx, entry)
+			}
 			if deleted[entry] {
 				removal.File = FileDeleted
 			}
@@ -273,13 +281,31 @@ func (r *Remover) settle(ctx context.Context, m *media) {
 	}
 }
 
-// directoryEntry resolves a path's folder but not its last name, which is what
-// deleting the path removes.
+// directoryEntry resolves the folder before joining the leaf, which deleting
+// the path removes. Split preserves parent segments until symlinks are resolved.
 func directoryEntry(path string) string {
-	if folder, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		return filepath.Join(folder, filepath.Base(path))
+	folder, name := filepath.Split(removalPath(path))
+	if name == "" || name == "." || name == ".." {
+		return ""
 	}
-	return filepath.Clean(path)
+	folder, err := filepath.EvalSymlinks(folder)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(folder, name)
+}
+
+// Win32 normalizes ordinary paths before following links. Go's symlink
+// walker resolves components in order, so give it the normalized path.
+func removalPath(path string) string {
+	if runtime.GOOS != "windows" || path == "" {
+		return path
+	}
+	canonical, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	return canonical
 }
 
 // deleteAudio deletes one name of a file and reports whether it is gone. The

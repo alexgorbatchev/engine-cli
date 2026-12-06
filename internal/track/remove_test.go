@@ -148,6 +148,74 @@ func TestRemoveDeletesEveryNameOnlyWithTheLastTrack(t *testing.T) {
 	}
 }
 
+func TestReviewedRemovalUndoUsesPhysicalDirectoryEntry(t *testing.T) {
+	database, library := removalFixture(t, "placeholder.mp3")
+	external := t.TempDir()
+	subfolder := filepath.Join(external, "sub")
+	if err := os.Mkdir(subfolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(library, "linked")
+	if err := os.Symlink(subfolder, link); err != nil {
+		t.Skipf("symbolic links unavailable: %v", err)
+	}
+	stored := link + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "song.mp3"
+	if _, err := database.Exec("UPDATE Track SET path=? WHERE id=1", stored); err != nil {
+		t.Fatal(err)
+	}
+	actual := filepath.Join(external, "song.mp3")
+	alternate := filepath.Join(library, "song.mp3")
+	writeRemovalAudio(t, actual)
+	if err := os.WriteFile(alternate, []byte("other audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantActual, wantAlternate := "audio", "other audio"
+	if runtime.GOOS == "windows" {
+		actual, alternate = alternate, actual
+		wantActual, wantAlternate = wantAlternate, wantActual
+	}
+	if data, err := os.ReadFile(stored); err != nil || string(data) != wantActual {
+		t.Fatalf("stored path resolves to %q err=%v, want %q", data, err, wantActual)
+	}
+	ctx := t.Context()
+	remover, err := NewRemover(ctx, database, library, true, noOtherLibraries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"1"}
+	preview, err := remover.Preview(ctx, ids, "")
+	if err != nil || preview.FileCount != 1 || preview.TotalBytes != int64(len(wantActual)) {
+		t.Fatalf("preview=%+v err=%v", preview, err)
+	}
+	if _, err = remover.Preview(ctx, ids, preview.PlanToken); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := history.Run(ctx, library, "track.rm", history.ScopeCollection, nil, func(ctx context.Context) error {
+		removal, err := remover.Remove(ctx, ids[0])
+		remover.Finish(ctx)
+		if err == nil && removal.File != FileDeleted {
+			t.Errorf("audio outcome=%q", removal.File)
+		}
+		return err
+	})
+	if err != nil || trackCount(t, database, 1) != 0 || exists(actual) {
+		t.Fatalf("remove err=%v, audio remains=%v", err, exists(actual))
+	}
+	undo, err := history.Undo(ctx, library, entry.ID, history.UndoOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(actual); err != nil || string(data) != wantActual || trackCount(t, database, 1) != 1 {
+		t.Errorf("undo left wrong audio=%q err=%v", data, err)
+	}
+	if _, err = history.Undo(ctx, library, undo.ID, history.UndoOptions{}); err != nil || trackCount(t, database, 1) != 0 || exists(actual) {
+		t.Errorf("redo err=%v, audio remains=%v", err, exists(actual))
+	}
+	if data, err := os.ReadFile(alternate); err != nil || string(data) != wantAlternate {
+		t.Errorf("alternate audio changed=%q err=%v", data, err)
+	}
+}
+
 func TestRemoveChecksOtherLibrariesByPhysicalFile(t *testing.T) {
 	d, lib := removalFixture(t, "song.mp3", "own.mp3", "gone.mp3")
 	song, own := filepath.Join(lib, "song.mp3"), filepath.Join(lib, "own.mp3")
