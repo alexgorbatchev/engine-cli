@@ -65,17 +65,18 @@ type ReviewChange struct {
 // Kind is "row", "file", "move" or "database"; a blocking conflict cannot be
 // kept and needs Undo anyway.
 type ReviewConflict struct {
-	Kind       string        `json:"kind"`
-	Record     string        `json:"record"`
-	Entity     string        `json:"entity,omitempty"`
-	Table      string        `json:"table,omitempty"`
-	TrackID    int64         `json:"track_id,omitempty"`
-	PlaylistID int64         `json:"playlist_id,omitempty"`
-	Title      string        `json:"title,omitempty"`
-	Path       string        `json:"path,omitempty"`
-	Fields     []FieldChange `json:"fields,omitempty"`
-	Later      *ReviewRecord `json:"later,omitempty"`
-	Blocking   bool          `json:"blocking,omitempty"`
+	Kind       string             `json:"kind"`
+	Record     string             `json:"record"`
+	Entity     string             `json:"entity,omitempty"`
+	Table      string             `json:"table,omitempty"`
+	TrackID    int64              `json:"track_id,omitempty"`
+	PlaylistID int64              `json:"playlist_id,omitempty"`
+	Title      string             `json:"title,omitempty"`
+	Path       string             `json:"path,omitempty"`
+	Fields     []FieldChange      `json:"fields,omitempty"`
+	FileTags   *FileTagComparison `json:"file_tags,omitempty"`
+	Later      *ReviewRecord      `json:"later,omitempty"`
+	Blocking   bool               `json:"blocking,omitempty"`
 }
 
 // ReviewCounts counts tracks, playlists and memberships.
@@ -321,7 +322,7 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := describePlan(ctx, abs, chain.plan, review); err != nil {
 		return nil, err
 	}
-	if err := describeConflicts(ctx, abs, all, chain.conflicts, review); err != nil {
+	if err := describeConflicts(ctx, abs, dir, all, targets, chain.conflicts, review); err != nil {
 		return nil, err
 	}
 	review.Coverage = ReviewCoverage{Redo: true, Changes: len(review.Changes) + len(review.Files) + len(review.Moves)}
@@ -484,11 +485,12 @@ func describeRows(ctx context.Context, current, image string, changes []rowChang
 
 // describeConflicts names each later change an undo met: the row, its fields
 // with the value the record wrote and the later value, and the later record.
-func describeConflicts(ctx context.Context, lib string, all []Entry, found []planConflict, review *UndoReview) error {
+func describeConflicts(ctx context.Context, lib, dir string, all []Entry, targets []*Entry, found []planConflict, review *UndoReview) error {
 	engine := filepath.Join(lib, "Database2", "m.db")
 	seen := make(map[string]bool)
 	// A moved file's conflict is the move's; its path is not a second conflict.
 	moved := make(map[string]bool)
+	fileTags := make(map[string]*FileTagComparison)
 	for _, pc := range found {
 		if pc.move {
 			for _, m := range pc.record.Moves {
@@ -507,6 +509,14 @@ func describeConflicts(ctx context.Context, lib string, all []Entry, found []pla
 		case pc.file != "":
 			conflict.Kind, conflict.Path = "file", pc.file
 			conflict.Later = laterFileChange(all, pc.record, pc.file)
+			if comparesFileTags(pc.record.Operation) {
+				comparison, compared := fileTags[pc.file]
+				if !compared {
+					comparison = compareFileTags(ctx, dir, pc.file, targets)
+					fileTags[pc.file] = comparison
+				}
+				conflict.FileTags = comparison
+			}
 		case pc.image.wide:
 			conflict.Kind, conflict.Blocking = "database", true
 			conflict.Path = pc.database
