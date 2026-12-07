@@ -78,21 +78,30 @@ func TestForceRefusesConstraintConflict(t *testing.T) {
 	}
 }
 
-func TestForceRefusesUnsupportedMissingIdentity(t *testing.T) {
+func TestForceRestoresMissingRowWithRealIdentity(t *testing.T) {
 	lib, d, _ := fixture(t)
-	ctx := context.Background()
-	if _, err := d.Exec("CREATE TABLE Extra(id REAL PRIMARY KEY,value TEXT);INSERT INTO Extra VALUES(1.5,'before')"); err != nil {
+	ctx := t.Context()
+	if _, err := d.Exec("CREATE TABLE Extra(id REAL PRIMARY KEY,value TEXT);INSERT INTO Extra VALUES(1.5,'before'),(1.25,'neighbor')"); err != nil {
 		t.Fatal(err)
 	}
-	e, err := Run(ctx, lib, "edit", ScopeCollection, nil, func(context.Context) error { _, err := d.Exec("UPDATE Extra SET value='after'"); return err })
+	e, err := Run(ctx, lib, "edit", ScopeCollection, nil, func(ctx context.Context) error {
+		_, err := d.ExecContext(ctx, "UPDATE Extra SET value='after' WHERE id=1.5")
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = d.Exec("DELETE FROM Extra"); err != nil {
+	if _, err = d.Exec("DELETE FROM Extra WHERE id=1.5;UPDATE Extra SET value='newer' WHERE id=1.25"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Undo(ctx, lib, e.ID, UndoOptions{Force: true}); err == nil {
-		t.Fatal("accepted unsupported floating-point identity")
+	if _, err = Undo(ctx, lib, e.ID, UndoOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryText(t, d, "SELECT value FROM Extra WHERE id=1.5"); got != "before" {
+		t.Fatalf("restored real-key row = %q", got)
+	}
+	if got := queryText(t, d, "SELECT value FROM Extra WHERE id=1.25"); got != "newer" {
+		t.Fatalf("neighboring real-key row = %q", got)
 	}
 }
 
