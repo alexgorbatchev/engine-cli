@@ -62,7 +62,7 @@ func referencedMedia(ctx context.Context, self string, known []Library) (media [
 			continue
 		}
 		seen[lib.Path] = true
-		tracks, _, e := scan(ctx, lib.Path)
+		tracks, e := readPeerPaths(ctx, lib.Path)
 		if e != nil {
 			unavailable = append(unavailable, lib)
 			continue

@@ -39,6 +39,40 @@ func TestSharedWithFindsOtherLibrariesUsingAFile(t *testing.T) {
 	}
 }
 
+func TestSharedWithReadsCommittedPeerPathsFromWAL(t *testing.T) {
+	ctx := t.Context()
+	oldPath := filepath.Join(t.TempDir(), "old.mp3")
+	newPath := filepath.Join(t.TempDir(), "new.mp3")
+	peer := fixture(t, oldPath)
+	d, err := collection(ctx, peer, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	var mode string
+	if err := d.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("enabling WAL: mode=%q err=%v", mode, err)
+	}
+	if _, err := d.ExecContext(ctx, "UPDATE Track SET path=? WHERE id=1", newPath); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the writer open so a second change remains uncommitted during the peer read.
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "UPDATE Track SET path=? WHERE id=1", oldPath); err != nil {
+		t.Fatal(err)
+	}
+
+	files, unavailable, err := MediaByLibrary(ctx, t.TempDir(), []Library{{Path: peer}})
+	want := map[string][]string{mediaPath("", peer): {newPath}}
+	if err != nil || len(unavailable) != 0 || !reflect.DeepEqual(files, want) {
+		t.Fatalf("peer snapshot files=%v unavailable=%v err=%v, want %v", files, unavailable, err, want)
+	}
+}
+
 func TestKnownSkipsRetiredLibrariesAndKeepsHiddenOnes(t *testing.T) {
 	got := Known([]state.Library{{Path: "/a", Name: "A"}, {Path: "/hidden", Hidden: true}, {Path: "/moved", Hidden: true, Retired: true}})
 	if want := []Library{{Path: "/a", Name: "A"}, {Path: "/hidden"}}; !reflect.DeepEqual(got, want) {

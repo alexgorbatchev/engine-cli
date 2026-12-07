@@ -67,10 +67,27 @@ func readPaths(ctx context.Context, d pathReader, lib string) ([]trackPath, erro
 		if t.stored == "" {
 			continue
 		}
-		t.path = mediaPath(lib, t.stored)
 		result = append(result, t)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// The exhausted query has released its read snapshot. Filesystem lookups
+	// can now resolve the paths without holding the peer collection open for reading.
+	for i := range result {
+		result[i].path = mediaPath(lib, result[i].stored)
+	}
+	return result, nil
+}
+
+func readPeerPaths(ctx context.Context, lib string) ([]trackPath, error) {
+	d, err := collection(ctx, lib, true)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return readPaths(ctx, d, lib)
 }
 
 func scan(ctx context.Context, lib string) ([]trackPath, string, error) {
