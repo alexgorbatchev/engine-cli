@@ -101,6 +101,10 @@ func location(zone string) (*time.Location, error) {
 	return loc, nil
 }
 func encode(doc Document) (storedDocument, error) {
+	return encodeWithOriginals(doc, nil)
+}
+
+func encodeWithOriginals(doc Document, originals map[int]storedRule) (storedDocument, error) {
 	loc, err := location(doc.TimeZone)
 	if err != nil {
 		return storedDocument{}, err
@@ -110,6 +114,10 @@ func encode(doc Document) (storedDocument, error) {
 	}
 	saved := storedDocument{Match: doc.Match, Version: 2}
 	for index, r := range doc.Rules {
+		if original, ok := originals[index]; ok {
+			saved.Rules = append(saved.Rules, original)
+			continue
+		}
 		next, err := encodeRule(r, loc)
 		if err != nil {
 			return storedDocument{}, ruleRefusal(index, err)
@@ -215,14 +223,11 @@ func updatedRules(raw string, doc Document) (string, error) {
 	if err != nil {
 		return "", &progress.Error{Code: "smartlist_rules_read_only", Cause: err}
 	}
-	next, err := encode(doc)
-	if err != nil {
-		return "", err
-	}
 	if reflect.DeepEqual(before.Rules, doc.Rules) && before.Match == doc.Match {
 		return raw, nil
 	}
 	seen := make(map[int]bool)
+	originals := make(map[int]storedRule)
 	for i, r := range doc.Rules {
 		if r.OriginalIndex == nil {
 			continue
@@ -233,8 +238,12 @@ func updatedRules(raw string, doc Document) (string, error) {
 		}
 		seen[index] = true
 		if reflect.DeepEqual(r, before.Rules[index]) {
-			next.Rules[i] = stored.Rules[index]
+			originals[i] = stored.Rules[index]
 		}
+	}
+	next, err := encodeWithOriginals(doc, originals)
+	if err != nil {
+		return "", err
 	}
 	data, err := json.Marshal(next)
 	return string(data), err

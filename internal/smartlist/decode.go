@@ -60,6 +60,16 @@ func decodeRule(saved storedRule, loc *time.Location) (Rule, error) {
 		}
 	case f.Editor == "date":
 		return decodeDate(saved, f.ID, loc)
+	case f.Editor == "duration":
+		// Earlier writers bounded the minutes before adding the seconds.
+		// Keep those exact integers readable so their values can be corrected.
+		if r.Condition == "" {
+			return Rule{}, invalid()
+		}
+		if _, err := integer("value", saved.Param, f.Max-f.Max%60+59); err != nil {
+			return Rule{}, invalid()
+		}
+		return r, nil
 	case f.Editor == "key" && saved.Con == "IN":
 		if !strings.HasPrefix(saved.Param, "(") {
 			return Rule{}, invalid()

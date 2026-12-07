@@ -124,6 +124,94 @@ func TestUpdatePreservesIdentityAndRefusesStaleWrites(t *testing.T) {
 	opts.UUID = "missing"
 	requireCode(t, Update(t.Context(), d, opts), "smartlist_not_found")
 }
+
+func TestUpdateKeepsNativeEpochDayInOtherTimeZones(t *testing.T) {
+	const dateRule = `{"col":"dateAdded","con":"BETWEEN","param":"0 AND 86399","v":"2.21.0"}`
+	const raw = ` {"rv":1,"match":"all","rules":[{"col":"title","con":"LIKE","param":"'%house%'","v":"2.20.0"},` + dateRule + `]} `
+	for _, tc := range []struct{ zone, date string }{
+		{"UTC", "1970-01-01"},
+		{"America/Los_Angeles", "1969-12-31"},
+		{"Asia/Tokyo", "1970-01-01"},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			ctx := t.Context()
+			d := library(t)
+			id := create(t, d, "Epoch", 0)
+			if _, err := d.ExecContext(ctx, `UPDATE Smartlist SET rules=? WHERE listUuid=?`, raw, id); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := Get(ctx, d, id, tc.zone)
+			if err != nil || saved.ReadOnly || saved.Rules[1].Value != tc.date {
+				t.Fatalf("get got %#v, %v", saved, err)
+			}
+			preview := PreviewOptions{UUID: id, Revision: saved.Revision, Document: saved.Document}
+			if _, err := Preview(ctx, d, "", preview); err != nil {
+				t.Fatalf("preview unchanged: %v", err)
+			}
+			update := UpdateOptions{UUID: id, Title: "Renamed", Revision: saved.Revision, Document: saved.Document}
+			if err := Update(ctx, d, update); err != nil {
+				t.Fatalf("rename: %v", err)
+			}
+			title, unchanged, err := read(ctx, d, id)
+			if err != nil || title != "Renamed" || unchanged != raw {
+				t.Fatalf("renamed to %q with %q, %v", title, unchanged, err)
+			}
+			update.Revision = revision(title, unchanged)
+			update.Rules = update.Rules[1:]
+			if err := Update(ctx, d, update); err != nil {
+				t.Fatalf("remove neighboring rule: %v", err)
+			}
+			_, after, err := read(ctx, d, id)
+			if err != nil || after != `{"match":"all","rules":[`+dateRule+`],"rv":2}` {
+				t.Fatalf("after removal got %q, %v", after, err)
+			}
+			update.Rules[0].Value = "1969-12-30"
+			update.Rules[0].OriginalIndex = new(0)
+			update.Revision = revision(title, after)
+			if got := InvalidRule(Update(ctx, d, update)); got == nil || *got != (RuleError{Field: "value", Reason: "date"}) {
+				t.Fatalf("new pre-epoch date: %v", got)
+			}
+		})
+	}
+}
+
+func TestUpdateRecoversLengthFromOldClockOverflow(t *testing.T) {
+	const raw = ` {"rv":2,"match":"all","rules":[{"col":"length","con":"<","param":"9007199254741019","v":"2.20.0"}]} `
+	ctx := t.Context()
+	d := library(t)
+	id := create(t, d, "Length", 0)
+	if _, err := d.ExecContext(ctx, `UPDATE Smartlist SET rules=? WHERE listUuid=?`, raw, id); err != nil {
+		t.Fatal(err)
+	}
+	saved := details(t, d, id)
+	if saved.ReadOnly || saved.Rules[0].Value != "9007199254741019" {
+		t.Fatalf("unrecoverable saved length: %#v", saved)
+	}
+	if _, err := Preview(ctx, d, "", PreviewOptions{UUID: id, Revision: saved.Revision, Document: saved.Document}); err != nil {
+		t.Fatalf("preview saved length: %v", err)
+	}
+	update := UpdateOptions{UUID: id, Title: "Renamed", Revision: saved.Revision, Document: saved.Document}
+	if err := Update(ctx, d, update); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	title, unchanged, err := read(ctx, d, id)
+	if err != nil || title != "Renamed" || unchanged != raw {
+		t.Fatalf("renamed to %q with %q, %v", title, unchanged, err)
+	}
+	update.Revision = revision(title, unchanged)
+	update.Rules[0].Value = "150119987579016:32"
+	if got := InvalidRule(Update(ctx, d, update)); got == nil || *got != (RuleError{Field: "value", Reason: "too_large"}) {
+		t.Fatalf("clock just over limit: %v", got)
+	}
+	update.Rules[0].Value = "150119987579016:31"
+	if err := Update(ctx, d, update); err != nil {
+		t.Fatalf("clock at limit: %v", err)
+	}
+	if got := details(t, d, id); got.ReadOnly || got.Rules[0].Value != "9007199254740991" {
+		t.Fatalf("saved exact limit: %#v", got)
+	}
+}
+
 func TestUnsupportedRulesCannotBeOverwritten(t *testing.T) {
 	d := library(t)
 	id := create(t, d, "Future", 0)

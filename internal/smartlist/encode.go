@@ -178,7 +178,11 @@ func encodeDuration(value string, maximum int64) (string, error) {
 	if seconds > 59 {
 		return "", refuse("value", "duration")
 	}
-	return strconv.FormatInt(minutes*60+seconds, 10), nil
+	total := minutes*60 + seconds
+	if total > maximum {
+		return "", refuse("value", "too_large")
+	}
+	return strconv.FormatInt(total, 10), nil
 }
 
 // durationRefusal keeps a length too large to store and calls every other
