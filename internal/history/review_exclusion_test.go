@@ -123,3 +123,38 @@ func TestForcedPlaylistUndoRefusesANameNowUsedByAnotherPlaylist(t *testing.T) {
 	assertAudioBytes(t, audio, "edited audio")
 	assertHistoryEntry(t, lib, edit.ID, "complete")
 }
+
+func TestForcedUndoCannotRestoreDeletedPlaylistUnderAnOccupiedName(t *testing.T) {
+	lib, d, audio := fixture(t)
+	ctx := t.Context()
+	if _, err := d.Exec("CREATE UNIQUE INDEX playlist_title ON Playlist(title)"); err != nil {
+		t.Fatal(err)
+	}
+	edit, err := Run(ctx, lib, "playlist.rename", ScopeCollection, []string{audio}, func(ctx context.Context) error {
+		if _, err := d.ExecContext(ctx, "UPDATE Playlist SET title='Renamed' WHERE id=1"); err != nil {
+			return err
+		}
+		return os.WriteFile(audio, []byte("edited audio"), 0o600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec("DELETE FROM Playlist WHERE id=1; INSERT INTO Playlist VALUES(2,'Favorites')"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Undo(ctx, lib, edit.ID, UndoOptions{Force: true, Prepare: func(context.Context) error {
+		t.Fatal("failed row restore reached preparation")
+		return nil
+	}})
+	if result != nil || err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: Playlist.title") {
+		t.Fatalf("undo with an occupied playlist name = %+v, %v", result, err)
+	}
+	if count := queryText(t, d, "SELECT count(*) FROM Playlist WHERE id=1"); count != "0" {
+		t.Fatalf("undo restored a deleted playlist: count = %q", count)
+	}
+	if title := queryText(t, d, "SELECT title FROM Playlist WHERE id=2"); title != "Favorites" {
+		t.Fatalf("new playlist title = %q", title)
+	}
+	assertAudioBytes(t, audio, "edited audio")
+	assertHistoryEntry(t, lib, edit.ID, "complete")
+}
