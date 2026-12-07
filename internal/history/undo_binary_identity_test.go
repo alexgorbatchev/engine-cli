@@ -10,7 +10,7 @@ func TestUndoReviewPreservesOpaqueRowIdentitiesAndHidesBinaryValues(t *testing.T
 	ctx := t.Context()
 	lib, database, audio := fixture(t)
 	if _, err := database.Exec(`
-		CREATE TABLE ExtensionState (name TEXT, key BLOB, version REAL, payload BLOB, PRIMARY KEY (name,key,version));
+		CREATE TABLE ExtensionState (name TEXT, key BLOB, version REAL, payload BLOB, PRIMARY KEY (version,key,name));
 		INSERT INTO ExtensionState VALUES ('custom',X'01',1.5,X'10'),('custom',X'02',1.5,X'20');
 	`); err != nil {
 		t.Fatal(err)
@@ -91,10 +91,40 @@ func TestUndoExclusionUsesReviewedCompoundKeyOrder(t *testing.T) {
 	if err != nil || filtered.Blocked || len(filtered.Changes) != 1 {
 		t.Fatalf("filtered review = %+v, %v", filtered, err)
 	}
+	if fields := filtered.Changes[0].Fields; len(fields) != 1 || fields[0].Field != "payload" {
+		t.Fatalf("reviewed fields after exclusion = %+v", fields)
+	}
 	if _, err := Undo(ctx, lib, entry.ID, UndoOptions{Exclude: req.Exclude, PlanToken: filtered.PlanToken}); err != nil {
 		t.Fatal(err)
 	}
 	if got := queryText(t, database, "SELECT payload || ':' || label FROM ExtensionState"); got != "before:edited" {
 		t.Fatalf("selectively restored row = %q", got)
+	}
+}
+
+func TestUndoAnywayRestoresMissingRowWithCompoundKey(t *testing.T) {
+	ctx := t.Context()
+	lib, database, _ := fixture(t)
+	if _, err := database.Exec(`
+		CREATE TABLE ExtensionState (name TEXT, key BLOB, version REAL, payload TEXT, PRIMARY KEY (version,key,name));
+		INSERT INTO ExtensionState VALUES ('custom',X'01',1.5,'before');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := Run(ctx, lib, "extension.edit", ScopeCollection, nil, func(ctx context.Context) error {
+		_, err := database.ExecContext(ctx, "UPDATE ExtensionState SET payload='after'")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec("DELETE FROM ExtensionState"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Undo(ctx, lib, entry.ID, UndoOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryText(t, database, "SELECT payload FROM ExtensionState WHERE name='custom' AND key=X'01' AND version=1.5"); got != "before" {
+		t.Fatalf("restored compound-key row = %q", got)
 	}
 }

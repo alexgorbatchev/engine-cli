@@ -512,17 +512,12 @@ func restoreMissing(c *sqlite.Conn, it *sqlite.ChangesetIterator, op *sqlite.Cha
 		if err != nil {
 			return err
 		}
-		conditions = append(conditions, quote(cols[i])+" IS ?")
-		switch v.Type() {
-		case sqlite.TypeInteger:
-			args = append(args, v.Int64())
-		case sqlite.TypeText:
-			args = append(args, v.Text())
-		case sqlite.TypeBlob:
-			args = append(args, keyValue(v))
-		default:
+		value := keyValue(v)
+		if value == nil {
 			return fmt.Errorf("unsupported identity in %s", op.TableName)
 		}
+		conditions = append(conditions, quote(cols[i])+" IS ?")
+		args = append(args, value)
 	}
 	q := "INSERT INTO " + quote(op.TableName) + " SELECT * FROM original." + quote(op.TableName) + " WHERE " + strings.Join(conditions, " AND ")
 	if err = sqlitex.ExecuteTransient(c, q, &sqlitex.ExecOptions{Args: args}); err != nil {

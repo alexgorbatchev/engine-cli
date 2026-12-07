@@ -679,7 +679,7 @@ func describeRowConflict(ctx context.Context, lib string, all []Entry, pc planCo
 	if err != nil {
 		return err
 	}
-	keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk", pc.image.table)
+	keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY cid", pc.image.table)
 	if err != nil {
 		return err
 	}
