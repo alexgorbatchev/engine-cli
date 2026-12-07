@@ -586,6 +586,42 @@ func TestTrackCRUD_FindDeleteRelocate(t *testing.T) {
 	}
 }
 
+func TestDeleteTrackPreservesMembershipsWhenTrackDeleteFails(t *testing.T) {
+	database, _ := createTestDB(t)
+	ctx := context.Background()
+
+	trackID, err := InsertTrack(ctx, database, &Track{
+		Title: sql.NullString{String: "Keep in playlist", Valid: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	playlistID, err := CreatePlaylist(ctx, database, "Keep membership", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddTrackToPlaylist(ctx, database, playlistID, trackID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `
+		CREATE TRIGGER refuse_track_delete BEFORE DELETE ON Track
+		BEGIN SELECT RAISE(ABORT, 'track delete refused'); END
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := DeleteTrack(ctx, database, trackID); err == nil {
+		t.Fatal("expected track deletion to fail")
+	}
+	tracks, err := GetPlaylistTracks(ctx, database, playlistID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 1 || tracks[0].ID != trackID {
+		t.Fatalf("failed track deletion removed its playlist membership: %+v", tracks)
+	}
+}
+
 func TestPlaylistAndTrack_ValidationErrors(t *testing.T) {
 	database, _ := createTestDB(t)
 	ctx := context.Background()

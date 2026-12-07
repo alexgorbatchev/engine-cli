@@ -774,22 +774,30 @@ func DeleteTrack(ctx context.Context, database *sql.DB, id int64) error {
 		return fmt.Errorf("database cannot be nil")
 	}
 
-	var exists bool
-	err := database.QueryRowContext(ctx, "SELECT 1 FROM Track WHERE id = ?", id).Scan(&exists)
+	tx, err := database.BeginTx(ctx, nil)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return fmt.Errorf("track ID %d not found", id)
-		}
-		return fmt.Errorf("checking track %d: %w", id, err)
+		return fmt.Errorf("starting deletion of track %d: %w", id, err)
 	}
+	defer tx.Rollback()
 
-	if _, err := database.ExecContext(ctx, `DELETE FROM PlaylistEntity WHERE (trackId,databaseUuid) IN
+	if _, err := tx.ExecContext(ctx, `DELETE FROM PlaylistEntity WHERE (trackId,databaseUuid) IN
 	(SELECT originTrackId,originDatabaseUuid FROM Track WHERE id=?)`, id); err != nil {
 		return fmt.Errorf("deleting playlist entities for track %d: %w", id, err)
 	}
 
-	if _, err := database.ExecContext(ctx, "DELETE FROM Track WHERE id = ?", id); err != nil {
+	result, err := tx.ExecContext(ctx, "DELETE FROM Track WHERE id = ?", id)
+	if err != nil {
 		return fmt.Errorf("deleting track %d: %w", id, err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("checking deletion of track %d: %w", id, err)
+	}
+	if deleted == 0 {
+		return fmt.Errorf("track ID %d not found", id)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing deletion of track %d: %w", id, err)
 	}
 
 	return nil
