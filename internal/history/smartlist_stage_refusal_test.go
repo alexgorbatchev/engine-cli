@@ -4,8 +4,66 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/alexgorbatchev/engine-cli/internal/db"
 )
+
+func TestSmartlistStageRefusesUnreviewedChanges(t *testing.T) {
+	for _, name := range []string{"unkeyed trigger effects", "source changed during graph validation"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			lib, database := smartlistHistoryLibrary(t)
+			if _, err := database.Exec(`UPDATE Playlist SET title='Renamed' WHERE id=1`); err != nil {
+				t.Fatal(err)
+			}
+			want := "source changed while applying staged patches"
+			if name == "unkeyed trigger effects" {
+				_, err := database.Exec(`CREATE TABLE AuditNotes (note TEXT);
+					CREATE TRIGGER audit_patch AFTER UPDATE ON Smartlist BEGIN INSERT INTO AuditNotes VALUES ('unreviewed'); END;`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = "cannot prove a row-scoped change"
+			}
+			source := filepath.Join(lib, "Database2", "m.db")
+			inventory, initial, err := readSmartlistVersion(ctx, source, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := inventory.Saved[0]
+			after := before
+			after.ParentPath = "Renamed;"
+			destination := filepath.Join(t.TempDir(), "stage.db")
+			result, err := stageSmartlistRows(ctx, source, destination, initial, []smartlistPatch{{before: before, after: &after}}, func(_, staged *db.SmartlistInventory) error {
+				if len(staged.Issues) != 0 || staged.Saved[0].ParentPath != after.ParentPath {
+					t.Fatalf("staged graph = %+v", staged)
+				}
+				if name == "source changed during graph validation" {
+					_, err := database.Exec(`UPDATE Smartlist SET title='Concurrent rename'`)
+					return err
+				}
+				return nil
+			})
+			if result != "" || err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("stage = %q, %v; want %q", result, err, want)
+			}
+			for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+				if _, err := os.Lstat(destination + suffix); !os.IsNotExist(err) {
+					t.Fatalf("failed stage retained candidate %q: %v", suffix, err)
+				}
+			}
+			if name == "unkeyed trigger effects" {
+				if current, err := fingerprint(ctx, source); err != nil || current != initial {
+					t.Fatalf("source changed on refusal: %q, %v", current, err)
+				}
+			} else if got := queryText(t, database, `SELECT title || ':' || parentPlaylistPath FROM Smartlist`); got != "Concurrent rename:"+before.ParentPath {
+				t.Fatalf("live Smartlist = %q", got)
+			}
+		})
+	}
+}
 
 func TestSmartlistStageNativeFailuresPreserveSourceAndRemoveCandidate(t *testing.T) {
 	for _, kind := range []string{"missing fingerprint", "missing source", "missing row", "renamed row", "native trigger refusal", "missing stage parent", "malformed saved schema"} {

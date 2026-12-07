@@ -3,11 +3,12 @@ package history
 import (
 	"bytes"
 	"context"
-	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"zombiezen.com/go/sqlite"
 )
 
@@ -91,6 +92,11 @@ func TestUndoDatabasePresenceConflicts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			req := UndoRequest{IDs: []string{e.ID}}
+			review, err := ReviewUndo(ctx, lib, req)
+			if err != nil || review.Blocked || review.DatabaseWide || !slices.Equal(review.Stores, []string{"extra"}) {
+				t.Fatalf("uncontested extra store review = %+v, %v", review, err)
+			}
 			if created {
 				if err = os.Remove(extra); err != nil {
 					t.Fatal(err)
@@ -99,6 +105,14 @@ func TestUndoDatabasePresenceConflicts(t *testing.T) {
 				if err = copyDatabase(ctx, source, extra); err != nil {
 					t.Fatal(err)
 				}
+			}
+			review, err = ReviewUndo(ctx, lib, req)
+			if err != nil || !review.Blocked || len(review.Conflicts) != 1 {
+				t.Fatalf("extra store conflict review = %+v, %v", review, err)
+			}
+			conflict := review.Conflicts[0]
+			if conflict.Kind != "database" || conflict.Path != extra || conflict.Record != e.ID || !conflict.Blocking {
+				t.Fatalf("extra store conflict = %+v", conflict)
 			}
 			if _, err = Undo(ctx, lib, e.ID, UndoOptions{}); progress.ErrorCode(err) != UndoConflictCode {
 				t.Fatalf("replacement conflict refusal = %v, code %q", err, progress.ErrorCode(err))

@@ -233,35 +233,48 @@ func TestUndoRefusesLostTrackIdentity(t *testing.T) {
 }
 
 func TestUndoDatabaseCreationAndDeletion(t *testing.T) {
-	for _, remove := range []bool{false, true} {
-		t.Run(map[bool]string{false: "create", true: "remove"}[remove], func(t *testing.T) {
-			lib, _, _ := fixture(t)
-			ctx := context.Background()
-			path := filepath.Join(lib, "extra.db")
-			create := func() error { return copyDatabase(ctx, filepath.Join(lib, "Database2", "m.db"), path) }
-			if remove {
-				if err := create(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			r, err := Run(ctx, lib, "database", ScopeCollection, nil, func(context.Context) error {
-				if remove {
-					return os.Remove(path)
-				}
-				return create()
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = Undo(ctx, lib, r.ID, UndoOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			_, err = os.Stat(path)
-			if remove && err != nil {
-				t.Fatal(err)
-			}
-			if !remove && !os.IsNotExist(err) {
-				t.Fatalf("new database retained: %v", err)
+	for _, name := range []string{"extra.db", "Database2/m.db"} {
+		t.Run(name, func(t *testing.T) {
+			for _, action := range []string{"create", "remove"} {
+				t.Run(action, func(t *testing.T) {
+					lib, d, _ := fixture(t)
+					ctx := t.Context()
+					if err := d.Close(); err != nil {
+						t.Fatal(err)
+					}
+					engine := filepath.Join(lib, "Database2", "m.db")
+					path := filepath.Join(lib, name)
+					original := filepath.Join(t.TempDir(), "original.db")
+					if err := copyDatabase(ctx, engine, original); err != nil {
+						t.Fatal(err)
+					}
+					create := func() error { return copyDatabase(ctx, original, path) }
+					remove := func() error { return os.Remove(path) }
+					before, change := create, remove
+					if action == "create" {
+						before, change = remove, create
+					}
+					if path == engine && action == "create" || path != engine && action == "remove" {
+						if err := before(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					entry, err := Run(ctx, lib, "database", ScopeCollection, nil, func(context.Context) error { return change() })
+					if err != nil {
+						t.Fatal(err)
+					}
+					request := UndoRequest{IDs: []string{entry.ID}}
+					review, err := ReviewUndo(ctx, lib, request)
+					if err != nil || review.Blocked || review.DatabaseWide != (path == engine) {
+						t.Fatalf("database presence review = %+v, %v", review, err)
+					}
+					if _, err = Undo(ctx, lib, entry.ID, UndoOptions{PlanToken: review.PlanToken}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err = os.Stat(path); action == "remove" && err != nil || action == "create" && !os.IsNotExist(err) {
+						t.Fatalf("database presence after undoing %s: %v", action, err)
+					}
+				})
 			}
 		})
 	}
@@ -286,13 +299,30 @@ func TestUndoSchemaChangesAndUnkeyedTables(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			request := UndoRequest{IDs: []string{r.ID}}
+			review, err := ReviewUndo(ctx, lib, request)
+			if err != nil || review.Blocked || !review.DatabaseWide || len(review.Changes) != 0 {
+				t.Fatalf("database-wide review = %+v, %v", review, err)
+			}
 			if _, err = d.Exec("UPDATE Playlist SET title='Later'"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = Undo(ctx, lib, r.ID, UndoOptions{}); err == nil {
+			review, err = ReviewUndo(ctx, lib, request)
+			if err != nil || !review.Blocked || len(review.Conflicts) != 1 {
+				t.Fatalf("database-wide conflict review = %+v, %v", review, err)
+			}
+			conflict := review.Conflicts[0]
+			if conflict.Kind != "database" || conflict.Path != "" || conflict.Record != r.ID || !conflict.Blocking {
+				t.Fatalf("whole database conflict = %+v", conflict)
+			}
+			if _, err = Undo(ctx, lib, r.ID, UndoOptions{PlanToken: review.PlanToken}); err == nil {
 				t.Fatal("accepted whole database conflict")
 			}
-			if _, err = Undo(ctx, lib, r.ID, UndoOptions{Force: true}); err != nil {
+			review, err = ReviewUndo(ctx, lib, UndoRequest{IDs: request.IDs, Force: true})
+			if err != nil || !review.DatabaseWide {
+				t.Fatalf("forced database-wide review = %+v, %v", review, err)
+			}
+			if _, err = Undo(ctx, lib, r.ID, UndoOptions{Force: true, PlanToken: review.PlanToken}); err != nil {
 				t.Fatal(err)
 			}
 			var value string
@@ -347,5 +377,89 @@ func TestHistoryLockCancellationAndStorageErrors(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", lib)
 	if _, err = List(lib); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUndoRelocationKeepsAnOccupiedOriginalPath(t *testing.T) {
+	ctx := t.Context()
+	source, d, media := fixture(t)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(t.TempDir(), "moved")
+	move, err := Run(ctx, source, "library.move", ScopeCollection, nil, func(ctx context.Context) error {
+		return RelocateLibrary(ctx, source, destination)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newFile := filepath.Join(destination, "another.mp3")
+	add, err := Run(ctx, destination, "audio.add", ScopeFiles, []string{newFile}, func(context.Context) error {
+		return os.WriteFile(newFile, []byte("new audio"), 0600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReviewUndo(ctx, destination, UndoRequest{IDs: []string{add.ID, move.ID}}); err == nil || !strings.Contains(err.Error(), "moved the library; undo it on its own") {
+		t.Fatalf("mixed relocation review should be refused: %v", err)
+	}
+
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	occupant := filepath.Join(source, "keep.txt")
+	if err := os.WriteFile(occupant, []byte("other library"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Undo(ctx, destination, move.ID, UndoOptions{Force: true}); err == nil || !strings.Contains(err.Error(), "previous library location is occupied") {
+		t.Fatalf("forced relocation undo should be refused: %v", err)
+	}
+	if contents, err := os.ReadFile(occupant); err != nil || string(contents) != "other library" {
+		t.Fatalf("original occupant = %q, %v", contents, err)
+	}
+	if _, err := os.Stat(filepath.Join(destination, filepath.Base(media))); err != nil {
+		t.Fatalf("moved library lost its audio: %v", err)
+	}
+	if contents, err := os.ReadFile(newFile); err != nil || string(contents) != "new audio" {
+		t.Fatalf("later addition = %q, %v", contents, err)
+	}
+}
+
+func TestUndoReviewNamesLaterPlaylistMembership(t *testing.T) {
+	lib, d, _ := fixture(t)
+	ctx := t.Context()
+	if _, err := d.Exec(`CREATE TABLE PlaylistEntity(id INTEGER PRIMARY KEY,listId INTEGER,trackId INTEGER,databaseUuid TEXT);
+		INSERT INTO Playlist VALUES(2,'Warm up'),(3,'Late');
+		INSERT INTO PlaylistEntity VALUES(1,1,1,'origin')`); err != nil {
+		t.Fatal(err)
+	}
+	earlier, err := Run(ctx, lib, "playlist.track.move", ScopeCollection, nil, func(context.Context) error {
+		_, err := d.Exec("UPDATE PlaylistEntity SET listId=2 WHERE id=1")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	later, err := Run(ctx, lib, "playlist.track.move", ScopeCollection, nil, func(context.Context) error {
+		_, err := d.Exec("UPDATE PlaylistEntity SET listId=3 WHERE id=1")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	review, err := ReviewUndo(ctx, lib, UndoRequest{IDs: []string{earlier.ID}, KeepLater: true})
+	if err != nil || len(review.Conflicts) != 1 {
+		t.Fatalf("expected one later membership conflict: %+v, %v", review, err)
+	}
+	conflict := review.Conflicts[0]
+	if conflict.Table != "PlaylistEntity" || conflict.TrackID != 1 || conflict.PlaylistID != 3 ||
+		conflict.Title != "Original" || conflict.Later == nil || conflict.Later.ID != later.ID {
+		t.Fatalf("membership conflict lost its track, playlist or record: %+v", conflict)
+	}
+	var membership int
+	if err := d.QueryRow("SELECT listId FROM PlaylistEntity WHERE id=1").Scan(&membership); err != nil || membership != 3 {
+		t.Fatalf("review changed the live membership: %d, %v", membership, err)
 	}
 }
