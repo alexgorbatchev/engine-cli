@@ -30,17 +30,16 @@ func (a *taggedAudioAliases) restoreFor(path string) string {
 	return a.matched[path]
 }
 
-func (p *undoPlan) bindTaggedAudioAliases(ctx context.Context, engine string, targets []*Entry) error {
+func (p *undoPlan) bindTaggedAudioAliases(ctx context.Context, engine string, targets []*Entry, tagPaths map[string]bool) error {
 	binding := &taggedAudioAliases{paths: make(map[string]bool), restores: make(map[string]bool)}
 	images := make(map[string]bool)
 	if p.expectedDB[engine] != "" {
 		images[engine] = true
 	}
 	for _, target := range targets {
-		for _, audio := range target.TaggedAudio {
-			before := target.Before.Files[audio.Path].Hash
-			if before != "" && before != target.After.Files[audio.Path].Hash {
-				binding.restores[audio.Path] = true
+		for path, before := range target.Before.Files {
+			if tagPaths[path] && before.Hash != "" && before.Hash != target.After.Files[path].Hash {
+				binding.restores[path] = true
 			}
 		}
 		before, after := target.Before.Databases[engine], target.After.Databases[engine]
@@ -50,6 +49,12 @@ func (p *undoPlan) bindTaggedAudioAliases(ctx context.Context, engine string, ta
 	}
 	if len(binding.restores) == 0 {
 		return nil
+	}
+	// A file-only tag record may predate the import that added its collection row.
+	if _, err := os.Stat(engine); err == nil {
+		images[engine] = true
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	for image := range images {
 		if err := binding.collectPaths(ctx, p.library, image); err != nil {
@@ -62,6 +67,19 @@ func (p *undoPlan) bindTaggedAudioAliases(ctx context.Context, engine string, ta
 	}
 	binding.matched = matched
 	p.taggedAliases = binding
+	if p.expectedDB[engine] == "" && images[engine] {
+		for path := range binding.paths {
+			if binding.restores[path] || binding.restoreFor(path) != "" {
+				// Bind the same live database whether later file edits are kept or overwritten.
+				digest, err := fingerprint(ctx, engine)
+				if err != nil {
+					return err
+				}
+				p.expectedDB[engine] = digest
+				break
+			}
+		}
+	}
 	return nil
 }
 
@@ -71,6 +89,9 @@ func (a *taggedAudioAliases) collectPaths(ctx context.Context, lib, image string
 		return err
 	}
 	defer c.Close()
+	if available, err := hasAudioSizes(c); err != nil || !available {
+		return err
+	}
 	return sqlitex.ExecuteTransient(c, `SELECT DISTINCT path FROM Track WHERE path <> '' AND fileBytes > 0`, &sqlitex.ExecOptions{
 		ResultFunc: func(s *sqlite.Stmt) error {
 			a.paths[filepath.Clean(mediapath.Resolve(lib, s.ColumnText(0)))] = true

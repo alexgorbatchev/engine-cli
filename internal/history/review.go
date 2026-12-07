@@ -268,7 +268,7 @@ func prepareChain(ctx context.Context, lib, dir string, all []Entry, targets []*
 			current[path] = image
 		}
 	}
-	if err := chain.plan.bindTaggedAudioAliases(ctx, engine, targets); err != nil {
+	if err := chain.plan.bindTaggedAudioAliases(ctx, engine, targets, reviewedTagPaths(lib, all, targets)); err != nil {
 		chain.cleanup()
 		return nil, err
 	}

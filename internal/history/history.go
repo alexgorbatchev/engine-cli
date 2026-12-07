@@ -470,7 +470,11 @@ func Undo(ctx context.Context, lib, id string, opts UndoOptions) (result *Entry,
 	}
 	ctx = context.WithValue(ctx, undoDetailsKey{}, details)
 	plan := chain.plan
-	entry, err := runLocked(ctx, abs, dir, "library.undo", target.ID, target.Scope, nil, func(ctx context.Context) error {
+	scope := target.Scope
+	if len(plan.databases) > 0 {
+		scope = ScopeCollection
+	}
+	entry, err := runLocked(ctx, abs, dir, "library.undo", target.ID, scope, nil, func(ctx context.Context) error {
 		if err := plan.apply(ctx, filepath.Join(dir, "objects")); err != nil {
 			return err
 		}

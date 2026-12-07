@@ -54,7 +54,7 @@ func recordTaggedAudio(ctx context.Context, audio []taggedAudio) error {
 // apply see the same result even when the undone record never changed fileBytes.
 // The final row can use a restored file, a kept file, or its new location.
 func (p *undoPlan) reconcileTaggedAudio(ctx context.Context, dir, engine string) (func(), error) {
-	if len(p.taggedAudio) == 0 {
+	if len(p.taggedAudio) == 0 && p.taggedAliases == nil {
 		return nil, nil
 	}
 	image, planned := p.databases[engine]
@@ -106,22 +106,28 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, engine, image stri
 		return nil, err
 	}
 	defer c.Close()
+	if available, err := hasAudioSizes(c); err != nil || !available {
+		return nil, err
+	}
 	edits := make(map[int64]int64)
 	restoredSizes := make(map[string]int64)
+	if p.taggedAliases != nil {
+		for path := range p.taggedAliases.restores {
+			if p.files[path].Hash == "" {
+				continue
+			}
+			size, err := p.finalAudioSize(dir, path)
+			if err != nil {
+				return nil, err
+			}
+			if size >= 0 {
+				restoredSizes[path] = size
+			}
+		}
+	}
 	matched := p.taggedAudio[:0]
 	var changedTracks map[int64]bool
 	for _, audio := range p.taggedAudio {
-		if p.files[audio.Path].Hash != "" {
-			if _, known := restoredSizes[audio.Path]; !known {
-				size, err := p.finalAudioSize(dir, audio.Path)
-				if err != nil {
-					return nil, err
-				}
-				if size >= 0 {
-					restoredSizes[audio.Path] = size
-				}
-			}
-		}
 		recorded := false
 		err := sqlitex.ExecuteTransient(c, `
 			SELECT path, fileBytes FROM Track
@@ -177,6 +183,11 @@ func (p *undoPlan) taggedAudioSizes(ctx context.Context, dir, engine, image stri
 		}
 	}
 	return edits, nil
+}
+
+func hasAudioSizes(c *sqlite.Conn) (bool, error) {
+	columns, err := queryStrings(c, "SELECT name FROM pragma_table_info('Track') WHERE name IN ('path','fileBytes')")
+	return len(columns) == 2, err
 }
 
 func (p *undoPlan) addRestoredAudioSizes(c *sqlite.Conn, restored map[string]int64, edits map[int64]int64) error {

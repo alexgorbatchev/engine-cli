@@ -195,6 +195,51 @@ func TestAPIForcedUndoOfASameSizeTagWriteRestoresTheFileSize(t *testing.T) {
 	}
 }
 
+func TestAPIUndoSizesAudioImportedAfterARawTagWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alias bool
+		force bool
+	}{
+		{name: "direct path"},
+		{name: "symbolic link", alias: true},
+		{name: "force using the unchanged review", alias: true, force: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSizeAPI(t)
+			audio := filepath.Join(t.TempDir(), "external.mp3")
+			f.put(audio, "a", 100)
+			f.next = strings.Repeat("b", 160)
+			_, record := f.run("track.tags.update", map[string]any{"path": audio, "title": "b"})
+			path := audio
+			if tc.alias {
+				path = filepath.Join(f.lib, "linked.mp3")
+				if err := os.Symlink(audio, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.exec("UPDATE Track SET path=?, fileBytes=160 WHERE id=1", path)
+			if tc.force {
+				f.put(audio, "c", 190)
+				f.exec("UPDATE Track SET fileBytes=190 WHERE id=1")
+			}
+			params := map[string]any{"id": record}
+			preview := f.review(params)
+			params["plan_token"], params["force"] = preview.PlanToken, tc.force
+			_, undo := f.run("library.undo", params)
+			f.expect(1, path, "a", 100, 100)
+			if tc.force {
+				f.undo(map[string]any{"id": undo})
+				f.expect(1, path, "c", 190, 190)
+			} else {
+				assertReviewedFileSize(t, preview, 160, 100)
+				f.undo(map[string]any{"id": undo})
+				f.expect(1, path, "b", 160, 160)
+			}
+		})
+	}
+}
+
 func TestAPIUndoProtectsSharedTagAudio(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
