@@ -8,6 +8,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/backup"
 	"github.com/alexgorbatchev/engine-cli/internal/duplicate"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/libraryops"
 )
 
 type undoParams struct {
@@ -77,11 +78,19 @@ func (s *Server) historyOperations() []operation {
 		define("library.undo", true, nil, func(ctx context.Context, p undoParams) (any, error) {
 			lib := library(p.Library)
 			req := p.request()
+			req.PeerMedia = func(ctx context.Context) (map[string][]string, []string, error) {
+				known, err := s.knownLibraries(ctx)
+				if err != nil {
+					return nil, nil, err
+				}
+				return libraryops.MediaByLibrary(ctx, lib, known)
+			}
 			if p.DryRun {
 				return history.ReviewUndo(ctx, lib, req)
 			}
 			entry, err := history.Undo(ctx, lib, "", history.UndoOptions{
 				IDs: req.IDs, Exclude: req.Exclude, KeepLater: req.KeepLater, PlanToken: p.PlanToken, Force: req.Force,
+				PeerMedia: req.PeerMedia,
 				Prepare: func(ctx context.Context) error {
 					_, err := backup.AutoBackupIfNeeded(ctx, lib, s.config.NoBackup)
 					return err

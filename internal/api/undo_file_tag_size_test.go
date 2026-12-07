@@ -195,6 +195,68 @@ func TestAPIForcedUndoOfASameSizeTagWriteRestoresTheFileSize(t *testing.T) {
 	}
 }
 
+func TestAPIUndoProtectsSharedTagAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, next int
+	}{
+		{name: "later write grows the file", first: 100, next: 160},
+		{name: "later write shrinks the file", first: 160, next: 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := newSizeAPI(t)
+			peer := newSizeAPI(t)
+			record := owner.write("1", "b", tc.first)
+			peer.exec("UPDATE Track SET path=?, fileBytes=? WHERE id=1", owner.song, tc.first)
+			peer.write("1", "c", tc.next)
+			if err := owner.s.state.Remember(t.Context(), peer.lib); err != nil {
+				t.Fatal(err)
+			}
+			params := map[string]any{"id": record, "plan_token": owner.review(map[string]any{"id": record}).PlanToken, "force": true}
+			_, _, err := owner.s.RunOperation(t.Context(), "library.undo", mustJSON(t, params))
+			if got := progress.ErrorCode(err); got != history.UndoSharedAudioCode {
+				t.Fatalf("forced undo returned %q (%v), want undo_shared_audio", got, err)
+			}
+			params["dry_run"] = true
+			delete(params, "plan_token")
+			_, _, err = owner.s.RunOperation(t.Context(), "library.undo", mustJSON(t, params))
+			if got := progress.ErrorCode(err); got != history.UndoSharedAudioCode {
+				t.Fatalf("forced preview returned %q (%v), want undo_shared_audio", got, err)
+			}
+			peer.expect(1, owner.song, "c", tc.next, int64(tc.next))
+			if got := owner.stored()[1].Int64; got != int64(tc.first) {
+				t.Fatalf("refused undo changed owner's fileBytes to %d, want %d", got, tc.first)
+			}
+		})
+	}
+}
+
+func TestAPIUndoOfTagAudioAllowsSafeRestores(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared bool
+		size   int
+	}{
+		{name: "same-size restore of shared audio", shared: true, size: 100},
+		{name: "different audio with the same filename", size: 160},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := newSizeAPI(t)
+			peer := newSizeAPI(t)
+			if tc.shared {
+				peer.exec("UPDATE Track SET path=? WHERE id=1", owner.song)
+			}
+			if err := owner.s.state.Remember(t.Context(), peer.lib); err != nil {
+				t.Fatal(err)
+			}
+			record := owner.write("1", "b", tc.size)
+			owner.undo(map[string]any{"id": record})
+			owner.matches("a", 100)
+			peer.expect(1, peer.song, "a", 100, 100)
+		})
+	}
+}
+
 func assertReviewedFileSize(t *testing.T, review *history.UndoReview, from, to int64) {
 	t.Helper()
 	var sizes []history.FieldChange

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/backup"
@@ -81,11 +82,30 @@ func newUndoCommand() *cobra.Command {
 	c := &cobra.Command{Use: "undo [id...]", Short: "Undo a library operation, preserving unrelated later edits", Args: cobra.ArbitraryArgs,
 		Long: "Undo the latest operation, or operation IDs from library history; several IDs undo together, newest first, as one operation. Use --dry-run to review what the undo changes, the later edits it meets and a plan token, then apply the same IDs with --plan-token, which keeps those later edits. Conflicts are otherwise refused unless --keep-later or --force is given. While an interrupted operation awaits recovery, every other undo is refused; review the newest interrupted operation's recovery with its ID and --dry-run, then apply it with --force. Close Engine DJ before modifying the library. Forced undo also retains recovery history.",
 		RunE: func(c *cobra.Command, args []string) (err error) {
+			peerMedia := func(ctx context.Context) (map[string][]string, []string, error) {
+				path := statePath
+				if path == "" {
+					var err error
+					path, err = state.DefaultPath()
+					if err != nil {
+						return nil, nil, err
+					}
+				}
+				if _, err := os.Stat(path); err != nil {
+					if os.IsNotExist(err) {
+						return nil, nil, nil
+					}
+					return nil, nil, err
+				}
+				return knownMedia(ctx, path)
+			}
 			if dryRun {
 				if planToken != "" {
 					return fmt.Errorf("--plan-token applies a reviewed undo; --dry-run returns a new one")
 				}
-				review, err := history.ReviewUndo(c.Context(), libDirFlag, history.UndoRequest{IDs: args, Exclude: exclude, KeepLater: keepLater, Force: force})
+				review, err := history.ReviewUndo(c.Context(), libDirFlag, history.UndoRequest{
+					IDs: args, Exclude: exclude, KeepLater: keepLater, Force: force, PeerMedia: peerMedia,
+				})
 				if err != nil {
 					return err
 				}
@@ -112,7 +132,10 @@ func newUndoCommand() *cobra.Command {
 					err = errors.Join(err, store.Close())
 				}
 			}()
-			e, err := history.Undo(c.Context(), libDirFlag, "", history.UndoOptions{IDs: args, Exclude: exclude, KeepLater: keepLater, PlanToken: planToken, Force: force, Prepare: prepare})
+			e, err := history.Undo(c.Context(), libDirFlag, "", history.UndoOptions{
+				IDs: args, Exclude: exclude, KeepLater: keepLater, PlanToken: planToken, Force: force,
+				PeerMedia: peerMedia, Prepare: prepare,
+			})
 			if err != nil {
 				return err
 			}

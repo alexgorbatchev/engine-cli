@@ -418,6 +418,7 @@ Progress events, acquisition results (including per-track, tag-file, and depende
 | `restore_plan_stale` | The backup, the library's history or its companion stores changed after a restore was reviewed, so its `plan_token` no longer matches. Nothing was restored; review it again. |
 | `history_recovery_required` | An interrupted history entry awaits recovery, or this operation was interrupted and its own pending entry is the job's `history_id`. Engine refuses every other write and every other undo, dry runs included, until the pending entry is recovered with `library.undo` and `force:true`; that entry's own dry run reviews what recovery restores. |
 | `undo_plan_stale` | The library or its history changed after an undo was reviewed, so its `plan_token` no longer matches. Nothing was undone; review it again. |
+| `undo_shared_audio` | Undo would change the size of audio another known library uses, or Engine could not check all known libraries for references. The file and collections are untouched, including for `force:true`. |
 | `timed_out` | The operation exceeded its deadline. Check the connection and retry. |
 | `cancelled` | Work was cancelled. Completed changes may remain. |
 | `operation_failed` | Unclassified failure. Inspect current state before retrying. |

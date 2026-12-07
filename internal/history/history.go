@@ -365,6 +365,9 @@ type UndoOptions struct {
 	// PlanToken binds the apply to its review; a changed library or history
 	// refuses it with undo_plan_stale.
 	PlanToken string
+	// PeerMedia lists the audio paths held by other known collections and any
+	// collections that could not be checked.
+	PeerMedia PeerMediaLookup
 	// Prepare runs under the history owner after validation, before Undo captures its snapshot.
 	Prepare func(context.Context) error
 }
@@ -450,6 +453,9 @@ func Undo(ctx context.Context, lib, id string, opts UndoOptions) (result *Entry,
 		if token != opts.PlanToken {
 			return nil, &progress.Error{Code: UndoPlanStaleCode, Cause: errors.New("the library or its history changed after this undo was reviewed; review it again")}
 		}
+	}
+	if err := chain.plan.checkSharedTagAudio(ctx, dir, reviewedTagPaths(abs, all, targets), opts.PeerMedia); err != nil {
+		return nil, err
 	}
 	if opts.Prepare != nil {
 		if err := opts.Prepare(ctx); err != nil {

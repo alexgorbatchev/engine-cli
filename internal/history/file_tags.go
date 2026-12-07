@@ -49,6 +49,9 @@ func reviewedTagPaths(lib string, all []Entry, targets []*Entry) map[string]bool
 				paths[path] = true
 			}
 		}
+		for _, audio := range e.TaggedAudio {
+			paths[audio.Path] = true
+		}
 		// These paths only select comparisons. The plan supplies both actual
 		// file locations, and no previously stored field value can be shown.
 		var hints []struct {

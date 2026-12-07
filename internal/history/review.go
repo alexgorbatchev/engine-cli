@@ -34,6 +34,7 @@ type UndoRequest struct {
 	// refusing the undo; Force overwrites them.
 	KeepLater bool
 	Force     bool
+	PeerMedia PeerMediaLookup
 }
 
 // ReviewRecord names one record an undo reverses, or the later change a
@@ -354,6 +355,10 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 		return nil, err
 	}
 	defer chain.cleanup()
+	tagPaths := reviewedTagPaths(abs, all, targets)
+	if err := chain.plan.checkSharedTagAudio(ctx, dir, tagPaths, req.PeerMedia); err != nil {
+		return nil, err
+	}
 	review := &UndoReview{Changes: []ReviewChange{}, Conflicts: []ReviewConflict{}, Files: []ReviewFile{}, Moves: []ReviewMove{}, Stores: []string{}}
 	for _, t := range targets {
 		review.Records = append(review.Records, reviewRecord(t))
@@ -361,7 +366,6 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := describePlan(ctx, abs, chain.plan, review); err != nil {
 		return nil, err
 	}
-	tagPaths := reviewedTagPaths(abs, all, targets)
 	probeContext, stopProbing := context.WithTimeout(ctx, 4*time.Second)
 	defer stopProbing()
 	for i := range review.Files {
