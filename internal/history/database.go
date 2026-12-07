@@ -519,7 +519,7 @@ func restoreMissing(c *sqlite.Conn, it *sqlite.ChangesetIterator, op *sqlite.Cha
 		case sqlite.TypeText:
 			args = append(args, v.Text())
 		case sqlite.TypeBlob:
-			args = append(args, v.Blob())
+			args = append(args, keyValue(v))
 		default:
 			return fmt.Errorf("unsupported identity in %s", op.TableName)
 		}

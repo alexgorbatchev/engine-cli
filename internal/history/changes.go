@@ -90,7 +90,9 @@ func keyValue(v sqlite.Value) any {
 	case sqlite.TypeText:
 		return v.Text()
 	case sqlite.TypeBlob:
-		return v.Blob()
+		// SQLite owns these bytes even though Value.Blob promises a copy.
+		// Review keeps values after the iterator or conflict callback returns.
+		return bytes.Clone(v.Blob())
 	default:
 		return nil
 	}

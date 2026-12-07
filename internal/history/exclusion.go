@@ -199,7 +199,9 @@ func keepExcluded(c *sqlite.Conn, current string, exclusions []exclusion) error 
 		if len(tables) == 0 {
 			continue
 		}
-		keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk", ex.table)
+		// Changeset selectors follow table column order, including for a
+		// compound key declared in a different order.
+		keyCols, err := queryStrings(c, "SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY cid", ex.table)
 		if err != nil {
 			return err
 		}
