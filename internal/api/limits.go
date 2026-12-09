@@ -10,7 +10,7 @@ import (
 // with batch_limit_exceeded before the job starts.
 
 func (batchMetadataParams) operationLimits() map[string]int {
-	return itemLimits(track.MaxMetadataBatch, "identifiers")
+	return itemLimits(track.MaxMetadataBatch, "identifiers", "tracks")
 }
 
 func (findReplaceParams) operationLimits() map[string]int {

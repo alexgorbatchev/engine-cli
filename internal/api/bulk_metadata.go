@@ -9,7 +9,7 @@ import (
 
 // batchMetadataOperation checks selection, artwork and review before Desktop checks, snapshots and history.
 func (s *Server) batchMetadataOperation() operation {
-	return defineBound("track.batch.update", "collection", []string{"identifiers"}, func(p batchMetadataParams, bound *boundOperation) {
+	return defineBound("track.batch.update", "collection", nil, func(p batchMetadataParams, bound *boundOperation) {
 		edit := track.BatchMetadataEdit(p)
 		bound.before = func(ctx context.Context) error {
 			if err := edit.PrepareArtwork(ctx, s.config.ArtworkRunner); err != nil || edit.DryRun {

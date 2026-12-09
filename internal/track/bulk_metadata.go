@@ -21,11 +21,18 @@ import (
 
 const MaxMetadataBatch = 500
 
+// BatchTrackEdit supplies per-track metadata values inside a batch edit.
+type BatchTrackEdit struct {
+	Identifier string         `json:"identifier"`
+	Fields     MetadataFields `json:"fields"`
+}
+
 // BatchMetadataEdit applies the supplied values to every selected track atomically. DryRun reviews the per-track
 // changes without writing; PlanToken binds an apply to that exact review. Changes to artwork always require review.
 type BatchMetadataEdit struct {
 	Identifiers []string `json:"identifiers"`
 	MetadataFields
+	Tracks            []BatchTrackEdit `json:"tracks,omitempty"`
 	DryRun            bool             `json:"dry_run"`
 	PlanToken         string           `json:"plan_token"`
 	ExpectedRevisions map[int64]string `json:"expected_revisions"`
@@ -76,7 +83,7 @@ type BatchEditResult struct {
 }
 
 func (e BatchMetadataEdit) Validate() error {
-	if len(e.Identifiers) == 0 || len(e.Identifiers) > MaxMetadataBatch {
+	if (len(e.Identifiers) == 0 && len(e.Tracks) == 0) || len(e.Identifiers) > MaxMetadataBatch || len(e.Tracks) > MaxMetadataBatch {
 		return fmt.Errorf("choose between 1 and %d tracks", MaxMetadataBatch)
 	}
 	for _, identifier := range e.Identifiers {
@@ -87,6 +94,17 @@ func (e BatchMetadataEdit) Validate() error {
 	if err := e.MetadataFields.validate(); err != nil {
 		return err
 	}
+	for _, item := range e.Tracks {
+		if strings.TrimSpace(item.Identifier) == "" {
+			return fmt.Errorf("choose a track for every per-track edit")
+		}
+		if err := item.Fields.validate(); err != nil {
+			return err
+		}
+		if len(item.Fields.edits()) == 0 {
+			return fmt.Errorf("choose at least one field for each per-track edit")
+		}
+	}
 	if e.ArtworkImage != nil && (len(e.ArtworkImage) == 0 || len(e.ArtworkImage) > artwork.MaxUploadBytes) {
 		return fmt.Errorf("choose an image no larger than 8 MiB")
 	}
@@ -94,8 +112,12 @@ func (e BatchMetadataEdit) Validate() error {
 		return fmt.Errorf("choose either an artwork image or clear artwork")
 	}
 	changesArtwork := e.ArtworkImage != nil || e.ClearArtwork
-	if len(e.MetadataFields.edits()) == 0 && !changesArtwork {
+	hasShared := len(e.MetadataFields.edits()) > 0 || changesArtwork
+	if !hasShared && len(e.Tracks) == 0 {
 		return fmt.Errorf("choose at least one field to update")
+	}
+	if len(e.Identifiers) == 0 && hasShared {
+		return fmt.Errorf("choose tracks for shared field changes")
 	}
 	if changesArtwork && !e.DryRun && e.PlanToken == "" {
 		return fmt.Errorf("review changes to artwork before applying them")
@@ -264,43 +286,112 @@ func readBatchTrack(ctx context.Context, q db.Executor, id int64, edits []fieldE
 	return e, display, nil
 }
 
-// resolveBatch resolves selectors in first-seen order, deduplicating aliases; selectors naming no track are returned
-// separately with not_found.
-func resolveBatch(ctx context.Context, d *sql.DB, identifiers []string) ([]int64, []UnresolvedTrack, error) {
-	ids := []int64{}
-	unresolved := []UnresolvedTrack{}
+type resolvedBatch struct {
+	ids        []int64
+	unresolved []UnresolvedTrack
+	shared     map[int64]bool
+	perTrack   map[int64][]fieldEdit
+}
+
+// resolveBatch resolves shared identifiers and per-track edits in first-seen order, deduplicating shared aliases;
+// selectors naming no track are returned separately with not_found.
+func resolveBatch(ctx context.Context, d *sql.DB, identifiers []string, tracks []BatchTrackEdit) (resolvedBatch, error) {
+	resolved := resolvedBatch{
+		ids:        []int64{},
+		unresolved: []UnresolvedTrack{},
+		shared:     map[int64]bool{},
+		perTrack:   map[int64][]fieldEdit{},
+	}
 	seen := map[int64]bool{}
+	missing := map[string]bool{}
 	for _, identifier := range identifiers {
 		t, err := db.FindTrack(ctx, d, identifier)
 		if errors.Is(err, sql.ErrNoRows) {
 			t, err = nil, nil
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("finding track to edit: %w", err)
+			return resolved, fmt.Errorf("finding track to edit: %w", err)
 		}
 		if t == nil {
-			unresolved = append(unresolved, UnresolvedTrack{Identifier: identifier, ErrorCode: "not_found"})
+			if !missing[identifier] {
+				resolved.unresolved = append(resolved.unresolved, UnresolvedTrack{Identifier: identifier, ErrorCode: "not_found"})
+				missing[identifier] = true
+			}
 			continue
 		}
+		resolved.shared[t.ID] = true
 		if !seen[t.ID] {
-			ids = append(ids, t.ID)
+			resolved.ids = append(resolved.ids, t.ID)
 			seen[t.ID] = true
 		}
 	}
-	return ids, unresolved, nil
+	for _, item := range tracks {
+		t, err := db.FindTrack(ctx, d, item.Identifier)
+		if errors.Is(err, sql.ErrNoRows) {
+			t, err = nil, nil
+		}
+		if err != nil {
+			return resolved, fmt.Errorf("finding track to edit: %w", err)
+		}
+		if t == nil {
+			if !missing[item.Identifier] {
+				resolved.unresolved = append(resolved.unresolved, UnresolvedTrack{Identifier: item.Identifier, ErrorCode: "not_found"})
+				missing[item.Identifier] = true
+			}
+			continue
+		}
+		if _, dup := resolved.perTrack[t.ID]; dup {
+			return resolved, fmt.Errorf("choose each track at most once in per-track edits")
+		}
+		resolved.perTrack[t.ID] = item.Fields.edits()
+		if !seen[t.ID] {
+			resolved.ids = append(resolved.ids, t.ID)
+			seen[t.ID] = true
+		}
+	}
+	if len(resolved.ids) > MaxMetadataBatch {
+		return resolved, batchEditError("batch_limit_exceeded", fmt.Sprintf("choose between 1 and %d tracks", MaxMetadataBatch))
+	}
+	return resolved, nil
 }
 
-func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string, ids []int64, unresolved []UnresolvedTrack) (*BatchEditPlan, error) {
+// mergeTrackEdits overlays per-track edits on top of shared edits, preserving field order.
+func mergeTrackEdits(shared, overrides []fieldEdit) []fieldEdit {
+	if len(overrides) == 0 {
+		return shared
+	}
+	if len(shared) == 0 {
+		return overrides
+	}
+	merged := slices.Clone(shared)
+	for _, override := range overrides {
+		replaced := false
+		for i := range merged {
+			if merged[i].Field == override.Field {
+				merged[i] = override
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			merged = append(merged, override)
+		}
+	}
+	return merged
+}
+
+func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string, resolved resolvedBatch) (*BatchEditPlan, error) {
+	ids, unresolved := resolved.ids, resolved.unresolved
 	if e.ExpectedRevisions != nil && (len(e.ExpectedRevisions) != len(ids) || len(unresolved) != 0) {
 		return nil, batchEditError("track_changed_since_view", "the track selection changed after it was opened")
 	}
-	edits := e.MetadataFields.edits()
+	sharedEdits := e.MetadataFields.edits()
 	if e.ClearArtwork || e.ArtworkImage != nil {
 		cover, err := e.artworkEdit()
 		if err != nil {
 			return nil, err
 		}
-		edits = append(edits, cover)
+		sharedEdits = append(sharedEdits, cover)
 	}
 	var uuid string
 	if err := q.QueryRowContext(ctx, "SELECT uuid FROM Information WHERE id=1").Scan(&uuid); err != nil {
@@ -308,6 +399,7 @@ func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string,
 	}
 	plan := &BatchEditPlan{Tracks: make([]TrackEdit, 0, len(ids)), Unresolved: unresolved, SelectedTracks: len(ids)}
 	evidence := make([]batchEvidence, 0, len(ids))
+	stored := make([][][2]any, 0, len(ids))
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -317,11 +409,21 @@ func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string,
 				return nil, err
 			}
 		}
+		var base []fieldEdit
+		if resolved.shared[id] {
+			base = sharedEdits
+		}
+		edits := mergeTrackEdits(base, resolved.perTrack[id])
 		ev, title, err := readBatchTrack(ctx, q, id, edits)
 		if err != nil {
 			return nil, err
 		}
 		evidence = append(evidence, ev)
+		rowStored := make([][2]any, len(edits))
+		for i, edit := range edits {
+			rowStored[i] = [2]any{edit.Column, edit.Store}
+		}
+		stored = append(stored, rowStored)
 		tr := TrackEdit{TrackID: id, Title: title, Changes: []FieldChange{}}
 		for i, edit := range edits {
 			if ev.Before[i] == edit.After {
@@ -336,13 +438,9 @@ func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string,
 		plan.Tracks = append(plan.Tracks, tr)
 	}
 	plan.CanApply = len(unresolved) == 0 && plan.ChangedFields > 0
-	stored := make([][2]any, len(edits))
-	for i, edit := range edits {
-		stored[i] = [2]any{edit.Column, edit.Store}
-	}
 	encoded, err := json.Marshal(struct {
 		UUID, Root string
-		Edits      [][2]any
+		Edits      [][][2]any
 		Unresolved []UnresolvedTrack
 		Tracks     []batchEvidence
 	}{uuid, root, stored, unresolved, evidence})
@@ -363,7 +461,7 @@ func PreviewMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit
 	if err := edit.Validate(); err != nil {
 		return nil, err
 	}
-	ids, unresolved, err := resolveBatch(ctx, d, edit.Identifiers)
+	resolved, err := resolveBatch(ctx, d, edit.Identifiers, edit.Tracks)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +474,7 @@ func PreviewMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit
 		return nil, err
 	}
 	defer tx.Rollback()
-	return edit.plan(ctx, tx, root, ids, unresolved)
+	return edit.plan(ctx, tx, root, resolved)
 }
 
 // checkBatchPlan refuses a missing selection, a stale review and a reviewed plan with nothing to change.
@@ -417,7 +515,7 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 	if edit.DryRun {
 		return nil, fmt.Errorf("a dry run reviews the edit; preview it instead")
 	}
-	ids, unresolved, err := resolveBatch(ctx, d, edit.Identifiers)
+	resolved, err := resolveBatch(ctx, d, edit.Identifiers, edit.Tracks)
 	if err != nil {
 		return nil, err
 	}
@@ -432,25 +530,34 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 	defer tx.Rollback()
 	review := edit
 	review.PlanToken = ""
-	plan, err := review.plan(ctx, tx, root, ids, unresolved)
+	plan, err := review.plan(ctx, tx, root, resolved)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkBatchPlan(plan, edit.PlanToken); err != nil {
 		return nil, err
 	}
-	edits := edit.MetadataFields.edits()
+	sharedEdits := edit.MetadataFields.edits()
+	editsFor := func(shared []fieldEdit) func(int64) []fieldEdit {
+		return func(id int64) []fieldEdit {
+			var base []fieldEdit
+			if resolved.shared[id] {
+				base = shared
+			}
+			return mergeTrackEdits(base, resolved.perTrack[id])
+		}
+	}
 	if edit.ClearArtwork {
-		edits = append(edits, artworkBatchColumns(nil, nil, nil)...)
+		sharedEdits = append(sharedEdits, artworkBatchColumns(nil, nil, nil)...)
 	} else if edit.preparedArtwork != nil && slices.ContainsFunc(plan.Tracks, func(row TrackEdit) bool {
 		return slices.ContainsFunc(row.Changes, func(change FieldChange) bool { return change.Field == "artwork" })
 	}) {
 		// Store the shared image once, after the review has been rechecked inside the transaction.
 		var result *BatchEditResult
 		err := edit.preparedArtwork.CommitBatch(ctx, tx, root, func(id int64) error {
-			edits = append(edits, artworkBatchColumns(id, fmt.Sprintf("image://planck/%d", id), edit.preparedArtwork.Hash)...)
+			sharedWithArt := append(slices.Clone(sharedEdits), artworkBatchColumns(id, fmt.Sprintf("image://planck/%d", id), edit.preparedArtwork.Hash)...)
 			var err error
-			result, err = applyMetadataRows(ctx, tx, plan, func(int64) []fieldEdit { return edits })
+			result, err = applyMetadataRows(ctx, tx, plan, editsFor(sharedWithArt))
 			return err
 		})
 		if err != nil {
@@ -458,7 +565,7 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 		}
 		return result, nil
 	}
-	result, err := applyMetadataRows(ctx, tx, plan, func(int64) []fieldEdit { return edits })
+	result, err := applyMetadataRows(ctx, tx, plan, editsFor(sharedEdits))
 	if err != nil {
 		return nil, err
 	}

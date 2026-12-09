@@ -152,3 +152,43 @@ func TestBulkMetadataReviewBindsApply(t *testing.T) {
 		t.Fatalf("entries=%v error=%v", entries, err)
 	}
 }
+
+func TestBulkMetadataPerTrackHTTPAndUndo(t *testing.T) {
+	s, lib := testAPI(t)
+	s.config.NoBackup = false
+	d, err := db.Open(filepath.Join(lib, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec("INSERT INTO Track(id,title,artist,path) VALUES(2,'Second','Other','second.mp3')"); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"tracks":[{"identifier":"1","fields":{"title":"Curated (VIP)","genre":"House"}},{"identifier":"2","fields":{"title":"Second (Dub)","genre":"Techno"}}],"dry_run":true}`
+	preview := runAPIJob(t, s, "track.batch.update", body)
+	plan := preview["result"].(map[string]any)
+	if preview["history_id"] != nil || plan["can_apply"] != true || plan["changed_tracks"] != float64(2) || plan["changed_fields"] != float64(4) {
+		t.Fatalf("preview=%+v", preview)
+	}
+	token := plan["plan_token"].(string)
+	applyBody := `{"tracks":[{"identifier":"1","fields":{"title":"Curated (VIP)","genre":"House"}},{"identifier":"2","fields":{"title":"Second (Dub)","genre":"Techno"}}],"plan_token":"` + token + `"}`
+	applied := runAPIJob(t, s, "track.batch.update", applyBody)
+	historyID, ok := applied["history_id"].(string)
+	if !ok || historyID == "" {
+		t.Fatalf("missing history id: %+v", applied)
+	}
+	var t1, g1, t2, g2 string
+	if err := d.QueryRow("SELECT title,genre FROM Track WHERE id=1").Scan(&t1, &g1); err != nil || t1 != "Curated (VIP)" || g1 != "House" {
+		t.Fatalf("track 1=%q %q err=%v", t1, g1, err)
+	}
+	if err := d.QueryRow("SELECT title,genre FROM Track WHERE id=2").Scan(&t2, &g2); err != nil || t2 != "Second (Dub)" || g2 != "Techno" {
+		t.Fatalf("track 2=%q %q err=%v", t2, g2, err)
+	}
+	runAPIJob(t, s, "library.undo", `{"id":"`+historyID+`"}`)
+	if err := d.QueryRow("SELECT title FROM Track WHERE id=1").Scan(&t1); err != nil || t1 != "Curated title" {
+		t.Fatalf("undo track 1=%q err=%v", t1, err)
+	}
+	if err := d.QueryRow("SELECT title FROM Track WHERE id=2").Scan(&t2); err != nil || t2 != "Second" {
+		t.Fatalf("undo track 2=%q err=%v", t2, err)
+	}
+}
