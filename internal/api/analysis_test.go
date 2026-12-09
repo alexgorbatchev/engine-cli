@@ -538,3 +538,121 @@ func TestCancellingAnImportDuringAnalysisKeepsItsImports(t *testing.T) {
 		t.Fatalf("entries=%+v", entries)
 	}
 }
+
+func TestTrackAnalyzeExcludeAndComputedReviewReuseCacheWithoutRedecoding(t *testing.T) {
+	s, lib, d := nativeAPI(t)
+	if _, err := d.Exec("UPDATE Track SET bpm=70, bpmAnalyzed=70, key=-1 WHERE id=1; UPDATE Track SET bpm=125, bpmAnalyzed=125, key=4 WHERE id=2"); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Fast fill-missing preview flags BPM replacement and tempo fold without decoding.
+	fast := runAPIJob(t, s, "track.analyze", `{"identifiers":["1","2"],"bpm":true,"key":true,"grid":true,"missing_only":true,"dry_run":true,"exclude":["1#grid","2"]}`)
+	fastTracks := fast["result"].(map[string]any)["tracks"].([]any)
+	t1 := fastTracks[0].(map[string]any)
+	if t1["replaces_bpm"] != true || t1["tempo_folded"] != true || t1["key"].(map[string]any)["status"] != "planned" || t1["grid"].(map[string]any)["status"] != "excluded" {
+		t.Fatalf("fast track 1=%+v", t1)
+	}
+	t2 := fastTracks[1].(map[string]any)
+	if t2["grid"].(map[string]any)["status"] != "excluded" {
+		t.Fatalf("fast track 2=%+v", t2)
+	}
+
+	// 2. Compute audio preview ("Check new tempos" / "Re-analyze and review") decodes audio and caches under review_id.
+	// Works even while Desktop is running and writes nothing.
+	s.config.CheckSystem = func(context.Context, []string) (*systemcheck.Report, error) {
+		return &systemcheck.Report{Checks: map[string]systemcheck.Result{systemcheck.EngineDesktop: {Status: "ok", Running: new(true)}}}, nil
+	}
+	computed := runAPIJob(t, s, "track.analyze", `{"identifiers":["1","2"],"bpm":true,"key":true,"grid":true,"missing_only":false,"dry_run":true,"compute":true,"exclude":["1#grid","1#bpm"]}`)
+	compResult := computed["result"].(map[string]any)
+	reviewID, _ := compResult["review_id"].(string)
+	if reviewID == "" {
+		t.Fatalf("missing review_id: %+v", compResult)
+	}
+	compTracks := compResult["tracks"].([]any)
+	ct1 := compTracks[0].(map[string]any)
+	if ct1["computed"] != true || ct1["tempo_folded"] != true || ct1["grid"].(map[string]any)["status"] != "excluded" || ct1["grid"].(map[string]any)["bpm"] == nil || ct1["key"].(map[string]any)["status"] != "planned" {
+		t.Fatalf("computed track 1=%+v", ct1)
+	}
+	if bpm, key := storedTempo(t, d, 1); bpm != 70 || key != -1 {
+		t.Fatalf("computed preview mutated track 1: bpm=%d key=%d", bpm, key)
+	}
+	if entries, err := history.List(lib); err != nil || len(entries) != 0 {
+		t.Fatalf("computed preview wrote history: %+v %v", entries, err)
+	}
+
+	// 3. Remove ffmpeg from PATH: re-reviewing with updated exclusions AND applying MUST reuse cached audio!
+	t.Setenv("PATH", t.TempDir())
+	reReviewed := runAPIJob(t, s, "track.analyze", fmt.Sprintf(`{"identifiers":["1","2"],"bpm":true,"key":true,"grid":true,"missing_only":false,"dry_run":true,"review_id":%q,"exclude":["1#grid","1#bpm","2"]}`, reviewID))
+	reResult := reReviewed["result"].(map[string]any)
+	planToken := reResult["plan_token"].(string)
+	if reResult["tracks"].([]any)[0].(map[string]any)["computed"] != true {
+		t.Fatalf("re-review did not reuse cache: %+v", reResult)
+	}
+
+	// Changing bpm_range discards the old review_id cache.
+	otherRange := runAPIJob(t, s, "track.analyze", fmt.Sprintf(`{"identifiers":["1"],"bpm":true,"dry_run":true,"bpm_range":"58-115","review_id":%q}`, reviewID))
+	if otherRange["result"].(map[string]any)["tracks"].([]any)[0].(map[string]any)["computed"] == true {
+		t.Fatalf("different bpm_range reused stale cache: %+v", otherRange)
+	}
+
+	// 4. Apply with plan_token + review_id + exclude (with Desktop closed, still no ffmpeg on PATH!).
+	s.config.CheckSystem = desktopClosed
+	applied := runAPIJob(t, s, "track.analyze", fmt.Sprintf(`{"identifiers":["1","2"],"bpm":true,"key":true,"grid":true,"missing_only":false,"plan_token":%q,"review_id":%q,"exclude":["1#grid","1#bpm","2"]}`, planToken, reviewID))
+	// Track 1 had key written while BPM & grid stayed untouched; track 2 was excluded completely.
+	if bpm, key := storedTempo(t, d, 1); bpm != 70 || key != 1 {
+		t.Fatalf("track 1 after excluded apply: bpm=%d key=%d", bpm, key)
+	}
+	if bpm, key := storedTempo(t, d, 2); bpm != 125 || key != 4 {
+		t.Fatalf("track 2 should remain untouched: bpm=%d key=%d", bpm, key)
+	}
+	if w := requestAPI(t, s, http.MethodGet, "/v1/tracks/1/beatgrid", ""); w.Body.String() != "{\"grid\":null}\n" {
+		t.Fatalf("excluded grid was written: %s", w.Body)
+	}
+	// Verify streamed result events were emitted on phase "analyze".
+	events := requestAPI(t, s, http.MethodGet, "/v1/jobs/"+applied["id"].(string)+"/events", "")
+	if !strings.Contains(events.Body.String(), `"type":"result"`) || !strings.Contains(events.Body.String(), `"phase":"analyze"`) {
+		t.Fatalf("missing streamed track result events: %s", events.Body)
+	}
+}
+
+func TestTrackAnalyzeValidatesExcludeAndCompute(t *testing.T) {
+	s, _, _ := nativeAPI(t)
+	for _, body := range []string{
+		`{"identifiers":["1"],"bpm":true,"compute":true}`,
+		`{"identifiers":["1"],"bpm":true,"dry_run":true,"exclude":[""]}`,
+		`{"identifiers":["1"],"bpm":true,"dry_run":true,"exclude":["abc"]}`,
+		`{"identifiers":["1"],"bpm":true,"dry_run":true,"exclude":["1#tempo"]}`,
+	} {
+		if w := requestAPI(t, s, http.MethodPost, "/v1/operations/track.analyze", body); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	// Excluding BPM while writing beat grid fails with invalid_parameters.
+	job := awaitAPIJob(t, s, submitAPIJob(t, s, "track.analyze", `{"identifiers":["1"],"bpm":true,"grid":true,"dry_run":true,"exclude":["1#bpm"]}`))
+	if job["state"] != "failed" || job["error"].(map[string]any)["code"] != "invalid_parameters" {
+		t.Fatalf("excluding bpm with grid: %+v", job)
+	}
+}
+
+func TestTrackAnalysisStatusReadsAllLibraryTracks(t *testing.T) {
+	s, lib, d := nativeAPI(t)
+	if _, err := d.Exec("UPDATE Track SET bpmAnalyzed=0, key=-1, isBeatGridLocked=1 WHERE id=2"); err != nil {
+		t.Fatal(err)
+	}
+	runAPIJob(t, s, "track.analyze", `{"identifiers":["1"],"grid":true}`)
+	job := runAPIJob(t, s, "track.analysis.status", `{}`)
+	got := job["result"].([]any)
+	if len(got) != 2 {
+		t.Fatalf("status=%+v", got)
+	}
+	first := got[0].(map[string]any)
+	second := got[1].(map[string]any)
+	if first["track_id"] != 1.0 || first["bpm"] != true || first["key"] != true || first["grid"] != true || first["grid_locked"] != false {
+		t.Fatalf("first=%+v", first)
+	}
+	if second["track_id"] != 2.0 || second["bpm"] != false || second["key"] != false || second["grid"] != false || second["grid_locked"] != true {
+		t.Fatalf("second=%+v", second)
+	}
+	if entries, err := history.List(lib); err != nil || len(entries) != 1 {
+		t.Fatalf("status read mutated history: %+v %v", entries, err)
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/state"
 	enginesync "github.com/alexgorbatchev/engine-cli/internal/sync"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/track"
 	"github.com/alexgorbatchev/godeps/v2"
 	"golang.org/x/sync/semaphore"
 )
@@ -63,6 +64,7 @@ type Server struct {
 	collection *semaphore.Weighted
 	upgrades   upgradePlans
 	fileCovers fileCoverPlans
+	analyses   *track.AnalysisCache
 	closed     bool
 	workers    sync.WaitGroup
 	libraries  map[string]openedLibrary
@@ -101,7 +103,7 @@ func New(config Config) (*Server, error) {
 			return nil, fmt.Errorf("allowed origin must be an exact http(s) origin")
 		}
 	}
-	s := &Server{config: config, mux: http.NewServeMux(), operations: make(map[string]operation), jobs: make(map[string]*job), gate: make(chan struct{}, 1), collection: semaphore.NewWeighted(collectionCapacity)}
+	s := &Server{config: config, mux: http.NewServeMux(), operations: make(map[string]operation), jobs: make(map[string]*job), gate: make(chan struct{}, 1), collection: semaphore.NewWeighted(collectionCapacity), analyses: track.NewAnalysisCache()}
 	if config.RequestFence && config.requestOwner == nil {
 		s.config.requestOwner = s
 	}
@@ -279,6 +281,7 @@ func (s *Server) Close() {
 	}
 	s.workers.Wait()
 	s.upgrades.close()
+	s.analyses.Close()
 	if s.config.requestOwner == s {
 		s.sealRequestEpoch()
 	}

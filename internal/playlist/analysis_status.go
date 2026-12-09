@@ -30,14 +30,9 @@ func AnalysisStatus(ctx context.Context, d *sql.DB, playlistID int64) ([]TrackAn
 		return nil, err
 	}
 	defer tx.Rollback()
-	var hasPerformance bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='PerformanceData')").Scan(&hasPerformance); err != nil {
+	beatData, performanceJoin, err := performanceBeatDataJoin(ctx, tx)
+	if err != nil {
 		return nil, err
-	}
-	beatData, performanceJoin := "NULL", ""
-	if hasPerformance {
-		beatData = "pd.beatData"
-		performanceJoin = "LEFT JOIN PerformanceData pd ON pd.trackId = t.id"
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT pe.id, pe.nextEntityId, t.id, t.bpmAnalyzed, t.key, t.isBeatGridLocked, `+beatData+`
@@ -72,15 +67,7 @@ func AnalysisStatus(ctx context.Context, d *sql.DB, playlistID int64) ([]TrackAn
 		}
 		links[entity.Int64] = next.Int64
 		if id.Valid {
-			// Malformed grid data is missing for analysis, just as it is in the analysis preview.
-			data, _ := beatgrid.DecodeSaved(blob)
-			byEntity[entity.Int64] = TrackAnalysisStatus{
-				TrackID:    id.Int64,
-				BPM:        bpm.Valid && bpm.Float64 > 0,
-				Key:        key.Valid && key.Int64 >= 0,
-				Grid:       data != nil && engine.ValidateBeatAnchors(data.Adjusted) == nil,
-				GridLocked: locked.Bool,
-			}
+			byEntity[entity.Int64] = decodeTrackAnalysisStatus(id.Int64, bpm, key, locked, blob)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -100,4 +87,67 @@ func AnalysisStatus(ctx context.Context, d *sql.DB, playlistID int64) ([]TrackAn
 		}
 	}
 	return status, nil
+}
+
+// CollectionAnalysisStatus observes the saved analysis values of every track in the library in ID order.
+func CollectionAnalysisStatus(ctx context.Context, d *sql.DB) ([]TrackAnalysisStatus, error) {
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	beatData, performanceJoin, err := performanceBeatDataJoin(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT t.id, t.bpmAnalyzed, t.key, t.isBeatGridLocked, `+beatData+`
+		FROM Track t
+		`+performanceJoin+`
+		ORDER BY t.id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("querying library track analysis: %w", err)
+	}
+	defer rows.Close()
+
+	status := []TrackAnalysisStatus{}
+	for rows.Next() {
+		var id int64
+		var key sql.NullInt64
+		var bpm sql.NullFloat64
+		var locked sql.NullBool
+		var blob []byte
+		if err := rows.Scan(&id, &bpm, &key, &locked, &blob); err != nil {
+			return nil, fmt.Errorf("scanning library track analysis: %w", err)
+		}
+		status = append(status, decodeTrackAnalysisStatus(id, bpm, key, locked, blob))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return status, nil
+}
+
+func performanceBeatDataJoin(ctx context.Context, tx *sql.Tx) (string, string, error) {
+	var hasPerformance bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='PerformanceData')").Scan(&hasPerformance); err != nil {
+		return "", "", err
+	}
+	if hasPerformance {
+		return "pd.beatData", "LEFT JOIN PerformanceData pd ON pd.trackId = t.id", nil
+	}
+	return "NULL", "", nil
+}
+
+func decodeTrackAnalysisStatus(id int64, bpm sql.NullFloat64, key sql.NullInt64, locked sql.NullBool, blob []byte) TrackAnalysisStatus {
+	// Malformed grid data is missing for analysis, just as it is in the analysis preview.
+	data, _ := beatgrid.DecodeSaved(blob)
+	return TrackAnalysisStatus{
+		TrackID:    id,
+		BPM:        bpm.Valid && bpm.Float64 > 0,
+		Key:        key.Valid && key.Int64 >= 0,
+		Grid:       data != nil && engine.ValidateBeatAnchors(data.Adjusted) == nil,
+		GridLocked: locked.Bool,
+	}
 }

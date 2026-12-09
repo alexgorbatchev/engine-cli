@@ -30,11 +30,12 @@ const DefaultBPMRange = "88-175"
 
 // Analysis outcome statuses.
 const (
-	AnalysisWritten = "written"
-	AnalysisKept    = "kept"
-	AnalysisLocked  = "locked"
-	AnalysisFailed  = "failed"
-	AnalysisPlanned = "planned"
+	AnalysisWritten  = "written"
+	AnalysisKept     = "kept"
+	AnalysisLocked   = "locked"
+	AnalysisFailed   = "failed"
+	AnalysisPlanned  = "planned"
+	AnalysisExcluded = "excluded"
 )
 
 // AnalysisSelection chooses which analysis results to write. MissingOnly keeps values a track already has; locked
@@ -69,6 +70,9 @@ func (s AnalysisSelection) bpmRange() string {
 type AnalysisRequest struct {
 	Identifiers []string `json:"identifiers"`
 	PlanToken   string   `json:"plan_token"`
+	Exclude     []string `json:"exclude,omitempty"`
+	Compute     bool     `json:"compute,omitempty"`
+	ReviewID    string   `json:"review_id,omitempty"`
 	AnalysisSelection
 }
 
@@ -80,6 +84,9 @@ func (r AnalysisRequest) Validate() error {
 		if strings.TrimSpace(identifier) == "" {
 			return fmt.Errorf("choose a track for every identifier")
 		}
+	}
+	if _, err := parseAnalysisExclusions(r.Exclude); err != nil {
+		return err
 	}
 	return r.AnalysisSelection.Validate()
 }
@@ -119,12 +126,18 @@ type AnalyzedTrack struct {
 	Grid    *AnalysisOutcome `json:"grid,omitempty"`
 	// ReplacesBPM is reported by a preview when the proposed grid would set an existing BPM.
 	ReplacesBPM bool `json:"replaces_bpm,omitempty"`
+	// TempoFolded is reported by a preview when the saved BPM lies outside the chosen BPM range
+	// or the computed tempo folds it by roughly a factor of two.
+	TempoFolded bool `json:"tempo_folded,omitempty"`
+	// Computed is true on a preview track whose values came from audio analysis.
+	Computed bool `json:"computed,omitempty"`
 }
 
 // AnalysisReport lists tracks in request order.
 type AnalysisReport struct {
 	Tracks    []AnalyzedTrack `json:"tracks"`
 	PlanToken string          `json:"plan_token,omitempty"`
+	ReviewID  string          `json:"review_id,omitempty"`
 }
 
 // WriteGuard runs immediately before each track's analysis is written; Desktop protection uses it so a long batch
@@ -135,12 +148,21 @@ type WriteGuard func(context.Context) error
 // transaction as soon as they are ready. Cancellation stops further work; tracks already written stay written and
 // remain covered by the operation's undo record. Per-track analysis failures are reported, not fatal.
 func Analyze(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest, guard WriteGuard) (*AnalysisReport, error) {
+	return AnalyzeWithCache(ctx, d, libDir, r, nil, guard)
+}
+
+// AnalyzeWithCache applies analysis using optional audio results cached from a preview session.
+func AnalyzeWithCache(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest, cache *AnalysisCache, guard WriteGuard) (*AnalysisReport, error) {
 	ids, err := analysisIDs(ctx, d, r)
 	if err != nil {
 		return nil, err
 	}
+	excl, err := parseAnalysisExclusions(r.Exclude)
+	if err != nil {
+		return nil, err
+	}
 	if r.PlanToken != "" {
-		review, err := previewAnalysis(ctx, d, libDir, ids, r.AnalysisSelection)
+		review, err := previewAnalysis(ctx, d, libDir, ids, r.AnalysisSelection, excl, r.ReviewID, false, cache)
 		if err != nil {
 			return nil, err
 		}
@@ -148,43 +170,331 @@ func Analyze(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest, g
 			return nil, &progress.Error{Code: "track_analyze_plan_stale", Cause: errors.New("analysis inputs changed after review")}
 		}
 	}
-	return analyzeIDs(ctx, d, libDir, ids, r.AnalysisSelection, guard)
+	return analyzeIDs(ctx, d, libDir, ids, r.AnalysisSelection, excl, r.ReviewID, cache, guard)
 }
 
 // PreviewAnalysis reviews what analysis can fill or replace from the stored values without decoding or writing.
 func PreviewAnalysis(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest) (*AnalysisReport, error) {
+	return PreviewAnalysisWithCache(ctx, d, libDir, r, nil)
+}
+
+// PreviewAnalysisWithCache reviews what analysis will fill or replace. When r.Compute is true, it analyzes eligible
+// tracks without writing and retains the computed results in cache under the returned ReviewID.
+func PreviewAnalysisWithCache(ctx context.Context, d *sql.DB, libDir string, r AnalysisRequest, cache *AnalysisCache) (*AnalysisReport, error) {
 	ids, err := analysisIDs(ctx, d, r)
 	if err != nil {
 		return nil, err
 	}
-	return previewAnalysis(ctx, d, libDir, ids, r.AnalysisSelection)
+	excl, err := parseAnalysisExclusions(r.Exclude)
+	if err != nil {
+		return nil, err
+	}
+	return previewAnalysis(ctx, d, libDir, ids, r.AnalysisSelection, excl, r.ReviewID, r.Compute, cache)
 }
 
-func previewAnalysis(ctx context.Context, d *sql.DB, libDir string, ids []int64, selection AnalysisSelection) (*AnalysisReport, error) {
-	report := &AnalysisReport{Tracks: make([]AnalyzedTrack, 0, len(ids))}
-	for _, id := range ids {
+func previewAnalysis(ctx context.Context, d *sql.DB, libDir string, ids []int64, selection AnalysisSelection, excl analysisExclusions, reviewID string, compute bool, cache *AnalysisCache) (*AnalysisReport, error) {
+	savedByIndex := make([]savedAnalysis, len(ids))
+	for i, id := range ids {
 		saved, err := readSavedAnalysis(ctx, d, libDir, id)
 		if err != nil {
-			return report, err
+			return nil, err
 		}
 		outcome := savedAnalysisOutcome(id, saved, selection)
-		outcome.ReplacesBPM = outcome.Before.BPM != nil && isPendingAnalysis(outcome.Grid)
-		for _, analysis := range []*AnalysisOutcome{outcome.BPM, outcome.Key, outcome.Grid} {
-			if isPendingAnalysis(analysis) {
-				analysis.Status = AnalysisPlanned
+		if err := validateTrackExclusion(id, outcome, excl); err != nil {
+			return nil, err
+		}
+		savedByIndex[i] = saved
+	}
+
+	bpmRange := selection.bpmRange()
+	minBPM := BPMRanges[bpmRange]
+
+	if compute {
+		updates, err := computePreviewAudio(ctx, ids, savedByIndex, selection, reviewID, bpmRange, cache)
+		if err != nil {
+			return nil, err
+		}
+		if cache != nil {
+			reviewID, err = cache.store(reviewID, bpmRange, updates)
+			if err != nil {
+				return nil, err
+			}
+		} else if len(updates) > 0 {
+			// Still surface computed values for one-shot callers without a persistent cache.
+			ephemeral := NewAnalysisCache()
+			defer ephemeral.Close()
+			reviewID, _ = ephemeral.store("", bpmRange, updates)
+			cache = ephemeral
+		}
+	}
+
+	report := &AnalysisReport{Tracks: make([]AnalyzedTrack, 0, len(ids))}
+	for i, id := range ids {
+		saved := savedByIndex[i]
+		outcome := savedAnalysisOutcome(id, saved, selection)
+		fileKey := audioFileKey(saved.path)
+		if cached, ok := cache.lookup(reviewID, bpmRange, id, fileKey); ok && cacheCoversOutcome(outcome, cached) {
+			applyCachedPreview(ctx, &outcome, saved, cached, selection, excl, minBPM)
+		} else {
+			outcome.ReplacesBPM = outcome.Before.BPM != nil && isPendingAnalysis(outcome.Grid)
+			markPendingPreview(&outcome, id, excl)
+			if outcome.ReplacesBPM || isEligiblePreview(outcome.BPM) {
+				outcome.TempoFolded = isTempoFolded(outcome.Before.BPM, minBPM, nil)
 			}
 		}
 		report.Tracks = append(report.Tracks, outcome)
 	}
 	inputs, err := json.Marshal(struct {
 		Selection AnalysisSelection
+		Exclude   []string
 		Tracks    []AnalyzedTrack
-	}{selection, report.Tracks})
+	}{selection, excl.normalized, report.Tracks})
 	if err != nil {
 		return nil, err
 	}
 	report.PlanToken = fmt.Sprintf("%x", sha256.Sum256(inputs))
+	if cache.hasSession(reviewID, bpmRange) {
+		report.ReviewID = reviewID
+	}
 	return report, nil
+}
+
+func validateTrackExclusion(id int64, outcome AnalyzedTrack, excl analysisExclusions) error {
+	if isPendingAnalysis(outcome.Grid) && !excl.excludes(id, "grid") && excl.excludes(id, "bpm") {
+		return &progress.Error{Code: "invalid_parameters", Cause: errors.New("excluding BPM requires excluding beat grid")}
+	}
+	return nil
+}
+
+func isEligiblePreview(outcome *AnalysisOutcome) bool {
+	return outcome != nil && (outcome.Status == AnalysisPlanned || outcome.Status == AnalysisExcluded)
+}
+
+func markPendingPreview(outcome *AnalyzedTrack, id int64, excl analysisExclusions) {
+	mark := func(o *AnalysisOutcome, field string) {
+		if !isPendingAnalysis(o) {
+			return
+		}
+		if excl.excludes(id, field) {
+			o.Status = AnalysisExcluded
+		} else {
+			o.Status = AnalysisPlanned
+		}
+	}
+	mark(outcome.BPM, "bpm")
+	mark(outcome.Key, "key")
+	mark(outcome.Grid, "grid")
+}
+
+func cacheCoversOutcome(outcome AnalyzedTrack, cached cachedAudioAnalysis) bool {
+	if cached.audioErr != nil {
+		return true
+	}
+	needTempo := isPendingAnalysis(outcome.BPM) || isPendingAnalysis(outcome.Grid)
+	needKey := isPendingAnalysis(outcome.Key)
+	if !needTempo && !needKey {
+		return false
+	}
+	return (!needTempo || cached.hasTempo) && (!needKey || cached.hasKey)
+}
+
+func computePreviewAudio(ctx context.Context, ids []int64, savedByIndex []savedAnalysis, selection AnalysisSelection, reviewID, bpmRange string, cache *AnalysisCache) (map[int64]cachedAudioAnalysis, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type itemResult struct {
+		id    int64
+		entry *cachedAudioAnalysis
+		err   error
+	}
+	jobs := make(chan int)
+	results := make(chan itemResult)
+	var workers sync.WaitGroup
+	for range min(len(ids), max(1, runtime.NumCPU()/2), 4) {
+		workers.Go(func() {
+			for i := range jobs {
+				id := ids[i]
+				saved := savedByIndex[i]
+				outcome := savedAnalysisOutcome(id, saved, selection)
+				needTempo := isPendingAnalysis(outcome.BPM) || isPendingAnalysis(outcome.Grid)
+				needKey := isPendingAnalysis(outcome.Key)
+				var entry *cachedAudioAnalysis
+				var err error
+				if needTempo || needKey {
+					entry, err = computeTrackAudio(ctx, id, saved, needTempo, needKey, isPendingAnalysis(outcome.Grid), reviewID, bpmRange, cache)
+				}
+				select {
+				case results <- itemResult{id: id, entry: entry, err: err}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		})
+	}
+	go func() {
+		defer close(jobs)
+		for i := range ids {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		workers.Wait()
+		close(results)
+	}()
+	updates := make(map[int64]cachedAudioAnalysis, len(ids))
+	done := 0
+	var failure error
+	for r := range results {
+		if failure != nil {
+			continue
+		}
+		if r.err != nil {
+			failure = r.err
+			cancel()
+			continue
+		}
+		if r.entry != nil {
+			updates[r.id] = *r.entry
+		}
+		done++
+		progress.Item(ctx, "analyze", done, len(ids))
+	}
+	if failure != nil {
+		return nil, failure
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return updates, nil
+}
+
+func computeTrackAudio(ctx context.Context, id int64, saved savedAnalysis, needTempo, needKey, needGrid bool, reviewID, bpmRange string, cache *AnalysisCache) (*cachedAudioAnalysis, error) {
+	fileKey := audioFileKey(saved.path)
+	if saved.path == "" {
+		return &cachedAudioAnalysis{fileKey: fileKey, audioErr: errors.New("The track has no audio file.")}, nil
+	}
+	existing, hasExisting := cache.lookup(reviewID, bpmRange, id, fileKey)
+	if hasExisting && existing.audioErr == nil {
+		runTempo := needTempo && !existing.hasTempo
+		runKey := needKey && !existing.hasKey
+		needRate := needGrid && saved.beatData == nil && saved.trackRate <= 0 && existing.nativeRate <= 0 && existing.nativeRateErr == nil
+		if !runTempo && !runKey && !needRate {
+			return &existing, nil
+		}
+		needTempo, needKey = runTempo, runKey
+	}
+	entry := cachedAudioAnalysis{fileKey: fileKey}
+	if hasExisting && existing.audioErr == nil {
+		entry = existing
+	}
+	if needTempo || needKey {
+		res, err := analysis.File(ctx, saved.path, analysis.Options{Tempo: needTempo, Key: needKey, MinBPM: BPMRanges[bpmRange]})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			entry.audioErr = err
+			return &entry, nil
+		}
+		if needTempo {
+			entry.hasTempo = true
+			entry.tempo = res.Tempo
+			entry.tempoErr = res.TempoErr
+			entry.duration = res.Duration
+		}
+		if needKey {
+			entry.hasKey = true
+			entry.key = res.Key
+			entry.keyErr = res.KeyErr
+		}
+	}
+	if needGrid && saved.beatData == nil && saved.trackRate <= 0 && entry.tempo != nil && entry.nativeRate <= 0 && entry.nativeRateErr == nil {
+		rate, err := analysis.NativeSampleRate(ctx, saved.path)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			entry.nativeRateErr = err
+		} else {
+			entry.nativeRate = rate
+		}
+	}
+	return &entry, nil
+}
+
+func applyCachedPreview(ctx context.Context, outcome *AnalyzedTrack, saved savedAnalysis, cached cachedAudioAnalysis, s AnalysisSelection, excl analysisExclusions, minBPM float64) {
+	outcome.Computed = true
+	wantBPM := isPendingAnalysis(outcome.BPM)
+	wantKey := isPendingAnalysis(outcome.Key)
+	wantGrid := isPendingAnalysis(outcome.Grid)
+	if cached.audioErr != nil {
+		msg := progress.PublicError(cached.audioErr)
+		for _, o := range []*AnalysisOutcome{outcome.BPM, outcome.Key, outcome.Grid} {
+			if isPendingAnalysis(o) {
+				o.Status, o.Error = AnalysisFailed, &AnalysisError{Code: "audio_unavailable", Message: msg}
+			}
+		}
+		return
+	}
+	plan := &analysisPlan{trackID: outcome.TrackID, outcome: *outcome}
+	if wantBPM || wantGrid {
+		res := analysis.Result{Tempo: cached.tempo, TempoErr: cached.tempoErr, Duration: cached.duration}
+		plan.applyTempoWithRate(ctx, res, saved, wantBPM, wantGrid, cached.nativeRate, cached.nativeRateErr)
+	}
+	if wantKey {
+		if cached.key == nil {
+			plan.outcome.Key.Status, plan.outcome.Key.Error = AnalysisFailed, analysisError(cached.keyErr)
+		} else {
+			plan.outcome.Key.Status, plan.outcome.Key.Key = AnalysisWritten, &cached.key.Index
+		}
+	}
+	*outcome = plan.outcome
+
+	// Convert computed "written" outcomes back into preview statuses ("planned", "kept", or "excluded").
+	var afterBPM *float64
+	if outcome.Grid != nil && outcome.Grid.Status == AnalysisWritten {
+		afterBPM = new(outcome.Grid.BPM)
+		unchanged := !s.MissingOnly && saved.beatData != nil && plan.grid != nil && slices.Equal(saved.beatData.Adjusted, plan.grid.Adjusted)
+		if unchanged {
+			outcome.Grid.Status = AnalysisKept
+		} else if excl.excludes(outcome.TrackID, "grid") {
+			outcome.Grid.Status = AnalysisExcluded
+		} else {
+			outcome.Grid.Status = AnalysisPlanned
+		}
+	}
+	if outcome.BPM != nil && outcome.BPM.Status == AnalysisWritten {
+		if afterBPM == nil {
+			afterBPM = new(outcome.BPM.BPM)
+		}
+		gridEligible := isEligiblePreview(outcome.Grid)
+		if !wantBPM && gridEligible {
+			// Fill-missing grid replacement: BPM itself was kept, but writing the grid will update it.
+			outcome.BPM.Status = AnalysisKept
+		} else if !s.MissingOnly && outcome.Before.BPM != nil && math.Abs(*outcome.Before.BPM-outcome.BPM.BPM) < 1e-6 && !gridEligible {
+			outcome.BPM.Status = AnalysisKept
+		} else if excl.excludes(outcome.TrackID, "bpm") {
+			outcome.BPM.Status = AnalysisExcluded
+		} else {
+			outcome.BPM.Status = AnalysisPlanned
+		}
+	}
+	if outcome.Key != nil && outcome.Key.Status == AnalysisWritten {
+		if !s.MissingOnly && outcome.Before.Key != nil && outcome.Key.Key != nil && *outcome.Before.Key == *outcome.Key.Key {
+			outcome.Key.Status = AnalysisKept
+		} else if excl.excludes(outcome.TrackID, "key") {
+			outcome.Key.Status = AnalysisExcluded
+		} else {
+			outcome.Key.Status = AnalysisPlanned
+		}
+	}
+	outcome.ReplacesBPM = outcome.Before.BPM != nil && isEligiblePreview(outcome.Grid)
+	if outcome.ReplacesBPM || isEligiblePreview(outcome.BPM) {
+		outcome.TempoFolded = isTempoFolded(outcome.Before.BPM, minBPM, afterBPM)
+	}
 }
 
 func analysisIDs(ctx context.Context, d *sql.DB, r AnalysisRequest) ([]int64, error) {
@@ -216,10 +526,10 @@ func AnalyzeImported(ctx context.Context, d *sql.DB, libDir string, ids []int64,
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
-	return analyzeIDs(ctx, d, libDir, ids, s, guard)
+	return analyzeIDs(ctx, d, libDir, ids, s, analysisExclusions{}, "", nil, guard)
 }
 
-func analyzeIDs(ctx context.Context, d *sql.DB, libDir string, ids []int64, s AnalysisSelection, guard WriteGuard) (*AnalysisReport, error) {
+func analyzeIDs(ctx context.Context, d *sql.DB, libDir string, ids []int64, s AnalysisSelection, excl analysisExclusions, reviewID string, cache *AnalysisCache, guard WriteGuard) (*AnalysisReport, error) {
 	report := &AnalysisReport{Tracks: make([]AnalyzedTrack, len(ids))}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -234,7 +544,7 @@ func analyzeIDs(ctx context.Context, d *sql.DB, libDir string, ids []int64, s An
 	for range min(len(ids), max(1, runtime.NumCPU()/2), 4) {
 		workers.Go(func() {
 			for i := range jobs {
-				plan, err := prepareAnalysis(ctx, d, libDir, ids[i], s)
+				plan, err := prepareAnalysis(ctx, d, libDir, ids[i], s, excl, reviewID, cache)
 				select {
 				case results <- finished{index: i, plan: plan, err: err}:
 				case <-ctx.Done():
@@ -273,7 +583,11 @@ func analyzeIDs(ctx context.Context, d *sql.DB, libDir string, ids []int64, s An
 		}
 		report.Tracks[f.index] = f.plan.outcome
 		done++
-		progress.Item(ctx, "analyze", done, len(ids))
+		if data, err := json.Marshal(f.plan.outcome); err == nil {
+			progress.ItemResult(ctx, "analyze", done, len(ids), data)
+		} else {
+			progress.Item(ctx, "analyze", done, len(ids))
+		}
 	}
 	// Tracks written before a failure or cancellation stay written under the operation's undo record; report them.
 	report.Tracks = slices.DeleteFunc(report.Tracks, func(t AnalyzedTrack) bool { return t.TrackID == 0 })
@@ -381,12 +695,24 @@ func isPendingAnalysis(outcome *AnalysisOutcome) bool {
 	return outcome != nil && outcome.Status == ""
 }
 
-func prepareAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64, s AnalysisSelection) (*analysisPlan, error) {
+func prepareAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64, s AnalysisSelection, excl analysisExclusions, reviewID string, cache *AnalysisCache) (*analysisPlan, error) {
 	saved, err := readSavedAnalysis(ctx, d, libDir, id)
 	if err != nil {
 		return nil, err
 	}
 	outcome := savedAnalysisOutcome(id, saved, s)
+	if err := validateTrackExclusion(id, outcome, excl); err != nil {
+		return nil, err
+	}
+	if isPendingAnalysis(outcome.BPM) && excl.excludes(id, "bpm") {
+		outcome.BPM.Status = AnalysisKept
+	}
+	if isPendingAnalysis(outcome.Key) && excl.excludes(id, "key") {
+		outcome.Key.Status = AnalysisKept
+	}
+	if isPendingAnalysis(outcome.Grid) && excl.excludes(id, "grid") {
+		outcome.Grid.Status = AnalysisKept
+	}
 	plan := &analysisPlan{trackID: id, outcome: outcome}
 	wantBPM := isPendingAnalysis(outcome.BPM)
 	wantKey := isPendingAnalysis(outcome.Key)
@@ -405,15 +731,35 @@ func prepareAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64, s 
 	if saved.path == "" {
 		return fail("audio_unavailable", "The track has no audio file.")
 	}
-	result, err := analysis.File(ctx, saved.path, analysis.Options{Tempo: wantBPM || wantGrid, Key: wantKey, MinBPM: BPMRanges[s.bpmRange()]})
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	needTempo := wantBPM || wantGrid
+	var result analysis.Result
+	var cachedRate float64
+	var cachedRateErr error
+	fileKey := audioFileKey(saved.path)
+	if cached, ok := cache.lookup(reviewID, s.bpmRange(), id, fileKey); ok && cacheCoversOutcome(outcome, cached) {
+		if cached.audioErr != nil {
+			return fail("audio_unavailable", progress.PublicError(cached.audioErr))
 		}
-		return fail("audio_unavailable", progress.PublicError(err))
+		result = analysis.Result{
+			Tempo:    cached.tempo,
+			TempoErr: cached.tempoErr,
+			Key:      cached.key,
+			KeyErr:   cached.keyErr,
+			Duration: cached.duration,
+		}
+		cachedRate = cached.nativeRate
+		cachedRateErr = cached.nativeRateErr
+	} else {
+		result, err = analysis.File(ctx, saved.path, analysis.Options{Tempo: needTempo, Key: wantKey, MinBPM: BPMRanges[s.bpmRange()]})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return fail("audio_unavailable", progress.PublicError(err))
+		}
 	}
-	if wantBPM || wantGrid {
-		plan.applyTempo(ctx, result, saved, wantBPM, wantGrid)
+	if needTempo {
+		plan.applyTempoWithRate(ctx, result, saved, wantBPM, wantGrid, cachedRate, cachedRateErr)
 	}
 	if wantKey {
 		if result.Key == nil {
@@ -426,7 +772,7 @@ func prepareAnalysis(ctx context.Context, d *sql.DB, libDir string, id int64, s 
 	return plan, nil
 }
 
-func (p *analysisPlan) applyTempo(ctx context.Context, result analysis.Result, saved savedAnalysis, wantBPM, wantGrid bool) {
+func (p *analysisPlan) applyTempoWithRate(ctx context.Context, result analysis.Result, saved savedAnalysis, wantBPM, wantGrid bool, cachedRate float64, cachedRateErr error) {
 	outcomes := []*AnalysisOutcome{}
 	if wantBPM {
 		outcomes = append(outcomes, p.outcome.BPM)
@@ -458,10 +804,17 @@ func (p *analysisPlan) applyTempo(ctx context.Context, result analysis.Result, s
 		rate = saved.beatData.SampleRate
 	}
 	if rate <= 0 {
-		var err error
-		if rate, err = analysis.NativeSampleRate(ctx, saved.path); err != nil {
-			p.outcome.Grid.Status, p.outcome.Grid.Error = AnalysisFailed, &AnalysisError{Code: "audio_unavailable", Message: progress.PublicError(err)}
+		if cachedRate > 0 {
+			rate = cachedRate
+		} else if cachedRateErr != nil {
+			p.outcome.Grid.Status, p.outcome.Grid.Error = AnalysisFailed, &AnalysisError{Code: "audio_unavailable", Message: progress.PublicError(cachedRateErr)}
 			return
+		} else {
+			var err error
+			if rate, err = analysis.NativeSampleRate(ctx, saved.path); err != nil {
+				p.outcome.Grid.Status, p.outcome.Grid.Error = AnalysisFailed, &AnalysisError{Code: "audio_unavailable", Message: progress.PublicError(err)}
+				return
+			}
 		}
 	}
 	anchors := beatgrid.FromAnalysis(*result.Tempo, rate)

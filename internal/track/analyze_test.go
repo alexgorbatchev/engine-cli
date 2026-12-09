@@ -391,3 +391,79 @@ func TestCancellationAfterAWriteKeepsTheWrittenTracksInTheReport(t *testing.T) {
 		t.Fatalf("report=%+v err=%v", report, err)
 	}
 }
+
+func TestAnalysisCacheAndComputedPreviewEdgeCases(t *testing.T) {
+	d, root := analysisLibrary(t)
+	cache := NewAnalysisCache()
+	defer cache.Close()
+
+	// Preview with compute=true and no persistent cache still computes values cleanly.
+	ephemeral, err := PreviewAnalysis(context.Background(), d, root, AnalysisRequest{
+		Identifiers:       []string{"1"},
+		Compute:           true,
+		AnalysisSelection: AnalysisSelection{BPM: true, Key: true, Grid: true},
+	})
+	if err != nil || len(ephemeral.Tracks) != 1 || !ephemeral.Tracks[0].Computed || ephemeral.Tracks[0].Key.Key == nil {
+		t.Fatalf("ephemeral=%+v err=%v", ephemeral, err)
+	}
+
+	// Compute key first, then tempo into the same review session to exercise cache merging.
+	first, err := PreviewAnalysisWithCache(context.Background(), d, root, AnalysisRequest{
+		Identifiers:       []string{"1"},
+		Compute:           true,
+		AnalysisSelection: AnalysisSelection{Key: true},
+	}, cache)
+	if err != nil || first.ReviewID == "" {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+	second, err := PreviewAnalysisWithCache(context.Background(), d, root, AnalysisRequest{
+		Identifiers:       []string{"1"},
+		Compute:           true,
+		ReviewID:          first.ReviewID,
+		AnalysisSelection: AnalysisSelection{BPM: true, Key: true, Grid: true},
+	}, cache)
+	if err != nil || second.ReviewID != first.ReviewID || !second.Tracks[0].Computed {
+		t.Fatalf("second=%+v err=%v", second, err)
+	}
+
+	// Missing audio file is reported as failed in computed preview and retained when applied from cache.
+	if _, err := d.Exec("INSERT INTO Track(id, path, filename, length) VALUES(5, '', 'missing.mp3', 40)"); err != nil {
+		t.Fatal(err)
+	}
+	missing, err := PreviewAnalysisWithCache(context.Background(), d, root, AnalysisRequest{
+		Identifiers:       []string{"5"},
+		Compute:           true,
+		ReviewID:          second.ReviewID,
+		AnalysisSelection: AnalysisSelection{BPM: true, Key: true},
+	}, cache)
+	if err != nil || missing.Tracks[0].BPM.Status != AnalysisFailed || missing.Tracks[0].BPM.Error.Code != "audio_unavailable" {
+		t.Fatalf("missing=%+v err=%v", missing, err)
+	}
+	appliedMissing, err := AnalyzeWithCache(context.Background(), d, root, AnalysisRequest{
+		Identifiers:       []string{"5"},
+		ReviewID:          missing.ReviewID,
+		PlanToken:         missing.PlanToken,
+		AnalysisSelection: AnalysisSelection{BPM: true, Key: true},
+	}, cache, nil)
+	if err != nil || appliedMissing.Tracks[0].BPM.Status != AnalysisFailed {
+		t.Fatalf("appliedMissing=%+v err=%v", appliedMissing, err)
+	}
+
+	// Cache session eviction when exceeding maxAnalysisSessions and Closed refusal.
+	for range maxAnalysisSessions + 2 {
+		if _, err := cache.store("", DefaultBPMRange, map[int64]cachedAudioAnalysis{1: {fileKey: "k"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache.delete(second.ReviewID)
+	cache.Close()
+	if _, err := cache.store("", DefaultBPMRange, map[int64]cachedAudioAnalysis{1: {fileKey: "k"}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("closed store err=%v", err)
+	}
+
+	// Tempo fold helper edge cases.
+	b70, b125, a140, a125, a62 := 70.0, 125.0, 140.0, 125.0, 62.5
+	if !isTempoFolded(&b70, 88, nil) || !isTempoFolded(&b70, 88, &a140) || isTempoFolded(&b125, 88, &a125) || !isTempoFolded(&b125, 88, &a62) || isTempoFolded(nil, 88, &a125) {
+		t.Fatal("unexpected tempo fold classification")
+	}
+}

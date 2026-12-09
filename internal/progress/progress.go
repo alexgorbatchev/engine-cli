@@ -175,6 +175,15 @@ func FileWrite(ctx context.Context, phase string, completed, total, written int)
 	Emit(ctx, event)
 }
 
+// ItemResult reports one completed item alongside its serialized outcome so API jobs can accumulate and stream
+// per-item results without emitting a second progress event.
+func ItemResult(ctx context.Context, phase string, completed, total int, result json.RawMessage) {
+	event := itemEvent(phase, completed, total)
+	event.Type = "result"
+	event.Result = result
+	Emit(ctx, event)
+}
+
 func itemEvent(phase string, completed, total int) Event {
 	percent := 10.0
 	if total > 0 {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/beatgrid"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/playlist"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
@@ -23,6 +24,9 @@ type analyzeParams struct {
 func (p analyzeParams) validate() error {
 	if p.DryRun && p.PlanToken != "" {
 		return errors.New("review without a plan token, then apply with it")
+	}
+	if p.Compute && !p.DryRun {
+		return errors.New("compute requires dry_run")
 	}
 	return p.AnalysisRequest.Validate()
 }
@@ -42,13 +46,20 @@ func (p gridUpdateParams) validate() error {
 }
 
 func (s *Server) analysisOperations() []operation {
+	analyze := define("track.analyze", true, []string{"identifiers"}, func(ctx context.Context, p analyzeParams) (any, error) {
+		return s.withDatabase(ctx, p.DryRun, func(d *sql.DB) (any, error) {
+			if p.DryRun {
+				return track.PreviewAnalysisWithCache(ctx, d, s.config.LibraryDir, p.AnalysisRequest, s.analyses)
+			}
+			return track.AnalyzeWithCache(ctx, d, s.config.LibraryDir, p.AnalysisRequest, s.analyses, s.writeGuard)
+		})
+	})
+	analyze.reduceResult = accumulateAnalysis
 	return []operation{
-		define("track.analyze", true, []string{"identifiers"}, func(ctx context.Context, p analyzeParams) (any, error) {
-			return s.database(ctx, func(d *sql.DB) (any, error) {
-				if p.DryRun {
-					return track.PreviewAnalysis(ctx, d, s.config.LibraryDir, p.AnalysisRequest)
-				}
-				return track.Analyze(ctx, d, s.config.LibraryDir, p.AnalysisRequest, s.writeGuard)
+		analyze,
+		defineCollectionRead("track.analysis.status", nil, func(ctx context.Context, _ emptyParams) (any, error) {
+			return s.withDatabase(ctx, true, func(d *sql.DB) (any, error) {
+				return playlist.CollectionAnalysisStatus(ctx, d)
 			})
 		}),
 		define("track.grid.update", true, []string{"identifier", "anchors"}, func(ctx context.Context, p gridUpdateParams) (any, error) {
@@ -75,6 +86,22 @@ func (s *Server) analysisOperations() []operation {
 			})
 		}),
 	}
+}
+
+// accumulateAnalysis folds each streamed AnalyzedTrack into an immutable report snapshot while track.analyze runs.
+func accumulateAnalysis(current any, data json.RawMessage) any {
+	var item track.AnalyzedTrack
+	if err := json.Unmarshal(data, &item); err != nil {
+		return current
+	}
+	report := &track.AnalysisReport{Tracks: []track.AnalyzedTrack{item}}
+	if previous, ok := current.(*track.AnalysisReport); ok && previous != nil {
+		tracks := make([]track.AnalyzedTrack, len(previous.Tracks)+1)
+		copy(tracks, previous.Tracks)
+		tracks[len(previous.Tracks)] = item
+		report.Tracks = tracks
+	}
+	return report
 }
 
 // writeGuard rechecks Engine DJ Desktop before each write of a long collection job.
