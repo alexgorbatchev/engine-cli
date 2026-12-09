@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"math"
 
@@ -103,7 +104,49 @@ func (p *Prepared) encodeSet(ctx context.Context, edit Edit) error {
 		return errors.New("cue position is outside the track's native extent")
 	}
 	p.after.Cues, err = engine.SetSavedHotCue(p.after.Beat, p.before.Cues, lib.HotCue{Position: edit.Slot, Offset: edit.Position, Name: edit.Name, Color: edit.Color})
+	if err != nil {
+		return err
+	}
+	p.after.Cues, err = preserveUnchangedSample(p.before.Cues, p.after.Cues, edit.Slot, rate, edit.Position)
 	return err
+}
+
+func cueSlotSampleOffset(payload []byte, slot int) int {
+	offset := 8
+	for range slot - 1 {
+		offset += 1 + int(payload[offset]) + 12
+	}
+	return offset + 1 + int(payload[offset])
+}
+
+// preserveUnchangedSample keeps the exact 64-bit native sample position when a rename, recolor, or no-op
+// passes back the inspected source seconds unchanged, avoiding IEEE-754 (sample/rate)*rate drift.
+func preserveUnchangedSample(before, after []byte, slot int, rate, position float64) ([]byte, error) {
+	if len(before) == 0 {
+		return after, nil
+	}
+	beforePayload, err := engine.QUncompress(before)
+	if err != nil {
+		return nil, err
+	}
+	beforeOffset := cueSlotSampleOffset(beforePayload, slot)
+	oldBits := binary.BigEndian.Uint64(beforePayload[beforeOffset : beforeOffset+8])
+	oldSample := math.Float64frombits(oldBits)
+	if oldSample == -1 || oldSample/rate != position {
+		return after, nil
+	}
+	afterPayload, err := engine.QUncompress(after)
+	if err != nil {
+		return nil, err
+	}
+	afterOffset := cueSlotSampleOffset(afterPayload, slot)
+	if binary.BigEndian.Uint64(afterPayload[afterOffset:afterOffset+8]) != oldBits {
+		binary.BigEndian.PutUint64(afterPayload[afterOffset:afterOffset+8], oldBits)
+	}
+	if bytes.Equal(beforePayload, afterPayload) {
+		return before, nil
+	}
+	return engine.QCompress(afterPayload)
 }
 
 func finite(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }
