@@ -46,6 +46,20 @@ type MetadataChange struct {
 	Before    string `json:"before"`
 	After     string `json:"after"`
 	ErrorCode string `json:"error_code,omitempty"`
+	StepIndex *int   `json:"step_index,omitempty"`
+	Excluded  bool   `json:"excluded,omitempty"`
+}
+
+// KeptAsWrittenMatch reports a field value kept unchanged by a saved or draft keep-as-written spelling.
+type KeptAsWrittenMatch struct {
+	TrackID  int64  `json:"track_id"`
+	Title    string `json:"title"`
+	Artist   string `json:"artist"`
+	Field    string `json:"field"`
+	Value    string `json:"value"`
+	WouldBe  string `json:"would_be"`
+	Spelling string `json:"spelling"`
+	Source   string `json:"source"`
 }
 
 type TrackTransform struct {
@@ -56,17 +70,26 @@ type TrackTransform struct {
 }
 
 type MetadataTransformPlan struct {
-	Tracks         []TrackTransform `json:"tracks"`
-	SelectedTracks int              `json:"selected_tracks"`
-	ChangedTracks  int              `json:"changed_tracks"`
-	ChangedFields  int              `json:"changed_fields"`
-	CanApply       bool             `json:"can_apply"`
-	PlanToken      string           `json:"plan_token"`
+	Tracks              []TrackTransform     `json:"tracks"`
+	SelectedTracks      int                  `json:"selected_tracks"`
+	ChangedTracks       int                  `json:"changed_tracks"`
+	ChangedFields       int                  `json:"changed_fields"`
+	ExcludedFields      int                  `json:"excluded_fields,omitempty"`
+	IssueFields         int                  `json:"issue_fields,omitempty"`
+	KeepAsWrittenList   []string             `json:"keep_as_written_list,omitempty"`
+	KeepAsWrittenAdd    []string             `json:"keep_as_written_add,omitempty"`
+	KeepAsWrittenRemove []string             `json:"keep_as_written_remove,omitempty"`
+	KeptAsWritten       []KeptAsWrittenMatch `json:"kept_as_written,omitempty"`
+	CanApply            bool                 `json:"can_apply"`
+	PlanToken           string               `json:"plan_token"`
 }
 
 type MetadataTransformResult struct {
-	TrackIDs      []int64 `json:"track_ids"`
-	ChangedFields int     `json:"changed_fields"`
+	TrackIDs             []int64  `json:"track_ids"`
+	ChangedFields        int      `json:"changed_fields"`
+	Fields               []string `json:"fields,omitempty"`
+	KeepAsWrittenAdded   []string `json:"keep_as_written_added,omitempty"`
+	KeepAsWrittenRemoved []string `json:"keep_as_written_removed,omitempty"`
 }
 
 func checkTransformPlan(plan *MetadataTransformPlan, token string) error {
@@ -132,6 +155,7 @@ type transformEvidence struct {
 type metadataTransform struct {
 	Identifiers []string
 	Fields      []string
+	Exclude     []TransformExclusion
 	Options     any
 	Select      func(context.Context, db.Querier) ([]int64, error)
 	Replace     func(context.Context, string, int) (string, error)
@@ -158,6 +182,7 @@ func (t metadataTransform) plan(ctx context.Context, q db.Executor, root string,
 	}
 	plan := &MetadataTransformPlan{Tracks: make([]TrackTransform, 0, len(ids)), SelectedTracks: len(ids)}
 	evidence := make([]transformEvidence, 0, len(ids))
+	exclusions := buildExclusionMap(t.Exclude)
 	valid := true
 	evidenceBytes, outputBytes := int(uuidBytes), 0
 	for _, id := range ids {
@@ -190,6 +215,7 @@ func (t metadataTransform) plan(ctx context.Context, q db.Executor, root string,
 		}
 		evidence = append(evidence, e)
 		tr := TrackTransform{TrackID: id, Title: e.Values[0].String, Artist: e.Values[1].String, Changes: []MetadataChange{}}
+		trackApplicable := false
 		for _, field := range t.Fields {
 			before := e.Values[slices.Index(transformFields, field)]
 			if !before.Valid {
@@ -203,15 +229,26 @@ func (t metadataTransform) plan(ctx context.Context, q db.Executor, root string,
 			if after == before.String {
 				continue
 			}
-			change := MetadataChange{Field: field, Before: before.String, After: after}
+			excluded := isExcluded(exclusions, id, field)
+			change := MetadataChange{Field: field, Before: before.String, After: after, Excluded: excluded}
 			if field == "title" && strings.TrimSpace(after) == "" {
 				change.ErrorCode = "metadata_title_required"
-				valid = false
+				if !excluded {
+					valid = false
+				}
+				plan.IssueFields++
 			}
 			tr.Changes = append(tr.Changes, change)
-			plan.ChangedFields++
+			if excluded {
+				if change.ErrorCode == "" {
+					plan.ExcludedFields++
+				}
+			} else {
+				plan.ChangedFields++
+				trackApplicable = true
+			}
 		}
-		if len(tr.Changes) > 0 {
+		if trackApplicable {
 			plan.ChangedTracks++
 		}
 		plan.Tracks = append(plan.Tracks, tr)
@@ -244,8 +281,14 @@ func applyMetadataTransform(ctx context.Context, tx *sql.Tx, plan *MetadataTrans
 		}
 		update := metadataUpdate{ID: tr.TrackID}
 		for _, change := range tr.Changes {
+			if change.Excluded || change.ErrorCode != "" {
+				continue
+			}
 			update.Columns = append(update.Columns, change.Field+" = ?")
 			update.Values = append(update.Values, change.After)
+		}
+		if len(update.Columns) == 0 {
+			continue
 		}
 		if err := saveMetadata(ctx, tx, update); err != nil {
 			return nil, err

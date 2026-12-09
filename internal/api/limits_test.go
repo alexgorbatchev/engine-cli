@@ -33,6 +33,7 @@ func TestCatalogPublishesBatchLimits(t *testing.T) {
 		"track.batch.find-replace":        {"identifiers": 500},
 		"track.genre.merge":               {"values": 128},
 		"track.batch.capitalize":          {"identifiers": 500},
+		"track.batch.transform":           {"identifiers": 500},
 		"track.metadata.lookup":           {"track_ids": 500},
 		"track.metadata.lookup-apply":     {"picks": 500},
 		"track.analyze":                   {"identifiers": 500},

@@ -159,6 +159,23 @@ Usage: `engine-cli track batch find-replace <tr|id|path...> [flags]`.
 - `--plan-token` (string; default ``): Apply the exact reviewed plan; required without --dry-run.
 - `--replacement` (string; default ``): Replacement text; empty removes matches; regex supports $1 and ${name}.
 
+## `engine-cli track batch transform`
+
+Review and apply ordered multi-pass metadata cleanup as one undoable edit
+
+Usage: `engine-cli track batch transform [tr|id|path...] [flags]`.
+
+- `--dry-run` (bool; default `false`): Review cleanup changes without changing the collection.
+- `--exclude` (string; default ``): Optional JSON array of {track_id,field} exclusions.
+- `--help, -h` (bool; default `false`): help for transform.
+- `--json` (bool; default `false`): Print the review or affected track IDs as JSON.
+- `--keep-as-written-add` (stringSlice; default `[]`): Spellings to add to the library keep-as-written list.
+- `--keep-as-written-remove` (stringSlice; default `[]`): Spellings to remove from the library keep-as-written list.
+- `--library` (bool; default `false`): Transform every track in the library.
+- `--plan-token` (string; default ``): Apply the exact reviewed plan; required without --dry-run.
+- `--playlist` (int64; default `0`): Transform every track in the given playlist ID.
+- `--steps` (string; default ``): JSON array of ordered transform steps (required).
+
 ## `engine-cli track batch update`
 
 Edit selected tracks together with one undo record

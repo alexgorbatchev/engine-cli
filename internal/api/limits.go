@@ -21,6 +21,10 @@ func (capitalizationParams) operationLimits() map[string]int {
 	return itemLimits(track.MaxMetadataBatch, "identifiers")
 }
 
+func (batchTransformParams) operationLimits() map[string]int {
+	return itemLimits(track.MaxMetadataBatch, "identifiers")
+}
+
 func (analyzeParams) operationLimits() map[string]int {
 	return itemLimits(track.MaxMetadataBatch, "identifiers")
 }

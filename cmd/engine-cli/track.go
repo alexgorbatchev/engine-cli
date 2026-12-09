@@ -44,6 +44,7 @@ func newTrackCommand() *cobra.Command {
 	batch.AddCommand(newTrackEditCommand(true))
 	batch.AddCommand(newFindReplaceCommand())
 	batch.AddCommand(newCapitalizationCommand())
+	batch.AddCommand(newTransformCommand())
 	trCmd.AddCommand(batch)
 	trCmd.AddCommand(newTrackUpgradeCommand())
 	trCmd.AddCommand(newTrackAnalyzeCommand())

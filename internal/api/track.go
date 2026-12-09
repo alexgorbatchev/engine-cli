@@ -141,6 +141,7 @@ func (s *Server) trackOperations() []operation {
 		s.findReplaceOperation(),
 		s.genreMergeOperation(),
 		s.capitalizationOperation(),
+		s.batchTransformOperation(),
 		s.suggestionOperation(),
 		s.lookupTagsOperation(),
 		s.applyLookupTagsOperation(),

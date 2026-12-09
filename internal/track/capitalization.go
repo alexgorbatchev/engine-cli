@@ -14,16 +14,24 @@ import (
 // CapitalizationOptions applies an explicit Unicode casing recipe to collection metadata.
 // An empty language uses Unicode's language-neutral rules, never the server's locale.
 type CapitalizationOptions struct {
-	Identifiers []string `json:"identifiers"`
-	Fields      []string `json:"fields"`
-	Recipe      string   `json:"recipe"`
-	Language    string   `json:"language"`
-	DryRun      bool     `json:"dry_run"`
-	PlanToken   string   `json:"plan_token"`
+	Identifiers []string             `json:"identifiers"`
+	Fields      []string             `json:"fields"`
+	Recipe      string               `json:"recipe"`
+	Language    string               `json:"language"`
+	Exclude     []TransformExclusion `json:"exclude,omitempty"`
+	DryRun      bool                 `json:"dry_run"`
+	PlanToken   string               `json:"plan_token"`
 }
 
 func (o CapitalizationOptions) Validate() error {
 	if err := validateTransformSelection(o.Identifiers, o.Fields); err != nil {
+		return err
+	}
+	if err := validateExclusions(o.Exclude); err != nil {
+		return err
+	}
+	if o.Recipe == "fix_case" || o.Recipe == "smart_title" {
+		_, err := parseLanguageTag(o.Language)
 		return err
 	}
 	_, err := o.caser()
@@ -64,6 +72,17 @@ func (o CapitalizationOptions) replace(ctx context.Context, source string, remai
 	if !utf8.ValidString(source) {
 		return "", fmt.Errorf("capitalization requires valid UTF-8 metadata")
 	}
+	if o.Recipe == "fix_case" || o.Recipe == "smart_title" {
+		tag, err := parseLanguageTag(o.Language)
+		if err != nil {
+			return "", err
+		}
+		res := applySmartCase(o.Recipe, source, tag, nil)
+		if len(res.After) > min(transformFieldBytes, remaining) {
+			return "", transformTooLarge()
+		}
+		return res.After, nil
+	}
 	c, err := o.caser()
 	if err != nil {
 		return "", err
@@ -100,7 +119,7 @@ func (o CapitalizationOptions) transformation() (metadataTransform, error) {
 		return metadataTransform{}, err
 	}
 	o.DryRun, o.PlanToken = false, ""
-	return metadataTransform{Identifiers: o.Identifiers, Fields: o.Fields, Options: o, Replace: o.replace}, nil
+	return metadataTransform{Identifiers: o.Identifiers, Fields: o.Fields, Exclude: o.Exclude, Options: o, Replace: o.replace}, nil
 }
 
 // PreviewCapitalization performs a read-only, exact per-track review.

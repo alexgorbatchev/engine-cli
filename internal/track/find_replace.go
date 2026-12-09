@@ -15,18 +15,22 @@ const FindPatternInvalidCode = "metadata_find_pattern_invalid"
 // FindReplaceOptions transforms selected collection text without changing audio tags.
 // Regex replacements use Go's $name/${name} capture expansion; literal mode keeps dollars literal.
 type FindReplaceOptions struct {
-	Identifiers []string `json:"identifiers"`
-	Fields      []string `json:"fields"`
-	Find        string   `json:"find"`
-	Replacement *string  `json:"replacement"`
-	Mode        string   `json:"mode"`
-	MatchCase   bool     `json:"match_case"`
-	DryRun      bool     `json:"dry_run"`
-	PlanToken   string   `json:"plan_token"`
+	Identifiers []string             `json:"identifiers"`
+	Fields      []string             `json:"fields"`
+	Find        string               `json:"find"`
+	Replacement *string              `json:"replacement"`
+	Mode        string               `json:"mode"`
+	MatchCase   bool                 `json:"match_case"`
+	Exclude     []TransformExclusion `json:"exclude,omitempty"`
+	DryRun      bool                 `json:"dry_run"`
+	PlanToken   string               `json:"plan_token"`
 }
 
 func (o FindReplaceOptions) Validate() error {
 	if err := validateTransformSelection(o.Identifiers, o.Fields); err != nil {
+		return err
+	}
+	if err := validateExclusions(o.Exclude); err != nil {
 		return err
 	}
 	if o.Replacement == nil || !utf8.ValidString(*o.Replacement) || len(*o.Replacement) > 65536 {
@@ -72,7 +76,7 @@ func (o FindReplaceOptions) transformation() (metadataTransform, error) {
 		o.Mode = "literal"
 	}
 	o.DryRun, o.PlanToken = false, ""
-	return metadataTransform{Identifiers: o.Identifiers, Fields: o.Fields, Options: o, Replace: replacement.replace}, nil
+	return metadataTransform{Identifiers: o.Identifiers, Fields: o.Fields, Exclude: o.Exclude, Options: o, Replace: replacement.replace}, nil
 }
 
 // PreviewFindReplace never writes or enrolls a safety snapshot.
