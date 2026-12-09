@@ -34,16 +34,18 @@ type PlaylistMapping struct {
 	DestinationID int64 `json:"destination_id"`
 }
 type Options struct {
-	Source      string            `json:"source"`
-	Destination string            `json:"destination"`
-	Scope       Scope             `json:"scope"`
-	PlaylistMap []PlaylistMapping `json:"playlist_map"`
-	DryRun      bool              `json:"dry_run"`
-	Mirror      bool              `json:"mirror"`
-	Conflict    string            `json:"conflict"`
-	Media       string            `json:"media"`
-	PlanToken   string            `json:"plan_token"`
-	NoBackup    bool              `json:"-"`
+	Source          string            `json:"source"`
+	Destination     string            `json:"destination"`
+	Scope           Scope             `json:"scope"`
+	PlaylistMap     []PlaylistMapping `json:"playlist_map"`
+	DryRun          bool              `json:"dry_run"`
+	Mirror          bool              `json:"mirror"`
+	Conflict        string            `json:"conflict"`
+	ConflictChoices map[string]string `json:"conflict_choices,omitempty"`
+	Exclude         []string          `json:"exclude,omitempty"`
+	Media           string            `json:"media"`
+	PlanToken       string            `json:"plan_token"`
+	NoBackup        bool              `json:"-"`
 	// CheckMutation supplies the CLI or HTTP process observation at the mutation
 	// boundary. Applying without it is refused: Desktop cannot be confirmed closed.
 	CheckMutation func(context.Context) error `json:"-"`
@@ -71,25 +73,34 @@ type Summary struct {
 	Conflicts                        int    `json:"conflicts"`
 }
 type Change struct {
-	Entity        string `json:"entity"`
-	ID            string `json:"id"`
-	Action        string `json:"action"`
-	SourceID      int64  `json:"source_id,omitempty"`
-	DestinationID int64  `json:"destination_id,omitempty"`
-	Label         string `json:"label,omitempty"`
+	Entity           string      `json:"entity"`
+	ID               string      `json:"id"`
+	Action           string      `json:"action"`
+	SourceID         int64       `json:"source_id,omitempty"`
+	DestinationID    int64       `json:"destination_id,omitempty"`
+	Label            string      `json:"label,omitempty"`
+	Artist           string      `json:"artist,omitempty"`
+	Bytes            int64       `json:"bytes,omitempty"`
+	PlaylistIDs      []int64     `json:"playlist_ids,omitempty"`
+	DestinationTitle string      `json:"destination_title,omitempty"`
+	Field            string      `json:"field,omitempty"`
+	SourceValue      string      `json:"source_value,omitempty"`
+	DestinationValue string      `json:"destination_value,omitempty"`
+	Diffs            []FieldDiff `json:"diffs,omitempty"`
 	// Code is a stable identifier for Reason, so clients can explain a change without parsing its text.
 	Code   string `json:"code,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 type Report struct {
-	Applicable   bool         `json:"applicable"`
-	PlanToken    string       `json:"plan_token"`
-	OperationID  string       `json:"operation_id,omitempty"`
-	Summary      Summary      `json:"summary"`
-	Changes      []Change     `json:"changes"`
-	Conflicts    []Change     `json:"conflicts"`
-	Warnings     []string     `json:"warnings"`
-	AudioMatches []AudioMatch `json:"audio_matches"`
+	Applicable    bool                   `json:"applicable"`
+	PlanToken     string                 `json:"plan_token"`
+	OperationID   string                 `json:"operation_id,omitempty"`
+	Summary       Summary                `json:"summary"`
+	Changes       []Change               `json:"changes"`
+	Conflicts     []Change               `json:"conflicts"`
+	Warnings      []string               `json:"warnings"`
+	AudioMatches  []AudioMatch           `json:"audio_matches"`
+	PlaylistSizes map[int64]PlaylistSize `json:"playlist_sizes,omitempty"`
 }
 type row map[string]any
 type entity struct {

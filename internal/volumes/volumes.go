@@ -6,6 +6,7 @@ import (
 	"context"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/diskspace"
 )
@@ -17,6 +18,54 @@ type Volume struct {
 	Name      string `json:"name"`
 	Removable bool   `json:"removable"`
 	FreeBytes *int64 `json:"free_bytes"`
+}
+
+// PathInfo summarizes the volume that holds a library path.
+type PathInfo struct {
+	VolumeLabel string
+	Removable   bool
+	FreeBytes   *int64
+}
+
+// Match resolves the longest matching mount for path from a previously listed
+// slice of volumes, reading live free space directly for path when possible.
+func Match(vols []Volume, path string) PathInfo {
+	return matchWithFree(vols, path, diskspace.Available)
+}
+
+func matchWithFree(vols []Volume, path string, free func(string) (uint64, error)) PathInfo {
+	clean := filepath.Clean(path)
+	var best *Volume
+	bestLen := -1
+	for i := range vols {
+		v := &vols[i]
+		mountPath := filepath.Clean(v.Path)
+		if isWithinMount(mountPath, clean) && len(mountPath) > bestLen {
+			best = v
+			bestLen = len(mountPath)
+		}
+	}
+	var info PathInfo
+	if best != nil {
+		info.VolumeLabel = best.Name
+		info.Removable = best.Removable
+		info.FreeBytes = best.FreeBytes
+	}
+	if bytes, err := free(clean); err == nil {
+		value := int64(min(bytes, uint64(1<<62)))
+		info.FreeBytes = &value
+	}
+	return info
+}
+
+func isWithinMount(mountPath, target string) bool {
+	if mountPath == target {
+		return true
+	}
+	if mountPath == string(filepath.Separator) {
+		return strings.HasPrefix(target, mountPath)
+	}
+	return strings.HasPrefix(target, mountPath+string(filepath.Separator))
 }
 
 // Report lists drives with attached drives first, by name, then the system volume.

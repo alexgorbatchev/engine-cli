@@ -18,8 +18,11 @@ type plan struct {
 	destination        *collection
 	desired            map[string]*entity
 	selected           map[string]bool
+	excluded           map[string]bool
 	remove             map[string]bool
 	copy               map[string]string
+	staged             map[string]string
+	pendingDeletes     []string
 	artwork            map[string]*entity
 	baseline           map[string]baseline
 	reused             map[string]bool
@@ -83,6 +86,24 @@ func Normalize(o Options) (Options, error) {
 	}
 	if !slices.Contains([]string{"error", "source", "destination"}, o.Conflict) {
 		return o, fmt.Errorf("conflict must be error, source, or destination")
+	}
+	for key, choice := range o.ConflictChoices {
+		if strings.TrimSpace(key) == "" {
+			return o, fmt.Errorf("conflict_choices keys must not be empty")
+		}
+		if choice != "source" && choice != "destination" {
+			return o, fmt.Errorf("conflict_choices values must be source or destination")
+		}
+	}
+	for _, key := range o.Exclude {
+		if strings.TrimSpace(key) == "" {
+			return o, fmt.Errorf("exclude entries must not be empty")
+		}
+	}
+	if len(o.Exclude) > 0 {
+		o.Exclude = slices.Clone(o.Exclude)
+		slices.Sort(o.Exclude)
+		o.Exclude = slices.Compact(o.Exclude)
 	}
 	if o.Media == "" {
 		o.Media = "changed"
@@ -169,7 +190,11 @@ func buildPlan(ctx context.Context, o Options, s, d *collection) (*plan, error) 
 	if err != nil {
 		return nil, err
 	}
-	p := &plan{source: s, destination: d, selected: selected, desired: map[string]*entity{}, remove: map[string]bool{}, copy: map[string]string{}, baseline: map[string]baseline{}, report: &Report{Applicable: true, Changes: []Change{}, Conflicts: []Change{}, Warnings: []string{}}}
+	excluded := map[string]bool{}
+	for _, key := range o.Exclude {
+		excluded[key] = true
+	}
+	p := &plan{source: s, destination: d, selected: selected, excluded: excluded, desired: map[string]*entity{}, remove: map[string]bool{}, copy: map[string]string{}, staged: map[string]string{}, baseline: map[string]baseline{}, report: &Report{Applicable: true, Changes: []Change{}, Conflicts: []Change{}, Warnings: []string{}}}
 	for key := range selected {
 		if s.Entities[key] == nil {
 			p.conflict(Change{Entity: "track", ID: key}, "sync_source_track_missing", "selected playlist references a missing source track")
@@ -203,14 +228,29 @@ func buildPlan(ctx context.Context, o Options, s, d *collection) (*plan, error) 
 			}
 		}
 	}
+	trackPlaylists := trackPlaylistMembership(s)
+	p.report.PlaylistSizes = computePlaylistSizes(s)
 	if err := p.matchAudio(ctx); err != nil {
 		return nil, err
+	}
+	for i := range p.report.Changes {
+		if p.report.Changes[i].Entity == "track" {
+			if ids := trackPlaylists[p.report.Changes[i].ID]; len(ids) > 0 {
+				p.report.Changes[i].PlaylistIDs = slices.Clone(ids)
+			}
+		}
 	}
 	for _, key := range orderedKeys(s.Entities) {
 		if !selected[key] {
 			continue
 		}
 		src := s.Entities[key]
+		if excluded[key] {
+			continue
+		}
+		if (src.Kind == "tag_assignment" || src.Kind == "color_assignment") && excluded[str(src.Values["track"])] {
+			continue
+		}
 		dst := d.Entities[key]
 		if src.Kind == "track" && dst != nil && nativeTrackKey(src) != nativeTrackKey(dst) {
 			if p.reused[key] {
@@ -230,10 +270,22 @@ func buildPlan(ctx context.Context, o Options, s, d *collection) (*plan, error) 
 		desired := *src
 		desired.Values = clone(src.Values)
 		desired.Members = slices.Clone(src.Members)
-		if (src.Kind == "playlist" || src.Kind == "preparelist") && dst != nil && !o.Mirror {
-			for _, member := range dst.Members {
-				if !slices.Contains(desired.Members, member) {
-					desired.Members = append(desired.Members, member)
+		if src.Kind == "playlist" || src.Kind == "preparelist" {
+			if len(excluded) > 0 {
+				filtered := desired.Members[:0]
+				for _, member := range desired.Members {
+					if excluded[member] && d.Entities[member] == nil {
+						continue
+					}
+					filtered = append(filtered, member)
+				}
+				desired.Members = filtered
+			}
+			if dst != nil && !o.Mirror {
+				for _, member := range dst.Members {
+					if !slices.Contains(desired.Members, member) {
+						desired.Members = append(desired.Members, member)
+					}
 				}
 			}
 		}
@@ -259,17 +311,22 @@ func buildPlan(ctx context.Context, o Options, s, d *collection) (*plan, error) 
 			change.Action = "update"
 			change.DestinationID = dst.ID
 		}
+		p.enrichChange(&change, src, dst, trackPlaylists)
 		if dst != nil && sf != df {
 			conflict := !known || (sf != b.Source && df != b.Destination)
 			if o.Mirror && src.Kind == "playlist" && df != b.Destination {
 				conflict = true
 			}
-			if conflict && o.Conflict == "error" {
+			policy := o.Conflict
+			if chosen, ok := o.ConflictChoices[key]; ok {
+				policy = chosen
+			}
+			if conflict && policy == "error" {
 				p.conflict(change, "sync_diverged", "source and destination differ without an uncontested baseline")
 				continue
 			}
 			// A recorded destination choice persists until its source changes.
-			if (conflict && o.Conflict == "destination") || (!conflict && known && sf == b.Source) {
+			if (conflict && policy == "destination") || (!conflict && known && sf == b.Source) {
 				p.baseline[key] = baseline{Source: sf, Destination: df}
 				continue
 			}
@@ -344,7 +401,7 @@ func buildPlan(ctx context.Context, o Options, s, d *collection) (*plan, error) 
 		}
 		for dk, de := range d.Entities {
 			if dk != key && !p.remove[dk] && de.Kind == "playlist" && de.Parent == e.Parent && str(de.Values["title"]) == str(e.Values["title"]) {
-				p.conflict(Change{Entity: "playlist", ID: key, SourceID: e.ID, DestinationID: de.ID}, "sync_playlist_title_conflict", "unmapped destination playlist has the same sibling title; explicit identity mapping is required")
+				p.conflict(Change{Entity: "playlist", ID: key, SourceID: e.ID, DestinationID: de.ID, Label: str(e.Values["title"]), DestinationTitle: str(de.Values["title"])}, "sync_playlist_title_conflict", "unmapped destination playlist has the same sibling title; explicit identity mapping is required")
 			}
 		}
 	}
@@ -431,18 +488,22 @@ func (p *plan) planRemovals(o Options) {
 			}
 		}
 	}
+	destTrackPlaylists := trackPlaylistMembership(p.destination)
 	for _, k := range orderedKeys(p.destination.Entities) {
-		if !scope[k] || p.selected[k] {
+		if !scope[k] || p.selected[k] || p.excluded[k] {
 			continue
 		}
 		e := p.destination.Entities[k]
+		if (e.Kind == "tag_assignment" || e.Kind == "color_assignment") && p.excluded[str(e.Values["track"])] {
+			continue
+		}
 		if isImport(e) {
 			continue
 		}
 		if e.Kind == "track" {
 			used := false
 			for pk, pl := range p.destination.Entities {
-				if scope[pk] && !p.selected[pk] {
+				if scope[pk] && !p.selected[pk] && !p.excluded[pk] {
 					continue
 				}
 				if replacement := p.desired[pk]; replacement != nil {
@@ -457,6 +518,7 @@ func (p *plan) planRemovals(o Options) {
 			}
 		}
 		change := Change{Entity: e.Kind, ID: k, Action: "remove", DestinationID: e.ID, Label: str(e.Values["title"])}
+		p.enrichChange(&change, nil, e, destTrackPlaylists)
 		if e.Kind == "track" && e.Hash != "" {
 			if err := safeDestination(p.destination.Path, e.File); err != nil {
 				p.conflict(change, destinationCode(err), err.Error())
@@ -482,11 +544,15 @@ func (p *plan) planRemovals(o Options) {
 			}
 		}
 		if b, ok := p.baseline[k]; ok && fingerprint(e) != b.Destination {
-			if o.Conflict == "error" {
+			policy := o.Conflict
+			if chosen, ok := o.ConflictChoices[k]; ok {
+				policy = chosen
+			}
+			if policy == "error" {
 				p.conflict(change, "sync_destination_changed", "destination changed since the last sync")
 				continue
 			}
-			if o.Conflict == "destination" {
+			if policy == "destination" {
 				continue
 			}
 		}

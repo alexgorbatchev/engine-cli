@@ -172,18 +172,26 @@ func TestRefuseSymlinksAndUnownedMedia(t *testing.T) {
 	}
 }
 
-func TestFailedDatabaseWriteLeavesUndoableFiles(t *testing.T) {
+func TestFailedDatabaseWriteRollsBackStagedFilesCleanly(t *testing.T) {
 	source, s := library(t, "source")
 	dest, d := library(t, "dest")
 	execSQL(t, s, "INSERT INTO Track(title,path,filename) VALUES('Track','song.mp3','song.mp3')")
 	put(t, filepath.Join(source, "song.mp3"), "audio")
 	execSQL(t, d, "CREATE TRIGGER fail_sync BEFORE INSERT ON Track BEGIN SELECT RAISE(ABORT,'write refused'); END")
 	r, err := Run(context.Background(), Options{CheckMutation: testdesktop.AllowClosed, Source: source, Destination: dest, Scope: Scope{Root: true}, NoBackup: true})
-	if err == nil || r.OperationID == "" {
-		t.Fatalf("failed operation %+v %v", r, err)
+	if err == nil {
+		t.Fatalf("expected write failure, got %+v", r)
 	}
-	if _, err = history.Undo(context.Background(), dest, r.OperationID, history.UndoOptions{}); err != nil {
-		t.Fatal(err)
+	target := filepath.Join(dest, "Music", "engine-cli", digest("track:source:1"), "song.mp3")
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("expected staged media to be rolled back on DB failure, stat=%v", statErr)
+	}
+	if entries, _ := filepath.Glob(filepath.Join(dest, "Music", "engine-cli", digest("track:source:1"), ".engine-sync-*")); len(entries) != 0 {
+		t.Fatalf("leftover staged temp files: %v", entries)
+	}
+	var count int
+	if qErr := d.QueryRow("SELECT count(*) FROM Track").Scan(&count); qErr != nil || count != 0 {
+		t.Fatalf("expected zero destination tracks after rollback, got %d (%v)", count, qErr)
 	}
 }
 

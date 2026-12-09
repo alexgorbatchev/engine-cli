@@ -61,4 +61,16 @@ func TestSyncAPIPreviewApplyAndDestinationUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	runAPIJob(t, s, "library.history", string(body))
+
+	// Recent syncs read returns the applied sync (and excludes dry runs).
+	recentJob := runAPIJob(t, s, "library.sync.recent", string(mustJSON(t, map[string]any{"source": source, "destination": dest})))
+	recentResult := recentJob["result"].(map[string]any)
+	runs := recentResult["runs"].([]any)
+	if len(runs) != 1 {
+		t.Fatalf("expected 1 recent sync run, got %+v", runs)
+	}
+	firstRun := runs[0].(map[string]any)
+	if firstRun["outcome"] != "succeeded" || firstRun["operation_id"] != id {
+		t.Fatalf("unexpected recent sync entry: %+v", firstRun)
+	}
 }

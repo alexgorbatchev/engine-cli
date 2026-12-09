@@ -36,4 +36,35 @@ func TestListReadsThisComputer(t *testing.T) {
 	if err != nil || len(got.Volumes) == 0 {
 		t.Fatalf("list=%+v err=%v", got, err)
 	}
+	info := Match(got.Volumes, t.TempDir())
+	if info.FreeBytes == nil {
+		t.Fatalf("expected live free bytes: %+v", info)
+	}
+}
+
+func TestMatchResolvesLongestMountAndLiveFreeBytes(t *testing.T) {
+	rootFree := int64(1000)
+	usbFree := int64(200)
+	vols := []Volume{
+		{Path: "/", Name: "This computer", Removable: false, FreeBytes: &rootFree},
+		{Path: "/Volumes/DJ_USB", Name: "DJ_USB", Removable: true, FreeBytes: &usbFree},
+	}
+	usb := matchWithFree(vols, "/Volumes/DJ_USB/Engine Library", func(string) (uint64, error) {
+		return 350, nil
+	})
+	if usb.VolumeLabel != "DJ_USB" || !usb.Removable || usb.FreeBytes == nil || *usb.FreeBytes != 350 {
+		t.Fatalf("usb=%+v", usb)
+	}
+	exact := matchWithFree(vols, "/Volumes/DJ_USB", func(string) (uint64, error) {
+		return 0, errors.New("unavailable")
+	})
+	if exact.VolumeLabel != "DJ_USB" || !exact.Removable || exact.FreeBytes == nil || *exact.FreeBytes != 200 {
+		t.Fatalf("exact=%+v", exact)
+	}
+	root := matchWithFree(vols, "/Users/dj/Music/Engine Library", func(string) (uint64, error) {
+		return 900, nil
+	})
+	if root.VolumeLabel != "This computer" || root.Removable || root.FreeBytes == nil || *root.FreeBytes != 900 {
+		t.Fatalf("root=%+v", root)
+	}
 }

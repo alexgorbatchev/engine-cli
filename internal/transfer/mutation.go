@@ -13,9 +13,84 @@ import (
 	"strconv"
 )
 
+func (p *plan) stageAllMedia(ctx context.Context) (func(), error) {
+	cleanup := func() {
+		for target, tempPath := range p.staged {
+			_ = os.Remove(tempPath)
+			delete(p.staged, target)
+		}
+	}
+	type item struct {
+		target string
+		entity *entity
+	}
+	var items []item
+	artTargets := make([]string, 0, len(p.artwork))
+	for target := range p.artwork {
+		artTargets = append(artTargets, target)
+	}
+	sort.Strings(artTargets)
+	for _, target := range artTargets {
+		items = append(items, item{target: target, entity: p.artwork[target]})
+	}
+	for _, key := range orderedKeys(p.desired) {
+		e := p.desired[key]
+		if e.Kind != "track" {
+			continue
+		}
+		if target := p.copy[e.Key]; target != "" {
+			items = append(items, item{target: target, entity: e})
+		}
+	}
+	if len(items) == 0 {
+		return cleanup, nil
+	}
+	progress.Stage(ctx, "sync.copy", 25)
+	for i, it := range items {
+		if err := ctx.Err(); err != nil {
+			return cleanup, err
+		}
+		tempPath, err := stageMediaFile(ctx, it.entity, it.target)
+		if err != nil {
+			return cleanup, err
+		}
+		p.staged[it.target] = tempPath
+		progress.Item(progress.Range(ctx, 25, 75), "sync.copy", i+1, len(items))
+	}
+	return cleanup, nil
+}
+
+func (p *plan) commitStagedMedia(ctx context.Context) error {
+	targets := make([]string, 0, len(p.staged))
+	for target := range p.staged {
+		targets = append(targets, target)
+	}
+	sort.Strings(targets)
+	for _, target := range targets {
+		tempPath := p.staged[target]
+		if err := os.Rename(tempPath, target); err != nil {
+			return errors.Join(err, history.RequireRecovery(ctx))
+		}
+		delete(p.staged, target)
+	}
+	for _, path := range p.pendingDeletes {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return errors.Join(err, history.RequireRecovery(ctx))
+		}
+	}
+	p.pendingDeletes = nil
+	return nil
+}
+
 func (p *plan) apply(ctx context.Context, c *sql.Tx) error {
-	for path, e := range p.artwork {
-		if err := copyMedia(ctx, e, path); err != nil {
+	progress.Stage(ctx, "sync.write", 75)
+	artTargets := make([]string, 0, len(p.artwork))
+	for path := range p.artwork {
+		artTargets = append(artTargets, path)
+	}
+	sort.Strings(artTargets)
+	for _, path := range artTargets {
+		if err := history.Preserve(ctx, path); err != nil {
 			return err
 		}
 	}
@@ -27,7 +102,7 @@ func (p *plan) apply(ctx context.Context, c *sql.Tx) error {
 		if err := p.applyTrack(ctx, c, e); err != nil {
 			return err
 		}
-		progress.Item(progress.Range(ctx, 25, 70), "sync.tracks", i+1, len(p.desired))
+		progress.Item(progress.Range(ctx, 75, 88), "sync.tracks", i+1, len(p.desired))
 	}
 	if err := p.removePlaylists(ctx, c); err != nil {
 		return err
@@ -91,9 +166,7 @@ func (p *plan) apply(ctx context.Context, c *sql.Tx) error {
 				if err = history.Preserve(ctx, e.File); err != nil {
 					return err
 				}
-				if err = os.Remove(e.File); err != nil {
-					return err
-				}
+				p.pendingDeletes = append(p.pendingDeletes, e.File)
 			}
 			if _, err = c.ExecContext(ctx, "DELETE FROM PerformanceData WHERE trackId=?", e.ID); err == nil {
 				_, err = c.ExecContext(ctx, "DELETE FROM PreparelistEntity WHERE trackId=?", e.ID)
@@ -208,7 +281,7 @@ func (p *plan) applyTrack(ctx context.Context, c *sql.Tx, e *entity) error {
 	}
 	target := p.copy[e.Key]
 	if target != "" {
-		if err := copyMedia(ctx, e, target); err != nil {
+		if err := history.Preserve(ctx, target); err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(p.destination.Path, target)
@@ -232,34 +305,50 @@ func (p *plan) applyTrack(ctx context.Context, c *sql.Tx, e *entity) error {
 	}
 	return nil
 }
-func copyMedia(ctx context.Context, e *entity, target string) error {
+func stageMediaFile(ctx context.Context, e *entity, target string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-		return err
+		return "", err
 	}
 	f, err := os.CreateTemp(filepath.Dir(target), ".engine-sync-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(f.Name())
+	tempPath := f.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tempPath)
+		}
+	}()
 	src, err := os.Open(e.File)
 	if err != nil {
 		f.Close()
-		return err
+		return "", err
 	}
 	_, err = stream(ctx, f, src)
 	err = errors.Join(err, src.Close(), f.Sync(), f.Close())
 	if err != nil {
-		return err
+		return "", err
 	}
-	hash, _, err := fileHash(ctx, f.Name())
+	hash, _, err := fileHash(ctx, tempPath)
+	if err != nil {
+		return "", err
+	}
+	if hash != e.Hash {
+		return "", fmt.Errorf("source audio changed since preview: %s", e.File)
+	}
+	keep = true
+	return tempPath, nil
+}
+
+func copyMedia(ctx context.Context, e *entity, target string) error {
+	tempPath, err := stageMediaFile(ctx, e, target)
 	if err != nil {
 		return err
 	}
-	if hash != e.Hash {
-		return fmt.Errorf("source audio changed since preview: %s", e.File)
-	}
+	defer os.Remove(tempPath)
 	if err = history.Preserve(ctx, target); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), target)
+	return os.Rename(tempPath, target)
 }

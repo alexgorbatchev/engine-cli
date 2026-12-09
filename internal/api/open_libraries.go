@@ -15,6 +15,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/libraryops"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
+	"github.com/alexgorbatchev/engine-cli/internal/volumes"
 )
 
 const maxOpenLibraries = 64
@@ -34,12 +35,18 @@ type openedLibrary struct {
 type libraryListing struct {
 	openedLibrary
 	libraryops.Identity
-	TrackCount *int64 `json:"track_count,omitempty"`
+	TrackCount  *int64 `json:"track_count,omitempty"`
+	VolumeLabel string `json:"volume_label,omitempty"`
+	Removable   bool   `json:"removable,omitempty"`
+	FreeBytes   *int64 `json:"free_bytes,omitempty"`
 }
 
 type KnownLibrary struct {
 	state.Library
 	libraryops.Identity
+	VolumeLabel string `json:"volume_label,omitempty"`
+	Removable   bool   `json:"removable,omitempty"`
+	FreeBytes   *int64 `json:"free_bytes,omitempty"`
 }
 
 // Identities are judged across every known library, so the opened and known
@@ -76,10 +83,18 @@ func (s *Server) listedLibraries(ctx context.Context, opened []openedLibrary) ([
 	if err != nil {
 		return nil, err
 	}
+	var mountedVolumes []volumes.Volume
+	if volReport, err := volumes.List(ctx); err == nil && volReport != nil {
+		mountedVolumes = volReport.Volumes
+	}
 	listings := make([]libraryListing, len(opened))
 	for i, lib := range opened {
 		listings[i] = libraryListing{openedLibrary: lib, Identity: identities[lib.Path]}
 		listings[i].TrackCount = lib.server.libraryTrackCount(ctx)
+		vol := volumes.Match(mountedVolumes, lib.Path)
+		listings[i].VolumeLabel = vol.VolumeLabel
+		listings[i].Removable = vol.Removable
+		listings[i].FreeBytes = vol.FreeBytes
 	}
 	return listings, nil
 }
@@ -104,9 +119,20 @@ func (s *Server) libraryPreferenceListings(ctx context.Context) ([]KnownLibrary,
 	if err != nil {
 		return nil, err
 	}
+	var mountedVolumes []volumes.Volume
+	if volReport, err := volumes.List(ctx); err == nil && volReport != nil {
+		mountedVolumes = volReport.Volumes
+	}
 	listings := make([]KnownLibrary, len(known))
 	for i, lib := range known {
-		listings[i] = KnownLibrary{Library: lib, Identity: identities[lib.Path]}
+		vol := volumes.Match(mountedVolumes, lib.Path)
+		listings[i] = KnownLibrary{
+			Library:     lib,
+			Identity:    identities[lib.Path],
+			VolumeLabel: vol.VolumeLabel,
+			Removable:   vol.Removable,
+			FreeBytes:   vol.FreeBytes,
+		}
 	}
 	return listings, nil
 }

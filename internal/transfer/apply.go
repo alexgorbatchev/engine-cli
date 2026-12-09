@@ -23,6 +23,11 @@ import (
 func applyPlan(ctx context.Context, o Options, p *plan, conn *sql.Tx) error {
 	s, d := p.source, p.destination
 	var err error
+	cleanupStaged, err := p.stageAllMedia(ctx)
+	defer cleanupStaged()
+	if err != nil {
+		return err
+	}
 	if err := p.apply(ctx, conn); err != nil {
 		return err
 	}
@@ -51,7 +56,11 @@ func applyPlan(ctx context.Context, o Options, p *plan, conn *sql.Tx) error {
 				continue
 			}
 			if e.Kind == "track" {
-				e.Hash, e.Size, err = fileHash(ctx, e.File)
+				hashPath := e.File
+				if stagedPath, ok := p.staged[e.File]; ok {
+					hashPath = stagedPath
+				}
+				e.Hash, e.Size, err = fileHash(ctx, hashPath)
 				if err != nil {
 					return err
 				}
@@ -77,6 +86,9 @@ func applyPlan(ctx context.Context, o Options, p *plan, conn *sql.Tx) error {
 		}
 	}
 	if err = conn.Commit(); err != nil {
+		return err
+	}
+	if err := p.commitStagedMedia(ctx); err != nil {
 		return err
 	}
 	if err := p.publishCompanions(ctx); err != nil {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/volumes"
 )
 
 const libraryName = "Engine Library"
@@ -23,6 +24,9 @@ type Library struct {
 	Source       string `json:"source"`
 	Path         string `json:"path"`
 	Database     string `json:"database"`
+	VolumeLabel  string `json:"volume_label,omitempty"`
+	Removable    bool   `json:"removable,omitempty"`
+	FreeBytes    *int64 `json:"free_bytes,omitempty"`
 }
 
 type location struct {
@@ -114,6 +118,17 @@ func Discover(ctx context.Context, roots []string) (*Report, error) {
 	}
 	sort.Slice(r.Libraries, func(i, j int) bool { return r.Libraries[i].Path < r.Libraries[j].Path })
 	r.identities()
+	var mountedVolumes []volumes.Volume
+	if volReport, err := volumes.List(ctx); err == nil && volReport != nil {
+		mountedVolumes = volReport.Volumes
+	}
+	for i := range r.Libraries {
+		lib := &r.Libraries[i]
+		info := volumes.Match(mountedVolumes, lib.Path)
+		lib.VolumeLabel = info.VolumeLabel
+		lib.Removable = info.Removable || lib.Source == "drive"
+		lib.FreeBytes = info.FreeBytes
+	}
 	sort.Slice(r.Warnings, func(i, j int) bool { return r.Warnings[i].Path < r.Warnings[j].Path })
 	return r, nil
 }

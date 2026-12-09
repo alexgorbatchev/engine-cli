@@ -615,7 +615,7 @@ Stable phase IDs, with the operations that report them. Phases marked with count
 | `fingerprint`, `duplicate.compare` | `track.duplicate.scan`, audio duplicate listing | Yes |
 | `verify`, `verify.tracks`, `verify.memberships`, `verify.playlists` | `library.verify` | `verify.tracks`, `verify.playlists` |
 | `refresh`, `refresh.tracks`, `refresh.scan` | `library.refresh` | `refresh.tracks` |
-| `sync.compare`, `sync.backup`, `sync.tracks`, `sync.finalize` | `library.sync` | `sync.tracks` |
+| `sync.compare`, `sync.backup`, `sync.copy`, `sync.write`, `sync.tracks`, `sync.finalize` | `library.sync` | `sync.copy`, `sync.tracks` |
 | `artwork.normalize`, `artwork.tracks`, `artwork.database`, `artwork.database.items`, `artwork.cache`, `artwork.cache.items` | `track.artwork.normalize` | The `*.items` and `artwork.tracks` phases |
 | `artwork.prune`, `artwork.prune.database`, `artwork.prune.cache`, `artwork.prune.cache.items` | `library.prune` | `artwork.prune.database`, `artwork.prune.cache.items` |
 | `migrate.read`, `migrate.copy`, `migrate.xml` | `migrate.export` | `migrate.copy` |
@@ -1361,7 +1361,8 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `migrate.export` | `source?`, `target?`, `playlists?`, `tracks?`, `name?`, `dry_run?`, `plan_token?`, `resume?`; defaults to configured library, `./rekordbox` and the whole library; see Rekordbox export |
 | `migrate.import` | `path`, `name`, `parent?`, `unique_name?`, `missing_media?`, `conflicts?`, `ambiguous?`, `allow_unsupported?`, `dry_run?`, `plan_token?`; see the reviewed Rekordbox import contract below |
 | `library.verify`, `library.refresh`, `library.prune` | `{}` |
-| `library.sync` | `source`, `destination`, `scope`, `playlist_map?`, `dry_run?`, `mirror?`, `conflict?`, `media?`, `plan_token?` |
+| `library.sync` | `source`, `destination`, `scope`, `playlist_map?`, `dry_run?`, `mirror?`, `conflict?`, `conflict_choices?`, `exclude?`, `media?`, `plan_token?` |
+| `library.sync.recent` | `source?`, `destination?`, `limit?` |
 | `library.backup` | `out_dir?`, `label?`, `reason?`; see labelled backups and restore review |
 | `library.backups` | `out_dir?`; returns `{backups, kept_audio}` |
 | `library.fixture.capture` | `before`, `after`, `out_dir` |
