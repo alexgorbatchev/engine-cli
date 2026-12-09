@@ -3,8 +3,12 @@ package api
 import (
 	"context"
 	"database/sql"
+	"fmt"
 
+	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/playlist"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/tags"
 )
 
 type createPlaylistParams struct {
@@ -50,7 +54,18 @@ func (s *Server) playlistOperations() []operation {
 			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.GetPlaylistHierarchy(ctx, d) })
 		}),
 		defineCollectionRead("playlist.tree", nil, func(ctx context.Context, _ emptyParams) (any, error) {
-			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.GetTree(ctx, d) })
+			return s.database(ctx, func(d *sql.DB) (any, error) {
+				tree, err := playlist.GetTree(ctx, d)
+				if err != nil {
+					return nil, err
+				}
+				managed, err := tags.ManagedPlaylistIDs(ctx, s.config.LibraryDir)
+				if err != nil {
+					return nil, err
+				}
+				playlist.MarkTagPlaylists(tree, managed)
+				return tree, nil
+			})
 		}),
 		s.detailOperation("playlist"),
 		defineCollectionRead("playlist.analysis.status", []string{"playlist_id"}, func(ctx context.Context, p playlistAnalysisStatusParams) (any, error) {
@@ -63,7 +78,16 @@ func (s *Server) playlistOperations() []operation {
 			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.CreatePlaylist(ctx, d, p.Name, p.Parent, p.Folder) })
 		}),
 		define("playlist.rm", true, []string{"identifier"}, func(ctx context.Context, p removePlaylistParams) (any, error) {
-			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.DeletePlaylist(ctx, d, p.Identifier, p.Force) })
+			return s.database(ctx, func(d *sql.DB) (any, error) {
+				deleted, err := playlist.DeletePlaylist(ctx, d, p.Identifier, p.Force)
+				if err != nil {
+					return nil, err
+				}
+				if err := tags.PruneDeletedPlaylists(ctx, d, s.config.LibraryDir); err != nil {
+					return nil, err
+				}
+				return deleted, nil
+			})
 		}),
 		define("playlist.move", true, []string{"identifier"}, func(ctx context.Context, p movePlaylistParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
@@ -75,6 +99,12 @@ func (s *Server) playlistOperations() []operation {
 		s.membershipOperation("playlist.track.rm"),
 		define("playlist.track.move", true, []string{"from", "to", "tracks"}, func(ctx context.Context, p moveMembershipParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
+				if err := s.rejectTagPlaylistEdit(ctx, d, p.From); err != nil {
+					return nil, err
+				}
+				if err := s.rejectTagPlaylistEdit(ctx, d, p.To); err != nil {
+					return nil, err
+				}
 				return batch(ctx, "playlist.track.move", p.Tracks, func(ctx context.Context, id string) (membershipMove, error) {
 					from, to, tr, err := playlist.MoveTrackBetweenPlaylists(ctx, d, p.From, p.To, id)
 					if err != nil {
@@ -87,9 +117,30 @@ func (s *Server) playlistOperations() []operation {
 	}...)
 }
 
+func (s *Server) rejectTagPlaylistEdit(ctx context.Context, d *sql.DB, identifier string) error {
+	managed, err := tags.ManagedPlaylistIDs(ctx, s.config.LibraryDir)
+	if err != nil || len(managed) == 0 {
+		return err
+	}
+	target, err := db.FindPlaylist(ctx, d, identifier)
+	if err != nil || target == nil {
+		return err
+	}
+	if _, ok := managed[target.ID]; ok {
+		return &progress.Error{
+			Code:  "tag_playlist_read_only",
+			Cause: fmt.Errorf("playlist %q is kept by tags; change tags instead", target.Title),
+		}
+	}
+	return nil
+}
+
 func (s *Server) membershipOperation(name string) operation {
 	return define(name, true, []string{"playlist", "tracks"}, func(ctx context.Context, p membershipParams) (any, error) {
 		return s.database(ctx, func(d *sql.DB) (any, error) {
+			if err := s.rejectTagPlaylistEdit(ctx, d, p.Playlist); err != nil {
+				return nil, err
+			}
 			return batch(ctx, name, p.Tracks, func(ctx context.Context, id string) (membershipChange, error) {
 				run := playlist.AddTrackToPlaylist
 				if name == "playlist.track.rm" {

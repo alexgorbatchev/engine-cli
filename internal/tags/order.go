@@ -3,6 +3,7 @@ package tags
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"slices"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
@@ -127,8 +128,12 @@ func modeCategory(s State, options ModeOptions) (Category, error) {
 	}
 	c := s.Categories[i]
 	// A category becomes single-choice only while no track holds two of its values.
-	if options.Mode == ModeSingle && c.Mode != ModeSingle && modeConflicts(s, c) > 0 {
-		return Category{}, failure("tag_mode_conflict", "some tracks hold more than one of this category's values; leave one on each first")
+	if conflicts := modeConflicts(s, c); options.Mode == ModeSingle && c.Mode != ModeSingle && conflicts > 0 {
+		unit := "tracks"
+		if conflicts == 1 {
+			unit = "track"
+		}
+		return Category{}, failure("tag_mode_conflict", fmt.Sprintf("%d %s hold more than one of this category's values; leave one on each first", conflicts, unit))
 	}
 	return c, nil
 }

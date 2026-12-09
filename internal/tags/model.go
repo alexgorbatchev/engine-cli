@@ -26,10 +26,11 @@ const (
 
 // Categories and their values are listed in their saved order.
 type Category struct {
-	ID     string  `json:"id"`
-	Name   string  `json:"name"`
-	Mode   string  `json:"mode"`
-	Values []Value `json:"values"`
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Mode           string  `json:"mode"`
+	ConflictTracks int     `json:"conflict_tracks,omitempty"`
+	Values         []Value `json:"values"`
 }
 
 type Value struct {

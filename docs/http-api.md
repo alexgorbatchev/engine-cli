@@ -671,7 +671,7 @@ submission/result envelope. Category and value IDs are opaque UUID strings.
 
 | Operation | Parameters | Result |
 | --- | --- | --- |
-| `tag.category.list` | None | `{revision,unavailable_tracks,categories:[{id,name,mode,values:[{id,name,track_count}]}]}` |
+| `tag.category.list` | None | `{revision,unavailable_tracks,categories:[{id,name,mode,conflict_tracks?,values:[{id,name,track_count}]}]}` |
 | `tag.category.create` | `name`, `revision` | `{id,revision,changed}` |
 | `tag.category.update` | `id`, `name`, `revision` | `{id,revision,changed}` |
 | `tag.value.create` | `category`, `name`, `revision` | `{id,revision,changed}` |
@@ -686,6 +686,10 @@ submission/result envelope. Category and value IDs are opaque UUID strings.
 | `track.custom-tags.batch-inspect` | `tracks` | `{revision,track_ids,categories:[{id,name,values:[{id,name,selected_tracks}]}]}` |
 | `track.custom-tags.batch-update` | `tracks`, `revision`, `add`, `remove`, `dry_run`, optional `plan_token`, `with_track_changes` | `{revision,track_ids,add,remove,replaced,plan_token,changed_tracks,added_assignments,removed_assignments,applied,track_changes?}` |
 | `tag.reconcile` | `revision`, `dry_run`, optional `plan_token` | `{revision,plan_token,unavailable_tracks,removed_assignments,applied}` |
+| `tag.playlist.list` | None | `{revision,playlists:[{id,playlist_id,name,query,track_count}]}` |
+| `tag.playlist.create` | `name`, `query`, optional `revision`, `dry_run` | `{id?,playlist_id?,folder_id?,name,unique_name,query,matched_tracks,revision,applied}` |
+| `tag.playlist.delete` | `id`, optional `keep_playlist` | `{id,playlist_id}` |
+| `tag.playlist.reconcile` | optional `id` | `{playlists:[{id,playlist_id,name,added,removed,track_count,missing?}],updated}` |
 
 Set `with_track_changes` to include `track_changes` in the preview and apply
 result. Its `changed_track_ids` identify the tracks whose assignments change.
@@ -799,6 +803,18 @@ to the values, the revision and those tracks; applying requires it
 (`tag_plan_stale` otherwise). Values in different categories, or a value merged
 into itself, report `tag_merge_invalid`.
 
+`tag.playlist.create` creates an ordinary Engine playlist under the top-level
+`Tags` folder backed by a saved tag, color, and rating query (`tags_any`,
+`tags_all`, `tags_none`, `untagged`, `colors`, `rating_min`, `rating_max`,
+`missing`). Name collisions under `Tags` resolve automatically to `Name (2)`,
+`Name (3)`, and so on. `dry_run: true` runs as a collection read and returns the
+resolved name and current match count. Tag, color, and rating writes reconcile
+tag playlists inside the same protected snapshot and undo entry; `tag.playlist.reconcile`
+also reconciles on demand. `playlist.tree` annotates managed playlists with
+`tagPlaylistId`, and manual membership edits (`playlist.track.add`,
+`playlist.track.rm`, `playlist.track.move`, `playlist.reorder`) refuse managed
+playlists with `tag_playlist_read_only`.
+
 List, inspect, batch inspection, batch previews, deletion previews, and reconciliation previews are reads. Actual writes use the collection
 write barrier, fresh Desktop protection, snapshot, and durable history contracts.
 Validation errors include `tag_name_invalid`, `tag_name_exists`,
@@ -806,7 +822,9 @@ Validation errors include `tag_name_invalid`, `tag_name_exists`,
 `tag_track_identity_invalid`, `tag_revision_stale`, `tag_plan_stale`,
 `tag_tracks_invalid`, `tag_actions_overlap`, `tag_no_changes`,
 `tag_move_invalid`, `tag_mode_invalid`, `tag_mode_conflict`,
-`tag_single_conflict`, and `tag_merge_invalid`.
+`tag_single_conflict`, `tag_merge_invalid`, `tag_playlist_query_empty`,
+`tag_playlist_query_invalid`, `tag_playlist_not_found`, and
+`tag_playlist_read_only`.
 `track_not_found` retains its existing meaning. Clients must display their safe
 error-code catalog messages rather than raw diagnostic text.
 

@@ -153,6 +153,11 @@ func (s *Server) trackOperations() []operation {
 				if err != nil {
 					return nil, err
 				}
+				if p.RatingStars != nil {
+					if err := s.reconcileTagPlaylists(ctx, d); err != nil {
+						return nil, err
+					}
+				}
 				return changedTrack{TrackID: id}, nil
 			})
 		}),

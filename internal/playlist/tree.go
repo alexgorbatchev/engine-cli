@@ -12,14 +12,15 @@ import (
 // TreeNode is an ordinary playlist or a saved Smartlist in native sibling order.
 // Playlists carry id and trackCount; Smartlists carry uuid and readOnly and have no children.
 type TreeNode struct {
-	Kind       string     `json:"kind"`
-	ID         int64      `json:"id,omitempty"`
-	UUID       string     `json:"uuid,omitempty"`
-	Title      string     `json:"title"`
-	ParentID   int64      `json:"parentId"`
-	TrackCount *int       `json:"trackCount,omitempty"`
-	ReadOnly   *bool      `json:"readOnly,omitempty"`
-	Children   []TreeNode `json:"children,omitempty"`
+	Kind          string     `json:"kind"`
+	ID            int64      `json:"id,omitempty"`
+	UUID          string     `json:"uuid,omitempty"`
+	Title         string     `json:"title"`
+	ParentID      int64      `json:"parentId"`
+	TrackCount    *int       `json:"trackCount,omitempty"`
+	ReadOnly      *bool      `json:"readOnly,omitempty"`
+	TagPlaylistID string     `json:"tagPlaylistId,omitempty"`
+	Children      []TreeNode `json:"children,omitempty"`
 }
 
 // TreeIssue names a saved Smartlist that could not be placed, with a stable code.
@@ -46,6 +47,27 @@ func GetTree(ctx context.Context, database *sql.DB) (*Tree, error) {
 		tree.Issues = append(tree.Issues, TreeIssue{UUID: issue.UUID, Title: issue.Title, Code: issue.Code})
 	}
 	return tree, nil
+}
+
+// MarkTagPlaylists annotates playlist nodes kept by tag queries with their tag playlist ID.
+func MarkTagPlaylists(tree *Tree, managed map[int64]string) {
+	if tree == nil || len(managed) == 0 {
+		return
+	}
+	markTagPlaylistNodes(tree.Nodes, managed)
+}
+
+func markTagPlaylistNodes(nodes []TreeNode, managed map[int64]string) {
+	for i := range nodes {
+		if nodes[i].Kind == db.TreeNodePlaylist {
+			if id, ok := managed[nodes[i].ID]; ok {
+				nodes[i].TagPlaylistID = id
+			}
+		}
+		if len(nodes[i].Children) > 0 {
+			markTagPlaylistNodes(nodes[i].Children, managed)
+		}
+	}
 }
 
 func treeNodes(native []db.TreeNode) []TreeNode {

@@ -34,7 +34,20 @@ func newCustomTagsCommand() *cobra.Command {
 		{"plan-token", "string", "Exact merge review token; required without --dry-run"},
 	}))
 	category.AddCommand(acquisitionCommand("tag.category.mode", "mode <id>", "Make a category multiple-choice or single-choice, one value per track", "id", []acquisitionFlag{{"revision", "string", "Current custom-tag revision"}, {"mode", "string", "multiple or single"}}))
-	root.AddCommand(category, value)
+	playlists := &cobra.Command{Use: "playlist", Short: "Manage Engine playlists kept current by tag, color and rating queries", Args: cobra.NoArgs}
+	playlists.AddCommand(acquisitionCommand("tag.playlist.list", "list", "List tag playlists and their current track counts", "", nil))
+	playlists.AddCommand(acquisitionCommand("tag.playlist.create", "create <name>", "Create or preview a tag-managed Engine playlist under Tags", "name", []acquisitionFlag{
+		{"query", "json", "JSON query object (tags_any, tags_all, tags_none, untagged, colors, rating_min, rating_max, missing)"},
+		{"revision", "string", "Optional current custom-tag revision"},
+		{"dry-run", "bool", "Preview final playlist name and matching track count without writing"},
+	}))
+	playlists.AddCommand(acquisitionCommand("tag.playlist.delete", "delete <id>", "Delete a tag playlist definition and its Engine playlist", "id", []acquisitionFlag{
+		{"keep-playlist", "bool", "Keep the Engine playlist as an ordinary manual playlist"},
+	}))
+	playlists.AddCommand(acquisitionCommand("tag.playlist.reconcile", "reconcile", "Update tag-managed Engine playlists to match current tags, colors and ratings", "", []acquisitionFlag{
+		{"id", "string", "Optional tag playlist ID to reconcile; omit to reconcile all"},
+	}))
+	root.AddCommand(category, value, playlists)
 	root.AddCommand(acquisitionCommand("tag.reconcile", "reconcile", "Review and remove assignments for tracks removed outside Engine CLI", "", []acquisitionFlag{{"revision", "string", "Current custom-tag revision"}, {"dry-run", "bool", "Review unavailable tracks without changing assignments"}, {"plan-token", "string", "Exact reconciliation review token; required without --dry-run"}}))
 	return root
 }
@@ -110,6 +123,32 @@ func printCustomTags(command *cobra.Command, result any) (bool, error) {
 	case *tags.Reconciliation:
 		_, err := fmt.Fprintf(output, "Unavailable tracks: %d\nRemoved assignments: %d\nApplied: %t\nRevision: %s\nPlan token: %s\n", value.UnavailableTracks, value.RemovedAssignments, value.Applied, value.Revision, value.PlanToken)
 		return true, err
+	case *tags.TagPlaylistList:
+		if _, err := fmt.Fprintf(output, "Tag playlists: %d\nRevision: %s\n", len(value.Playlists), value.Revision); err != nil {
+			return true, err
+		}
+		for _, p := range value.Playlists {
+			if _, err := fmt.Fprintf(output, "  %s [%s] — playlist:%d tracks:%d\n", p.Name, p.ID, p.PlaylistID, p.TrackCount); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	case *tags.CreateTagPlaylistResult:
+		_, err := fmt.Fprintf(output, "Tag playlist: %s\nPlaylist ID: %d\nMatched tracks: %d\nApplied: %t\nRevision: %s\n", value.Name, value.PlaylistID, value.MatchedTracks, value.Applied, value.Revision)
+		return true, err
+	case *tags.DeleteTagPlaylistResult:
+		_, err := fmt.Fprintf(output, "Deleted tag playlist: %s (playlist:%d)\n", value.ID, value.PlaylistID)
+		return true, err
+	case *tags.ReconcileTagPlaylistsResult:
+		if _, err := fmt.Fprintf(output, "Reconciled tag playlists: %d (%d updated)\n", len(value.Playlists), value.Updated); err != nil {
+			return true, err
+		}
+		for _, p := range value.Playlists {
+			if _, err := fmt.Fprintf(output, "  %s [%s] — +%d -%d (%d tracks)\n", p.Name, p.ID, p.Added, p.Removed, p.TrackCount); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
 	default:
 		return false, nil
 	}

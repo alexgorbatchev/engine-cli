@@ -44,6 +44,9 @@ func canonical(s State) State {
 	return s
 }
 
+// Normalize validates and uppercases a #RRGGBB color, or returns "" for an empty value.
+func Normalize(value string) (string, error) { return normalize(value) }
+
 func normalize(value string) (string, error) {
 	if value == "" {
 		return "", nil

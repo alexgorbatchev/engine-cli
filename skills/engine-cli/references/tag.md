@@ -86,6 +86,55 @@ Usage: `engine-cli tag category update <id> [flags]`.
 - `--name` (string; default ``): New name.
 - `--revision` (string; default ``): Current custom-tag revision from category list; rejects concurrent changes.
 
+## `engine-cli tag playlist`
+
+Manage Engine playlists kept current by tag, color and rating queries
+
+Usage: `engine-cli tag playlist [command]`.
+
+Subcommands: `create`, `delete`, `list`, `reconcile`.
+
+## `engine-cli tag playlist create`
+
+Create or preview a tag-managed Engine playlist under Tags
+
+Usage: `engine-cli tag playlist create <name> [flags]`.
+
+- `--dry-run` (bool; default `false`): Preview final playlist name and matching track count without writing.
+- `--help, -h` (bool; default `false`): help for create.
+- `--json` (bool; default `false`): Print compact structured results.
+- `--query` (string; default ``): JSON query object (tags_any, tags_all, tags_none, untagged, colors, rating_min, rating_max, missing).
+- `--revision` (string; default ``): Optional current custom-tag revision.
+
+## `engine-cli tag playlist delete`
+
+Delete a tag playlist definition and its Engine playlist
+
+Usage: `engine-cli tag playlist delete <id> [flags]`.
+
+- `--help, -h` (bool; default `false`): help for delete.
+- `--json` (bool; default `false`): Print compact structured results.
+- `--keep-playlist` (bool; default `false`): Keep the Engine playlist as an ordinary manual playlist.
+
+## `engine-cli tag playlist list`
+
+List tag playlists and their current track counts
+
+Usage: `engine-cli tag playlist list [flags]`.
+
+- `--help, -h` (bool; default `false`): help for list.
+- `--json` (bool; default `false`): Print compact structured results.
+
+## `engine-cli tag playlist reconcile`
+
+Update tag-managed Engine playlists to match current tags, colors and ratings
+
+Usage: `engine-cli tag playlist reconcile [flags]`.
+
+- `--help, -h` (bool; default `false`): help for reconcile.
+- `--id` (string; default ``): Optional tag playlist ID to reconcile; omit to reconcile all.
+- `--json` (bool; default `false`): Print compact structured results.
+
 ## `engine-cli tag reconcile`
 
 Review and remove assignments for tracks removed outside Engine CLI

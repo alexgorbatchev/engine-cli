@@ -68,7 +68,10 @@ func (s *Server) colorOperations() []operation {
 		}, func(ctx context.Context, p batchTrackColorParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				result, err := colors.AssignBatch(ctx, d, s.config.LibraryDir, colors.BatchOptions(p))
-				if err != nil {
+				if err != nil || p.DryRun {
+					return result, err
+				}
+				if err := s.reconcileTagPlaylists(ctx, d); err != nil {
 					return nil, err
 				}
 				return result, nil
@@ -83,6 +86,9 @@ func (s *Server) colorOperations() []operation {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
 				result, err := colors.Assign(ctx, d, s.config.LibraryDir, p.edit())
 				if err != nil {
+					return nil, err
+				}
+				if err := s.reconcileTagPlaylists(ctx, d); err != nil {
 					return nil, err
 				}
 				return result, nil

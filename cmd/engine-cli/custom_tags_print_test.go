@@ -44,20 +44,32 @@ func customTagsPrintResults() map[string]any {
 		"deletion":       &tags.Deletion{ID: "low", Revision: "r2", PlanToken: "plan", AffectedTracks: 2, RemovedAssignments: 2, RemovedValues: 1},
 		"merge":          &tags.Merge{ID: "hypnotc", Into: "hypnotic", Revision: "r2", PlanToken: "plan", AffectedTracks: 3, MovedAssignments: 2},
 		"reconciliation": &tags.Reconciliation{Revision: "r2", PlanToken: "plan", UnavailableTracks: 1, RemovedAssignments: 1},
+		"playlistList": &tags.TagPlaylistList{Revision: "r2", Playlists: []tags.TagPlaylist{
+			{ID: "tp1", PlaylistID: 9, Name: "Dark High", TrackCount: 3},
+		}},
+		"playlistCreate": &tags.CreateTagPlaylistResult{ID: "tp1", PlaylistID: 9, Name: "Dark High", MatchedTracks: 3, Applied: true, Revision: "r2"},
+		"playlistDelete": &tags.DeleteTagPlaylistResult{ID: "tp1", PlaylistID: 9},
+		"playlistReconcile": &tags.ReconcileTagPlaylistsResult{Updated: 1, Playlists: []tags.ReconciledTagPlaylist{
+			{ID: "tp1", PlaylistID: 9, Name: "Dark High", Added: 1, Removed: 0, TrackCount: 4},
+		}},
 	}
 }
 
 func TestPrintCustomTagsStatesModesAndReplacedValues(t *testing.T) {
 	want := map[string][]string{
-		"collection":     {"Custom tags: 1 categories", "Assigned tracks: 1", "Track 4: low"},
-		"taxonomy":       {"Energy [energy] — single choice", "  Low [low] — 2 tracks"},
-		"track":          {"Track: 4", "Custom values: low"},
-		"batch":          {"Selected tracks: [4 5]", "  Low [low] — 1 of 2 selected tracks"},
-		"change":         {"Add values: high", "Replaced values: low", "Removed assignments: 1"},
-		"mutation":       {"Custom tag: energy", "Changed: true", "Revision: r3"},
-		"deletion":       {"Affected tracks: 2", "Removed values: 1"},
-		"reconciliation": {"Unavailable tracks: 1", "Plan token: plan"},
-		"merge":          {"Merged value: hypnotc", "Into value: hypnotic", "Moved assignments: 2"},
+		"collection":        {"Custom tags: 1 categories", "Assigned tracks: 1", "Track 4: low"},
+		"taxonomy":          {"Energy [energy] — single choice", "  Low [low] — 2 tracks"},
+		"track":             {"Track: 4", "Custom values: low"},
+		"batch":             {"Selected tracks: [4 5]", "  Low [low] — 1 of 2 selected tracks"},
+		"change":            {"Add values: high", "Replaced values: low", "Removed assignments: 1"},
+		"mutation":          {"Custom tag: energy", "Changed: true", "Revision: r3"},
+		"deletion":          {"Affected tracks: 2", "Removed values: 1"},
+		"reconciliation":    {"Unavailable tracks: 1", "Plan token: plan"},
+		"merge":             {"Merged value: hypnotc", "Into value: hypnotic", "Moved assignments: 2"},
+		"playlistList":      {"Tag playlists: 1", "  Dark High [tp1] — playlist:9 tracks:3"},
+		"playlistCreate":    {"Tag playlist: Dark High", "Playlist ID: 9", "Matched tracks: 3"},
+		"playlistDelete":    {"Deleted tag playlist: tp1 (playlist:9)"},
+		"playlistReconcile": {"Reconciled tag playlists: 1 (1 updated)", "  Dark High [tp1] — +1 -0 (4 tracks)"},
 	}
 	for name, result := range customTagsPrintResults() {
 		t.Run(name, func(t *testing.T) {

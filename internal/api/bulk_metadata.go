@@ -25,7 +25,16 @@ func (s *Server) batchMetadataOperation() operation {
 				if edit.DryRun {
 					return track.PreviewMetadataBatch(ctx, d, edit)
 				}
-				return track.EditMetadataBatch(ctx, d, edit)
+				result, err := track.EditMetadataBatch(ctx, d, edit)
+				if err != nil {
+					return nil, err
+				}
+				if p.RatingStars != nil {
+					if err := s.reconcileTagPlaylists(ctx, d); err != nil {
+						return nil, err
+					}
+				}
+				return result, nil
 			})
 		}
 	}, nil)
