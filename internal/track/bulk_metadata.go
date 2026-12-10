@@ -23,8 +23,9 @@ const MaxMetadataBatch = 500
 
 // BatchTrackEdit supplies per-track metadata values inside a batch edit.
 type BatchTrackEdit struct {
-	Identifier string         `json:"identifier"`
-	Fields     MetadataFields `json:"fields"`
+	Identifier string          `json:"identifier"`
+	Fields     MetadataFields  `json:"fields"`
+	Baseline   *MetadataFields `json:"baseline,omitempty"`
 }
 
 // BatchMetadataEdit applies the supplied values to every selected track atomically. DryRun reviews the per-track
@@ -33,6 +34,8 @@ type BatchMetadataEdit struct {
 	Identifiers []string `json:"identifiers"`
 	MetadataFields
 	Tracks            []BatchTrackEdit `json:"tracks,omitempty"`
+	ReportID          string           `json:"report_id,omitempty"`
+	Exclude           []string         `json:"exclude,omitempty"`
 	DryRun            bool             `json:"dry_run"`
 	PlanToken         string           `json:"plan_token"`
 	ExpectedRevisions map[int64]string `json:"expected_revisions"`
@@ -52,9 +55,12 @@ type FieldChange struct {
 // TrackEdit lists one selected track's changed fields; unchanged tracks have none. Title is the display title read
 // before the edit: the track's title, or its filename without an extension.
 type TrackEdit struct {
-	TrackID int64         `json:"track_id"`
-	Title   string        `json:"title"`
-	Changes []FieldChange `json:"changes"`
+	TrackID         int64         `json:"track_id"`
+	Title           string        `json:"title"`
+	Changes         []FieldChange `json:"changes"`
+	Excluded        bool          `json:"excluded,omitempty"`
+	SuggestionState string        `json:"suggestion_state,omitempty"`
+	EditedFields    []FieldChange `json:"edited_fields,omitempty"`
 }
 
 // UnresolvedTrack is a selector that names no track in the library.
@@ -70,6 +76,7 @@ type BatchEditPlan struct {
 	SelectedTracks int               `json:"selected_tracks"`
 	ChangedTracks  int               `json:"changed_tracks"`
 	ChangedFields  int               `json:"changed_fields"`
+	ClearedFields  int               `json:"cleared_fields,omitempty"`
 	CanApply       bool              `json:"can_apply"`
 	PlanToken      string            `json:"plan_token"`
 }
@@ -103,6 +110,16 @@ func (e BatchMetadataEdit) Validate() error {
 		}
 		if len(item.Fields.edits()) == 0 {
 			return fmt.Errorf("choose at least one field for each per-track edit")
+		}
+		if item.Baseline != nil {
+			if err := item.Baseline.validate(); err != nil {
+				return err
+			}
+		}
+	}
+	for _, excluded := range e.Exclude {
+		if strings.TrimSpace(excluded) == "" {
+			return fmt.Errorf("choose a track for every excluded identifier")
 		}
 	}
 	if e.ArtworkImage != nil && (len(e.ArtworkImage) == 0 || len(e.ArtworkImage) > artwork.MaxUploadBytes) {
@@ -291,16 +308,20 @@ type resolvedBatch struct {
 	unresolved []UnresolvedTrack
 	shared     map[int64]bool
 	perTrack   map[int64][]fieldEdit
+	baselines  map[int64][]fieldEdit
+	excluded   map[int64]bool
 }
 
 // resolveBatch resolves shared identifiers and per-track edits in first-seen order, deduplicating shared aliases;
 // selectors naming no track are returned separately with not_found.
-func resolveBatch(ctx context.Context, d *sql.DB, identifiers []string, tracks []BatchTrackEdit) (resolvedBatch, error) {
+func resolveBatch(ctx context.Context, d *sql.DB, identifiers []string, tracks []BatchTrackEdit, exclude []string) (resolvedBatch, error) {
 	resolved := resolvedBatch{
 		ids:        []int64{},
 		unresolved: []UnresolvedTrack{},
 		shared:     map[int64]bool{},
 		perTrack:   map[int64][]fieldEdit{},
+		baselines:  map[int64][]fieldEdit{},
+		excluded:   map[int64]bool{},
 	}
 	seen := map[int64]bool{}
 	missing := map[string]bool{}
@@ -344,9 +365,24 @@ func resolveBatch(ctx context.Context, d *sql.DB, identifiers []string, tracks [
 			return resolved, fmt.Errorf("choose each track at most once in per-track edits")
 		}
 		resolved.perTrack[t.ID] = item.Fields.edits()
+		if item.Baseline != nil {
+			resolved.baselines[t.ID] = item.Baseline.edits()
+		}
 		if !seen[t.ID] {
 			resolved.ids = append(resolved.ids, t.ID)
 			seen[t.ID] = true
+		}
+	}
+	for _, ex := range exclude {
+		t, err := db.FindTrack(ctx, d, ex)
+		if errors.Is(err, sql.ErrNoRows) {
+			t, err = nil, nil
+		}
+		if err != nil {
+			return resolved, fmt.Errorf("finding excluded track: %w", err)
+		}
+		if t != nil {
+			resolved.excluded[t.ID] = true
 		}
 	}
 	if len(resolved.ids) > MaxMetadataBatch {
@@ -424,26 +460,57 @@ func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string,
 			rowStored[i] = [2]any{edit.Column, edit.Store}
 		}
 		stored = append(stored, rowStored)
-		tr := TrackEdit{TrackID: id, Title: title, Changes: []FieldChange{}}
+		tr := TrackEdit{TrackID: id, Title: title, Changes: []FieldChange{}, Excluded: resolved.excluded[id]}
 		for i, edit := range edits {
 			if ev.Before[i] == edit.After {
 				continue
 			}
 			tr.Changes = append(tr.Changes, FieldChange{Field: edit.Field, Before: ev.Before[i], After: edit.After})
 		}
-		if len(tr.Changes) > 0 {
+		if baselineEdits := resolved.baselines[id]; len(baselineEdits) > 0 {
+			bev, _, err := readBatchTrack(ctx, q, id, baselineEdits)
+			if err != nil {
+				return nil, err
+			}
+			for i, b := range baselineEdits {
+				if bev.Before[i] != b.After {
+					tr.EditedFields = append(tr.EditedFields, FieldChange{Field: b.Field, Before: b.After, After: bev.Before[i]})
+				}
+			}
+			switch {
+			case len(tr.Changes) == 0:
+				tr.SuggestionState = "already_applied"
+			case len(tr.EditedFields) > 0:
+				tr.SuggestionState = "edited_since"
+			default:
+				tr.SuggestionState = "pending"
+			}
+		}
+		if !tr.Excluded && len(tr.Changes) > 0 {
 			plan.ChangedTracks++
 			plan.ChangedFields += len(tr.Changes)
+			for _, change := range tr.Changes {
+				if change.Before != nil && change.After == nil {
+					plan.ClearedFields++
+				}
+			}
 		}
 		plan.Tracks = append(plan.Tracks, tr)
 	}
 	plan.CanApply = len(unresolved) == 0 && plan.ChangedFields > 0
+	excludedIDs := make([]int64, 0, len(resolved.excluded))
+	for _, id := range ids {
+		if resolved.excluded[id] {
+			excludedIDs = append(excludedIDs, id)
+		}
+	}
 	encoded, err := json.Marshal(struct {
 		UUID, Root string
 		Edits      [][][2]any
 		Unresolved []UnresolvedTrack
 		Tracks     []batchEvidence
-	}{uuid, root, stored, unresolved, evidence})
+		Excluded   []int64 `json:",omitempty"`
+	}{uuid, root, stored, unresolved, evidence, excludedIDs})
 	if err != nil {
 		return nil, err
 	}
@@ -461,7 +528,7 @@ func PreviewMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit
 	if err := edit.Validate(); err != nil {
 		return nil, err
 	}
-	resolved, err := resolveBatch(ctx, d, edit.Identifiers, edit.Tracks)
+	resolved, err := resolveBatch(ctx, d, edit.Identifiers, edit.Tracks, edit.Exclude)
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +582,7 @@ func EditMetadataBatch(ctx context.Context, d *sql.DB, edit BatchMetadataEdit) (
 	if edit.DryRun {
 		return nil, fmt.Errorf("a dry run reviews the edit; preview it instead")
 	}
-	resolved, err := resolveBatch(ctx, d, edit.Identifiers, edit.Tracks)
+	resolved, err := resolveBatch(ctx, d, edit.Identifiers, edit.Tracks, edit.Exclude)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +656,7 @@ func applyMetadataRows(ctx context.Context, tx *sql.Tx, plan *BatchEditPlan, edi
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if len(tr.Changes) == 0 {
+		if tr.Excluded || len(tr.Changes) == 0 {
 			continue
 		}
 		update := metadataUpdate{ID: tr.TrackID}

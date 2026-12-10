@@ -24,7 +24,12 @@ type providerParams struct {
 
 // toolClient runs and installs managed tools as the server is configured to.
 func (s *Server) toolClient() acquire.Client {
-	return acquire.Client{Runner: s.config.ToolRunner, Installer: s.config.ToolInstaller, LatestVersion: s.config.ToolLatestVersion}
+	return acquire.Client{
+		Runner:        s.config.ToolRunner,
+		Installer:     s.config.ToolInstaller,
+		LatestVersion: s.config.ToolLatestVersion,
+		HarnessProbe:  s.config.HarnessProbe,
+	}
 }
 
 func (s *Server) toolOperations() []operation {
@@ -56,5 +61,6 @@ func (s *Server) toolOperations() []operation {
 		}),
 		defineEffect("ai.list", "read", nil, func(ctx context.Context, _ emptyParams) (any, error) { return client.Providers(ctx) }),
 		defineEffect("ai.inspect", "read", []string{"provider"}, func(ctx context.Context, p providerParams) (any, error) { return client.Provider(ctx, p.Provider) }),
+		defineEffect("ai.harness.inspect", "read", nil, func(ctx context.Context, _ emptyParams) (any, error) { return s.toolClient().InspectHarnesses(ctx) }),
 	}
 }

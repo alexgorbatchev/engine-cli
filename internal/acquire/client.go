@@ -23,6 +23,8 @@ type Client struct {
 	Runner        enginesync.CommandRunner
 	// Installer replaces the GitHub release installer for managed tools.
 	Installer godeps.Installer
+	// HarnessProbe replaces host inspection of installed AI cleanup applications in tests.
+	HarnessProbe func(context.Context, string) HarnessObservation
 	// autoInstall installs a missing or outdated managed tool before running it.
 	autoInstall bool
 }

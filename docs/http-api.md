@@ -79,12 +79,33 @@ parameters. Each request accepts exactly one selection array with 1–500 positi
 numeric IDs or opaque `eng:<instance>:<kind>:<entity>` references, encoded as strings.
 Names, titles, filenames, and paths are not selectors.
 
-Playlist selection uses direct members, without recursively including descendants.
-Specify descendant playlist IDs explicitly when needed. Tracks are deduplicated in
+Playlist selection uses direct members by default, or includes all descendant
+sub-playlists when `include_subplaylists:true` is set. Set `library:true` instead
+of `tracks` or `playlists` to check the whole library. Tracks are deduplicated in
 first-seen order: selector order, then each playlist's membership order. Every
 selected playlist member is processed, even when the total exceeds 500 tracks.
 Missing selectors or database failures reject the whole selection before any model
 request. Empty playlists return `{"items":[],"processed":0,"total":0}` without launching a harness.
+
+Use `ai.harness.inspect` (read-only) to inspect whether `agent-ask` is satisfied
+and whether Codex and Claude Code are installed and signed in, along with each
+application's selectable models, reasoning efforts, and thinking modes.
+
+Each `track.suggest` job also persists a saved cleanup report in Engine's state
+store (outside the 128-job memory ring, retained for 30 days until dismissed)
+and returns its `report_id` alongside `requested_track_ids`, `unfinished_track_ids`,
+and `batch_count`. Pass an existing `report_id` to append consecutive >500-track
+chunks or unfinished-track retries into the same report, and optional `scope_label`
+and `total_tracks` for human-readable report headings. Read saved reports with
+`suggestion.list` and `suggestion.get`, or hide one with `suggestion.dismiss`.
+
+Optional `rules` (`fix_case`, `strip_original_mix`, `standardize_feat`, `fill_blank_tags`)
+enable explicit cleanup rules; `fill_blank_tags` allows proposing blank `album`,
+`genre`, and `year` values while keeping already-filled fields untouched. Before
+each batch runs, Engine emits a `type:"progress"` event with `phase:"track.suggest"`,
+`step`, `total_steps`, `processed`, and `total`. Each returned item also carries
+the track's `filename` and `current` metadata evidence (`title`, `artist`, `album`,
+`genre`, `year`).
 
 Install `agent-ask` 2.0.0+ with `engine-cli tool upgrade agent-ask-cli`,
 or set `auto_install:true` in the request (`--auto-install` on the CLI).
@@ -1138,7 +1159,7 @@ Track details and collection rows include an opaque `metadataRevision`. Pass the
 
 The matching CLI command is `engine-cli track update <tr|id|path>` with `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating`, `--key`, `--artwork <path>`, and `--clear-artwork` flags. `--key` takes a key in Camelot (`8A`), Open Key (`1m`), or by name (`Am`, `F#m`, `Bb`, `A minor`); `none` clears it. `--json` prints `{"track_id":<id>}`. Only supplied flags change fields.
 
-`track.batch.update` accepts `identifiers` (1–500 track IDs, stable references, or exact stored paths) with shared scalar metadata fields and optional library artwork, and/or per-track `tracks` (1–500 entries of `{"identifier":"…","fields":{…}}`, using the same scalar metadata fields). Combined distinct tracks across `identifiers` and `tracks` are capped at 500; when both supply the same field for a track, the per-track entry takes precedence. It applies every change in one transaction, with one safety snapshot and one undo record. All selectors resolve before writing; shared aliases are deduplicated in first-seen order while duplicate resolved tracks in `tracks` are rejected. A missing track fails with `not_found` before any snapshot; any failed write rolls the entire transaction back. Desktop protection and cancellation apply through the ordinary collection-write pipeline. Omitted or null fields stay unchanged, empty text clears optional text, and numeric clearing uses the values above. Only fields whose value changes are written, so a track that already has every value keeps its edit time; empty text, year 0, unrated and no key all count as empty.
+`track.batch.update` accepts `identifiers` (1–500 track IDs, stable references, or exact stored paths) with shared scalar metadata fields and optional library artwork, and/or per-track `tracks` (1–500 entries of `{"identifier":"…","fields":{…},"baseline":{…}}`, using the same scalar metadata fields), plus optional `report_id` (hydrates baselines from a saved suggestion report) and `exclude` (keeps excluded tracks visible in the review plan without writing them, bound into `plan_token`). When baselines are supplied or hydrated from `report_id`, each reviewed track reports `suggestion_state` (`"pending"`, `"already_applied"`, or `"edited_since"` with `edited_fields`) and the plan reports `cleared_fields`. Combined distinct tracks across `identifiers` and `tracks` are capped at 500; when both supply the same field for a track, the per-track entry takes precedence. It applies every change in one transaction, with one safety snapshot and one undo record. All selectors resolve before writing; shared aliases are deduplicated in first-seen order while duplicate resolved tracks in `tracks` are rejected. A missing track fails with `not_found` before any snapshot; any failed write rolls the entire transaction back. Desktop protection and cancellation apply through the ordinary collection-write pipeline. Omitted or null fields stay unchanged, empty text clears optional text, and numeric clearing uses the values above. Only fields whose value changes are written, so a track that already has every value keeps its edit time; empty text, year 0, unrated and no key all count as empty.
 
 Set the same cover on the selected tracks with `artwork_image` (base64-encoded JPEG, PNG, or GIF, up to 8 MiB decoded and 40 megapixels), or remove their library covers with `clear_artwork:true`. Omit both to keep their covers. Engine normalizes the image once and shares the resulting artwork across the selected tracks. The operation updates library artwork only. Embedded tags, embedded artwork, and audio files are kept. Artwork changes always require review and its `plan_token`. The review's `artwork` change values are normalized image hashes or `null` for absent artwork, with `true` for an existing incomplete artwork reference. Job parameters omit the uploaded image bytes.
 

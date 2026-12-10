@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/pcm"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
@@ -45,6 +46,7 @@ type Config struct {
 	// ToolInstaller replaces release downloads for managed tools.
 	ToolInstaller     godeps.Installer
 	ToolLatestVersion func(context.Context, string) (string, error)
+	HarnessProbe      func(context.Context, string) acquire.HarnessObservation
 }
 
 type Server struct {
@@ -133,6 +135,7 @@ func New(config Config) (*Server, error) {
 	ops = append(ops, s.libraryStateOperations()...)
 	ops = append(ops, s.libraryLifecycleOperations()...)
 	ops = append(ops, s.trackOperations()...)
+	ops = append(ops, s.suggestionReportOperations()...)
 	ops = append(ops, s.analysisOperations()...)
 	ops = append(ops, s.cueOperations()...)
 	ops = append(ops, s.tagOperations()...)

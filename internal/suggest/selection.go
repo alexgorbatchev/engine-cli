@@ -12,16 +12,35 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/details"
 )
 
-// Selection chooses tracks directly or through the direct memberships of playlists.
+// Selection chooses tracks directly, through playlists (optionally including
+// descendant sub-playlists), or across the whole library.
 // Selectors are library-scoped positive IDs or opaque entity references.
 type Selection struct {
-	Tracks    []string `json:"tracks"`
-	Playlists []string `json:"playlists"`
+	Tracks              []string `json:"tracks"`
+	Playlists           []string `json:"playlists"`
+	IncludeSubplaylists bool     `json:"include_subplaylists,omitempty"`
+	Library             bool     `json:"library,omitempty"`
 }
 
 func (s Selection) Validate() error {
-	if (len(s.Tracks) == 0) == (len(s.Playlists) == 0) {
-		return fmt.Errorf("provide tracks or playlists")
+	modes := 0
+	if len(s.Tracks) > 0 {
+		modes++
+	}
+	if len(s.Playlists) > 0 {
+		modes++
+	}
+	if s.Library {
+		modes++
+	}
+	if modes != 1 {
+		return fmt.Errorf("provide tracks, playlists, or library")
+	}
+	if s.IncludeSubplaylists && len(s.Playlists) == 0 {
+		return fmt.Errorf("include_subplaylists requires playlists")
+	}
+	if s.Library {
+		return nil
 	}
 	selectors, kind := s.Tracks, "track"
 	if len(s.Playlists) > 0 {
@@ -58,6 +77,26 @@ func selectTracks(ctx context.Context, d *sql.DB, s Selection) (*details.Report,
 			ids = append(ids, id)
 		}
 	}
+	if s.Library {
+		rows, err := d.QueryContext(ctx, "SELECT id FROM Track ORDER BY id")
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			add(id)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
 	for _, selector := range s.Tracks {
 		t, err := db.FindTrack(ctx, d, selector)
 		if err != nil {
@@ -68,6 +107,14 @@ func selectTracks(ctx context.Context, d *sql.DB, s Selection) (*details.Report,
 		}
 		add(t.ID)
 	}
+	playlistIDs := []int64{}
+	seenPlaylist := map[int64]bool{}
+	addPlaylist := func(id int64) {
+		if !seenPlaylist[id] {
+			seenPlaylist[id] = true
+			playlistIDs = append(playlistIDs, id)
+		}
+	}
 	for _, selector := range s.Playlists {
 		p, err := db.FindPlaylist(ctx, d, selector)
 		if err != nil {
@@ -76,7 +123,17 @@ func selectTracks(ctx context.Context, d *sql.DB, s Selection) (*details.Report,
 		if p == nil {
 			return nil, fmt.Errorf("playlist %s is not in this library", selector)
 		}
-		tracks, err := db.GetPlaylistTracks(ctx, d, p.ID)
+		addPlaylist(p.ID)
+	}
+	if s.IncludeSubplaylists && len(playlistIDs) > 0 {
+		expanded, err := expandDescendantPlaylists(ctx, d, playlistIDs)
+		if err != nil {
+			return nil, err
+		}
+		playlistIDs = expanded
+	}
+	for _, pid := range playlistIDs {
+		tracks, err := db.GetPlaylistTracks(ctx, d, pid)
 		if err != nil {
 			return nil, err
 		}
@@ -93,4 +150,44 @@ func selectTracks(ctx context.Context, d *sql.DB, s Selection) (*details.Report,
 		result.Items = append(result.Items, batch.Items...)
 	}
 	return result, nil
+}
+
+// expandDescendantPlaylists appends all descendant playlists under the selected
+// roots in breadth-first order without revisiting cycles or duplicates.
+func expandDescendantPlaylists(ctx context.Context, d *sql.DB, roots []int64) ([]int64, error) {
+	rows, err := d.QueryContext(ctx, "SELECT id, parentListId FROM Playlist ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	children := map[int64][]int64{}
+	for rows.Next() {
+		var id, parent int64
+		if err := rows.Scan(&id, &parent); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if parent > 0 {
+			children[parent] = append(children[parent], id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	ordered := make([]int64, 0, len(roots))
+	seen := map[int64]bool{}
+	queue := append([]int64(nil), roots...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		ordered = append(ordered, cur)
+		queue = append(queue, children[cur]...)
+	}
+	return ordered, nil
 }

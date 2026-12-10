@@ -238,8 +238,17 @@ func TestOpeningAliasesAndInvalidDatabases(t *testing.T) {
 		t.Fatalf("aliases: %s %v", w.Body, err)
 	}
 	reopened := requestAPI(t, s, http.MethodPost, "/v1/libraries", fmt.Sprintf(`{"paths":[%q]}`, alias))
-	if reopened.Body.String() != w.Body.String() {
+	var firstList, reopenedList []map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &firstList); err != nil || json.Unmarshal(reopened.Body.Bytes(), &reopenedList) != nil || len(firstList) != 1 || len(reopenedList) != 1 {
 		t.Fatalf("reopened: %s", reopened.Body)
+	}
+	// Live disk activity on the host can shift free_bytes between requests; compare every stable library field.
+	delete(firstList[0], "free_bytes")
+	delete(reopenedList[0], "free_bytes")
+	firstNorm, _ := json.Marshal(firstList)
+	reopenedNorm, _ := json.Marshal(reopenedList)
+	if string(firstNorm) != string(reopenedNorm) {
+		t.Fatalf("reopened mismatch: got %s want %s", reopenedNorm, firstNorm)
 	}
 	invalid := t.TempDir()
 	if err := os.Mkdir(filepath.Join(invalid, "Database2"), 0700); err != nil {

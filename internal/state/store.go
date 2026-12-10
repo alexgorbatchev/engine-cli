@@ -28,8 +28,9 @@ type Store struct {
 	requests requestSeams
 	// requestTables is set once this handle has seen the request tables
 	// committed. Until then every request transaction creates them first.
-	requestTables atomic.Bool
-	syncRunsTable atomic.Bool
+	requestTables          atomic.Bool
+	syncRunsTable          atomic.Bool
+	suggestionReportsTable atomic.Bool
 }
 
 const applicationID = 0x454E4753
