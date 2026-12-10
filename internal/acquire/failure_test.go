@@ -37,3 +37,23 @@ func TestUpstreamFailureCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestTrackFingerprintRejectedCode(t *testing.T) {
+	c := Client{Runner: func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`{"status":"error","error":"all candidates failed acoustic fingerprint mismatch","tracks":[{"error":"fingerprint rejected by confirmation"}]}`), nil
+	}}
+	tr := &TrackResult{}
+	if err := c.run(context.Background(), "test", nil, tr); err != nil {
+		t.Fatal(err)
+	}
+	if tr.ErrorCode != "fetch_fingerprint_rejected" {
+		t.Fatalf("TrackResult.ErrorCode = %q, want fetch_fingerprint_rejected", tr.ErrorCode)
+	}
+	mr := &MixResult{}
+	if err := c.run(context.Background(), "test", nil, mr); err != nil {
+		t.Fatal(err)
+	}
+	if mr.Tracks[0].ErrorCode != "fetch_fingerprint_rejected" {
+		t.Fatalf("MixResult.Tracks[0].ErrorCode = %q, want fetch_fingerprint_rejected", mr.Tracks[0].ErrorCode)
+	}
+}

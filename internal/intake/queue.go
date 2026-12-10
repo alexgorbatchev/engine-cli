@@ -16,18 +16,29 @@ import (
 )
 
 type Item struct {
-	ID              int64  `json:"id"`
-	SourcePath      string `json:"source_path"`
-	SourceIdentity  string `json:"-"`
-	SourceSize      int64  `json:"source_size"`
-	SourceModified  int64  `json:"source_modified"`
-	Status          string `json:"status"`
-	Attempt         int64  `json:"attempt"`
-	CancelRequested bool   `json:"cancel_requested"`
-	StageID         string `json:"stage_id,omitempty"`
-	ContentHash     string `json:"content_hash,omitempty"`
-	ErrorCode       string `json:"error_code,omitempty"`
-	HistoryID       string `json:"history_id,omitempty"`
+	ID              int64   `json:"id"`
+	SourcePath      string  `json:"source_path"`
+	SourceIdentity  string  `json:"-"`
+	SourceSize      int64   `json:"source_size"`
+	SourceModified  int64   `json:"source_modified"`
+	Status          string  `json:"status"`
+	Attempt         int64   `json:"attempt"`
+	CancelRequested bool    `json:"cancel_requested"`
+	StageID         string  `json:"stage_id,omitempty"`
+	ContentHash     string  `json:"content_hash,omitempty"`
+	ErrorCode       string  `json:"error_code,omitempty"`
+	HistoryID       string  `json:"history_id,omitempty"`
+	Title           string  `json:"title,omitempty"`
+	Artist          string  `json:"artist,omitempty"`
+	Album           string  `json:"album,omitempty"`
+	Genre           string  `json:"genre,omitempty"`
+	Year            int     `json:"year,omitempty"`
+	Duration        float64 `json:"duration,omitempty"`
+	Format          string  `json:"format,omitempty"`
+	Bitrate         int64   `json:"bitrate,omitempty"`
+	HasArtwork      bool    `json:"has_artwork,omitempty"`
+	ArrivedAt       string  `json:"arrived_at,omitempty"`
+	StagedChanged   bool    `json:"staged_changed,omitempty"`
 }
 
 const itemColumns = `id,source_path,source_identity,source_size,source_modified,status,attempt,cancel_requested,stage_id,content_hash,error_code,history_id`
@@ -166,6 +177,30 @@ func (s *Store) Retry(ctx context.Context, id int64) (*Item, error) {
  status=CASE WHEN content_hash<>'' THEN 'staged' ELSE 'queued' END
  WHERE id=? AND history_id='' AND status IN ('failed','cancelled') RETURNING `+itemColumns, id))
 	})
+}
+
+// RePrepare resets a staged, failed, or cancelled item (never one with a history_id)
+// back to queued and clears its staged copy so preparation creates a fresh verified copy.
+func (s *Store) RePrepare(ctx context.Context, id int64) (*Item, error) {
+	var stageID string
+	item, err := s.change(ctx, func(ctx context.Context) (*Item, error) {
+		updated, err := transition(s.database.QueryRowContext(ctx, `UPDATE Item SET cancel_requested=0,error_code='',content_hash='',status='queued'
+ WHERE id=? AND history_id='' AND status IN ('staged','failed','cancelled') RETURNING `+itemColumns, id))
+		if err != nil {
+			return nil, err
+		}
+		stageID = updated.StageID
+		return updated, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if stageID != "" {
+		if err := staging.New(s.library).ResetLocalCopy(ctx, stageID); err != nil {
+			return item, err
+		}
+	}
+	return item, nil
 }
 
 func transition(row *sql.Row) (*Item, error) {

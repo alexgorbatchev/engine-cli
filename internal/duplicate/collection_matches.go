@@ -26,6 +26,7 @@ type CollectionMatch struct {
 	Bitrate    int64   `json:"bitrate,omitempty"`
 	Duration   float64 `json:"duration"`
 	SameLength bool    `json:"same_length"`
+	Kind       string  `json:"kind,omitempty"`
 }
 
 // CollectionIndex matches acquisition metadata against one read of the

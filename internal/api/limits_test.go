@@ -27,8 +27,8 @@ func TestCatalogPublishesBatchLimits(t *testing.T) {
 	}
 	media := map[string]int{"identifiers": maxMediaBatch, "staging_ids": maxMediaBatch, "paths": maxMediaBatch}
 	want := map[string]map[string]int{
-		"intake.import":                   {"ids": 500},
-		"intake.import.review":            {"ids": 500},
+		"intake.import":                   {"ids": 500, "items": 500},
+		"intake.import.review":            {"ids": 500, "items": 500},
 		"track.batch.update":              {"identifiers": 500, "tracks": 500},
 		"track.batch.find-replace":        {"identifiers": 500},
 		"track.genre.merge":               {"values": 128},

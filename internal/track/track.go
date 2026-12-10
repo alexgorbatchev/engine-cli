@@ -111,12 +111,28 @@ func AddTrack(
 		}
 	}
 
-	return addTrack(ctx, database, libDir, filePath, targetPlaylist, moveFile, runnerOpt...)
+	return addTrack(ctx, database, libDir, filePath, targetPlaylist, moveFile, nil, runnerOpt...)
+}
+
+// TagOverrides supplies optional pre-import metadata overrides applied to the
+// newly inserted collection track row without modifying the staged source file.
+type TagOverrides struct {
+	Title  *string `json:"title,omitempty"`
+	Artist *string `json:"artist,omitempty"`
+	Album  *string `json:"album,omitempty"`
+	Genre  *string `json:"genre,omitempty"`
+	Year   *int    `json:"year,omitempty"`
 }
 
 // AddInstalledTrack records a file already installed in the library in the caller's transaction.
 func AddInstalledTrack(ctx context.Context, tx *sql.Tx, libDir, filePath string, targetPlaylist *db.Playlist, runner sync.CommandRunner) (*AddTrackResult, error) {
-	return addTrack(ctx, tx, libDir, filePath, targetPlaylist, false, runner)
+	return addTrack(ctx, tx, libDir, filePath, targetPlaylist, false, nil, runner)
+}
+
+// AddInstalledTrackWithTags records an installed file in the caller's transaction,
+// applying optional metadata overrides to the created Track row.
+func AddInstalledTrackWithTags(ctx context.Context, tx *sql.Tx, libDir, filePath string, targetPlaylist *db.Playlist, tags *TagOverrides, runner sync.CommandRunner) (*AddTrackResult, error) {
+	return addTrack(ctx, tx, libDir, filePath, targetPlaylist, false, tags, runner)
 }
 
 func addTrack(
@@ -125,6 +141,7 @@ func addTrack(
 	libDir, filePath string,
 	targetPlaylist *db.Playlist,
 	moveFile bool,
+	tags *TagOverrides,
 	runnerOpt ...sync.CommandRunner,
 ) (*AddTrackResult, error) {
 	runner := defaultRunner
@@ -251,6 +268,24 @@ func addTrack(
 		}
 	} else {
 		t.Title = sql.NullString{String: strings.TrimSuffix(filename, filepath.Ext(filename)), Valid: true}
+	}
+
+	if tags != nil {
+		if tags.Title != nil {
+			t.Title = sql.NullString{String: *tags.Title, Valid: *tags.Title != ""}
+		}
+		if tags.Artist != nil {
+			t.Artist = sql.NullString{String: *tags.Artist, Valid: *tags.Artist != ""}
+		}
+		if tags.Album != nil {
+			t.Album = sql.NullString{String: *tags.Album, Valid: *tags.Album != ""}
+		}
+		if tags.Genre != nil {
+			t.Genre = sql.NullString{String: *tags.Genre, Valid: *tags.Genre != ""}
+		}
+		if tags.Year != nil {
+			t.Year = sql.NullInt64{Int64: int64(*tags.Year), Valid: *tags.Year > 0}
+		}
 	}
 
 	// Check if track already exists in database

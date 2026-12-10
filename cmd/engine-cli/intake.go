@@ -92,7 +92,10 @@ func printIntake(command *cobra.Command, operation string, result any) (bool, er
 	var text string
 	switch value := result.(type) {
 	case *api.IntakeView:
-		items = value.Items
+		items = make([]intake.Item, len(value.Items))
+		for i, v := range value.Items {
+			items[i] = v.Item
+		}
 		text = formatIntakeControl(value.Control)
 		if value.WorkerErrorCode != "" {
 			text += fmt.Sprintf("worker_error_code: %s\n", value.WorkerErrorCode)

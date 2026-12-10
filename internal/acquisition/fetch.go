@@ -95,6 +95,9 @@ func (s Service) fetchTrack(ctx context.Context, store *staging.Store, item *sta
 		if result.SelectedCandidate != nil {
 			item.SourceURL = result.SelectedCandidate.WebpageURL
 		}
+		if result.OutputFile != "" {
+			item.ApplyMedia(staging.ProbeMedia(completionCtx, result.OutputFile, s.Client.Runner), false)
+		}
 	}
 	if err := store.Update(completionCtx, *item); err != nil {
 		return report, err
@@ -185,6 +188,7 @@ func (s Service) fetchMix(ctx context.Context, store *staging.Store, item *stagi
 					return report, err
 				}
 				child.Status = "ready"
+				child.ApplyMedia(staging.ProbeMedia(ctx, path, s.Client.Runner), false)
 				readyCount++
 			}
 			if child.Status == "failed" {

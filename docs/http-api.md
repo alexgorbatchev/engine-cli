@@ -968,10 +968,10 @@ The `intake.*` jobs use the selected library endpoint and server-local source pa
 | `intake.list` | none | queue view |
 | `intake.process` | none | queue view after preparation reaches no eligible work |
 | `intake.enqueue` | required `paths: string[]` | items in request order |
-| `intake.cancel`, `intake.retry` | required positive integer `id` | updated item |
+| `intake.cancel`, `intake.retry` | required positive integer `id` or `ids: int[]` (1–500); `intake.retry` also accepts `reprepare: true` for staged items whose staged copy changed | updated item or `{items}` |
 | `intake.pause`, `intake.resume` | none | durable control state |
-| `intake.import.review` | positive integer `id` or ordered `ids` of 1–500 distinct positive integers; optional `to_playlist` selector or batch-only `new_playlist` name | staged import review |
-| `intake.import` | same selection and destination as review; required `plan_token`; optional `analyze` and `bpm_range` as described under track analysis | `{item_id,history_id,track_id}` for `id`, or `{history_id,items:[{item_id,history_id,track_id}]}` for `ids`, with per-track `analysis` when available |
+| `intake.import.review` | positive integer `id`, ordered `ids` (1–500), or mixed `items` (`{id?, staging_id?, decision?: "import"|"leave", to_playlist?, new_playlist?, tags?: {title?, artist?, album?, genre?, year?}}`, 1–500); optional `to_playlist` selector or batch-only `new_playlist` name | staged import review (including per-item `matches` and non-fatal `status: "failed"` + `error_code` entries) |
+| `intake.import` | same selection and destination as review; required `plan_token`; optional `analyze` and `bpm_range` as described under track analysis | `{item_id,history_id,track_id}` for `id`, `{history_id,items:[{item_id,history_id,track_id}]}` for `ids`, or `{history_id,imported:[{id,intake_id?,track_id,analysis?}],left:[staging_id]}` for `items` |
 
 List and import review are read operations. Enqueue, process, cancel, retry, pause and resume have `system` effects and create no collection snapshot or Undo entry. Import has a `collection` effect with fresh Desktop protection, automatic backup unless disabled, and ordinary collection History/Undo. Inspect the live operation catalog for parameter metadata.
 
@@ -998,7 +998,7 @@ History coordination uses its dedicated empty `lock.db`: readers open an existin
 
 A staged copy belongs to its queue item. Prepared copies keep their source filename, stay out of `GET /v1/staging` and `staging.list`, and `staging.import` and `staging.rm` refuse them with `staging_queue_owned`, so the queue's receipts remain the only import path. Review refuses a prepared file without readable audio with `track_not_audio`.
 
-Render stable codes through the client's safe message catalog. `intake_replacing` means a competing library replacement owner must finish. `intake_paused` requires inspecting control state and explicit resume. `intake_selection_invalid` requires a valid ordered selection and at most one destination. `intake_import_recovery_required` and `intake_recovery_required` require retained History/storage recovery. `intake_source_changed`, `intake_staged_changed` and `intake_state_changed` refuse stale observations. Worker and recovery codes describe confirmed failures; pending refreshes do not establish a new failure. The CLI equivalents and flags are documented in the [incoming-file command reference](../skills/engine-cli/references/intake.md).
+Render stable codes through the client's safe message catalog. `intake_replacing` means a competing library replacement owner must finish. `intake_paused` requires inspecting control state and explicit resume. `intake_selection_invalid` requires a valid ordered selection and at most one destination. `intake_import_recovery_required` and `intake_recovery_required` require retained History/storage recovery. `intake_source_changed`, `intake_staged_changed` and `intake_state_changed` refuse stale observations (`intake.retry` with `reprepare: true` resets a changed staged copy back to `queued`). `fetch_fingerprint_rejected` reports a downloaded candidate whose audio fingerprint did not match the requested track. Worker and recovery codes describe confirmed failures; pending refreshes do not establish a new failure. The CLI equivalents and flags are documented in the [incoming-file command reference](../skills/engine-cli/references/intake.md).
 
 ### Watched local folders
 
@@ -1305,7 +1305,7 @@ Mutation results report what the operation changed, not the changed tracks. Engi
 | `playlist.import` (apply) | `{"playlist_id":3,"track_ids":[5,6],"imported_count":2,"duplicate_count":1,"skipped_count":0}` |
 | `playlist.export` (apply) | `{"playlist_id":3,"path":"/Music/set.m3u8","encoding":"utf-8","path_mode":"absolute","exported_count":2,"skipped_count":0}` |
 | `staging.import` | `{"imported":[{"id":"…","track_id":7}],"failed":[]}`; each imported entry carries `analysis` with `analyze:true` |
-| `intake.import` | `{"item_id":3,"history_id":"…","track_id":7}`, or `{"history_id":"…","items":[{"item_id":3,"history_id":"…","track_id":7}]}` for `ids`, in request order. Each item includes `analysis` when available. Retain the receipt if analysis stops early or later cleanup fails |
+| `intake.import` | `{"item_id":3,"history_id":"…","track_id":7}`, `{"history_id":"…","items":[{"item_id":3,"history_id":"…","track_id":7}]}` for `ids`, or `{"history_id":"…","imported":[{"id":"…","intake_id":3,"track_id":7}],"left":["…"]}` for mixed `items`, in request order. Each item includes `analysis` when available. Retain the receipt if analysis stops early or later cleanup fails |
 
 Audio requests accept only positive numeric database IDs. Engine resolves the file path from that track's database record; clients cannot supply arbitrary filesystem paths. Missing tracks/files return `404`, unsupported audio file types return `415`, and unavailable libraries return `503`, using structured API errors. These endpoints read the library and stream the original file without changing or re-encoding it. Browser codec support determines which files can play. The normal loopback-host and allowed-origin checks apply to metadata and audio requests.
 

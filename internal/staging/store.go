@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexgorbatchev/engine-cli/internal/duplicate"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
@@ -25,25 +26,33 @@ import (
 const manifestName = "item.json"
 
 type Item struct {
-	ID          string          `json:"id"`
-	Kind        string          `json:"kind"`
-	ParentID    string          `json:"parent_id,omitempty"`
-	Title       string          `json:"title"`
-	Artist      string          `json:"artist,omitempty"`
-	Album       string          `json:"album,omitempty"`
-	SourceURL   string          `json:"source_url,omitempty"`
-	Query       string          `json:"query,omitempty"`
-	Status      string          `json:"status"`
-	Error       string          `json:"error,omitempty"`
-	ErrorCode   string          `json:"error_code,omitempty"`
-	AudioPath   string          `json:"audio_path,omitempty"`
-	ContentHash string          `json:"content_hash,omitempty"`
-	Owner       string          `json:"owner,omitempty"`
-	ArtworkPath string          `json:"artwork_path,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
-	Index       int             `json:"index,omitempty"`
-	Request     json.RawMessage `json:"request,omitempty"`
-	Items       []Item          `json:"items,omitempty"`
+	ID          string                      `json:"id"`
+	Kind        string                      `json:"kind"`
+	ParentID    string                      `json:"parent_id,omitempty"`
+	Title       string                      `json:"title"`
+	Artist      string                      `json:"artist,omitempty"`
+	Album       string                      `json:"album,omitempty"`
+	Genre       string                      `json:"genre,omitempty"`
+	Year        int                         `json:"year,omitempty"`
+	Duration    float64                     `json:"duration,omitempty"`
+	Format      string                      `json:"format,omitempty"`
+	Bitrate     int64                       `json:"bitrate,omitempty"`
+	FileSize    int64                       `json:"file_size,omitempty"`
+	HasArtwork  bool                        `json:"has_artwork,omitempty"`
+	SourceURL   string                      `json:"source_url,omitempty"`
+	Query       string                      `json:"query,omitempty"`
+	Status      string                      `json:"status"`
+	Error       string                      `json:"error,omitempty"`
+	ErrorCode   string                      `json:"error_code,omitempty"`
+	AudioPath   string                      `json:"audio_path,omitempty"`
+	ContentHash string                      `json:"content_hash,omitempty"`
+	Owner       string                      `json:"owner,omitempty"`
+	ArtworkPath string                      `json:"artwork_path,omitempty"`
+	CreatedAt   time.Time                   `json:"created_at"`
+	Index       int                         `json:"index,omitempty"`
+	Request     json.RawMessage             `json:"request,omitempty"`
+	Items       []Item                      `json:"items,omitempty"`
+	Matches     []duplicate.CollectionMatch `json:"matches,omitempty"`
 }
 
 type Store struct{ lib string }
@@ -130,6 +139,7 @@ func (s *Store) lock(ctx context.Context) (func(), error) {
 
 func (s *Store) write(ctx context.Context, item Item) error {
 	item.Items = nil
+	item.Matches = nil
 	if err := validate(item); err != nil {
 		return err
 	}

@@ -30,8 +30,27 @@ func (p stagedImportParams) validate() error { return p.importAnalysis.validate(
 func (s *Server) stagingOperations() []operation {
 	store := staging.New(s.config.LibraryDir)
 	return []operation{
-		define("staging.list", false, nil, func(ctx context.Context, _ emptyParams) (any, error) { return store.Acquired(ctx) }),
-		define("staging.inspect", false, []string{"id"}, func(ctx context.Context, p stagedIDParams) (any, error) { return store.Inspect(ctx, p.ID) }),
+		define("staging.list", false, nil, func(ctx context.Context, _ emptyParams) (any, error) {
+			items, err := store.Acquired(ctx)
+			if err != nil {
+				return nil, err
+			}
+			s.enrichStagingItems(ctx, store, items)
+			return items, nil
+		}),
+		define("staging.inspect", false, []string{"id"}, func(ctx context.Context, p stagedIDParams) (any, error) {
+			item, err := store.Inspect(ctx, p.ID)
+			if err != nil {
+				return nil, err
+			}
+			single := []staging.Item{*item}
+			s.enrichStagingItems(ctx, store, single)
+			*item = single[0]
+			if len(item.Items) > 0 {
+				s.enrichStagingItems(ctx, store, item.Items)
+			}
+			return item, nil
+		}),
 		defineCollectionRead("staging.duplicates", []string{"id"}, func(ctx context.Context, p stagedIDParams) (any, error) {
 			item, err := store.Inspect(ctx, p.ID)
 			if err != nil {
@@ -73,12 +92,47 @@ func (s *Server) importStagedTracks(ctx context.Context, store *staging.Store, o
 }
 
 func (s *Server) stagedList(w http.ResponseWriter, r *http.Request) {
-	items, err := staging.New(s.config.LibraryDir).Acquired(r.Context())
+	store := staging.New(s.config.LibraryDir)
+	items, err := store.Acquired(r.Context())
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "staging_unavailable", err.Error())
 		return
 	}
+	s.enrichStagingItems(r.Context(), store, items)
 	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) enrichStagingItems(ctx context.Context, store *staging.Store, items []staging.Item) {
+	if len(items) == 0 {
+		return
+	}
+	var matcher *duplicate.StagedMatcher
+	_, _ = s.database(ctx, func(d *sql.DB) (any, error) {
+		m, err := duplicate.NewStagedMatcher(ctx, d, s.config.LibraryDir)
+		if err == nil {
+			matcher = m
+		}
+		return nil, nil
+	})
+	for i := range items {
+		item := &items[i]
+		if item.Kind == "mix" || item.Status != "ready" || item.AudioPath == "" {
+			continue
+		}
+		if item.ArtworkPath != "" {
+			item.HasArtwork = true
+		}
+		fullPath, err := store.Resolve(ctx, item.ID)
+		if err != nil {
+			continue
+		}
+		if item.Duration == 0 || item.Format == "" || item.Bitrate == 0 || item.FileSize == 0 {
+			item.ApplyMedia(staging.ProbeMedia(ctx, fullPath, s.config.ToolRunner), false)
+		}
+		if matcher != nil {
+			item.Matches = matcher.Match(ctx, fullPath, item.ContentHash, item.FileSize, item.Artist, item.Title, item.Duration)
+		}
+	}
 }
 
 func (s *Server) stagedMedia(artwork bool) http.HandlerFunc {

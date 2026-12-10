@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/duplicate"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
@@ -20,11 +21,25 @@ import (
 )
 
 type ImportReviewItem struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Status      string `json:"status"`
-	Destination string `json:"destination,omitempty"`
-	ContentHash string `json:"content_hash,omitempty"`
+	ID          string                      `json:"id"`
+	IntakeID    int64                       `json:"intake_id,omitempty"`
+	Title       string                      `json:"title"`
+	Artist      string                      `json:"artist,omitempty"`
+	Album       string                      `json:"album,omitempty"`
+	Genre       string                      `json:"genre,omitempty"`
+	Year        int                         `json:"year,omitempty"`
+	Duration    float64                     `json:"duration,omitempty"`
+	Format      string                      `json:"format,omitempty"`
+	Bitrate     int64                       `json:"bitrate,omitempty"`
+	Status      string                      `json:"status"`
+	Decision    string                      `json:"decision,omitempty"`
+	ToPlaylist  string                      `json:"to_playlist,omitempty"`
+	NewPlaylist string                      `json:"new_playlist,omitempty"`
+	Tags        *track.TagOverrides         `json:"tags,omitempty"`
+	ErrorCode   string                      `json:"error_code,omitempty"`
+	Destination string                      `json:"destination,omitempty"`
+	ContentHash string                      `json:"content_hash,omitempty"`
+	Matches     []duplicate.CollectionMatch `json:"matches,omitempty"`
 }
 
 type ImportReview struct {

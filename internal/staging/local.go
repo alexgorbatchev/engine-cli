@@ -170,6 +170,52 @@ func (s *Store) copyLocal(ctx context.Context, id string, source LocalSource, se
 	return &LocalCopy{Item: item, ContentHash: item.ContentHash}, nil
 }
 
+// ResetLocalCopy marks a queue-owned staged reservation as pending again so a
+// changed or damaged copy can be prepared cleanly from its original source.
+func (s *Store) ResetLocalCopy(ctx context.Context, id string) error {
+	if !validID(id) {
+		return fmt.Errorf("invalid staged item ID")
+	}
+	unlock, err := s.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	item, err := s.inspect(ctx, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if item.Owner != OwnerIntake {
+		return fmt.Errorf("staged item %s is not owned by the incoming queue", id)
+	}
+	item.Status = "pending"
+	item.AudioPath = ""
+	item.ContentHash = ""
+	item.Error = ""
+	item.ErrorCode = ""
+	return s.write(ctx, *item)
+}
+
+// MatchesContentHash reports whether a staged item's current audio file still
+// exists and matches expectedHash.
+func (s *Store) MatchesContentHash(ctx context.Context, id, expectedHash string) bool {
+	if !validID(id) || expectedHash == "" {
+		return false
+	}
+	file, err := s.Open(ctx, id, false)
+	if err != nil {
+		return false
+	}
+	digest, err := hashLocalFile(ctx, file)
+	if err != nil {
+		return false
+	}
+	return digest == expectedHash
+}
+
 // reserveLocalCopy requires staging ownership. Callers revalidate after every
 // release; a preliminary ready/pending observation grants no publication right.
 func (s *Store) reserveLocalCopy(ctx context.Context, id string, source LocalSource) (*Item, *LocalCopy, error) {
