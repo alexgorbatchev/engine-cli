@@ -15,8 +15,10 @@ type duplicateListParams struct {
 	Type string `json:"type"`
 }
 type duplicateScanParams struct {
-	IDs  []int64  `json:"ids"`
-	Refs []string `json:"refs"`
+	IDs           []int64  `json:"ids"`
+	Refs          []string `json:"refs"`
+	Playlist      string   `json:"playlist"`
+	UnscannedOnly bool     `json:"unscanned_only"`
 }
 type duplicateInspectParams struct {
 	IDs  []int64  `json:"ids"`
@@ -45,7 +47,13 @@ func (s *Server) duplicateOperations() []operation {
 	return []operation{
 		define("track.duplicate.scan", true, nil, func(ctx context.Context, p duplicateScanParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
-				return duplicate.AudioGroups(ctx, d, s.config.LibraryDir, duplicate.AudioOptions{IDs: p.IDs, Refs: p.Refs, Generate: true})
+				return duplicate.AudioGroups(ctx, d, s.config.LibraryDir, duplicate.AudioOptions{
+					IDs:           p.IDs,
+					Refs:          p.Refs,
+					Playlist:      p.Playlist,
+					UnscannedOnly: p.UnscannedOnly,
+					Generate:      true,
+				})
 			})
 		}),
 		defineCollectionRead("track.duplicate.list", nil, func(ctx context.Context, p duplicateListParams) (any, error) {

@@ -53,8 +53,25 @@ func (s *Server) libraryOperations() []operation {
 		defineCollectionRead("library.verify", nil, func(ctx context.Context, _ emptyParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) { return verify.VerifyLibrary(ctx, d, s.config.LibraryDir) })
 		}),
-		define("library.refresh", true, nil, func(ctx context.Context, _ emptyParams) (any, error) {
-			return s.database(ctx, func(d *sql.DB) (any, error) { return enginesync.SyncLibrary(ctx, d, s.config.LibraryDir) })
+		define("library.refresh", true, nil, func(ctx context.Context, p refreshParams) (any, error) {
+			return s.database(ctx, func(d *sql.DB) (any, error) {
+				opts := enginesync.RefreshOptions{
+					Identifiers:   p.Identifiers,
+					Playlist:      p.Playlist,
+					Policy:        p.Policy,
+					ReplaceFields: p.ReplaceFields,
+					Exclude:       p.Exclude,
+					DryRun:        p.DryRun,
+					PlanToken:     p.PlanToken,
+				}
+				if p.DryRun {
+					return enginesync.PlanRefresh(ctx, d, s.config.LibraryDir, opts)
+				}
+				if p.PlanToken != "" || len(p.Identifiers) > 0 || p.Playlist != "" || p.Policy != "" || len(p.ReplaceFields) > 0 || len(p.Exclude) > 0 {
+					return enginesync.ApplyRefresh(ctx, d, s.config.LibraryDir, opts)
+				}
+				return enginesync.SyncLibrary(ctx, d, s.config.LibraryDir)
+			})
 		}),
 		define("library.sync", true, []string{"source", "destination", "scope"}, func(ctx context.Context, p transfer.Options) (any, error) {
 			p.NoBackup = s.config.NoBackup
@@ -83,9 +100,21 @@ func (s *Server) libraryOperations() []operation {
 			}
 			return recentSyncReport{Runs: runs}, nil
 		}),
-		define("library.prune", true, nil, func(ctx context.Context, _ emptyParams) (any, error) {
+		define("library.prune", true, nil, func(ctx context.Context, p pruneParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
-				return artwork.PruneArtwork(ctx, d, filepath.Join(s.config.LibraryDir, "Artwork"))
+				artDir := filepath.Join(s.config.LibraryDir, "Artwork")
+				opts := artwork.PruneOptions{
+					Exclude:   p.Exclude,
+					DryRun:    p.DryRun,
+					PlanToken: p.PlanToken,
+				}
+				if p.DryRun {
+					return artwork.PlanPrune(ctx, d, artDir, opts)
+				}
+				if p.PlanToken != "" || len(p.Exclude) > 0 {
+					return artwork.ApplyPrune(ctx, d, artDir, opts)
+				}
+				return artwork.PruneArtwork(ctx, d, artDir)
 			})
 		}),
 	}
@@ -104,6 +133,26 @@ type recentSyncParams struct {
 	Destination string `json:"destination"`
 	Limit       int    `json:"limit"`
 }
+
+type refreshParams struct {
+	Identifiers   []string                      `json:"identifiers"`
+	Playlist      string                        `json:"playlist"`
+	Policy        string                        `json:"policy"`
+	ReplaceFields []string                      `json:"replace_fields"`
+	Exclude       []enginesync.RefreshExclusion `json:"exclude"`
+	DryRun        bool                          `json:"dry_run"`
+	PlanToken     string                        `json:"plan_token"`
+}
+
+func (p refreshParams) operationPreview() bool { return p.DryRun }
+
+type pruneParams struct {
+	Exclude   []string `json:"exclude"`
+	DryRun    bool     `json:"dry_run"`
+	PlanToken string   `json:"plan_token"`
+}
+
+func (p pruneParams) operationPreview() bool { return p.DryRun }
 
 type recentSyncReport struct {
 	Runs []state.SyncRun `json:"runs"`

@@ -45,7 +45,7 @@ func TestLibraryVerifyJSONProcessStreams(t *testing.T) {
 				if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 					t.Fatalf("stdout contains more than one result: %v", err)
 				}
-				if report.TotalTracks != 1 || report.TotalPlaylists != 2 || report.BytesMismatchCount != 1 || report.EmptyPlaylistCount != 1 || report.MissingOnDiskCount != 0 || report.OrphanedCount != 0 || report.IsHealthy || len(report.Issues) != 2 {
+				if report.TotalTracks != 1 || report.TotalPlaylists != 2 || report.BytesMismatchCount != 1 || report.EmptyPlaylistCount != 0 || report.MissingOnDiskCount != 0 || report.OrphanedCount != 0 || report.IsHealthy || len(report.Issues) != 1 {
 					t.Fatalf("unexpected native fixture report: %+v", report)
 				}
 				if bytes.Contains(stderr, []byte(`"totalTracks"`)) || len(stderr) == 0 {

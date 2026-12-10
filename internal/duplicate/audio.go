@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/details"
 	"github.com/alexgorbatchev/engine-cli/internal/fingerprint"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
@@ -13,9 +14,11 @@ import (
 )
 
 type AudioOptions struct {
-	IDs      []int64  `json:"ids"`
-	Refs     []string `json:"refs"`
-	Generate bool     `json:"-"`
+	IDs           []int64  `json:"ids"`
+	Refs          []string `json:"refs"`
+	Playlist      string   `json:"playlist"`
+	UnscannedOnly bool     `json:"unscanned_only"`
+	Generate      bool     `json:"-"`
 }
 type AudioItem struct {
 	ID     int64              `json:"id"`
@@ -74,7 +77,23 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 		byID[t.ID] = tracks[i]
 	}
 	ids := o.IDs
-	if len(ids) == 0 {
+	if len(ids) == 0 && o.Playlist != "" {
+		pl, err := db.FindPlaylist(ctx, d, o.Playlist)
+		if err != nil {
+			return nil, err
+		}
+		if pl == nil {
+			return nil, &progress.Error{Code: "playlist_not_found", Cause: fmt.Errorf("playlist %q not found", o.Playlist)}
+		}
+		plTracks, err := db.GetPlaylistTracks(ctx, d, pl.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, pt := range plTracks {
+			ids = append(ids, pt.ID)
+		}
+	}
+	if len(ids) == 0 && o.Playlist == "" {
 		for _, t := range tracks {
 			ids = append(ids, t.ID)
 		}
@@ -82,6 +101,26 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 	index, err := fingerprint.Load(lib)
 	if err != nil {
 		return nil, err
+	}
+	if o.UnscannedOnly && len(ids) > 0 {
+		filtered := make([]int64, 0, len(ids))
+		for _, id := range ids {
+			t, ok := byID[id]
+			if !ok {
+				continue
+			}
+			p := t.Path
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(lib, filepath.FromSlash(p))
+			}
+			if h, hErr := fingerprint.FileHash(ctx, p); hErr == nil {
+				if a, cached := index[h]; cached && a.Profile == fingerprint.Profile {
+					continue
+				}
+			}
+			filtered = append(filtered, id)
+		}
+		ids = filtered
 	}
 	r := &AudioReport{Profile: fingerprint.Profile, Items: []AudioItem{}, Groups: []Group{}, Matches: []AudioMatch{}}
 	available := map[int64]fingerprint.Audio{}

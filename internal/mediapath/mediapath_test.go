@@ -60,6 +60,26 @@ func TestVolumeNotMounted(t *testing.T) {
 	}
 }
 
+func TestVolumeName(t *testing.T) {
+	alex := func(name string) bool { return name == "alex" }
+	for _, test := range []struct{ goos, path, want string }{
+		{"darwin", "/Volumes/DJ SSD/Music/song.mp3", "DJ SSD"},
+		{"linux", "/run/media/alex/USB/song.mp3", "USB"},
+		{"linux", "/media/alex/Sets/song.mp3", "Sets"},
+		{"linux", "/home/alex/Music/song.mp3", ""},
+		{"windows", `D:\Music\song.mp3`, ""},
+	} {
+		t.Run(test.goos+test.path, func(t *testing.T) {
+			if got := volumeName(test.goos, test.path, alex); got != test.want {
+				t.Fatalf("volumeName=%q, want %q", got, test.want)
+			}
+		})
+	}
+	if got := VolumeName(absentVolume(t)); got == "" {
+		t.Fatalf("VolumeName returned empty for absent volume")
+	}
+}
+
 func TestIsUser(t *testing.T) {
 	current, err := user.Current()
 	if err != nil {

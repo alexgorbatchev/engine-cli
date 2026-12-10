@@ -23,6 +23,9 @@ type File struct {
 	Path        string    `json:"path"`
 	Destination string    `json:"destination,omitempty"`
 	Action      string    `json:"action"`
+	Size        int64     `json:"size"`
+	Title       string    `json:"title,omitempty"`
+	Artist      string    `json:"artist,omitempty"`
 	Libraries   []Library `json:"libraries"`
 	Missing     bool      `json:"missing"`
 	Hash        string    `json:"hash"`
@@ -34,6 +37,8 @@ type Plan struct {
 	Path                 string    `json:"path"`
 	Destination          string    `json:"destination,omitempty"`
 	Applicable           bool      `json:"applicable"`
+	RequiredBytes        int64     `json:"required_bytes"`
+	DestinationFreeBytes *uint64   `json:"destination_free_bytes,omitempty"`
 	Files                []File    `json:"files"`
 	AffectedLibraries    []Library `json:"affected_libraries"`
 	UnavailableLibraries []Library `json:"unavailable_libraries"`

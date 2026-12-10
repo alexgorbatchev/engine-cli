@@ -33,6 +33,25 @@ func VolumeNotMounted(path string) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
+// VolumeName returns the display name of the mounted/unmounted volume holding
+// path (for example "DJ SSD" for "/Volumes/DJ SSD/Music/a.mp3" or "D:" on Windows),
+// or "" when path is not on an attached volume root.
+func VolumeName(path string) string {
+	return volumeName(runtime.GOOS, filepath.Clean(path), isUser)
+}
+
+func volumeName(goos, path string, isUser func(string) bool) string {
+	root := volumeRoot(goos, path, isUser)
+	if root == "" {
+		return ""
+	}
+	if goos == "windows" {
+		return strings.TrimSuffix(root, `\`)
+	}
+	parts := strings.Split(strings.TrimRight(root, "/"), "/")
+	return parts[len(parts)-1]
+}
+
 // volumeRoot returns the folder the system creates when it mounts the attached
 // volume holding path, or "" when path is not on one.
 func volumeRoot(goos, path string, isUser func(string) bool) string {

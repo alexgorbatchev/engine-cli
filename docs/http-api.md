@@ -56,7 +56,7 @@ The job result contains `libraries` and `warnings` arrays. Each library has `nam
 
 `GET /v1/library-preferences` returns an array of `{path,name,hidden,retired,instance,engine_uuid,registration}`, with identity fields as described in [library creation and opening](library-opening.md); paths that are not currently readable report `registration: "unavailable"`. Clients resolve a remembered `instance` to its path here and reopen it with `POST /v1/libraries` after a server restart. `PATCH /v1/library-preferences` accepts an absolute `path` and optional `name` and `hidden`. The corresponding catalog operations are `library.preferences.list` and `library.preferences.update`, with effect `state`. Hiding changes only sidebar visibility: discovery still reports the library, its media remains intact, and it still participates in shared-media checks. Updating a cosmetic name does not rename any folder or Engine database.
 
-`library.delete`, `library.move`, and `library.media.aggregate` accept an absolute `path`. First submit `dry_run:true`. Their result includes `action`, `path`, optional `destination`, `applicable`, `files`, `affected_libraries`, `unavailable_libraries`, `warnings`, and `plan_token`. Each file supplies its source, optional destination, action, content hash, missing status, and referencing known libraries. Preview does not create snapshots or history. Apply with `dry_run:false` and the reviewed `plan_token`; changes to files, collections, or options invalidate the token. Normal Engine Desktop protection, safety snapshots, and undo apply to execution.
+`library.delete`, `library.move`, and `library.media.aggregate` accept an absolute `path`. First submit `dry_run:true`. Their result includes `action`, `path`, optional `destination`, `applicable`, `required_bytes`, optional `destination_free_bytes`, `files`, `affected_libraries`, `unavailable_libraries`, `warnings`, and `plan_token`. Each file supplies its source, optional destination, action, `size`, optional `title`/`artist`, content hash, missing status, and referencing known libraries. Preview does not create snapshots or history. Apply with `dry_run:false` and the reviewed `plan_token`; changes to files, collections, or options invalidate the token. Normal Engine Desktop protection, safety snapshots, and undo apply to execution.
 
 - Delete additionally requires `confirm_path` equal to the complete canonical preview path. It removes `.db` files directly in the library root and `Database2/`, plus files under `Artwork/`. Referenced audio is retained unless `delete_media:true`; `keep_shared:true` retains media referenced by another known library. Recovery history, staging data, other files, and unreferenced audio remain in place. This is not recursive folder deletion.
 - Move requires `destination`, an unused path with an existing parent. It moves the complete folder, including its internal media and portable history, preserving collection identity. External audio remains in place. Other libraries referencing media inside the moved folder can lose access; preview lists them. Undo relocates the folder back and refuses an occupied original location, including with force.
@@ -1387,7 +1387,9 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | --- | --- |
 | `migrate.export` | `source?`, `target?`, `playlists?`, `tracks?`, `name?`, `dry_run?`, `plan_token?`, `resume?`; defaults to configured library, `./rekordbox` and the whole library; see Rekordbox export |
 | `migrate.import` | `path`, `name`, `parent?`, `unique_name?`, `missing_media?`, `conflicts?`, `ambiguous?`, `allow_unsupported?`, `dry_run?`, `plan_token?`; see the reviewed Rekordbox import contract below |
-| `library.verify`, `library.refresh`, `library.prune` | `{}` |
+| `library.verify` | `{}`; returns health counts, per-issue metadata (`volume`, `folderPrefix`, `trackTitle`, `trackArtist`, `playlistTitle`, `playlistParent`), external media/unused artwork/non-square/fingerprint/smartlist summary counts, and ignores non-empty playlist folders |
+| `library.refresh` | `identifiers?`, `playlist?`, `policy?` (`fill_empty` or `replace`), `replace_fields?`, `exclude?` (`[{track_id, field}]`), `dry_run?`, `plan_token?`; stale token fails with `refresh_plan_stale` |
+| `library.prune` | `exclude?`, `dry_run?`, `plan_token?`; dry run lists every unused DB row and cache image with byte sizes and thumbnail previews; stale token fails with `prune_plan_stale` |
 | `library.sync` | `source`, `destination`, `scope`, `playlist_map?`, `dry_run?`, `mirror?`, `conflict?`, `conflict_choices?`, `exclude?`, `media?`, `plan_token?` |
 | `library.sync.recent` | `source?`, `destination?`, `limit?` |
 | `library.backup` | `out_dir?`, `label?`, `reason?`; see labelled backups and restore review |
@@ -1414,7 +1416,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `smartlist.rm` | `uuid` |
 | `smartlist.move` | `uuid`, `to`, `before` |
 | `smartlist.convert` | `uuid`, `plan_token`, optional `title` and `parent_id` |
-| `playlist.rm` | `identifier`, `force?` |
+| `playlist.rm` | `identifier` or `identifiers`, `exclude?`, `force?`, `dry_run?`, `plan_token?`; batch dry run reviews empty leaf playlists and apply deletes them atomically under one snapshot and undo record (`playlist_remove_plan_stale` on stale token) |
 | `playlist.move` | `identifier`, `to?`, `before?`; omitted destination moves to root; `before` is a destination sibling playlist identifier or `smart:<UUID>`, omitted appends after all ordinary and Smartlist siblings |
 | `playlist.track.add`, `playlist.track.rm` | `playlist`, `tracks` array |
 | `playlist.track.move` | `from`, `to`, `tracks` array |
@@ -1432,9 +1434,9 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `track.artwork.import` | `identifiers` (1–200), `dry_run?`, `plan_token?`; library covers from each file's embedded art |
 | `track.artwork.write` | Review with `identifiers` (1–200), `artwork_image`, `shape`, `dry_run:true`; apply with only `plan_token` |
 | `track.artwork.apply-album` | `source_id`, `dry_run?`, `plan_token?` |
-| `track.relocate` | `from`, `to` |
+| `track.relocate` | `from` and `to`, or `search_root`, plus `identifiers?`, `exclude?`, `include?`, `dry_run?`, `plan_token?`; dry run checks existence and byte size (`found`, `not_found`, `size_differs`, `ambiguous`); stale token fails with `relocate_plan_stale`, unavailable search folder fails with `search_root_unavailable` |
 | `track.upgrade` | `identifier`, `query?`, `keep_timing?`, `clear_timing?`, acquisition options, `selection_token?`, `candidate_url?`; `dry_run:true` prepares a selected source or `staging_id`; apply with `plan_token`; see upgrade workflow above |
-| `track.artwork.normalize` | `{}` |
+| `track.artwork.normalize` | `exclude?`, `dry_run?`, `plan_token?`; dry run lists every non-square cover with dimensions and before/after thumbnail previews; stale token fails with `artwork_normalize_plan_stale` |
 | `track.duplicate.list` | `type?`: `all` (default), `metadata`, or `filename-len` |
 | `track.duplicate.inspect` | Either `ids` array of positive integers or `refs` array of stable references |
 | `track.duplicate.merge` | `keep`, `remove` array, `performance_from?` |

@@ -20,6 +20,8 @@ type trackPath struct {
 	id     int64
 	stored string
 	path   string
+	title  string
+	artist string
 }
 
 func collection(ctx context.Context, path string, readonly bool) (*sql.DB, error) {
@@ -53,7 +55,7 @@ type pathReader interface {
 }
 
 func readPaths(ctx context.Context, d pathReader, lib string) ([]trackPath, error) {
-	rows, err := d.QueryContext(ctx, "SELECT id,COALESCE(path,'') FROM Track ORDER BY id")
+	rows, err := d.QueryContext(ctx, "SELECT id,COALESCE(path,''),COALESCE(title,''),COALESCE(artist,'') FROM Track ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +63,7 @@ func readPaths(ctx context.Context, d pathReader, lib string) ([]trackPath, erro
 	result := []trackPath{}
 	for rows.Next() {
 		var t trackPath
-		if err = rows.Scan(&t.id, &t.stored); err != nil {
+		if err = rows.Scan(&t.id, &t.stored, &t.title, &t.artist); err != nil {
 			return nil, err
 		}
 		if t.stored == "" {
@@ -127,21 +129,26 @@ func inside(root, path string) bool {
 }
 
 func digest(ctx context.Context, path string) (string, error) {
+	hash, _, err := digestWithSize(ctx, path)
+	return hash, err
+}
+
+func digestWithSize(ctx context.Context, path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return "", &os.PathError{Op: "hash regular file", Path: path, Err: os.ErrInvalid}
+		return "", 0, &os.PathError{Op: "hash regular file", Path: path, Err: os.ErrInvalid}
 	}
 	h := sha256.New()
 	if _, err = io.Copy(h, &contextReader{ctx: ctx, reader: f}); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), info.Size(), nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/playlist"
@@ -19,9 +20,23 @@ type createPlaylistParams struct {
 	Tracks []string `json:"tracks"`
 }
 type removePlaylistParams struct {
-	Identifier string `json:"identifier"`
-	Force      bool   `json:"force"`
+	Identifier  string   `json:"identifier"`
+	Identifiers []string `json:"identifiers"`
+	Exclude     []string `json:"exclude"`
+	Force       bool     `json:"force"`
+	DryRun      bool     `json:"dry_run"`
+	PlanToken   string   `json:"plan_token"`
 }
+
+func (p removePlaylistParams) operationPreview() bool { return p.DryRun }
+
+func (p removePlaylistParams) validate() error {
+	if strings.TrimSpace(p.Identifier) == "" && len(p.Identifiers) == 0 {
+		return fmt.Errorf("identifier or identifiers is required")
+	}
+	return nil
+}
+
 type movePlaylistParams struct {
 	Identifier string `json:"identifier"`
 	To         string `json:"to"`
@@ -82,8 +97,32 @@ func (s *Server) playlistOperations() []operation {
 				return playlist.CreatePlaylistWithTracks(ctx, d, p.Name, p.Parent, p.Folder, p.Tracks)
 			})
 		}),
-		define("playlist.rm", true, []string{"identifier"}, func(ctx context.Context, p removePlaylistParams) (any, error) {
+		define("playlist.rm", true, nil, func(ctx context.Context, p removePlaylistParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
+				if len(p.Identifiers) > 0 || p.DryRun || p.PlanToken != "" {
+					ids := p.Identifiers
+					if len(ids) == 0 && strings.TrimSpace(p.Identifier) != "" {
+						ids = []string{p.Identifier}
+					}
+					opts := playlist.BatchDeleteOptions{
+						Identifiers: ids,
+						Exclude:     p.Exclude,
+						Force:       p.Force,
+						DryRun:      p.DryRun,
+						PlanToken:   p.PlanToken,
+					}
+					if p.DryRun {
+						return playlist.PlanBatchDelete(ctx, d, opts)
+					}
+					res, err := playlist.ApplyBatchDelete(ctx, d, opts)
+					if err != nil {
+						return nil, err
+					}
+					if err := tags.PruneDeletedPlaylists(ctx, d, s.config.LibraryDir); err != nil {
+						return nil, err
+					}
+					return res, nil
+				}
 				deleted, err := playlist.DeletePlaylist(ctx, d, p.Identifier, p.Force)
 				if err != nil {
 					return nil, err

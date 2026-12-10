@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/artwork"
@@ -76,9 +77,39 @@ type moveTrackParams struct {
 func (p moveTrackParams) operationPreview() bool { return p.DryRun }
 
 type relocateParams struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From        string   `json:"from"`
+	To          string   `json:"to"`
+	SearchRoot  string   `json:"search_root"`
+	Identifiers []string `json:"identifiers"`
+	Exclude     []string `json:"exclude"`
+	Include     []string `json:"include"`
+	DryRun      bool     `json:"dry_run"`
+	PlanToken   string   `json:"plan_token"`
 }
+
+func (p relocateParams) operationPreview() bool { return p.DryRun }
+
+func (p relocateParams) validate() error {
+	if strings.TrimSpace(p.SearchRoot) != "" {
+		return nil
+	}
+	if strings.TrimSpace(p.From) == "" {
+		return fmt.Errorf("from is required unless search_root is set")
+	}
+	if strings.TrimSpace(p.To) == "" {
+		return fmt.Errorf("to is required unless search_root is set")
+	}
+	return nil
+}
+
+type artworkNormalizeParams struct {
+	Exclude   []string `json:"exclude"`
+	DryRun    bool     `json:"dry_run"`
+	PlanToken string   `json:"plan_token"`
+}
+
+func (p artworkNormalizeParams) operationPreview() bool { return p.DryRun }
+
 type upgradeParams struct {
 	DryRun             bool    `json:"dry_run"`
 	PlanToken          string  `json:"plan_token"`
@@ -242,16 +273,44 @@ func (s *Server) trackOperations() []operation {
 				return movedTrack{TrackID: t.ID, Path: t.PathString()}, nil
 			})
 		}),
-		define("track.relocate", true, []string{"from", "to"}, func(ctx context.Context, p relocateParams) (any, error) {
+		define("track.relocate", true, nil, func(ctx context.Context, p relocateParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
+				opts := track.RelocateOptions{
+					From:        p.From,
+					To:          p.To,
+					SearchRoot:  p.SearchRoot,
+					Identifiers: p.Identifiers,
+					Exclude:     p.Exclude,
+					Include:     p.Include,
+					DryRun:      p.DryRun,
+					PlanToken:   p.PlanToken,
+				}
+				if p.DryRun {
+					return track.PlanRelocate(ctx, d, s.config.LibraryDir, opts)
+				}
+				if p.PlanToken != "" || strings.TrimSpace(p.SearchRoot) != "" || len(p.Identifiers) > 0 || len(p.Exclude) > 0 || len(p.Include) > 0 {
+					return track.ApplyRelocate(ctx, d, s.config.LibraryDir, opts)
+				}
 				n, err := track.RelocateTracks(ctx, d, p.From, p.To)
 				return map[string]int{"updated": n}, err
 			})
 		}),
 		s.upgradeOperation(),
-		define("track.artwork.normalize", true, nil, func(ctx context.Context, _ emptyParams) (any, error) {
+		define("track.artwork.normalize", true, nil, func(ctx context.Context, p artworkNormalizeParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
-				return artwork.NormalizeArtwork(ctx, d, s.config.LibraryDir, filepath.Join(s.config.LibraryDir, "Artwork"))
+				artDir := filepath.Join(s.config.LibraryDir, "Artwork")
+				opts := artwork.NormalizeOptions{
+					Exclude:   p.Exclude,
+					DryRun:    p.DryRun,
+					PlanToken: p.PlanToken,
+				}
+				if p.DryRun {
+					return artwork.PlanNormalize(ctx, d, artDir, opts)
+				}
+				if p.PlanToken != "" || len(p.Exclude) > 0 {
+					return artwork.ApplyNormalize(ctx, d, artDir, opts)
+				}
+				return artwork.NormalizeArtwork(ctx, d, s.config.LibraryDir, artDir)
 			})
 		}),
 	}

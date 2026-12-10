@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/alexgorbatchev/engine-cli/internal/diskspace"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
@@ -112,7 +113,7 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 			f.IDs = append(f.IDs, t.id)
 			continue
 		}
-		f := &File{Path: t.path, IDs: []int64{t.id}, Libraries: shared[t.path], Action: "keep"}
+		f := &File{Path: t.path, IDs: []int64{t.id}, Title: t.title, Artist: t.artist, Libraries: shared[t.path], Action: "keep"}
 		if f.Libraries == nil {
 			f.Libraries = []Library{}
 		}
@@ -137,7 +138,7 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 				f.Destination = filepath.Join(p.Destination, rel)
 			}
 		}
-		f.Hash, err = digest(ctx, t.path)
+		f.Hash, f.Size, err = digestWithSize(ctx, t.path)
 		if os.IsNotExist(err) {
 			f.Missing = true
 			f.Action = "keep"
@@ -171,6 +172,9 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 	affected := map[string]Library{}
 	for _, f := range byPath {
 		p.Files = append(p.Files, *f)
+		if f.Action == "copy" || f.Action == "move" {
+			p.RequiredBytes += f.Size
+		}
 		if (opts.Action == "delete" && opts.DeleteMedia) || (opts.Action == "aggregate" && !inside(path, f.Path)) || (opts.Action == "move" && inside(path, f.Path)) {
 			for _, lib := range f.Libraries {
 				affected[lib.Path] = lib
@@ -209,6 +213,17 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 	}
 	sum := sha256.Sum256(input)
 	p.PlanToken = hex.EncodeToString(sum[:])
+	// Query destination free space after hashing the plan token so background OS
+	// free-space drift never invalidates a reviewed plan.
+	freeTarget := path
+	if opts.Action == "move" && p.Destination != "" {
+		freeTarget = filepath.Dir(p.Destination)
+	}
+	if opts.Action == "aggregate" || opts.Action == "move" {
+		if avail, availErr := diskspace.Available(freeTarget); availErr == nil {
+			p.DestinationFreeBytes = &avail
+		}
+	}
 	return p, nil
 }
 

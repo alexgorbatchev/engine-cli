@@ -72,6 +72,15 @@ func TestAPIDuplicateReadOperations(t *testing.T) {
 	if !ok || len(tracks) != 2 {
 		t.Fatalf("inspected tracks=%+v", job)
 	}
+	// Resolve via track refs as well (covers refs branch in duplicate.go)
+	listJob := runAPIJob(t, s, "track.list", `{}`)
+	listed := listJob["result"].([]any)
+	if ref, ok := listed[0].(map[string]any)["ref"].(string); ok && ref != "" {
+		refJob := runAPIJob(t, s, "track.duplicate.inspect", `{"refs":["`+ref+`"]}`)
+		if got, ok := refJob["result"].([]any); !ok || len(got) != 1 {
+			t.Fatalf("ref inspect=%+v", refJob)
+		}
+	}
 	first, ok := tracks[0].(map[string]any)
 	if !ok || first["has_cues"] != true || first["id"] != float64(1) {
 		t.Fatalf("comparison data=%+v", tracks[0])
@@ -97,6 +106,10 @@ func TestAPIAudioPreview(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(lib, ".engine-cli", "fingerprints")); !os.IsNotExist(err) {
 		t.Fatalf("preview wrote cache: %v", err)
 	}
+	scanJob := runAPIJob(t, s, "track.duplicate.scan", `{"unscanned_only":true}`)
+	if scanJob["state"] != "succeeded" {
+		t.Fatalf("unscanned_only scan: %v", scanJob)
+	}
 }
 
 func TestAPIDuplicateAndUpgradeParameterValidation(t *testing.T) {
@@ -105,6 +118,8 @@ func TestAPIDuplicateAndUpgradeParameterValidation(t *testing.T) {
 		{"track.duplicate.inspect", `{"ids":[]}`},
 		{"track.duplicate.inspect", `{"ids":[0]}`},
 		{"track.duplicate.inspect", `{"ids":[-1]}`},
+		{"track.duplicate.inspect", `{"ids":[1],"refs":["trk_1"]}`},
+		{"track.duplicate.inspect", `{"refs":["bad-ref"]}`},
 		{"track.upgrade", `{"identifier":"1","keep_timing":true,"clear_timing":true}`},
 	} {
 		w := requestAPI(t, s, http.MethodPost, "/v1/operations/"+tt.name, tt.body)
