@@ -10,17 +10,19 @@ import (
 )
 
 // TreeNode is an ordinary playlist or a saved Smartlist in native sibling order.
-// Playlists carry id and trackCount; Smartlists carry uuid and readOnly and have no children.
+// Playlists carry id and trackCount (and subtreeTrackCount when they have children);
+// Smartlists carry uuid and readOnly (and optional trackCount when rules evaluate) and have no children.
 type TreeNode struct {
-	Kind          string     `json:"kind"`
-	ID            int64      `json:"id,omitempty"`
-	UUID          string     `json:"uuid,omitempty"`
-	Title         string     `json:"title"`
-	ParentID      int64      `json:"parentId"`
-	TrackCount    *int       `json:"trackCount,omitempty"`
-	ReadOnly      *bool      `json:"readOnly,omitempty"`
-	TagPlaylistID string     `json:"tagPlaylistId,omitempty"`
-	Children      []TreeNode `json:"children,omitempty"`
+	Kind              string     `json:"kind"`
+	ID                int64      `json:"id,omitempty"`
+	UUID              string     `json:"uuid,omitempty"`
+	Title             string     `json:"title"`
+	ParentID          int64      `json:"parentId"`
+	TrackCount        *int       `json:"trackCount,omitempty"`
+	SubtreeTrackCount *int       `json:"subtreeTrackCount,omitempty"`
+	ReadOnly          *bool      `json:"readOnly,omitempty"`
+	TagPlaylistID     string     `json:"tagPlaylistId,omitempty"`
+	Children          []TreeNode `json:"children,omitempty"`
 }
 
 // TreeIssue names a saved Smartlist that could not be placed, with a stable code.
@@ -70,6 +72,28 @@ func markTagPlaylistNodes(nodes []TreeNode, managed map[int64]string) {
 	}
 }
 
+// MarkSmartlistCounts annotates Smartlist nodes with their evaluated match counts.
+func MarkSmartlistCounts(tree *Tree, counts map[string]int) {
+	if tree == nil || len(counts) == 0 {
+		return
+	}
+	markSmartlistCountNodes(tree.Nodes, counts)
+}
+
+func markSmartlistCountNodes(nodes []TreeNode, counts map[string]int) {
+	for i := range nodes {
+		if nodes[i].Kind == db.TreeNodeSmartlist {
+			if count, ok := counts[nodes[i].UUID]; ok {
+				c := count
+				nodes[i].TrackCount = &c
+			}
+		}
+		if len(nodes[i].Children) > 0 {
+			markSmartlistCountNodes(nodes[i].Children, counts)
+		}
+	}
+}
+
 func treeNodes(native []db.TreeNode) []TreeNode {
 	nodes := make([]TreeNode, 0, len(native))
 	for _, node := range native {
@@ -77,6 +101,10 @@ func treeNodes(native []db.TreeNode) []TreeNode {
 		if node.Kind == db.TreeNodePlaylist {
 			count := node.TrackCount
 			value.TrackCount = &count
+			if node.SubtreeTrackCount != nil {
+				sub := *node.SubtreeTrackCount
+				value.SubtreeTrackCount = &sub
+			}
 			if len(node.Children) > 0 {
 				value.Children = treeNodes(node.Children)
 			}

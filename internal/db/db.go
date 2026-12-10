@@ -584,35 +584,42 @@ func DeletePlaylist(ctx context.Context, database *sql.DB, id int64, force bool)
 
 // AddTrackToPlaylist adds a track to a playlist, maintaining the linked list in PlaylistEntity.
 func AddTrackToPlaylist(ctx context.Context, database Executor, listID int64, trackID int64) (int64, error) {
+	id, _, err := AddTrackToPlaylistChecked(ctx, database, listID, trackID)
+	return id, err
+}
+
+// AddTrackToPlaylistChecked adds a track to a playlist and reports whether a new
+// PlaylistEntity row was inserted (false when the track was already a member).
+func AddTrackToPlaylistChecked(ctx context.Context, database Executor, listID int64, trackID int64) (int64, bool, error) {
 	if database == nil {
-		return 0, fmt.Errorf("database cannot be nil")
+		return 0, false, fmt.Errorf("database cannot be nil")
 	}
 	if connection, ok := database.(*sql.DB); ok {
 		tx, err := connection.BeginTx(ctx, nil)
 		if err != nil {
-			return 0, fmt.Errorf("starting membership insertion: %w", err)
+			return 0, false, fmt.Errorf("starting membership insertion: %w", err)
 		}
 		defer tx.Rollback()
-		id, err := addTrackToPlaylist(ctx, tx, listID, trackID)
+		id, added, err := addTrackToPlaylistChecked(ctx, tx, listID, trackID)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if err := tx.Commit(); err != nil {
-			return 0, fmt.Errorf("committing membership insertion: %w", err)
+			return 0, false, fmt.Errorf("committing membership insertion: %w", err)
 		}
-		return id, nil
+		return id, added, nil
 	}
-	return addTrackToPlaylist(ctx, database, listID, trackID)
+	return addTrackToPlaylistChecked(ctx, database, listID, trackID)
 }
 
-func addTrackToPlaylist(ctx context.Context, database Executor, listID int64, trackID int64) (int64, error) {
+func addTrackToPlaylistChecked(ctx context.Context, database Executor, listID int64, trackID int64) (int64, bool, error) {
 	var pExists bool
 	err := database.QueryRowContext(ctx, "SELECT 1 FROM Playlist WHERE id = ?", listID).Scan(&pExists)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return 0, fmt.Errorf("playlist ID %d not found", listID)
+			return 0, false, &progress.Error{Code: "playlist_not_found", Cause: fmt.Errorf("playlist ID %d not found", listID)}
 		}
-		return 0, fmt.Errorf("checking playlist %d: %w", listID, err)
+		return 0, false, fmt.Errorf("checking playlist %d: %w", listID, err)
 	}
 
 	var originID int64
@@ -620,44 +627,44 @@ func addTrackToPlaylist(ctx context.Context, database Executor, listID int64, tr
 	err = database.QueryRowContext(ctx, "SELECT originTrackId, originDatabaseUuid FROM Track WHERE id = ?", trackID).Scan(&originID, &originUUID)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return 0, fmt.Errorf("track ID %d not found", trackID)
+			return 0, false, &progress.Error{Code: "track_not_found", Cause: fmt.Errorf("track ID %d not found", trackID)}
 		}
-		return 0, fmt.Errorf("checking track %d: %w", trackID, err)
+		return 0, false, fmt.Errorf("checking track %d: %w", trackID, err)
 	}
 
 	// Check if already in playlist
 	var existingEntityID int64
 	err = database.QueryRowContext(ctx, "SELECT id FROM PlaylistEntity WHERE listId = ? AND trackId = ? AND databaseUuid = ?", listID, originID, originUUID).Scan(&existingEntityID)
 	if err == nil {
-		return existingEntityID, nil // already present
+		return existingEntityID, false, nil // already present
 	} else if err != sql.ErrNoRows {
-		return 0, fmt.Errorf("checking existing playlist entity: %w", err)
+		return 0, false, fmt.Errorf("checking existing playlist entity: %w", err)
 	}
 
 	// Find the current tail entity (where nextEntityId = 0 or last entity by id)
 	var tailID int64
 	err = database.QueryRowContext(ctx, "SELECT id FROM PlaylistEntity WHERE listId = ? AND (nextEntityId = 0 OR nextEntityId IS NULL) ORDER BY id DESC LIMIT 1", listID).Scan(&tailID)
 	if err != nil && err != sql.ErrNoRows {
-		return 0, fmt.Errorf("finding playlist tail: %w", err)
+		return 0, false, fmt.Errorf("finding playlist tail: %w", err)
 	}
 
 	res, err := database.ExecContext(ctx, "INSERT INTO PlaylistEntity (listId, trackId, databaseUuid, nextEntityId, membershipReference) VALUES (?, ?, ?, 0, 0)", listID, originID, originUUID)
 	if err != nil {
-		return 0, fmt.Errorf("inserting playlist entity: %w", err)
+		return 0, false, fmt.Errorf("inserting playlist entity: %w", err)
 	}
 
 	newID, err := res.LastInsertId()
 	if err != nil {
-		return 0, fmt.Errorf("getting inserted entity id: %w", err)
+		return 0, false, fmt.Errorf("getting inserted entity id: %w", err)
 	}
 
 	if tailID > 0 && tailID != newID {
 		if _, err := database.ExecContext(ctx, "UPDATE PlaylistEntity SET nextEntityId = ? WHERE id = ?", newID, tailID); err != nil {
-			return 0, fmt.Errorf("linking playlist tail: %w", err)
+			return 0, false, fmt.Errorf("linking playlist tail: %w", err)
 		}
 	}
 
-	return newID, nil
+	return newID, true, nil
 }
 
 // RemoveTrackFromPlaylist removes a track from a playlist and relinks adjacent PlaylistEntities.
@@ -684,7 +691,7 @@ func removeTrackFromPlaylist(ctx context.Context, database Executor, listID int6
 	WHERE pe.listId=? AND t.id=?`, listID, trackID).Scan(&entityID, &nextEntityID)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return fmt.Errorf("track ID %d not found in playlist %d", trackID, listID)
+			return &progress.Error{Code: "track_not_in_playlist", Cause: fmt.Errorf("track ID %d not found in playlist %d", trackID, listID)}
 		}
 		return fmt.Errorf("checking track in playlist: %w", err)
 	}
@@ -709,24 +716,35 @@ func removeTrackFromPlaylist(ctx context.Context, database Executor, listID int6
 
 // MoveTrackInPlaylist moves a track membership from srcListID to dstListID.
 func MoveTrackInPlaylist(ctx context.Context, database *sql.DB, srcListID int64, dstListID int64, trackID int64) error {
+	_, _, err := MoveTrackInPlaylistChecked(ctx, database, srcListID, dstListID, trackID)
+	return err
+}
+
+// MoveTrackInPlaylistChecked moves a track from srcListID to dstListID and reports
+// whether membership changed and whether the track was already in dstListID.
+func MoveTrackInPlaylistChecked(ctx context.Context, database *sql.DB, srcListID int64, dstListID int64, trackID int64) (bool, bool, error) {
 	if srcListID == dstListID {
-		return nil
+		return false, true, nil
 	}
 	if database == nil {
-		return fmt.Errorf("database cannot be nil")
+		return false, false, fmt.Errorf("database cannot be nil")
 	}
 	tx, err := database.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("starting membership move: %w", err)
+		return false, false, fmt.Errorf("starting membership move: %w", err)
 	}
 	defer tx.Rollback()
 	if err := removeTrackFromPlaylist(ctx, tx, srcListID, trackID); err != nil {
-		return fmt.Errorf("removing from source playlist: %w", err)
+		return false, false, fmt.Errorf("removing from source playlist: %w", err)
 	}
-	if _, err := AddTrackToPlaylist(ctx, tx, dstListID, trackID); err != nil {
-		return fmt.Errorf("adding to destination playlist: %w", err)
+	_, added, err := addTrackToPlaylistChecked(ctx, tx, dstListID, trackID)
+	if err != nil {
+		return false, false, fmt.Errorf("adding to destination playlist: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return true, !added, nil
 }
 
 // InsertTrack inserts a new Track record into the Track table and returns its ID.

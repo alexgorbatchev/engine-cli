@@ -12,11 +12,22 @@ import (
 
 // PlaylistNode represents a tree node in a playlist/folder hierarchy.
 type PlaylistNode struct {
-	ID         int64          `json:"id"`
-	Title      string         `json:"title"`
-	ParentID   int64          `json:"parentId"`
-	TrackCount int            `json:"trackCount"`
-	Children   []PlaylistNode `json:"children,omitempty"`
+	ID                int64          `json:"id"`
+	Title             string         `json:"title"`
+	ParentID          int64          `json:"parentId"`
+	TrackCount        int            `json:"trackCount"`
+	SubtreeTrackCount *int           `json:"subtreeTrackCount,omitempty"`
+	Children          []PlaylistNode `json:"children,omitempty"`
+}
+
+// CreatedPlaylist reports a newly created playlist or folder and any tracks
+// added atomically at creation time.
+type CreatedPlaylist struct {
+	ID           int64   `json:"id"`
+	Title        string  `json:"title"`
+	ParentListID int64   `json:"parentListId"`
+	IsFolder     bool    `json:"isFolder"`
+	TrackIDs     []int64 `json:"track_ids,omitempty"`
 }
 
 // PlaylistDetails contains comprehensive metadata and track list for a single playlist.
@@ -41,12 +52,20 @@ func GetPlaylistHierarchy(ctx context.Context, database *sql.DB) ([]PlaylistNode
 	}
 
 	trackCounts := make(map[int64]int)
+	trackSets := make(map[int64]map[int64]struct{})
 	for _, pl := range allLists {
 		tracks, err := db.GetPlaylistTracks(ctx, database, pl.ID)
 		if err != nil {
 			return nil, fmt.Errorf("fetching tracks for playlist %d: %w", pl.ID, err)
 		}
 		trackCounts[pl.ID] = len(tracks)
+		if len(tracks) > 0 {
+			set := make(map[int64]struct{}, len(tracks))
+			for _, tr := range tracks {
+				set[tr.ID] = struct{}{}
+			}
+			trackSets[pl.ID] = set
+		}
 	}
 
 	// Build parent -> children map
@@ -55,23 +74,41 @@ func GetPlaylistHierarchy(ctx context.Context, database *sql.DB) ([]PlaylistNode
 		childrenMap[pl.ParentListID] = append(childrenMap[pl.ParentListID], pl)
 	}
 
-	var buildTree func(parentID int64) []PlaylistNode
-	buildTree = func(parentID int64) []PlaylistNode {
+	var buildTree func(parentID int64) ([]PlaylistNode, map[int64]struct{})
+	buildTree = func(parentID int64) ([]PlaylistNode, map[int64]struct{}) {
 		var nodes []PlaylistNode
+		combined := make(map[int64]struct{})
 		for _, child := range childrenMap[parentID] {
+			subNodes, childTracks := buildTree(child.ID)
+			nodeTracks := make(map[int64]struct{}, len(trackSets[child.ID])+len(childTracks))
+			for id := range trackSets[child.ID] {
+				nodeTracks[id] = struct{}{}
+				combined[id] = struct{}{}
+			}
+			for id := range childTracks {
+				nodeTracks[id] = struct{}{}
+				combined[id] = struct{}{}
+			}
+			var subtreeCount *int
+			if len(subNodes) > 0 {
+				total := len(nodeTracks)
+				subtreeCount = &total
+			}
 			node := PlaylistNode{
-				ID:         child.ID,
-				Title:      child.Title,
-				ParentID:   child.ParentListID,
-				TrackCount: trackCounts[child.ID],
-				Children:   buildTree(child.ID),
+				ID:                child.ID,
+				Title:             child.Title,
+				ParentID:          child.ParentListID,
+				TrackCount:        trackCounts[child.ID],
+				SubtreeTrackCount: subtreeCount,
+				Children:          subNodes,
 			}
 			nodes = append(nodes, node)
 		}
-		return nodes
+		return nodes, combined
 	}
 
-	return buildTree(0), nil
+	nodes, _ := buildTree(0)
+	return nodes, nil
 }
 
 // InspectPlaylist returns detailed information and track list for a playlist (by ID or title).
@@ -112,12 +149,33 @@ func InspectPlaylist(ctx context.Context, database *sql.DB, idOrTitle string) (*
 
 // CreatePlaylist creates a new playlist or folder.
 func CreatePlaylist(ctx context.Context, database *sql.DB, title string, parentIdentifier string, isFolder bool) (*db.Playlist, error) {
+	created, err := CreatePlaylistWithTracks(ctx, database, title, parentIdentifier, isFolder, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &db.Playlist{
+		ID:           created.ID,
+		Title:        created.Title,
+		ParentListID: created.ParentListID,
+		IsFolder:     created.IsFolder,
+	}, nil
+}
+
+// CreatePlaylistWithTracks creates a new playlist or folder and optionally populates it
+// with the specified tracks in requested order inside a single transaction.
+func CreatePlaylistWithTracks(ctx context.Context, database *sql.DB, title string, parentIdentifier string, isFolder bool, trackIdentifiers []string) (*CreatedPlaylist, error) {
 	if database == nil {
 		return nil, fmt.Errorf("database cannot be nil")
 	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return nil, fmt.Errorf("playlist title cannot be empty")
+	}
+	if isFolder && len(trackIdentifiers) > 0 {
+		return nil, &progress.Error{
+			Code:  "invalid_request",
+			Cause: fmt.Errorf("folder playlists cannot be created with tracks"),
+		}
 	}
 
 	var parentID int64
@@ -127,21 +185,62 @@ func CreatePlaylist(ctx context.Context, database *sql.DB, title string, parentI
 			return nil, fmt.Errorf("resolving parent playlist %q: %w", parentIdentifier, err)
 		}
 		if parentPL == nil {
-			return nil, fmt.Errorf("parent playlist %q not found", parentIdentifier)
+			return nil, &progress.Error{
+				Code:  "playlist_not_found",
+				Cause: fmt.Errorf("parent playlist %q not found", parentIdentifier),
+			}
 		}
 		parentID = parentPL.ID
 	}
 
-	id, err := db.CreatePlaylist(ctx, database, title, parentID, isFolder)
+	resolvedIDs := make([]int64, 0, len(trackIdentifiers))
+	seen := make(map[int64]struct{}, len(trackIdentifiers))
+	for _, identifier := range trackIdentifiers {
+		tr, err := db.FindTrack(ctx, database, identifier)
+		if err != nil {
+			return nil, fmt.Errorf("finding track %q: %w", identifier, err)
+		}
+		if tr == nil {
+			return nil, &progress.Error{
+				Code:  "track_not_found",
+				Cause: fmt.Errorf("track %q not found in collection", identifier),
+			}
+		}
+		if _, dup := seen[tr.ID]; dup {
+			continue
+		}
+		seen[tr.ID] = struct{}{}
+		resolvedIDs = append(resolvedIDs, tr.ID)
+	}
+
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("starting playlist creation: %w", err)
+	}
+	defer tx.Rollback()
+
+	id, err := db.CreatePlaylist(ctx, tx, title, parentID, isFolder)
 	if err != nil {
 		return nil, err
 	}
 
-	return &db.Playlist{
+	for i, trackID := range resolvedIDs {
+		if _, _, err := db.AddTrackToPlaylistChecked(ctx, tx, id, trackID); err != nil {
+			return nil, err
+		}
+		progress.Item(ctx, "playlist.create", i+1, len(resolvedIDs))
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing playlist creation: %w", err)
+	}
+
+	return &CreatedPlaylist{
 		ID:           id,
 		Title:        title,
 		ParentListID: parentID,
 		IsFolder:     isFolder,
+		TrackIDs:     resolvedIDs,
 	}, nil
 }
 

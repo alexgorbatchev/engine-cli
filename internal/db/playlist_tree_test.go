@@ -123,8 +123,9 @@ func TestReadPlaylistTreeNodeDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	houseSubtree := 2
 	want := []TreeNode{
-		{Kind: TreeNodePlaylist, ID: 1, Title: "House", Children: []TreeNode{
+		{Kind: TreeNodePlaylist, ID: 1, Title: "House", SubtreeTrackCount: &houseSubtree, Children: []TreeNode{
 			{Kind: TreeNodeSmartlist, UUID: "a", Title: "Saved A", ParentID: 1},
 			{Kind: TreeNodeSmartlist, UUID: "b", Title: "Saved B", ParentID: 1, ReadOnly: true},
 			{Kind: TreeNodePlaylist, ID: 2, Title: "Deep", ParentID: 1, TrackCount: 2, Children: []TreeNode{}},

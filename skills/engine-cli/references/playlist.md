@@ -38,6 +38,7 @@ Inserts a new record into Playlist table in Database2/m.db under optional parent
 - `--folder` (bool; default `false`): Create a folder container instead of a regular playlist.
 - `--help, -h` (bool; default `false`): help for create.
 - `--parent, -p` (string; default ``): Parent playlist or folder numeric ID.
+- `--tracks` (stringSlice; default `[]`): Optional ordered track IDs or stored paths to add atomically to the new playlist.
 
 ## `engine-cli playlist export`
 

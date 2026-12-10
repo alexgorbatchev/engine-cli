@@ -60,3 +60,15 @@ func (batchCustomTagsParams) operationLimits() map[string]int {
 func (batchAssignCustomTagsParams) operationLimits() map[string]int {
 	return itemLimits(tags.MaxBatchTracks, "tracks")
 }
+
+func (createPlaylistParams) operationLimits() map[string]int {
+	return itemLimits(track.MaxMetadataBatch, "tracks")
+}
+
+func (membershipParams) operationLimits() map[string]int {
+	return itemLimits(track.MaxMetadataBatch, "tracks")
+}
+
+func (moveMembershipParams) operationLimits() map[string]int {
+	return itemLimits(track.MaxMetadataBatch, "tracks")
+}

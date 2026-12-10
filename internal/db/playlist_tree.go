@@ -15,14 +15,17 @@ const (
 )
 
 // TreeNode is one ordinary playlist or saved Smartlist in native sibling order.
-// Playlist nodes carry ID and TrackCount; Smartlist nodes carry UUID and are leaves.
+// Playlist nodes carry ID and TrackCount; folders (playlists with children) also carry
+// SubtreeTrackCount for the deduplicated tracks across their descendant playlists.
+// Smartlist nodes carry UUID and are leaves.
 type TreeNode struct {
-	Kind       string
-	ID         int64
-	UUID       string
-	Title      string
-	ParentID   int64
-	TrackCount int
+	Kind              string
+	ID                int64
+	UUID              string
+	Title             string
+	ParentID          int64
+	TrackCount        int
+	SubtreeTrackCount *int
 	// ReadOnly marks a Smartlist whose rule document Engine DJ Desktop does not edit.
 	ReadOnly bool
 	Children []TreeNode
@@ -66,7 +69,7 @@ func ReadPlaylistTree(ctx context.Context, database *sql.DB) (*PlaylistTree, err
 	if err != nil {
 		return nil, err
 	}
-	counts, err := playlistTrackCounts(ctx, tx)
+	counts, memberships, err := playlistTrackMemberships(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -88,25 +91,35 @@ func ReadPlaylistTree(ctx context.Context, database *sql.DB) (*PlaylistTree, err
 	if err != nil {
 		return nil, err
 	}
-	return buildPlaylistTree(playlists, paths, counts, saved, issues)
+	return buildPlaylistTree(playlists, paths, counts, memberships, saved, issues)
 }
 
-func playlistTrackCounts(ctx context.Context, tx *sql.Tx) (map[int64]int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT listId, COUNT(*) FROM PlaylistEntity GROUP BY listId`)
+type trackOriginKey struct {
+	trackID int64
+	dbUUID  string
+}
+
+func playlistTrackMemberships(ctx context.Context, tx *sql.Tx) (map[int64]int, map[int64]map[trackOriginKey]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT listId, trackId, COALESCE(databaseUuid, '') FROM PlaylistEntity`)
 	if err != nil {
-		return nil, fmt.Errorf("counting playlist tracks: %w", err)
+		return nil, nil, fmt.Errorf("counting playlist tracks: %w", err)
 	}
 	defer rows.Close()
 	counts := make(map[int64]int)
+	memberships := make(map[int64]map[trackOriginKey]struct{})
 	for rows.Next() {
-		var id int64
-		var count int
-		if err := rows.Scan(&id, &count); err != nil {
-			return nil, err
+		var listID, trackID int64
+		var dbUUID string
+		if err := rows.Scan(&listID, &trackID, &dbUUID); err != nil {
+			return nil, nil, err
 		}
-		counts[id] = count
+		counts[listID]++
+		if memberships[listID] == nil {
+			memberships[listID] = make(map[trackOriginKey]struct{})
+		}
+		memberships[listID][trackOriginKey{trackID: trackID, dbUUID: dbUUID}] = struct{}{}
 	}
-	return counts, rows.Err()
+	return counts, memberships, rows.Err()
 }
 
 func smartlistTreeRows(ctx context.Context, tx *sql.Tx) ([]smartlistTreeRow, error) {
@@ -149,7 +162,7 @@ func smartlistRulesEditable(rules string) bool {
 	return version == "1" || version == "2"
 }
 
-func buildPlaylistTree(playlists []playlistRow, paths map[int64]string, counts map[int64]int, saved []smartlistTreeRow, detected []SmartlistIssue) (*PlaylistTree, error) {
+func buildPlaylistTree(playlists []playlistRow, paths map[int64]string, counts map[int64]int, memberships map[int64]map[trackOriginKey]struct{}, saved []smartlistTreeRow, detected []SmartlistIssue) (*PlaylistTree, error) {
 	tree := &PlaylistTree{Nodes: []TreeNode{}, Issues: []TreeIssue{}}
 	flagged := make(map[string]string, len(detected))
 	for _, issue := range detected {
@@ -225,25 +238,48 @@ func buildPlaylistTree(playlists []playlistRow, paths map[int64]string, counts m
 	for _, p := range playlists {
 		byID[p.ID] = p
 	}
-	var build func(parent int64) ([]TreeNode, error)
-	build = func(parent int64) ([]TreeNode, error) {
+	var build func(parent int64) ([]TreeNode, map[trackOriginKey]struct{}, error)
+	build = func(parent int64) ([]TreeNode, map[trackOriginKey]struct{}, error) {
 		order, err := siblingOrder(playlists, parent)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		nodes := []TreeNode{}
+		combined := make(map[trackOriginKey]struct{})
 		for _, id := range order {
 			nodes = append(nodes, smartlistNodes(parent, id)...)
-			children, err := build(id)
+			children, childTracks, err := build(id)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
+			}
+			nodeTracks := make(map[trackOriginKey]struct{}, len(memberships[id])+len(childTracks))
+			for key := range memberships[id] {
+				nodeTracks[key] = struct{}{}
+				combined[key] = struct{}{}
+			}
+			for key := range childTracks {
+				nodeTracks[key] = struct{}{}
+				combined[key] = struct{}{}
 			}
 			p := byID[id]
-			nodes = append(nodes, TreeNode{Kind: TreeNodePlaylist, ID: p.ID, Title: p.Title, ParentID: p.ParentListID, TrackCount: counts[p.ID], Children: children})
+			var subtreeCount *int
+			if len(children) > 0 {
+				total := len(nodeTracks)
+				subtreeCount = &total
+			}
+			nodes = append(nodes, TreeNode{
+				Kind:              TreeNodePlaylist,
+				ID:                p.ID,
+				Title:             p.Title,
+				ParentID:          p.ParentListID,
+				TrackCount:        counts[p.ID],
+				SubtreeTrackCount: subtreeCount,
+				Children:          children,
+			})
 		}
-		return append(nodes, smartlistNodes(parent, 0)...), nil
+		return append(nodes, smartlistNodes(parent, 0)...), combined, nil
 	}
-	nodes, err := build(0)
+	nodes, _, err := build(0)
 	if err != nil {
 		return nil, err
 	}

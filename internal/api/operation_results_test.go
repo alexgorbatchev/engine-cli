@@ -31,9 +31,9 @@ func TestMutationsReportOperationResults(t *testing.T) {
 		operation, body, want string
 	}{
 		{"track.update", `{"identifier":"5","title":"Renamed"}`, `{"track_id":5}`},
-		{"playlist.track.add", `{"playlist":"3","tracks":["6","5"]}`, `[{"playlist_id":3,"track_id":6},{"playlist_id":3,"track_id":5}]`},
-		{"playlist.track.move", `{"from":"3","to":"2","tracks":["6"]}`, `[{"from_playlist_id":3,"to_playlist_id":2,"track_id":6}]`},
-		{"playlist.track.rm", `{"playlist":"2","tracks":["6"]}`, `[{"playlist_id":2,"track_id":6}]`},
+		{"playlist.track.add", `{"playlist":"3","tracks":["6","5"]}`, `{"playlist_id":3,"playlist_title":"Other","changed":2,"already_present":0,"failed":0,"items":[{"identifier":"6","playlist_id":3,"track_id":6,"title":"Loose","status":"added"},{"identifier":"5","playlist_id":3,"track_id":5,"title":"Renamed","status":"added"}]}`},
+		{"playlist.track.move", `{"from":"3","to":"2","tracks":["6"]}`, `{"from_playlist_id":3,"from_playlist_title":"Other","to_playlist_id":2,"to_playlist_title":"Nested","changed":1,"already_present":0,"failed":0,"items":[{"identifier":"6","from_playlist_id":3,"to_playlist_id":2,"track_id":6,"title":"Loose","status":"moved"}]}`},
+		{"playlist.track.rm", `{"playlist":"2","tracks":["6"]}`, `{"playlist_id":2,"playlist_title":"Nested","changed":1,"already_present":0,"failed":0,"items":[{"identifier":"6","playlist_id":2,"track_id":6,"title":"Loose","status":"removed"}]}`},
 		{"track.move", `{"identifier":"5","destination":"` + filepath.Join(lib, "moved") + `/"}`, `{"track_id":5,"path":"moved/imported.mp3"}`},
 		{"track.add", `{"paths":["` + added + `"],"to_playlist":"2"}`, `[{"track_id":7,"path":"added.mp3","playlist_id":2,"moved":false}]`},
 		{"track.add", `{"paths":["` + outside + `"],"move":true}`, `[{"track_id":8,"path":"Music/outside.mp3","moved":true}]`},

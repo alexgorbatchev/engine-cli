@@ -61,8 +61,8 @@ func TestGetTreeJSONByKind(t *testing.T) {
 	text := string(encoded)
 	for _, fragment := range []string{
 		`"nodes":[{"kind":"smartlist","uuid":"before-root","title":"before-root","parentId":0,"readOnly":false}`,
-		`{"kind":"playlist","id":4,"title":"Sets","parentId":0,"trackCount":0,"children":[{"kind":"smartlist","uuid":"destination-tail","title":"destination-tail","parentId":4,"readOnly":true}]}`,
-		`{"kind":"playlist","id":5,"title":"House2","parentId":1,"trackCount":0,"children":`,
+		`{"kind":"playlist","id":4,"title":"Sets","parentId":0,"trackCount":0,"subtreeTrackCount":0,"children":[{"kind":"smartlist","uuid":"destination-tail","title":"destination-tail","parentId":4,"readOnly":true}]}`,
+		`{"kind":"playlist","id":5,"title":"House2","parentId":1,"trackCount":0,"subtreeTrackCount":0,"children":`,
 		`"issues":[{"uuid":"before-house","title":"before-house","code":"next_path_unresolved"}]`,
 	} {
 		if !strings.Contains(text, fragment) {

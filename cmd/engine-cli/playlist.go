@@ -158,6 +158,7 @@ In AGENT=1 mode, displays a compact indented list.`,
 func newPlaylistCreateCommand() *cobra.Command {
 	var parentFlag string
 	var folderFlag bool
+	var tracksFlag []string
 
 	cmd := &cobra.Command{
 		Use:   "create <name>",
@@ -168,6 +169,7 @@ Arguments:
   <name>   The title for the new playlist or folder.`,
 		Example: `  engine-cli playlist create "Deep House"
   engine-cli playlist create "Afro House" --parent 2
+  engine-cli playlist create "Friday Peak" --tracks 1,2,3
   engine-cli playlist create "Genres" --folder`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -190,7 +192,7 @@ Arguments:
 			}
 			defer database.Close()
 
-			created, err := playlist.CreatePlaylist(cmd.Context(), database, args[0], parentFlag, folderFlag)
+			created, err := playlist.CreatePlaylistWithTracks(cmd.Context(), database, args[0], parentFlag, folderFlag, tracksFlag)
 			if err != nil {
 				return err
 			}
@@ -206,9 +208,16 @@ Arguments:
 				cmd.Printf("title: %s\n", created.Title)
 				cmd.Printf("parent_id: %d\n", created.ParentListID)
 				cmd.Printf("is_folder: %t\n", created.IsFolder)
+				if len(created.TrackIDs) > 0 {
+					cmd.Printf("added_tracks: %d\n", len(created.TrackIDs))
+				}
 				return nil
 			}
 
+			if len(created.TrackIDs) > 0 {
+				cmd.Printf("[OK] Created %s %q [id:%d tracks:%d]\n", kind, created.Title, created.ID, len(created.TrackIDs))
+				return nil
+			}
 			cmd.Printf("[OK] Created %s %q [id:%d]\n", kind, created.Title, created.ID)
 			return nil
 		},
@@ -216,6 +225,7 @@ Arguments:
 
 	cmd.Flags().StringVarP(&parentFlag, "parent", "p", "", "Parent playlist or folder numeric ID")
 	cmd.Flags().BoolVar(&folderFlag, "folder", false, "Create a folder container instead of a regular playlist")
+	cmd.Flags().StringSliceVar(&tracksFlag, "tracks", nil, "Optional ordered track IDs or stored paths to add atomically to the new playlist")
 
 	return cmd
 }

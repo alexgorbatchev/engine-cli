@@ -31,17 +31,6 @@ func newAddedTrack(r *track.AddTrackResult) addedTrack {
 	return added
 }
 
-type membershipChange struct {
-	PlaylistID int64 `json:"playlist_id"`
-	TrackID    int64 `json:"track_id"`
-}
-
-type membershipMove struct {
-	FromPlaylistID int64 `json:"from_playlist_id"`
-	ToPlaylistID   int64 `json:"to_playlist_id"`
-	TrackID        int64 `json:"track_id"`
-}
-
 // UpgradedTrack reports where replacement audio was installed and what it cleared.
 type UpgradedTrack struct {
 	TrackID            int64                    `json:"track_id"`

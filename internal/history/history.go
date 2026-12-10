@@ -322,6 +322,7 @@ func runLocked(ctx context.Context, lib, dir, operation, undoOf string, scope Sc
 	r.mu.Lock()
 	workspaces := r.workspaces
 	leftCollection := r.leftCollection
+	discardIfUnchanged := r.discardIfUnchanged
 	smartlistUUID := r.smartlistUUID
 	r.mu.Unlock()
 	if leftCollection && scope.capturesDatabases() && sameDatabases(e.Before, e.After) {
@@ -330,9 +331,10 @@ func runLocked(ctx context.Context, lib, dir, operation, undoOf string, scope Sc
 		}
 	}
 	// Refusals and failures confined to retryable workspaces have no library change to undo.
-	if runErr != nil && onlyWorkspaceChanges(e, workspaces) {
+	// Explicit no-op operations (such as adding already-present tracks) also leave no history.
+	if (runErr != nil || discardIfUnchanged) && onlyWorkspaceChanges(e, workspaces) {
 		if err = discard(dir, e); err != nil {
-			return nil, errors.Join(runErr, fmt.Errorf("discarding history of a failed operation: %w", err))
+			return nil, errors.Join(runErr, fmt.Errorf("discarding history of an unchanged operation: %w", err))
 		}
 		return nil, runErr
 	}

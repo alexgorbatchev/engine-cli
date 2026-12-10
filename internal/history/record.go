@@ -10,13 +10,27 @@ import (
 
 type recorderKey struct{}
 type recorder struct {
-	mu               sync.Mutex
-	entry            *Entry
-	dir              string
-	workspaces       []string
-	recoveryRequired bool
-	leftCollection   bool
-	smartlistUUID    string
+	mu                 sync.Mutex
+	entry              *Entry
+	dir                string
+	workspaces         []string
+	recoveryRequired   bool
+	leftCollection     bool
+	discardIfUnchanged bool
+	smartlistUUID      string
+}
+
+// DiscardIfUnchanged tells history to drop the entry on success when the
+// operation left every database and tracked file unchanged (for example a
+// membership add whose tracks were already in the playlist).
+func DiscardIfUnchanged(ctx context.Context) {
+	r, _ := ctx.Value(recorderKey{}).(*recorder)
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.discardIfUnchanged = true
+	r.mu.Unlock()
 }
 
 // NameSmartlist records the identity selected by the operation. History reads

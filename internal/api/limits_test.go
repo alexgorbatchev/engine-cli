@@ -46,7 +46,11 @@ func TestCatalogPublishesBatchLimits(t *testing.T) {
 		"track.tags.edit":                 {"edits": 200},
 		"track.suggest":                   {"tracks": 500, "playlists": 500},
 		"track.inspect":                   {"ids": 500, "refs": 500},
+		"playlist.create":                 {"tracks": 500},
 		"playlist.inspect":                {"ids": 500, "refs": 500},
+		"playlist.track.add":              {"tracks": 500},
+		"playlist.track.move":             {"tracks": 500},
+		"playlist.track.rm":               {"tracks": 500},
 		"track.custom-tags.batch-inspect": {"tracks": 500},
 		"track.custom-tags.batch-update":  {"tracks": 500},
 	}

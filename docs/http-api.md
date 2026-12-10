@@ -1184,7 +1184,7 @@ Libraries using a native schema without the optional `Smartlist` table retain or
 
 `playlist.tree` accepts no parameters and reads ordinary playlists, membership counts and saved Smartlists from one read-only snapshot. It returns `{nodes,issues}`. `nodes` is the root folder's children in native sibling order: each Smartlist chain appears immediately before the ordinary sibling its last row names in `nextPlaylistPath`, and a chain whose last row names no successor ends its folder.
 
-Each node has `kind`, `title` and `parentId`. Playlist nodes (`kind:"playlist"`) add `id`, `trackCount` and, when they have children, `children`. Smartlist nodes (`kind:"smartlist"`) add `uuid`, the stored `listUuid`, and `readOnly`, which is true when Engine DJ would not edit the rule document: its `rv` is not the integer 1 or 2. Rules that are not a JSON document are also reported read-only; what Desktop shows for them has not been observed. Rules with a later `v` do not make a list read-only; Desktop skips them when reading. Smartlists are leaves; their rules and membership are not returned.
+Each node has `kind`, `title` and `parentId`. Playlist nodes (`kind:"playlist"`) add `id`, `trackCount` and, when they have children, `subtreeTrackCount` (the deduplicated count of tracks across the folder and its descendant ordinary playlists) and `children`. Smartlist nodes (`kind:"smartlist"`) add `uuid`, the stored `listUuid`, `readOnly`, which is true when Engine DJ would not edit the rule document: its `rv` is not the integer 1 or 2, and `trackCount` when its rules can be evaluated. Rules that are not a JSON document are also reported read-only; what Desktop shows for them has not been observed. Rules with a later `v` do not make a list read-only; Desktop skips them when reading. Smartlists are leaves; their rules and membership are not returned.
 
 A saved Smartlist whose links do not resolve is left out of `nodes` and listed in `issues` as `{uuid,title,code}`, so the rest of the tree stays usable. Codes are the detector's: `parent_path_unresolved`, `next_path_unresolved`, `sibling_link_invalid` (including a healthy row whose chain passes through a damaged one), `sibling_cycle` and `identity_invalid`. The read never repairs them; `library.smartlist-repair.preview` reviews a repair. A library without a `Smartlist` table returns only playlists. Like other collection reads, a pending Smartlist repair refuses with `smartlist_repair_pending`. `playlist.list` is unchanged and lists ordinary playlists only.
 
@@ -1276,8 +1276,9 @@ Mutation results report what the operation changed, not the changed tracks. Engi
 | `track.move` | `{"track_id":5,"path":"moved/song.mp3"}` with the stored path |
 | `track.upgrade` | `{"track_id":5,"path":"…","original_path":"…","timing_cleared":false,"reanalysis_required":true}` |
 | `track.tags.update`, `track.artwork.embed` | Each file report carries `track_id`, `original_path`, and the tool `result`; `path` is the stored path the collection points to, unchanged by the in-place write |
-| `playlist.track.add`, `playlist.track.rm` | `[{"playlist_id":3,"track_id":5}]` |
-| `playlist.track.move` | `[{"from_playlist_id":3,"to_playlist_id":2,"track_id":5}]` |
+| `playlist.create` | `{"id":4,"title":"Friday Peak","parentListId":0,"isFolder":false,"track_ids":[1,2]}`; `track_ids` is omitted when created without `tracks` |
+| `playlist.track.add`, `playlist.track.rm` | `{"playlist_id":3,"playlist_title":"Peak Time","changed":1,"already_present":0,"failed":0,"items":[{"identifier":"5","playlist_id":3,"track_id":5,"title":"Night Drive","status":"added"}]}`; continues past per-track failures (`status:"failed"` with `error_code` and `error`) and skips creating an undo history entry when `changed` is `0` |
+| `playlist.track.move` | `{"from_playlist_id":3,"from_playlist_title":"To Sort","to_playlist_id":2,"to_playlist_title":"Peak Time","changed":1,"already_present":0,"failed":0,"items":[{"identifier":"5","from_playlist_id":3,"to_playlist_id":2,"track_id":5,"title":"Night Drive","status":"moved"}]}`; continues past per-track failures and skips creating an undo history entry when `changed` is `0` |
 | `playlist.reorder` (apply) | `{"playlist_id":3,"track_ids":[6,5,7]}`; track IDs follow the resulting saved order |
 | `session.import` (apply) | `{"playlist_id":3,"name":"Friday","track_ids":[5,6],"imported_count":2,"duplicate_count":1,"skipped_count":0}` |
 | `playlist.import` (apply) | `{"playlist_id":3,"track_ids":[5,6],"imported_count":2,"duplicate_count":1,"skipped_count":0}` |
@@ -1379,7 +1380,7 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `playlist.inspect`, `track.inspect` | Either `ids` (array of 1–500 positive numeric IDs) or `refs` (array of stable references) |
 | `system.check` | `checks?` (array; omitted or empty runs all supported checks) |
 | `system.volumes` | `{}`; returns `{volumes:[{path,name,removable,free_bytes}]}`: attached drives first by name, then the system volume; `free_bytes` is `null` when unreadable. macOS lists `/` and drives under `/Volumes`, Linux `/` and drives under `/media`, `/run/media` and `/mnt`, Windows fixed and removable drive letters with their labels |
-| `playlist.create` | `name`, `parent?`, `folder?` |
+| `playlist.create` | `name`, `parent?`, `folder?`, `tracks?` (1–500 ordered track selectors, disallowed with `folder:true`) |
 | `playlist.import` | `path`, `name`, `parent?`, `unique_name?`, `encoding?`, `skip_missing?`, `dry_run?`, `plan_token?`; see the reviewed import contract below |
 | `playlist.export` | `identifier` and `path`, or `folder` with `identifiers?`, `tracks?`, `name?`, `source?` and `resume_names?`; `encoding?`, `path_mode?`, `skip_unavailable?`, `dry_run?`, `plan_token?`; see the reviewed export contract below |
 | `session.list` | `{}`; see play history below |

@@ -8,13 +8,15 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/playlist"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/smartlist"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
 )
 
 type createPlaylistParams struct {
-	Name   string `json:"name"`
-	Parent string `json:"parent"`
-	Folder bool   `json:"folder"`
+	Name   string   `json:"name"`
+	Parent string   `json:"parent"`
+	Folder bool     `json:"folder"`
+	Tracks []string `json:"tracks"`
 }
 type removePlaylistParams struct {
 	Identifier string `json:"identifier"`
@@ -64,6 +66,7 @@ func (s *Server) playlistOperations() []operation {
 					return nil, err
 				}
 				playlist.MarkTagPlaylists(tree, managed)
+				playlist.MarkSmartlistCounts(tree, s.smartlistMatchCounts(ctx, d, tree.Nodes))
 				return tree, nil
 			})
 		}),
@@ -75,7 +78,9 @@ func (s *Server) playlistOperations() []operation {
 			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.RenamePlaylist(ctx, d, p.Identifier, p.Title) })
 		}),
 		define("playlist.create", true, []string{"name"}, func(ctx context.Context, p createPlaylistParams) (any, error) {
-			return s.database(ctx, func(d *sql.DB) (any, error) { return playlist.CreatePlaylist(ctx, d, p.Name, p.Parent, p.Folder) })
+			return s.database(ctx, func(d *sql.DB) (any, error) {
+				return playlist.CreatePlaylistWithTracks(ctx, d, p.Name, p.Parent, p.Folder, p.Tracks)
+			})
 		}),
 		define("playlist.rm", true, []string{"identifier"}, func(ctx context.Context, p removePlaylistParams) (any, error) {
 			return s.database(ctx, func(d *sql.DB) (any, error) {
@@ -105,16 +110,29 @@ func (s *Server) playlistOperations() []operation {
 				if err := s.rejectTagPlaylistEdit(ctx, d, p.To); err != nil {
 					return nil, err
 				}
-				return batch(ctx, "playlist.track.move", p.Tracks, func(ctx context.Context, id string) (membershipMove, error) {
-					from, to, tr, err := playlist.MoveTrackBetweenPlaylists(ctx, d, p.From, p.To, id)
-					if err != nil {
-						return membershipMove{}, err
-					}
-					return membershipMove{FromPlaylistID: from.ID, ToPlaylistID: to.ID, TrackID: tr.ID}, nil
-				})
+				return playlist.MoveTracksBetweenPlaylists(ctx, d, p.From, p.To, p.Tracks)
 			})
 		}),
 	}...)
+}
+
+func (s *Server) smartlistMatchCounts(ctx context.Context, d *sql.DB, nodes []playlist.TreeNode) map[string]int {
+	counts := make(map[string]int)
+	var visit func(items []playlist.TreeNode)
+	visit = func(items []playlist.TreeNode) {
+		for _, node := range items {
+			if node.Kind == db.TreeNodeSmartlist && node.UUID != "" {
+				if ids, err := smartlist.MatchingIDs(ctx, d, node.UUID, s.config.LibraryDir); err == nil {
+					counts[node.UUID] = len(ids)
+				}
+			}
+			if len(node.Children) > 0 {
+				visit(node.Children)
+			}
+		}
+	}
+	visit(nodes)
+	return counts
 }
 
 func (s *Server) rejectTagPlaylistEdit(ctx context.Context, d *sql.DB, identifier string) error {
@@ -141,17 +159,10 @@ func (s *Server) membershipOperation(name string) operation {
 			if err := s.rejectTagPlaylistEdit(ctx, d, p.Playlist); err != nil {
 				return nil, err
 			}
-			return batch(ctx, name, p.Tracks, func(ctx context.Context, id string) (membershipChange, error) {
-				run := playlist.AddTrackToPlaylist
-				if name == "playlist.track.rm" {
-					run = playlist.RemoveTrackFromPlaylist
-				}
-				pl, tr, err := run(ctx, d, p.Playlist, id)
-				if err != nil {
-					return membershipChange{}, err
-				}
-				return membershipChange{PlaylistID: pl.ID, TrackID: tr.ID}, nil
-			})
+			if name == "playlist.track.rm" {
+				return playlist.RemoveTracksFromPlaylist(ctx, d, p.Playlist, p.Tracks)
+			}
+			return playlist.AddTracksToPlaylist(ctx, d, p.Playlist, p.Tracks)
 		})
 	})
 }
