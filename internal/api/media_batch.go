@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
+	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
@@ -164,6 +165,50 @@ func runMediaBatch(ctx context.Context, p mediaSelection, phase string, stopOnRe
 
 type mediaEffectKey struct{}
 
+// precheckAudioPath classifies existing non-audio paths immediately, and missing
+// paths immediately when running the real tool binary (skipping the subprocess).
+// When a test supplies a mock ToolRunner, missing paths fall through to the
+// runner and are only classified if the runner fails.
+func (s *Server) precheckAudioPath(path string) error {
+	if _, err := os.Stat(path); err == nil || s.config.ToolRunner == nil {
+		return track.ClassifyAudioPath(path)
+	}
+	return nil
+}
+
+// tagLookupItem runs a read-only online lookup via tag-track --dry-run and
+// returns per-field suggestions without modifying any file.
+func (s *Server) lookupTagSelection(ctx context.Context, p mediaSelection, opts acquire.TagOptions) (any, error) {
+	opts.Lookup = acquire.LookupReplace
+	opts.DryRun = true
+	runOne := func(ctx context.Context, field, item string) (any, error) {
+		path := item
+		if field != "path" {
+			var err error
+			path, err = s.mediaPath(ctx, mediaParams{
+				Identifier: mapValue(field, "identifier", item),
+				StagingID:  mapValue(field, "staging_id", item),
+			})
+			if err != nil {
+				return nil, err
+			}
+		} else if err := s.precheckAudioPath(path); err != nil {
+			return nil, err
+		}
+		res, err := s.toolClient().Tags(ctx, "update", path, "", opts)
+		if err != nil && field == "path" {
+			if classErr := track.ClassifyAudioPath(path); classErr != nil {
+				return nil, classErr
+			}
+		}
+		return res, err
+	}
+	if !p.isBatch() {
+		return runOne(ctx, p.field(), p.items()[0])
+	}
+	return runMediaBatch(ctx, p, "track.tags.lookup", true, runOne)
+}
+
 func (s *Server) tagItem(ctx context.Context, field, item, action string, opts acquire.TagOptions) (any, error) {
 	client := s.toolClient()
 	if action == "inspect" {
@@ -171,11 +216,32 @@ func (s *Server) tagItem(ctx context.Context, field, item, action string, opts a
 		var err error
 		if field != "path" {
 			path, err = s.mediaPath(ctx, mediaParams{Identifier: mapValue(field, "identifier", item), StagingID: mapValue(field, "staging_id", item)})
+		} else if err = s.precheckAudioPath(path); err != nil {
+			return nil, err
 		}
 		if err != nil {
 			return nil, err
 		}
-		return client.Tags(ctx, action, path, "", opts)
+		res, err := client.Tags(ctx, action, path, "", opts)
+		if err != nil {
+			if field == "path" {
+				if classErr := track.ClassifyAudioPath(path); classErr != nil {
+					return nil, classErr
+				}
+			}
+			return res, err
+		}
+		if field == "path" && res != nil && len(res.Results) > 0 && res.Results[0].Inspection != nil {
+			if colID, colErr := s.collectionPath(ctx, path); colErr == nil && colID != "" {
+				if idVal, parseErr := strconv.ParseInt(colID, 10, 64); parseErr == nil {
+					res.Results[0].Inspection.TrackID = idVal
+					if title, tErr := s.collectionTrackTitle(ctx, idVal); tErr == nil {
+						res.Results[0].Inspection.TrackTitle = title
+					}
+				}
+			}
+		}
+		return res, nil
 	}
 	if field == "path" {
 		path, err := filepath.EvalSymlinks(item)
@@ -302,6 +368,23 @@ func (s *Server) stagedPath(ctx context.Context, path string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+func (s *Server) collectionTrackTitle(ctx context.Context, trackID int64) (string, error) {
+	val, err := history.ReadSmartlistSafe(ctx, s.config.LibraryDir, func(ctx context.Context) (string, error) {
+		found, err := s.withDatabase(ctx, true, func(d *sql.DB) (any, error) {
+			t, err := db.ReadTrackByID(ctx, d, trackID)
+			if err != nil || t == nil {
+				return "", err
+			}
+			return t.Title.String, nil
+		})
+		if err != nil {
+			return "", err
+		}
+		return found.(string), nil
+	})
+	return val, err
 }
 
 func (s *Server) mediaPathsEffect(ctx context.Context, paths []string) (string, error) {

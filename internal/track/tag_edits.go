@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,11 +29,14 @@ var TagEditFields = []string{"title", "artist", "album", "genre", "date", "comme
 
 // TagEdit is one file's requested values. A nil field is left alone; an empty
 // string clears it. Each file carries its own values, so one Title is never
-// written to several files. Take names fields whose file value is copied into
-// the track's own info instead, such as the file's artist into the track's
-// artist; a field is either set in the file or taken from it, never both.
+// written to several files. Exactly one of Identifier, Path, or StagingID
+// selects the file. Take names fields whose file value is copied into the
+// track's own info instead, such as the file's artist into the track's artist;
+// a field is either set in the file or taken from it, never both.
 type TagEdit struct {
-	Identifier string   `json:"identifier"`
+	Identifier string   `json:"identifier,omitempty"`
+	Path       string   `json:"path,omitempty"`
+	StagingID  string   `json:"staging_id,omitempty"`
 	Title      *string  `json:"title,omitempty"`
 	Artist     *string  `json:"artist,omitempty"`
 	Album      *string  `json:"album,omitempty"`
@@ -40,6 +44,17 @@ type TagEdit struct {
 	Date       *string  `json:"date,omitempty"`
 	Comment    *string  `json:"comment,omitempty"`
 	Take       []string `json:"take,omitempty"`
+}
+
+// Key returns the selector identifying this edit in request and plan maps.
+func (e TagEdit) Key() string {
+	if e.Identifier != "" {
+		return e.Identifier
+	}
+	if e.Path != "" {
+		return e.Path
+	}
+	return e.StagingID
 }
 
 func (e TagEdit) value(field string) *string {
@@ -70,6 +85,7 @@ type TagChange struct {
 type TagEditFile struct {
 	Identifier string      `json:"identifier"`
 	TrackID    int64       `json:"track_id,omitempty"`
+	StagingID  string      `json:"staging_id,omitempty"`
 	Title      string      `json:"title,omitempty"`
 	Path       string      `json:"path,omitempty"`
 	Changes    []TagChange `json:"changes"`
@@ -79,18 +95,21 @@ type TagEditFile struct {
 	Error        string      `json:"error,omitempty"`
 	ErrorCode    string      `json:"error_code,omitempty"`
 	observed     string
+	resolvedPath string
+	collectionID string
 }
 
 // TagEditPlan is Engine's review of a reviewed tag edit: each file's before
 // and after values read from the file itself. Applying requires its token.
 type TagEditPlan struct {
-	Files         []TagEditFile `json:"files"`
-	ChangedFiles  int           `json:"changed_files"`
-	ChangedFields int           `json:"changed_fields"`
-	ClearedFields int           `json:"cleared_fields"`
-	ChangedTracks int           `json:"changed_tracks"`
-	CanApply      bool          `json:"can_apply"`
-	PlanToken     string        `json:"plan_token"`
+	Files              []TagEditFile `json:"files"`
+	ChangedFiles       int           `json:"changed_files"`
+	ChangedFields      int           `json:"changed_fields"`
+	ClearedFields      int           `json:"cleared_fields"`
+	ChangedTracks      int           `json:"changed_tracks"`
+	IncludesCollection bool          `json:"includes_collection"`
+	CanApply           bool          `json:"can_apply"`
+	PlanToken          string        `json:"plan_token"`
 }
 
 // TagEditResult reports an applied edit per file from the plan it applied.
@@ -124,27 +143,50 @@ type TagEditOptions struct {
 	AutoInstall bool
 	Runner      func(context.Context, string, ...string) ([]byte, error)
 	syncDir     func(string) error
+	// Optional resolvers for loose paths and staged files.
+	ResolveCollectionPath   func(context.Context, string) (string, error)
+	ResolveStagedPath       func(context.Context, string) (string, error)
+	ResolveStagedID         func(context.Context, string) (string, error)
+	TagStaged               func(context.Context, string, string, acquire.TagOptions) error
+	RequireCollectionEffect func(context.Context) error
 }
 
 // ValidateTagEdits checks the request before any file is read.
 func ValidateTagEdits(edits []TagEdit) error {
 	if len(edits) == 0 {
-		return fmt.Errorf("edits must name at least one track")
+		return fmt.Errorf("edits must name at least one file")
 	}
 	if len(edits) > MaxTagEdits {
 		return &progress.Error{Code: "batch_limit_exceeded", Cause: fmt.Errorf("edits accepts at most %d files", MaxTagEdits)}
 	}
 	seen := map[string]bool{}
 	for _, edit := range edits {
-		if strings.TrimSpace(edit.Identifier) == "" {
-			return fmt.Errorf("every edit needs an identifier")
+		selectors := 0
+		if strings.TrimSpace(edit.Identifier) != "" {
+			selectors++
 		}
-		if seen[edit.Identifier] {
-			return fmt.Errorf("track %q is edited twice", edit.Identifier)
+		if strings.TrimSpace(edit.Path) != "" {
+			selectors++
 		}
-		seen[edit.Identifier] = true
+		if strings.TrimSpace(edit.StagingID) != "" {
+			selectors++
+		}
+		if selectors == 0 {
+			return fmt.Errorf("every edit needs an identifier, path, or staging_id")
+		}
+		if selectors > 1 {
+			return fmt.Errorf("every edit needs only one of identifier, path, or staging_id")
+		}
+		key := edit.Key()
+		if seen[key] {
+			return fmt.Errorf("file %q is edited twice", key)
+		}
+		seen[key] = true
 		if date := edit.Date; date != nil && *date != "" && !validTagDate(*date) {
 			return &progress.Error{Code: "invalid_tag_date", Cause: fmt.Errorf("date %q must be YYYY, YYYY-MM or YYYY-MM-DD", *date)}
+		}
+		if edit.StagingID != "" && len(edit.Take) > 0 {
+			return fmt.Errorf("take is supported only for collection tracks")
 		}
 		for i, field := range edit.Take {
 			if !slices.Contains(TagEditFields, field) {
@@ -154,7 +196,7 @@ func ValidateTagEdits(edits []TagEdit) error {
 				return fmt.Errorf("take names %q twice", field)
 			}
 			if edit.value(field) != nil {
-				return fmt.Errorf("track %q both sets and takes %s; choose one", edit.Identifier, field)
+				return fmt.Errorf("file %q both sets and takes %s; choose one", key, field)
 			}
 		}
 	}
@@ -233,7 +275,7 @@ func PreviewTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, opts TagEd
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		file := TagEditFile{Identifier: edit.Identifier, Changes: []TagChange{}, TrackChanges: []TagChange{}}
+		file := TagEditFile{Identifier: edit.Key(), Path: edit.Path, StagingID: edit.StagingID, Changes: []TagChange{}, TrackChanges: []TagChange{}}
 		if err := planTagEdit(ctx, d, client, edit, opts, &file); err != nil {
 			// A missing tool fails the whole review: no file can be read.
 			if code := progress.ErrorCode(err); code == "tool_unavailable" || code == "tool_outdated" || code == "tool_install_failed" {
@@ -243,9 +285,13 @@ func PreviewTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, opts TagEd
 		}
 		if len(file.TrackChanges) > 0 {
 			plan.ChangedTracks++
+			plan.IncludesCollection = true
 		}
 		if len(file.Changes) > 0 {
 			plan.ChangedFiles++
+			if file.TrackID > 0 {
+				plan.IncludesCollection = true
+			}
 			plan.ChangedFields += len(file.Changes)
 			for _, change := range file.Changes {
 				if change.After == "" {
@@ -266,25 +312,87 @@ func PreviewTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, opts TagEd
 }
 
 func planTagEdit(ctx context.Context, d *sql.DB, client acquire.Client, edit TagEdit, opts TagEditOptions, file *TagEditFile) error {
-	t, err := db.FindTrack(ctx, d, edit.Identifier)
-	if err != nil {
-		return err
-	}
-	if t == nil {
-		return &progress.Error{Code: "not_found", Cause: fmt.Errorf("track %q not found", edit.Identifier)}
-	}
-	file.TrackID, file.Title, file.Path = t.ID, t.Title.String, t.PathString()
-	path, err := originalUpgradePath(t, opts.Library)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return &progress.Error{Code: "file_not_found", Cause: err}
+	var t *db.Track
+	var path string
+	switch {
+	case edit.Identifier != "":
+		if d == nil {
+			return &progress.Error{Code: "library_not_found", Cause: fmt.Errorf("a library is required to edit collection tracks")}
 		}
-		return err
+		var err error
+		t, err = db.FindTrack(ctx, d, edit.Identifier)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return &progress.Error{Code: "not_found", Cause: fmt.Errorf("track %q not found", edit.Identifier)}
+		}
+		file.TrackID, file.Title, file.Path, file.collectionID = t.ID, t.Title.String, t.PathString(), edit.Identifier
+		path, err = originalUpgradePath(t, opts.Library)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return &progress.Error{Code: "file_not_found", Cause: err}
+			}
+			return err
+		}
+	case edit.StagingID != "":
+		if opts.ResolveStagedID == nil {
+			return fmt.Errorf("staged files cannot be edited in this context")
+		}
+		var err error
+		path, err = opts.ResolveStagedID(ctx, edit.StagingID)
+		if err != nil {
+			return err
+		}
+		file.StagingID, file.Path = edit.StagingID, path
+	default:
+		if err := ClassifyAudioPath(edit.Path); err != nil {
+			return err
+		}
+		realPath, err := filepath.EvalSymlinks(edit.Path)
+		if err != nil {
+			return err
+		}
+		absPath, err := filepath.Abs(realPath)
+		if err != nil {
+			return err
+		}
+		path = absPath
+		file.Path = edit.Path
+		if opts.ResolveCollectionPath != nil && d != nil {
+			colID, err := opts.ResolveCollectionPath(ctx, path)
+			if err != nil {
+				return err
+			}
+			if colID != "" {
+				found, err := db.FindTrack(ctx, d, colID)
+				if err != nil {
+					return err
+				}
+				if found != nil {
+					t = found
+					file.TrackID, file.Title, file.collectionID = found.ID, found.Title.String, colID
+				}
+			}
+		}
+		if t == nil && opts.ResolveStagedPath != nil {
+			stagedID, err := opts.ResolveStagedPath(ctx, path)
+			if err != nil {
+				return err
+			}
+			if stagedID != "" {
+				file.StagingID = stagedID
+			}
+		}
+		if t == nil && len(edit.Take) > 0 {
+			return fmt.Errorf("take is supported only for collection tracks")
+		}
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
+	file.resolvedPath = path
 	file.observed = fmt.Sprintf("%s:%d:%d", path, info.Size(), info.ModTime().UnixNano())
 	result, err := client.Tags(ctx, "inspect", path, "", acquire.TagOptions{AutoInstall: opts.AutoInstall})
 	if err != nil {
@@ -294,22 +402,27 @@ func planTagEdit(ctx context.Context, d *sql.DB, client acquire.Client, edit Tag
 	if inspection == nil {
 		return fmt.Errorf("tag-track returned no inspection")
 	}
+	if file.Title == "" {
+		file.Title = inspection.Title
+	}
 	current := map[string]string{"title": inspection.Title, "artist": inspection.Artist, "album": inspection.Album, "genre": inspection.Genre, "date": inspection.Date, "comment": inspection.Comment}
 	for _, field := range TagEditFields {
 		if value := edit.value(field); value != nil && *value != current[field] {
 			file.Changes = append(file.Changes, TagChange{Field: field, Before: current[field], After: *value})
 		}
 	}
-	for _, field := range TagEditFields {
-		if !slices.Contains(edit.Take, field) {
-			continue
-		}
-		after, err := takenValue(field, current[field])
-		if err != nil {
-			return err
-		}
-		if before := trackValue(t, field); before != after {
-			file.TrackChanges = append(file.TrackChanges, TagChange{Field: trackField(field), Before: before, After: after})
+	if t != nil {
+		for _, field := range TagEditFields {
+			if !slices.Contains(edit.Take, field) {
+				continue
+			}
+			after, err := takenValue(field, current[field])
+			if err != nil {
+				return err
+			}
+			if before := trackValue(t, field); before != after {
+				file.TrackChanges = append(file.TrackChanges, TagChange{Field: trackField(field), Before: before, After: after})
+			}
 		}
 	}
 	return nil
@@ -409,14 +522,36 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 			result.Status = "cancelled"
 			return result, err
 		}
-		_, err = UpdateFileTags(itemCtx, d, opts.Library, file.Identifier, FileTagOptions{Options: options, Runner: opts.Runner, syncDir: opts.syncDir})
+		switch {
+		case file.TrackID > 0 && d != nil:
+			if opts.RequireCollectionEffect != nil {
+				err = opts.RequireCollectionEffect(ctx)
+			}
+			if err == nil {
+				targetID := file.collectionID
+				if targetID == "" {
+					targetID = strconv.FormatInt(file.TrackID, 10)
+				}
+				_, err = UpdateFileTags(itemCtx, d, opts.Library, targetID, FileTagOptions{Options: options, Runner: opts.Runner, syncDir: opts.syncDir})
+			}
+		case file.StagingID != "":
+			if opts.TagStaged == nil {
+				err = fmt.Errorf("staged files cannot be written in this context")
+			} else {
+				err = opts.TagStaged(itemCtx, file.StagingID, "update", options)
+			}
+		default:
+			_, err = UpdateUnmanagedFileTags(itemCtx, file.resolvedPath, FileTagOptions{Options: options, Runner: opts.Runner, syncDir: opts.syncDir})
+		}
 		finish()
 		if err != nil {
 			file.Error, file.ErrorCode = err.Error(), progress.ErrorCode(err)
 			result.Failed++
 		} else {
 			result.Succeeded++
-			result.TrackIDs = append(result.TrackIDs, file.TrackID)
+			if file.TrackID > 0 {
+				result.TrackIDs = append(result.TrackIDs, file.TrackID)
+			}
 		}
 		result.Files = append(result.Files, file)
 		done++
@@ -429,7 +564,10 @@ func ApplyTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, token string
 			return result, err
 		}
 	}
-	saveErr := takeTrackValues(ctx, d, plan, result)
+	var saveErr error
+	if d != nil && plan.ChangedTracks > 0 {
+		saveErr = takeTrackValues(ctx, d, plan, result)
+	}
 	switch {
 	case saveErr != nil && ctx.Err() != nil:
 		result.Status = "cancelled"

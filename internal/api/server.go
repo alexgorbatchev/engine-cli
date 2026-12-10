@@ -151,8 +151,8 @@ func New(config Config) (*Server, error) {
 	ops = append(ops, s.mediaOperations()...)
 	ops = append(ops, s.tagCopiesOperation())
 	ops = append(ops, s.tagEditOperation())
-	ops = append(ops, s.artworkImportOperation(), s.fileCoverOperation())
-	ops = append(ops, s.foldersOperation())
+	ops = append(ops, s.artworkImportOperation(), s.artworkProbeOperation(), s.fileCoverOperation())
+	ops = append(ops, s.foldersOperation(), s.filesOperation())
 	ops = append(ops, s.toolOperations()...)
 	for _, op := range ops {
 		s.operations[op.Name] = op

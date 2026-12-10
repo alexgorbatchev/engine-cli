@@ -30,6 +30,14 @@ func UpdateUnmanagedFileTags(ctx context.Context, path string, opts FileTagOptio
 		return nil, err
 	}
 	defer cleanup()
+	if opts.cover != nil {
+		image := filepath.Join(work, "prepared-cover.jpg")
+		if err := os.WriteFile(image, opts.cover.embedded, 0600); err != nil {
+			return nil, err
+		}
+		opts.Options.Artwork = image
+		opts.Options.PreparedArtwork = true
+	}
 	if !opts.Options.DryRun {
 		if err := history.Preserve(ctx, original); err != nil {
 			return nil, err

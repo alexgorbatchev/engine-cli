@@ -12,6 +12,12 @@ type foldersParams struct {
 	Path string `json:"path"`
 }
 
+type filesParams struct {
+	Path      string `json:"path"`
+	Kind      string `json:"kind"`
+	Recursive bool   `json:"recursive"`
+}
+
 // checkMove binds a reviewed move to its plan token before Desktop checks,
 // snapshots and history; a move without a token keeps the unreviewed contract.
 func (s *Server) checkMove(ctx context.Context, p moveTrackParams, _ *boundOperation) error {
@@ -60,5 +66,13 @@ func libraryPaths(libraries []libraryops.Library) []string {
 func (s *Server) foldersOperation() operation {
 	return define("library.folders", false, nil, func(_ context.Context, p foldersParams) (any, error) {
 		return track.ListFolders(track.MoveRoots(s.config.LibraryDir), p.Path)
+	})
+}
+
+// filesOperation lists folders and audio or image files on the Engine computer,
+// confined to the library folder and the computer's Music folder.
+func (s *Server) filesOperation() operation {
+	return define("library.files", false, nil, func(_ context.Context, p filesParams) (any, error) {
+		return track.ListFiles(track.MoveRoots(s.config.LibraryDir), p.Path, p.Kind, p.Recursive)
 	})
 }

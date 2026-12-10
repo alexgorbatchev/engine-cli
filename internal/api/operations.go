@@ -349,7 +349,10 @@ func (s *Server) execute(ctx context.Context, op operation, bound *boundOperatio
 		}
 		ctx = context.WithValue(ctx, mediaEffectKey{}, effect)
 		ctx = history.WithMetadata(ctx, bound.metadata)
-		if effect == "collection" && !bound.preview {
+		// library.undo enforces the Desktop guard under the history lock only when
+		// the resolved target records touch collection databases (ScopeCollection),
+		// so undoing a ScopeFiles record never blocks on Engine DJ Desktop.
+		if effect == "collection" && !bound.preview && op.Name != "library.undo" {
 			r, e := s.checkSystem(ctx, nil)
 			if e != nil {
 				return e

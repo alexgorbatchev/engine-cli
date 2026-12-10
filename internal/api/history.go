@@ -9,6 +9,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/duplicate"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/libraryops"
+	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 )
 
 type undoParams struct {
@@ -91,8 +92,15 @@ func (s *Server) historyOperations() []operation {
 			entry, err := history.Undo(ctx, lib, "", history.UndoOptions{
 				IDs: req.IDs, Exclude: req.Exclude, KeepLater: req.KeepLater, PlanToken: p.PlanToken, Force: req.Force,
 				PeerMedia: req.PeerMedia,
-				Prepare: func(ctx context.Context) error {
-					_, err := backup.AutoBackupIfNeeded(ctx, lib, s.config.NoBackup)
+				CheckCollection: func(ctx context.Context) error {
+					r, err := s.checkSystem(ctx, nil)
+					if err != nil {
+						return err
+					}
+					if err := systemcheck.AllowMutation(r); err != nil {
+						return err
+					}
+					_, err = backup.AutoBackupIfNeeded(ctx, lib, s.config.NoBackup)
 					return err
 				},
 			})

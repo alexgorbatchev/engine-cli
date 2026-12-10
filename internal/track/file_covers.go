@@ -1,12 +1,16 @@
 package track
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/artwork"
@@ -17,9 +21,29 @@ import (
 
 const FileCoverOperation = "track.artwork.write"
 
+// CoverTargetSelector names one target for a reviewed cover write.
+type CoverTargetSelector struct {
+	Identifier string
+	Path       string
+	StagingID  string
+}
+
+// FileCoverOptions configures cover reviews and writes across collection,
+// staged, and loose files.
+type FileCoverOptions struct {
+	Library                 string
+	Runner                  func(context.Context, string, ...string) ([]byte, error)
+	ResolveCollectionPath   func(context.Context, string) (string, error)
+	ResolveStagedPath       func(context.Context, string) (string, error)
+	ResolveStagedID         func(context.Context, string) (string, error)
+	TagStaged               func(context.Context, string, string, acquire.TagOptions) error
+	RequireCollectionEffect func(context.Context) error
+}
+
 type FileCoverTarget struct {
 	Identifier      string `json:"identifier"`
 	TrackID         int64  `json:"track_id,omitempty"`
+	StagingID       string `json:"staging_id,omitempty"`
 	Title           string `json:"title,omitempty"`
 	Path            string `json:"path,omitempty"`
 	FileCover       bool   `json:"file_cover"`
@@ -39,6 +63,9 @@ type FileCoverPlan struct {
 	FileReplacements    int               `json:"file_replacements"`
 	LibraryReplacements int               `json:"library_replacements"`
 	Writable            int               `json:"writable"`
+	IncludesCollection  bool              `json:"includes_collection"`
+	ResultWidth         int               `json:"result_width,omitempty"`
+	ResultHeight        int               `json:"result_height,omitempty"`
 	CanApply            bool              `json:"can_apply"`
 	PlanToken           string            `json:"plan_token"`
 
@@ -72,6 +99,22 @@ func PreviewFileCovers(ctx context.Context, d *sql.DB, identifiers []string, dat
 	if err := ValidateArtworkImport(identifiers); err != nil {
 		return nil, err
 	}
+	selectors := make([]CoverTargetSelector, len(identifiers))
+	for i, id := range identifiers {
+		selectors[i] = CoverTargetSelector{Identifier: id}
+	}
+	return PreviewFileCoversForTargets(ctx, d, selectors, data, shape, FileCoverOptions{Library: opts.Library, Runner: opts.Runner})
+}
+
+// PreviewFileCoversForTargets prepares the image once and observes collection,
+// staged, or loose audio targets before writing.
+func PreviewFileCoversForTargets(ctx context.Context, d *sql.DB, targets []CoverTargetSelector, data []byte, shape artwork.Shape, opts FileCoverOptions) (*FileCoverPlan, error) {
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("select at least one file")
+	}
+	if len(targets) > MaxArtworkImports {
+		return nil, &progress.Error{Code: "batch_limit_exceeded", Cause: fmt.Errorf("select at most %d files", MaxArtworkImports)}
+	}
 	client := acquire.Client{Runner: opts.Runner}
 	if err := client.RequirePreparedArtwork(ctx); err != nil {
 		return nil, err
@@ -80,17 +123,37 @@ func PreviewFileCovers(ctx context.Context, d *sql.DB, identifiers []string, dat
 	if err != nil {
 		return nil, err
 	}
-	plan := &FileCoverPlan{Tracks: make([]FileCoverTarget, 0, len(identifiers)), library: library, embedded: embedded}
-	for i, identifier := range identifiers {
+	resultWidth, resultHeight := 0, 0
+	if cfg, decErr := jpeg.DecodeConfig(bytes.NewReader(embedded)); decErr == nil {
+		resultWidth, resultHeight = cfg.Width, cfg.Height
+	}
+	plan := &FileCoverPlan{
+		Tracks:       make([]FileCoverTarget, 0, len(targets)),
+		ResultWidth:  resultWidth,
+		ResultHeight: resultHeight,
+		library:      library,
+		embedded:     embedded,
+	}
+	for i, sel := range targets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		item := FileCoverTarget{Identifier: identifier}
-		err := item.observe(ctx, d, opts.Library, client, plan.Tracks)
+		key := sel.Identifier
+		if key == "" {
+			key = sel.Path
+		}
+		if key == "" {
+			key = sel.StagingID
+		}
+		item := FileCoverTarget{Identifier: key, Path: sel.Path, StagingID: sel.StagingID}
+		err := item.observeTarget(ctx, d, sel, opts, client, plan.Tracks)
 		if err != nil {
 			item.Error, item.ErrorCode = err.Error(), progress.ErrorCode(err)
 		} else {
 			plan.Writable++
+			if item.TrackID > 0 {
+				plan.IncludesCollection = true
+			}
 			if item.FileCover {
 				plan.FileReplacements++
 			}
@@ -99,26 +162,84 @@ func PreviewFileCovers(ctx context.Context, d *sql.DB, identifiers []string, dat
 			}
 		}
 		plan.Tracks = append(plan.Tracks, item)
-		progress.Item(ctx, FileCoverOperation, i+1, len(identifiers))
+		progress.Item(ctx, FileCoverOperation, i+1, len(targets))
 	}
 	plan.CanApply = plan.Writable > 0
 	return plan, ctx.Err()
 }
 
-func (target *FileCoverTarget) observe(ctx context.Context, d *sql.DB, library string, client acquire.Client, seen []FileCoverTarget) error {
-	t, err := db.FindTrack(ctx, d, target.Identifier)
-	if err != nil {
-		return err
-	}
-	if t == nil {
-		return &progress.Error{Code: "not_found", Cause: fmt.Errorf("track %q not found", target.Identifier)}
-	}
-	target.TrackID, target.Title, target.Path = t.ID, t.Title.String, t.PathString()
-	target.path, err = originalUpgradePath(t, library)
-	if err != nil {
-		return err
+func (target *FileCoverTarget) observeTarget(ctx context.Context, d *sql.DB, sel CoverTargetSelector, opts FileCoverOptions, client acquire.Client, seen []FileCoverTarget) error {
+	var t *db.Track
+	switch {
+	case strings.TrimSpace(sel.Identifier) != "":
+		if d == nil {
+			return &progress.Error{Code: "library_not_found", Cause: fmt.Errorf("a library is required to write covers for collection tracks")}
+		}
+		var err error
+		t, err = db.FindTrack(ctx, d, sel.Identifier)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return &progress.Error{Code: "not_found", Cause: fmt.Errorf("track %q not found", sel.Identifier)}
+		}
+		target.TrackID, target.Title, target.Path = t.ID, t.Title.String, t.PathString()
+		target.path, err = originalUpgradePath(t, opts.Library)
+		if err != nil {
+			return err
+		}
+	case strings.TrimSpace(sel.StagingID) != "":
+		if opts.ResolveStagedID == nil {
+			return fmt.Errorf("staged files cannot be written in this context")
+		}
+		var err error
+		target.path, err = opts.ResolveStagedID(ctx, sel.StagingID)
+		if err != nil {
+			return err
+		}
+		target.StagingID, target.Path = sel.StagingID, target.path
+	default:
+		if err := ClassifyAudioPath(sel.Path); err != nil {
+			return err
+		}
+		realPath, err := filepath.EvalSymlinks(sel.Path)
+		if err != nil {
+			return err
+		}
+		absPath, err := filepath.Abs(realPath)
+		if err != nil {
+			return err
+		}
+		target.path = absPath
+		target.Path = sel.Path
+		if opts.ResolveCollectionPath != nil && d != nil {
+			colID, err := opts.ResolveCollectionPath(ctx, absPath)
+			if err != nil {
+				return err
+			}
+			if colID != "" {
+				found, err := db.FindTrack(ctx, d, colID)
+				if err != nil {
+					return err
+				}
+				if found != nil {
+					t = found
+					target.TrackID, target.Title = found.ID, found.Title.String
+				}
+			}
+		}
+		if t == nil && opts.ResolveStagedPath != nil {
+			stagedID, err := opts.ResolveStagedPath(ctx, absPath)
+			if err != nil {
+				return err
+			}
+			if stagedID != "" {
+				target.StagingID = stagedID
+			}
+		}
 	}
 	// A symlink at the file itself would be unlinked by the atomic publish.
+	var err error
 	target.info, err = os.Lstat(target.path)
 	if err != nil {
 		return err
@@ -131,7 +252,9 @@ func (target *FileCoverTarget) observe(ctx context.Context, d *sql.DB, library s
 			return fmt.Errorf("this audio file is already represented by another track in the review")
 		}
 	}
-	target.revision = MetadataRevision(t)
+	if t != nil {
+		target.revision = MetadataRevision(t)
+	}
 	result, err := client.Tags(ctx, "inspect", target.path, "", acquire.TagOptions{})
 	if err != nil {
 		return err
@@ -143,15 +266,23 @@ func (target *FileCoverTarget) observe(ctx context.Context, d *sql.DB, library s
 	if err := target.check(t, target.path); err != nil {
 		return err
 	}
+	if target.Title == "" {
+		target.Title = inspection.Title
+	}
 	target.FileCover = inspection.HasArtwork
 	target.FileCoverWidth, target.FileCoverHeight = inspection.ArtworkWidth, inspection.ArtworkHeight
-	target.LibraryCover = t.AlbumArtID.Valid && t.AlbumArtID.Int64 > 0
+	target.LibraryCover = t != nil && t.AlbumArtID.Valid && t.AlbumArtID.Int64 > 0
 	return nil
 }
 
 func (target FileCoverTarget) check(t *db.Track, path string) error {
-	if t == nil || path != target.path || MetadataRevision(t) != target.revision {
+	if path != target.path {
 		return FileCoverPlanStale()
+	}
+	if target.TrackID > 0 {
+		if t == nil || MetadataRevision(t) != target.revision {
+			return FileCoverPlanStale()
+		}
 	}
 	after, err := os.Lstat(path)
 	if err != nil || !os.SameFile(target.info, after) || target.info.Mode() != after.Mode() ||
@@ -167,9 +298,16 @@ func (p *FileCoverPlan) Check(ctx context.Context, d *sql.DB) error {
 		if item.Error != "" {
 			continue
 		}
-		t, err := db.ReadTrackByID(ctx, d, item.TrackID)
-		if err != nil {
-			return err
+		var t *db.Track
+		if item.TrackID > 0 {
+			if d == nil {
+				return FileCoverPlanStale()
+			}
+			var err error
+			t, err = db.ReadTrackByID(ctx, d, item.TrackID)
+			if err != nil {
+				return err
+			}
 		}
 		if err := item.check(t, item.path); err != nil {
 			return err
@@ -181,6 +319,11 @@ func (p *FileCoverPlan) Check(ctx context.Context, d *sql.DB) error {
 // Apply writes the exact prepared image to the reviewed targets. The caller's
 // history transaction groups all completed files and library covers for Undo.
 func (p *FileCoverPlan) Apply(ctx context.Context, d *sql.DB, opts ArtworkImportOptions) (*FileCoverResult, error) {
+	return p.ApplyWithOptions(ctx, d, FileCoverOptions{Library: opts.Library, Runner: opts.Runner})
+}
+
+// ApplyWithOptions writes the reviewed cover image to collection, staged, or loose targets.
+func (p *FileCoverPlan) ApplyWithOptions(ctx context.Context, d *sql.DB, opts FileCoverOptions) (*FileCoverResult, error) {
 	if err := p.Check(ctx, d); err != nil {
 		return nil, err
 	}
@@ -195,13 +338,41 @@ func (p *FileCoverPlan) Apply(ctx context.Context, d *sql.DB, opts ArtworkImport
 			result.Status = "cancelled"
 			return result, err
 		}
-		_, err = UpdateFileTags(ctx, d, opts.Library, strconv.FormatInt(item.TrackID, 10), FileTagOptions{
-			ArtworkOnly: true, Runner: opts.Runner, cover: &fileCoverWrite{target: item, library: p.library, embedded: p.embedded},
-		})
+		switch {
+		case item.TrackID > 0 && d != nil:
+			if opts.RequireCollectionEffect != nil {
+				err = opts.RequireCollectionEffect(ctx)
+			}
+			if err == nil {
+				_, err = UpdateFileTags(ctx, d, opts.Library, strconv.FormatInt(item.TrackID, 10), FileTagOptions{
+					ArtworkOnly: true, Runner: opts.Runner, cover: &fileCoverWrite{target: item, library: p.library, embedded: p.embedded},
+				})
+			}
+		case item.StagingID != "":
+			if opts.TagStaged == nil {
+				err = fmt.Errorf("staged files cannot be written in this context")
+			} else {
+				var work string
+				work, err = os.MkdirTemp("", "engine-cover-staged-")
+				if err == nil {
+					imagePath := filepath.Join(work, "prepared-cover.jpg")
+					if err = os.WriteFile(imagePath, p.embedded, 0600); err == nil {
+						err = opts.TagStaged(ctx, item.StagingID, "artwork", acquire.TagOptions{Artwork: imagePath, PreparedArtwork: true})
+					}
+					_ = os.RemoveAll(work)
+				}
+			}
+		default:
+			_, err = UpdateUnmanagedFileTags(ctx, item.path, FileTagOptions{
+				ArtworkOnly: true, Runner: opts.Runner, cover: &fileCoverWrite{target: item, library: p.library, embedded: p.embedded},
+			})
+		}
 		finish()
 		if err == nil {
 			result.Succeeded++
-			result.TrackIDs = append(result.TrackIDs, item.TrackID)
+			if item.TrackID > 0 {
+				result.TrackIDs = append(result.TrackIDs, item.TrackID)
+			}
 		} else {
 			result.Failed++
 			item.Error, item.ErrorCode = err.Error(), progress.ErrorCode(err)

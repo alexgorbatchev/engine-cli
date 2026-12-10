@@ -54,6 +54,25 @@ func (p tagInspectParams) selection() mediaSelection {
 	return mediaSelection{p.Identifier, p.StagingID, p.Path, p.Identifiers, p.StagingIDs, p.Paths}
 }
 
+type tagFileLookupParams struct {
+	AutoInstall bool     `json:"auto_install"`
+	Refresh     bool     `json:"refresh"`
+	NoCache     bool     `json:"no_cache"`
+	Identifier  string   `json:"identifier"`
+	StagingID   string   `json:"staging_id"`
+	Path        string   `json:"path"`
+	Identifiers []string `json:"identifiers"`
+	StagingIDs  []string `json:"staging_ids"`
+	Paths       []string `json:"paths"`
+}
+
+func (p tagFileLookupParams) validate() error {
+	return p.selection().validate()
+}
+func (p tagFileLookupParams) selection() mediaSelection {
+	return mediaSelection{p.Identifier, p.StagingID, p.Path, p.Identifiers, p.StagingIDs, p.Paths}
+}
+
 type tagParams struct {
 	Identifier  string   `json:"identifier"`
 	StagingID   string   `json:"staging_id"`
@@ -190,6 +209,15 @@ func (s *Server) mediaOperations() []operation {
 		}),
 		define("track.tags.inspect", false, nil, func(ctx context.Context, p tagInspectParams) (any, error) {
 			return s.tagSelection(ctx, p.selection(), "inspect", acquire.TagOptions{AutoInstall: p.AutoInstall})
+		}),
+		define("track.tags.lookup", false, nil, func(ctx context.Context, p tagFileLookupParams) (any, error) {
+			return s.lookupTagSelection(ctx, p.selection(), acquire.TagOptions{
+				Lookup:      acquire.LookupReplace,
+				DryRun:      true,
+				Refresh:     p.Refresh,
+				NoCache:     p.NoCache,
+				AutoInstall: p.AutoInstall,
+			})
 		}),
 	}
 	ops = append(ops, defineEffect("track.tags.update", "collection", nil, func(ctx context.Context, p tagParams) (any, error) {

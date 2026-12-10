@@ -3,6 +3,7 @@ package acquire
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -46,12 +47,57 @@ type Inspection struct {
 	Date            string            `json:"date,omitempty"`
 	Genre           string            `json:"genre,omitempty"`
 	Comment         string            `json:"comment,omitempty"`
+	Label           string            `json:"label,omitempty"`
+	Composer        string            `json:"composer,omitempty"`
+	Remixer         string            `json:"remixer,omitempty"`
+	TrackNumber     string            `json:"track_number,omitempty"`
+	AlbumArtist     string            `json:"album_artist,omitempty"`
+	TrackID         int64             `json:"track_id,omitempty"`
+	TrackTitle      string            `json:"track_title,omitempty"`
 	HasArtwork      bool              `json:"has_artwork"`
 	ArtworkWidth    int               `json:"artwork_width,omitempty"`
 	ArtworkHeight   int               `json:"artwork_height,omitempty"`
 	IsSquareArtwork bool              `json:"is_square_artwork"`
 	RawTags         map[string]string `json:"raw_tags,omitempty"`
 }
+
+// EnrichFromRawTags fills extra DJ fields from raw_tags when tag-track did not
+// promote them to top-level inspection fields.
+func (i *Inspection) EnrichFromRawTags() {
+	if i == nil || len(i.RawTags) == 0 {
+		return
+	}
+	lower := make(map[string]string, len(i.RawTags))
+	for k, v := range i.RawTags {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			lower[strings.ToLower(strings.TrimSpace(k))] = trimmed
+		}
+	}
+	first := func(keys ...string) string {
+		for _, k := range keys {
+			if v := lower[k]; v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	if i.Label == "" {
+		i.Label = first("publisher", "label", "tpub", "organization")
+	}
+	if i.Composer == "" {
+		i.Composer = first("composer", "tcom")
+	}
+	if i.Remixer == "" {
+		i.Remixer = first("remixer", "mixartist", "tpe4")
+	}
+	if i.TrackNumber == "" {
+		i.TrackNumber = first("track", "tracknumber", "trck")
+	}
+	if i.AlbumArtist == "" {
+		i.AlbumArtist = first("album_artist", "albumartist", "tpe2")
+	}
+}
+
 type TagMetadata struct {
 	Title          string    `json:"title"`
 	Artist         string    `json:"artist"`
@@ -143,5 +189,6 @@ func (c Client) Tags(ctx context.Context, action, path, work string, opts TagOpt
 	if len(result.Results) != 1 {
 		return &result, fmt.Errorf("tag-track returned %d results for one file", len(result.Results))
 	}
+	result.Results[0].Inspection.EnrichFromRawTags()
 	return &result, checkStatus(result.Results[0].Status, result.Results[0].Error)
 }

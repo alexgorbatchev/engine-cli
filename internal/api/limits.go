@@ -33,6 +33,10 @@ func (tagInspectParams) operationLimits() map[string]int {
 	return itemLimits(maxMediaBatch, "identifiers", "staging_ids", "paths")
 }
 
+func (tagFileLookupParams) operationLimits() map[string]int {
+	return itemLimits(maxMediaBatch, "identifiers", "staging_ids", "paths")
+}
+
 func (mediaParams) operationLimits() map[string]int {
 	return itemLimits(maxMediaBatch, "identifiers", "staging_ids", "paths")
 }

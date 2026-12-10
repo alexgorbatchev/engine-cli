@@ -42,6 +42,7 @@ type UndoRequest struct {
 type ReviewRecord struct {
 	ID        string    `json:"id"`
 	Operation string    `json:"operation"`
+	Scope     Scope     `json:"scope,omitempty"`
 	Created   time.Time `json:"created"`
 	State     string    `json:"state"`
 	Summary   *Summary  `json:"summary,omitempty"`
@@ -115,6 +116,7 @@ type ReviewCoverage struct {
 // UndoReview is an undo's dry run: what it changes, removes and restores, the
 // later changes it meets, and the token that binds an apply to this review.
 type UndoReview struct {
+	Scope        Scope            `json:"scope,omitempty"`
 	Records      []ReviewRecord   `json:"records"`
 	Changes      []ReviewChange   `json:"changes"`
 	Conflicts    []ReviewConflict `json:"conflicts"`
@@ -131,7 +133,7 @@ type UndoReview struct {
 }
 
 func reviewRecord(e *Entry) ReviewRecord {
-	return ReviewRecord{ID: e.ID, Operation: e.Operation, Created: e.Created, State: e.State, Summary: e.Summary, Source: e.Source, GroupID: e.GroupID}
+	return ReviewRecord{ID: e.ID, Operation: e.Operation, Scope: e.Scope, Created: e.Created, State: e.State, Summary: e.Summary, Source: e.Source, GroupID: e.GroupID}
 }
 
 // selectUndoTargets resolves every requested record, newest first. Several
@@ -359,7 +361,11 @@ func ReviewUndo(ctx context.Context, lib string, req UndoRequest) (*UndoReview, 
 	if err := chain.plan.checkSharedTagAudio(ctx, dir, tagPaths, req.PeerMedia); err != nil {
 		return nil, err
 	}
-	review := &UndoReview{Changes: []ReviewChange{}, Conflicts: []ReviewConflict{}, Files: []ReviewFile{}, Moves: []ReviewMove{}, Stores: []string{}}
+	reviewScope := targetsScope(targets)
+	if len(chain.plan.databases) > 0 {
+		reviewScope = ScopeCollection
+	}
+	review := &UndoReview{Scope: reviewScope, Changes: []ReviewChange{}, Conflicts: []ReviewConflict{}, Files: []ReviewFile{}, Moves: []ReviewMove{}, Stores: []string{}}
 	for _, t := range targets {
 		review.Records = append(review.Records, reviewRecord(t))
 	}

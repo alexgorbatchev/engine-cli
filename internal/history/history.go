@@ -372,6 +372,10 @@ type UndoOptions struct {
 	PeerMedia PeerMediaLookup
 	// Prepare runs under the history owner after validation, before Undo captures its snapshot.
 	Prepare func(context.Context) error
+	// CheckCollection runs under the history lock only when the undo touches
+	// collection databases (ScopeCollection), allowing callers to enforce the
+	// Engine DJ Desktop guard without blocking files-only undos.
+	CheckCollection func(context.Context) error
 }
 
 type undoDetailsKey struct{}
@@ -459,6 +463,15 @@ func Undo(ctx context.Context, lib, id string, opts UndoOptions) (result *Entry,
 	if err := chain.plan.checkSharedTagAudio(ctx, dir, reviewedTagPaths(abs, all, targets), opts.PeerMedia); err != nil {
 		return nil, err
 	}
+	scope := targetsScope(targets)
+	if len(chain.plan.databases) > 0 {
+		scope = ScopeCollection
+	}
+	if scope == ScopeCollection && opts.CheckCollection != nil {
+		if err := opts.CheckCollection(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if opts.Prepare != nil {
 		if err := opts.Prepare(ctx); err != nil {
 			return nil, err
@@ -472,10 +485,6 @@ func Undo(ctx context.Context, lib, id string, opts UndoOptions) (result *Entry,
 	}
 	ctx = context.WithValue(ctx, undoDetailsKey{}, details)
 	plan := chain.plan
-	scope := target.Scope
-	if len(plan.databases) > 0 {
-		scope = ScopeCollection
-	}
 	entry, err := runLocked(ctx, abs, dir, "library.undo", target.ID, scope, nil, func(ctx context.Context) error {
 		if err := plan.apply(ctx, filepath.Join(dir, "objects")); err != nil {
 			return err
