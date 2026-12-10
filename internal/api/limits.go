@@ -2,6 +2,7 @@ package api
 
 import (
 	"github.com/alexgorbatchev/engine-cli/internal/details"
+	"github.com/alexgorbatchev/engine-cli/internal/duplicate"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
 )
@@ -75,4 +76,8 @@ func (membershipParams) operationLimits() map[string]int {
 
 func (moveMembershipParams) operationLimits() map[string]int {
 	return itemLimits(track.MaxMetadataBatch, "tracks")
+}
+
+func (duplicateMergeParams) operationLimits() map[string]int {
+	return itemLimits(duplicate.MaxMergeGroups, "groups")
 }

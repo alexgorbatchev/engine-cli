@@ -25,6 +25,8 @@ type Client struct {
 	Installer godeps.Installer
 	// HarnessProbe replaces host inspection of installed AI cleanup applications in tests.
 	HarnessProbe func(context.Context, string) HarnessObservation
+	// FFmpegProbe replaces host inspection of Engine's direct FFmpeg requirement in tests.
+	FFmpegProbe func(context.Context) DependencyContext
 	// autoInstall installs a missing or outdated managed tool before running it.
 	autoInstall bool
 }

@@ -18,6 +18,32 @@ type recorder struct {
 	leftCollection     bool
 	discardIfUnchanged bool
 	smartlistUUID      string
+	planToken          string
+	mergedGroups       int
+}
+
+// RecordPlanToken attaches a reviewed plan token to the running history entry
+// so clients can detect an already-applied plan after a lost response.
+func RecordPlanToken(ctx context.Context, token string) {
+	r, _ := ctx.Value(recorderKey{}).(*recorder)
+	if r == nil || token == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.planToken = token
+}
+
+// RecordMergedGroups records the number of duplicate groups merged in one batch
+// so Undo history can describe the batch count accurately.
+func RecordMergedGroups(ctx context.Context, count int) {
+	r, _ := ctx.Value(recorderKey{}).(*recorder)
+	if r == nil || count <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mergedGroups = count
 }
 
 // DiscardIfUnchanged tells history to drop the entry on success when the

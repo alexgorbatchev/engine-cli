@@ -3,17 +3,24 @@ package duplicate
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/alexgorbatchev/engine-cli/internal/fingerprint"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
 func TestMain(m *testing.M) {
 	if p := os.Getenv("ENGINE_DUPLICATE_PCM_HELPER"); p != "" {
+		if slices.Contains(os.Args[1:], "-version") {
+			fmt.Println("ffmpeg version 7.1.0")
+			os.Exit(0)
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			os.Exit(1)
@@ -70,9 +77,9 @@ func TestGenerateAudioEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", t.TempDir())
-	r, err = AudioGroups(context.Background(), d, lib, AudioOptions{IDs: []int64{1}, Generate: true})
-	if err != nil || r.Items[0].Error.Code != "fingerprint_failed" {
-		t.Fatalf("decoder failure: %+v %v", r, err)
+	_, err = AudioGroups(context.Background(), d, lib, AudioOptions{IDs: []int64{1}, Generate: true})
+	if progress.ErrorCode(err) != "tool_unavailable" {
+		t.Fatalf("missing ffmpeg error: %v (code=%q)", err, progress.ErrorCode(err))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

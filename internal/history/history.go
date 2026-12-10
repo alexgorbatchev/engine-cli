@@ -324,7 +324,12 @@ func runLocked(ctx context.Context, lib, dir, operation, undoOf string, scope Sc
 	leftCollection := r.leftCollection
 	discardIfUnchanged := r.discardIfUnchanged
 	smartlistUUID := r.smartlistUUID
+	planToken := r.planToken
+	mergedGroups := r.mergedGroups
 	r.mu.Unlock()
+	if planToken != "" && e.PlanToken == "" {
+		e.PlanToken = planToken
+	}
 	if leftCollection && scope.capturesDatabases() && sameDatabases(e.Before, e.After) {
 		if err := keepFilesOnly(e, work); err != nil {
 			return e, errors.Join(runErr, err)
@@ -351,6 +356,9 @@ func runLocked(ctx context.Context, lib, dir, operation, undoOf string, scope Sc
 	e.Summary, err = summarize(finish, e, smartlistUUID)
 	if err != nil {
 		return e, errors.Join(runErr, err)
+	}
+	if mergedGroups > 0 && e.Summary != nil {
+		e.Summary.MergedGroups = mergedGroups
 	}
 	return e, errors.Join(runErr, writeEntry(dir, e))
 }

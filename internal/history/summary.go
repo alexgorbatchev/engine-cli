@@ -32,6 +32,7 @@ type Summary struct {
 	AddedPlaylists   int `json:"added_playlists,omitempty"`
 	RemovedPlaylists int `json:"removed_playlists,omitempty"`
 	Memberships      int `json:"memberships,omitempty"`
+	MergedGroups     int `json:"merged_groups,omitempty"`
 	// TrackIDs lists every changed track's library ID, uncapped, so a track's history can be found.
 	TrackIDs         []int64        `json:"track_ids,omitempty"`
 	TrackNames       []string       `json:"track_names,omitempty"`

@@ -53,6 +53,9 @@ func decodeCommand(ctx context.Context, cmd *exec.Cmd) (Audio, error) {
 		return Audio{}, err
 	}
 	if err = cmd.Start(); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return Audio{}, &progress.Error{Code: "tool_unavailable", Cause: fmt.Errorf("starting audio decoder; install FFmpeg and retry: %w", err)}
+		}
 		return Audio{}, fmt.Errorf("starting audio decoder; install FFmpeg and retry: %w", err)
 	}
 	a, readErr := readPCM(ctx, stdout)

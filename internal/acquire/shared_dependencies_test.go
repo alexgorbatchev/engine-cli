@@ -240,3 +240,43 @@ func TestToolReadUsesItsManagedDependencyPathWithoutChangingEngine(t *testing.T)
 		t.Fatalf("output=%q err=%v PATH=%s", output, err, os.Getenv("PATH"))
 	}
 }
+
+func TestInspectToolsAndChangeDependenciesWithEngineFFmpeg(t *testing.T) {
+	t.Run("satisfied", func(t *testing.T) {
+		client := sharedRunner(t, func(string, []string) ([]byte, error) { return nil, nil })
+		client.FFmpegProbe = func(context.Context) DependencyContext {
+			return DependencyContext{Installed: true, DetectedVersion: "7.1.0", Satisfied: true}
+		}
+		report, err := client.InspectTools(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep := sharedByName(t, report, "ffmpeg")
+		if !dep.Satisfied || !dep.Installed || !slices.Contains(dep.RequiredBy, managedApp) {
+			t.Fatalf("ffmpeg dep = %+v", dep)
+		}
+		res, err := client.ChangeDependencies(context.Background(), "update", []string{"ffmpeg"})
+		if err != nil || len(res.Receipts) != 1 || res.Receipts[0].Status != "current" {
+			t.Fatalf("change ffmpeg satisfied = %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		client := sharedRunner(t, func(string, []string) ([]byte, error) { return nil, nil })
+		client.FFmpegProbe = func(context.Context) DependencyContext {
+			return DependencyContext{Installed: false, Satisfied: false, ErrorCode: "tool_unavailable"}
+		}
+		report, err := client.InspectTools(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep := sharedByName(t, report, "ffmpeg")
+		if dep.Satisfied || dep.ErrorCode != "tool_unavailable" {
+			t.Fatalf("missing ffmpeg dep = %+v", dep)
+		}
+		res, err := client.ChangeDependencies(context.Background(), "update", []string{"ffmpeg"})
+		if err == nil || len(res.Receipts) != 1 || res.Receipts[0].ErrorCode != "tool_unavailable" {
+			t.Fatalf("change ffmpeg missing = %+v err=%v", res, err)
+		}
+	})
+}

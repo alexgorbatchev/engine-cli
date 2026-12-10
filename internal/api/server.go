@@ -47,6 +47,7 @@ type Config struct {
 	ToolInstaller     godeps.Installer
 	ToolLatestVersion func(context.Context, string) (string, error)
 	HarnessProbe      func(context.Context, string) acquire.HarnessObservation
+	FFmpegProbe       func(context.Context) acquire.DependencyContext
 }
 
 type Server struct {

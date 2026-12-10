@@ -54,6 +54,7 @@ func TestCatalogPublishesBatchLimits(t *testing.T) {
 		"playlist.track.rm":               {"tracks": 500},
 		"track.custom-tags.batch-inspect": {"tracks": 500},
 		"track.custom-tags.batch-update":  {"tracks": 500},
+		"track.duplicate.merge":           {"groups": 200},
 	}
 	if !maps.EqualFunc(limits, want, maps.Equal) {
 		t.Fatalf("catalog limits=%v want %v", limits, want)

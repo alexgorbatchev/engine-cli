@@ -24,25 +24,51 @@ const (
 	MergeNotDuplicateCode    = "merge_not_duplicate"
 	MergeIdentityMissingCode = "merge_identity_missing"
 	MergeTimingOutsideCode   = "merge_timing_outside_group"
+	MergeTimingMissingCode   = "merge_timing_missing"
+	MergePlanStaleCode       = "duplicate_merge_plan_stale"
+	MergePlanAppliedCode     = "duplicate_merge_plan_applied"
 )
+
+// MaxMergeGroups caps the number of duplicate groups merged in one reviewed job.
+const MaxMergeGroups = 200
 
 // refused classifies a merge selection Engine will not apply; nothing has been written yet.
 func refused(code, format string, args ...any) error {
 	return &progress.Error{Code: code, Cause: fmt.Errorf(format, args...)}
 }
 
+type MergeGroupRequest struct {
+	GroupKey           string   `json:"group_key,omitempty"`
+	Keep               int64    `json:"keep,omitempty"`
+	Remove             []int64  `json:"remove,omitempty"`
+	PerformanceFrom    int64    `json:"performance_from,omitempty"`
+	KeepRef            string   `json:"keep_ref,omitempty"`
+	RemoveRefs         []string `json:"remove_refs,omitempty"`
+	PerformanceFromRef string   `json:"performance_from_ref,omitempty"`
+	Color              string   `json:"color,omitempty"`
+}
+
 type MergeOptions struct {
-	Keep               int64    `json:"keep"`
-	Remove             []int64  `json:"remove"`
-	PerformanceFrom    int64    `json:"performance_from"`
-	KeepRef            string   `json:"keep_ref"`
-	RemoveRefs         []string `json:"remove_refs"`
-	PerformanceFromRef string   `json:"performance_from_ref"`
+	Keep               int64               `json:"keep"`
+	Remove             []int64             `json:"remove"`
+	PerformanceFrom    int64               `json:"performance_from"`
+	KeepRef            string              `json:"keep_ref"`
+	RemoveRefs         []string            `json:"remove_refs"`
+	PerformanceFromRef string              `json:"performance_from_ref"`
+	Color              string              `json:"color,omitempty"`
+	Groups             []MergeGroupRequest `json:"groups,omitempty"`
+	Exclude            []string            `json:"exclude,omitempty"`
+	DryRun             bool                `json:"dry_run,omitempty"`
+	PlanToken          string              `json:"plan_token,omitempty"`
 }
 
 type MergeResult struct {
-	Kept    Track   `json:"kept"`
-	Removed []Track `json:"removed"`
+	GroupKey        string   `json:"group_key,omitempty"`
+	Kept            Track    `json:"kept"`
+	Removed         []Track  `json:"removed"`
+	PlaylistsGained []string `json:"playlists_gained,omitempty"`
+	ResultingColor  string   `json:"resulting_color,omitempty"`
+	PerformanceFrom int64    `json:"performance_from,omitempty"`
 }
 
 // Merge commits Engine records, then merges companion assignments. Audio remains
@@ -72,7 +98,7 @@ func Merge(ctx context.Context, d *sql.DB, opts MergeOptions) (*MergeResult, err
 		return nil, err
 	}
 	keep, removed := mergeOrigins(result)
-	if err := colors.CheckMerge(ctx, lib, keep, removed); err != nil {
+	if err := colors.CheckMergeWithColor(ctx, lib, keep, removed, opts.Color); err != nil {
 		return nil, err
 	}
 	if opts.PerformanceFrom != 0 {
@@ -82,7 +108,7 @@ func Merge(ctx context.Context, d *sql.DB, opts MergeOptions) (*MergeResult, err
 				return nil, err
 			}
 			if !exists {
-				return nil, fmt.Errorf("track %d has no performance data to transfer; repair it before merging", id)
+				return nil, refused(MergeTimingMissingCode, "track %d has no performance data to transfer; repair it before merging", id)
 			}
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE PerformanceData SET (trackData,overviewWaveFormData,beatData,quickCues,loops,thirdPartySourceId,activeOnLoadLoops)=
@@ -122,9 +148,10 @@ func Merge(ctx context.Context, d *sql.DB, opts MergeOptions) (*MergeResult, err
 	if err := tags.MergeOrigins(ctx, lib, keep, removed); err != nil {
 		return nil, errors.Join(err, history.RequireRecovery(ctx))
 	}
-	if err := colors.MergeOrigins(ctx, lib, keep, removed); err != nil {
+	if err := colors.MergeOriginsWithColor(ctx, lib, keep, removed, opts.Color); err != nil {
 		return nil, errors.Join(err, history.RequireRecovery(ctx))
 	}
+	history.RecordMergedGroups(ctx, 1)
 	return result, nil
 }
 
@@ -148,7 +175,7 @@ func CheckMerge(ctx context.Context, d *sql.DB, opts MergeOptions) error {
 		return err
 	}
 	keep, removed := mergeOrigins(result)
-	return colors.CheckMerge(ctx, library, keep, removed)
+	return colors.CheckMergeWithColor(ctx, library, keep, removed, opts.Color)
 }
 
 func mergeOrigins(result *MergeResult) (companion.Origin, []companion.Origin) {

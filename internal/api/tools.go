@@ -29,6 +29,7 @@ func (s *Server) toolClient() acquire.Client {
 		Installer:     s.config.ToolInstaller,
 		LatestVersion: s.config.ToolLatestVersion,
 		HarnessProbe:  s.config.HarnessProbe,
+		FFmpegProbe:   s.config.FFmpegProbe,
 	}
 }
 

@@ -92,10 +92,23 @@ func (c Client) changeDependency(ctx context.Context, action, name string, obser
 	}
 	var err error
 	if observation.Tool == managedApp {
-		var upgraded *Upgrade
-		upgraded, err = c.Upgrade(ctx, name)
-		if err == nil && upgraded.Status == "current" {
-			receipt.Status = "current"
+		if _, managed := requirements[name]; !managed {
+			rechecked := c.probeFFmpeg(ctx)
+			if rechecked.Satisfied {
+				receipt.Status = "current"
+			} else {
+				code := rechecked.ErrorCode
+				if code == "" {
+					code = "tool_unavailable"
+				}
+				err = &progress.Error{Code: code, Cause: fmt.Errorf("%s requires %s or newer on the Engine computer", name, rechecked.MinimumVersion)}
+			}
+		} else {
+			var upgraded *Upgrade
+			upgraded, err = c.Upgrade(ctx, name)
+			if err == nil && upgraded.Status == "current" {
+				receipt.Status = "current"
+			}
 		}
 	} else {
 		var changed *Dependencies

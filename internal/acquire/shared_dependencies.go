@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alexgorbatchev/engine-cli/internal/fingerprint"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/godeps/v2"
 )
@@ -63,7 +64,53 @@ func (c Client) InspectTools(ctx context.Context) (*ToolsInspection, error) {
 		}
 		tools = append(tools, report)
 	}
-	return aggregateTools(tools), nil
+	report := aggregateTools(tools)
+	if c.FFmpegProbe != nil || c.Runner == nil {
+		obs := c.probeFFmpeg(ctx)
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		mergeSharedContext(report, "ffmpeg", obs)
+	}
+	return report, nil
+}
+
+func (c Client) probeFFmpeg(ctx context.Context) DependencyContext {
+	if c.FFmpegProbe != nil {
+		obs := c.FFmpegProbe(ctx)
+		if obs.Tool == "" {
+			obs.Tool = managedApp
+		}
+		if obs.MinimumVersion == "" {
+			obs.MinimumVersion = fingerprint.MinFFmpegVersion
+		}
+		return obs
+	}
+	status := fingerprint.ProbeFFmpeg(ctx)
+	return DependencyContext{
+		Tool:            managedApp,
+		Installed:       status.Installed,
+		DetectedVersion: status.DetectedVersion,
+		MinimumVersion:  status.MinimumVersion,
+		Satisfied:       status.Satisfied,
+		ErrorCode:       status.ErrorCode,
+	}
+}
+
+func mergeSharedContext(report *ToolsInspection, name string, observation DependencyContext) {
+	byName := make(map[string]*SharedDependency, len(report.Dependencies)+1)
+	for _, dep := range report.Dependencies {
+		byName[dep.Name] = dep
+	}
+	addDependencyContext(byName, name, observation)
+	dep := byName[name]
+	dep.Website = toolWebsite(dep.Name)
+	finishDependency(dep, report.Complete)
+	report.Dependencies = make([]*SharedDependency, 0, len(byName))
+	for _, item := range byName {
+		report.Dependencies = append(report.Dependencies, item)
+	}
+	slices.SortFunc(report.Dependencies, func(a, b *SharedDependency) int { return strings.Compare(a.Name, b.Name) })
 }
 
 func aggregateTools(tools []*Tool) *ToolsInspection {

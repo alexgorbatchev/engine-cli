@@ -50,6 +50,22 @@ type undoStatusParams struct {
 	PlanToken string `json:"plan_token"`
 }
 
+type duplicateMergeParams duplicate.MergeOptions
+
+func (p duplicateMergeParams) operationPreview() bool        { return p.DryRun }
+func (p duplicateMergeParams) operationCollectionRead() bool { return p.DryRun }
+
+func (p duplicateMergeParams) validate() error {
+	if p.DryRun && p.PlanToken != "" {
+		return errors.New("plan_token applies a reviewed merge; a dry run returns a new one")
+	}
+	return nil
+}
+
+func (p duplicateMergeParams) isBatchOrReviewed() bool {
+	return len(p.Groups) > 0 || p.PlanToken != "" || len(p.Exclude) > 0
+}
+
 func (s *Server) historyOperations() []operation {
 	library := func(lib string) string {
 		if lib == "" {
@@ -58,12 +74,36 @@ func (s *Server) historyOperations() []operation {
 		return lib
 	}
 	return []operation{
-		defineChecked("track.duplicate.merge", "collection", nil, func(ctx context.Context, p duplicate.MergeOptions, _ *boundOperation) error {
-			_, err := s.database(ctx, func(d *sql.DB) (any, error) { return nil, duplicate.CheckMerge(ctx, d, p) })
+		defineChecked("track.duplicate.merge", "collection", nil, func(ctx context.Context, p duplicateMergeParams, _ *boundOperation) error {
+			if p.DryRun {
+				return nil
+			}
+			opts := duplicate.MergeOptions(p)
+			_, err := s.withDatabase(ctx, true, func(d *sql.DB) (any, error) {
+				if p.isBatchOrReviewed() {
+					return nil, duplicate.CheckBatchMerge(ctx, d, opts)
+				}
+				return nil, duplicate.CheckMerge(ctx, d, opts)
+			})
 			return err
-		}, func(ctx context.Context, p duplicate.MergeOptions) (any, error) {
-			return s.database(ctx, func(d *sql.DB) (any, error) {
-				result, err := duplicate.Merge(ctx, d, p)
+		}, func(ctx context.Context, p duplicateMergeParams) (any, error) {
+			opts := duplicate.MergeOptions(p)
+			return s.withDatabase(ctx, p.DryRun, func(d *sql.DB) (any, error) {
+				if p.DryRun {
+					plan, err := duplicate.PlanMerge(ctx, d, opts)
+					if err != nil {
+						return nil, err
+					}
+					return plan, nil
+				}
+				if p.isBatchOrReviewed() {
+					result, err := duplicate.ApplyBatchMerge(ctx, d, opts)
+					if err != nil {
+						return nil, err
+					}
+					return result, nil
+				}
+				result, err := duplicate.Merge(ctx, d, opts)
 				if err != nil {
 					return nil, err
 				}

@@ -436,6 +436,9 @@ Progress events, acquisition results (including per-track, tag-file, and depende
 | `merge_not_duplicate` | A track to remove is not a duplicate candidate of the keeper by metadata or audio fingerprint. Nothing was changed; scan audio before merging recordings with different metadata. |
 | `merge_identity_missing` | The keeper or a track to remove has no persistent Engine identity to carry over. Nothing was changed. |
 | `merge_timing_outside_group` | `performance_from` names a track outside the merge; the cues, loops and grid must come from the keeper or a track being merged. Nothing was changed. |
+| `merge_timing_missing` | The keeper or selected `performance_from` track has no performance data row to transfer. Nothing was changed; repair performance data first. |
+| `duplicate_merge_plan_stale` | One or more tracks, playlists, colors, or performance records changed since the duplicate merge review. Review again before applying; nothing was changed. |
+| `duplicate_merge_plan_applied` | The submitted duplicate merge `plan_token` was already applied. Nothing was changed. |
 | `invalid_selection_token`, `selection_expired`, `selection_mismatch`, `candidate_not_listed` | A fetch or upgrade continuing a `track.candidates` or `mix.candidates` selection was refused before downloading. Search again for an expired or mismatched selection; choose a listed candidate otherwise. |
 | `batch_limit_exceeded` | A list parameter holds more items than the operation's catalog `limits` allow in one job. Nothing started; split the selection into jobs of at most that many items. |
 | `restore_plan_stale` | The backup, the library's history or its companion stores changed after a restore was reviewed, so its `plan_token` no longer matches. Nothing was restored; review it again. |
@@ -1437,9 +1440,9 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | `track.relocate` | `from` and `to`, or `search_root`, plus `identifiers?`, `exclude?`, `include?`, `dry_run?`, `plan_token?`; dry run checks existence and byte size (`found`, `not_found`, `size_differs`, `ambiguous`); stale token fails with `relocate_plan_stale`, unavailable search folder fails with `search_root_unavailable` |
 | `track.upgrade` | `identifier`, `query?`, `keep_timing?`, `clear_timing?`, acquisition options, `selection_token?`, `candidate_url?`; `dry_run:true` prepares a selected source or `staging_id`; apply with `plan_token`; see upgrade workflow above |
 | `track.artwork.normalize` | `exclude?`, `dry_run?`, `plan_token?`; dry run lists every non-square cover with dimensions and before/after thumbnail previews; stale token fails with `artwork_normalize_plan_stale` |
-| `track.duplicate.list` | `type?`: `all` (default), `metadata`, or `filename-len` |
+| `track.duplicate.list` | `type?`: `all` (default), `metadata`, `filename-len`, or `audio`; returns match method, cached audio verification/alignment offsets, same-length flags, best-copy recommendations, and enriched candidate facts |
 | `track.duplicate.inspect` | Either `ids` array of positive integers or `refs` array of stable references |
-| `track.duplicate.merge` | `keep`, `remove` array, `performance_from?` |
+| `track.duplicate.merge` | Single group (`keep`, `remove`, `performance_from?`, `color?`) or batch `groups` (up to 200), optional `exclude`, `dry_run` (bound as a read returning per-group effects, blockers, undo coverage, and `plan_token`), and `plan_token` for atomic single-transaction reviewed apply |
 
 Upgrade timing options are mutually exclusive. When saved cues, loops, or beat grids exist, choose whether to keep or clear them. Upgrades retain the original audio and curated metadata. The one-step request keeps the original on disk and reviewed apply keeps it in Undo history. Analyze the replacement with `track.analyze` or in Engine DJ.
 

@@ -9,6 +9,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/details"
 	"github.com/alexgorbatchev/engine-cli/internal/fingerprint"
+	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
@@ -21,20 +22,25 @@ type AudioOptions struct {
 	Generate      bool     `json:"-"`
 }
 type AudioItem struct {
-	ID     int64              `json:"id"`
-	SHA256 string             `json:"sha256,omitempty"`
-	Cached bool               `json:"cached"`
-	Error  *details.ItemError `json:"error,omitempty"`
+	ID              int64              `json:"id"`
+	SHA256          string             `json:"sha256,omitempty"`
+	Cached          bool               `json:"cached"`
+	DurationSeconds float64            `json:"duration_seconds,omitempty"`
+	Error           *details.ItemError `json:"error,omitempty"`
 }
 type AudioMatch struct {
 	IDs [2]int64 `json:"ids"`
 	fingerprint.Match
 }
 type AudioReport struct {
-	Profile string       `json:"profile"`
-	Items   []AudioItem  `json:"items"`
-	Groups  []Group      `json:"groups"`
-	Matches []AudioMatch `json:"matches"`
+	Profile              string       `json:"profile"`
+	TotalTracks          int          `json:"total_tracks"`
+	FingerprintedCount   int          `json:"fingerprinted_count"`
+	UnfingerprintedCount int          `json:"unfingerprinted_count"`
+	Items                []AudioItem  `json:"items"`
+	Groups               []Group      `json:"groups"`
+	Matches              []AudioMatch `json:"matches"`
+	Pairs                []AudioMatch `json:"pairs,omitempty"`
 }
 
 // AudioGroups reads only unless Generate explicitly requests missing evidence.
@@ -65,6 +71,7 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 	if err := attachReferences(ctx, d, tracks); err != nil {
 		return nil, err
 	}
+	attachTrackExtras(ctx, d, lib, tracks)
 	memberships, err := readPlaylistMemberships(ctx, d, tracks)
 	if err != nil {
 		return nil, err
@@ -122,9 +129,16 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 		}
 		ids = filtered
 	}
-	r := &AudioReport{Profile: fingerprint.Profile, Items: []AudioItem{}, Groups: []Group{}, Matches: []AudioMatch{}}
+	r := &AudioReport{
+		Profile:     fingerprint.Profile,
+		TotalTracks: len(tracks),
+		Items:       []AudioItem{},
+		Groups:      []Group{},
+		Matches:     []AudioMatch{},
+	}
 	available := map[int64]fingerprint.Audio{}
 	dirty := false
+	ffmpegChecked := false
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -135,30 +149,45 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 			item.Error = &details.ItemError{Code: "not_found", Message: "Track is not in this library."}
 		} else {
 			var a fingerprint.Audio
-			item, a, err = audioItem(ctx, lib, t, index, o.Generate)
+			item, a, err = audioItemChecked(ctx, lib, t, index, o.Generate, &ffmpegChecked)
 			if err != nil {
 				return nil, err
 			}
 			if item.Error == nil {
 				available[id] = a
+				if a.Duration > 0 {
+					item.DurationSeconds = a.Duration
+				}
 				dirty = dirty || !item.Cached
 			}
 		}
 		r.Items = append(r.Items, item)
 		progress.Item(progress.Range(ctx, 0, 80), "fingerprint", i+1, len(ids))
 	}
-	if err := r.groupAudio(ctx, tracks, available); err != nil {
+	r.FingerprintedCount = len(available)
+	if len(ids) >= len(available) {
+		r.UnfingerprintedCount = len(ids) - len(available)
+	}
+	includePairs := len(o.IDs) > 0 && len(o.IDs) <= 50
+	if err := r.groupAudio(ctx, lib, tracks, available, index, includePairs); err != nil {
 		return nil, err
 	}
 	if dirty {
 		if err := fingerprint.Save(ctx, lib, index); err != nil {
 			return nil, err
 		}
+	} else if o.Generate {
+		history.DiscardIfUnchanged(ctx)
 	}
 	return r, nil
 }
 
 func audioItem(ctx context.Context, lib string, t Track, index fingerprint.Index, generate bool) (AudioItem, fingerprint.Audio, error) {
+	checked := false
+	return audioItemChecked(ctx, lib, t, index, generate, &checked)
+}
+
+func audioItemChecked(ctx context.Context, lib string, t Track, index fingerprint.Index, generate bool, ffmpegChecked *bool) (AudioItem, fingerprint.Audio, error) {
 	item := AudioItem{ID: t.ID}
 	path := t.Path
 	if !filepath.IsAbs(path) {
@@ -181,6 +210,12 @@ func audioItem(ctx context.Context, lib string, t Track, index fingerprint.Index
 		item.Error = &details.ItemError{Code: "fingerprint_missing", Message: "Run track duplicate scan to fingerprint this audio."}
 		return item, fingerprint.Audio{}, nil
 	}
+	if !*ffmpegChecked {
+		if err := fingerprint.CheckFFmpeg(ctx); err != nil {
+			return item, fingerprint.Audio{}, err
+		}
+		*ffmpegChecked = true
+	}
 	f, err := fingerprint.Analyze(ctx, path)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -196,8 +231,9 @@ func audioItem(ctx context.Context, lib string, t Track, index fingerprint.Index
 	return item, f.Audio, nil
 }
 
-func (r *AudioReport) groupAudio(ctx context.Context, tracks []Track, available map[int64]fingerprint.Audio) error {
+func (r *AudioReport) groupAudio(ctx context.Context, lib string, tracks []Track, available map[int64]fingerprint.Audio, index fingerprint.Index, includePairs bool) error {
 	pairs := map[[2]int64]bool{}
+	pairOffsets := map[[2]int64]float64{}
 	for i, a := range tracks {
 		fa, ok := available[a.ID]
 		if !ok {
@@ -212,9 +248,13 @@ func (r *AudioReport) groupAudio(ctx context.Context, tracks []Track, available 
 			if err != nil {
 				return err
 			}
+			ids := [2]int64{a.ID, b.ID}
+			if includePairs {
+				r.Pairs = append(r.Pairs, AudioMatch{IDs: ids, Match: m})
+			}
 			if m.Duplicate {
-				ids := [2]int64{a.ID, b.ID}
 				pairs[ids] = true
+				pairOffsets[ids] = m.OffsetSeconds
 				r.Matches = append(r.Matches, AudioMatch{IDs: ids, Match: m})
 			}
 		}
@@ -222,8 +262,12 @@ func (r *AudioReport) groupAudio(ctx context.Context, tracks []Track, available 
 	}
 	var groups []Group
 	for _, t := range tracks {
-		if _, ok := available[t.ID]; !ok {
+		fa, ok := available[t.ID]
+		if !ok {
 			continue
+		}
+		if fa.Duration > 0 {
+			t.DurationSeconds = fa.Duration
 		}
 		placed := false
 		for i, g := range groups {
@@ -241,11 +285,25 @@ func (r *AudioReport) groupAudio(ctx context.Context, tracks []Track, available 
 			}
 		}
 		if !placed {
-			groups = append(groups, Group{Tracks: []Track{t}})
+			groups = append(groups, Group{MatchMethod: "audio", Tracks: []Track{t}})
 		}
 	}
 	for _, g := range groups {
 		if len(g.Tracks) > 1 {
+			verified := true
+			g.AudioVerified = &verified
+			g.MatchMethod = "audio"
+			var offsets []AlignmentOffset
+			for i := 0; i < len(g.Tracks); i++ {
+				for j := i + 1; j < len(g.Tracks); j++ {
+					ids := [2]int64{g.Tracks[i].ID, g.Tracks[j].ID}
+					if off, ok := pairOffsets[ids]; ok {
+						offsets = append(offsets, AlignmentOffset{IDs: ids, OffsetSeconds: off})
+					}
+				}
+			}
+			g.AlignmentOffsets = offsets
+			enrichGroup(ctx, lib, &g, index)
 			r.Groups = append(r.Groups, g)
 		}
 	}
