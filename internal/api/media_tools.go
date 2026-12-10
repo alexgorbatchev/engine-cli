@@ -192,15 +192,7 @@ func (s *Server) mediaOperations() []operation {
 			opts := acquire.VerifyOptions{MinBandwidthKHz: p.MinBandwidthKHz, AutoInstall: p.AutoInstall}
 			selection := p.selection()
 			verify := func(ctx context.Context, field, item string) (any, error) {
-				path, err := s.mediaPath(ctx, mediaParams{
-					Identifier: mapValue(field, "identifier", item),
-					StagingID:  mapValue(field, "staging_id", item),
-					Target:     mapValue(field, "path", item),
-				})
-				if err != nil {
-					return nil, err
-				}
-				return client.Verify(ctx, path, opts)
+				return s.verifyTarget(ctx, client, field, item, opts)
 			}
 			if !selection.isBatch() {
 				return verify(ctx, selection.field(), selection.items()[0])

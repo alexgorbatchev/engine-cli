@@ -176,7 +176,12 @@ func (s *Server) trackOperations() []operation {
 				if err != nil {
 					return nil, err
 				}
-				return details.Tracks(ctx, d, history, all...)
+				listed, err := details.Tracks(ctx, d, history, all...)
+				if err != nil {
+					return nil, err
+				}
+				s.attachQuality(listed...)
+				return listed, nil
 			})
 		}),
 		define("track.add", true, []string{"paths"}, func(ctx context.Context, p addTrackParams) (any, error) {

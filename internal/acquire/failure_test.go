@@ -57,3 +57,30 @@ func TestTrackFingerprintRejectedCode(t *testing.T) {
 		t.Fatalf("MixResult.Tracks[0].ErrorCode = %q, want fetch_fingerprint_rejected", mr.Tracks[0].ErrorCode)
 	}
 }
+
+func TestVerifyFailureClassification(t *testing.T) {
+	cases := []struct {
+		message string
+		want    string
+	}{
+		{"Failed to resolve example.invalid", "source_unreachable"},
+		{"audio file not found: stat /nope/missing.mp3: no such file or directory", "file_not_found"},
+		{"read /music/folder: is a directory", "path_is_directory"},
+		{"open /music/locked.mp3: permission denied", "permission_denied"},
+		{"Invalid data found when processing input", "unsupported_audio_format"},
+		{"unrelated error", ""},
+	}
+	for _, tc := range cases {
+		if got := ClassifyVerifyFailure(tc.message); got != tc.want {
+			t.Fatalf("ClassifyVerifyFailure(%q) = %q, want %q", tc.message, got, tc.want)
+		}
+	}
+	c := Client{Runner: func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`{"status":"error","error":"Failed to resolve example.invalid"}`), nil
+	}}
+	if _, err := c.Verify(context.Background(), "https://example.invalid/track.mp3", VerifyOptions{}); err == nil {
+		t.Fatal("expected verify error")
+	} else if got := err.Error(); got == "" {
+		t.Fatal("expected error text")
+	}
+}

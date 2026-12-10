@@ -92,7 +92,11 @@ func (s *Server) readSelectedDetailsLocked(ctx context.Context, kind string, p d
 	if err != nil {
 		return nil, err
 	}
-	return details.ReadRefs(ctx, d, history, kind, p.Refs)
+	report, err := details.ReadRefs(ctx, d, history, kind, p.Refs)
+	if err == nil {
+		s.attachQualityReport(report)
+	}
+	return report, err
 }
 
 func (s *Server) readDetails(ctx context.Context, kind string, ids []int64) (*details.Report, error) {
@@ -105,5 +109,9 @@ func (s *Server) readDetails(ctx context.Context, kind string, ids []int64) (*de
 	if err != nil {
 		return nil, err
 	}
-	return details.Read(ctx, d, history, kind, ids)
+	report, err := details.Read(ctx, d, history, kind, ids)
+	if err == nil {
+		s.attachQualityReport(report)
+	}
+	return report, err
 }

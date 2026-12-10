@@ -21,7 +21,11 @@ func (s *Server) trackMetadata(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		return details.OneTrack(ctx, database, plays, track)
+		record, err := details.OneTrack(ctx, database, plays, track)
+		if err == nil && record != nil {
+			s.attachQuality(record)
+		}
+		return record, err
 	})
 	if err != nil {
 		writeCollectionReadError(w, err)

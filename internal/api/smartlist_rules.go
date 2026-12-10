@@ -54,7 +54,12 @@ func (s *Server) smartlistRuleOperations() []operation {
 				if err != nil {
 					return nil, err
 				}
-				return details.Tracks(ctx, d, history, all...)
+				listed, err := details.Tracks(ctx, d, history, all...)
+				if err != nil {
+					return nil, err
+				}
+				s.attachQuality(listed...)
+				return listed, nil
 			})
 		}),
 		define("smartlist.catalog", false, nil, func(context.Context, emptyParams) (any, error) { return smartlist.RuleCatalog(), nil }),

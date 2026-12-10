@@ -227,7 +227,11 @@ func checkStatus(status, message string) error {
 	if message == "" {
 		message = "unexpected result status " + strconv.Quote(status)
 	}
-	return &progress.Error{Code: "tool_failed", Cause: fmt.Errorf("%s", progress.PublicError(fmt.Errorf("%s", message)))}
+	code := "tool_failed"
+	if classified := ClassifyVerifyFailure(message); classified != "" {
+		code = classified
+	}
+	return &progress.Error{Code: code, Cause: fmt.Errorf("%s", progress.PublicError(fmt.Errorf("%s", message)))}
 }
 func stringArg(args []string, name, value string) []string {
 	if value != "" {
