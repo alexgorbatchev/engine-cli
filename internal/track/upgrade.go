@@ -47,6 +47,7 @@ type UpgradeResult struct {
 	OriginalPath  string
 	TimingCleared bool
 	Comparison    *UpgradeComparison
+	Analysis      *AnalyzedTrack
 }
 
 // UpgradeTrack acquires replacement audio through Fetch Track without deleting the original.
@@ -89,7 +90,10 @@ func checkUpgradeTiming(ctx context.Context, database upgradeQuerier, id int64, 
 		return err
 	}
 	if timingExists {
-		return fmt.Errorf("track has timing data: choose --keep-timing for manual adjustment or --clear-timing for fresh analysis")
+		return &progress.Error{
+			Code:  "upgrade_timing_choice_required",
+			Cause: fmt.Errorf("track has timing data: choose --keep-timing for manual adjustment or --clear-timing for fresh analysis"),
+		}
 	}
 	return nil
 }

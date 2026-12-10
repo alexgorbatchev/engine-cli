@@ -39,8 +39,18 @@ type UpgradedTrack struct {
 	TimingCleared      bool                     `json:"timing_cleared"`
 	ReanalysisRequired bool                     `json:"reanalysis_required"`
 	Comparison         *track.UpgradeComparison `json:"comparison,omitempty"`
+	Analysis           *track.AnalyzedTrack     `json:"analysis,omitempty"`
 }
 
 func newUpgradedTrack(r *track.UpgradeResult) UpgradedTrack {
-	return UpgradedTrack{TrackID: r.Track.ID, Path: r.Track.PathString(), OriginalPath: r.OriginalPath, TimingCleared: r.TimingCleared, ReanalysisRequired: true, Comparison: r.Comparison}
+	reanalysisRequired := r.Analysis == nil || r.Analysis.Grid == nil || r.Analysis.Grid.Error != nil || r.Analysis.Grid.Status == "failed"
+	return UpgradedTrack{
+		TrackID:            r.Track.ID,
+		Path:               r.Track.PathString(),
+		OriginalPath:       r.OriginalPath,
+		TimingCleared:      r.TimingCleared,
+		ReanalysisRequired: reanalysisRequired,
+		Comparison:         r.Comparison,
+		Analysis:           r.Analysis,
+	}
 }

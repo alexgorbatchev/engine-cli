@@ -172,6 +172,8 @@ func New(config Config) (*Server, error) {
 	s.mux.HandleFunc("GET /v1/staging/{id}/audio", s.stagedMedia(false))
 	s.mux.HandleFunc("POST /v1/staging/{id}/pcm", s.createStagedPCM)
 	s.mux.HandleFunc("GET /v1/staging/{id}/artwork", s.stagedMedia(true))
+	s.mux.HandleFunc("GET /v1/upgrades/{token}/audio", s.upgradeAudio)
+	s.mux.HandleFunc("POST /v1/upgrades/{token}/pcm", s.createUpgradePCM)
 	s.mux.HandleFunc("GET /v1/system/check", s.systemCheck)
 	s.mux.HandleFunc("GET /v1/tracks", s.collectionRead(s.batchDetails("track")))
 	s.mux.HandleFunc("GET /v1/tracks/overviews", s.collectionRead(s.trackOverviews))

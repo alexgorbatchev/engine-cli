@@ -6,8 +6,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"mime"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +57,16 @@ func (p *upgradePlans) put(prepared *track.PreparedUpgrade) (string, error) {
 		}
 	})}
 	return token, nil
+}
+
+func (p *upgradePlans) open(token string) (*os.File, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.entries[token]
+	if !ok || entry.replacement == nil {
+		return nil, os.ErrNotExist
+	}
+	return entry.replacement.OpenAudio()
 }
 
 func (p *upgradePlans) take(token, identifier string) *track.PreparedUpgrade {
@@ -128,7 +142,24 @@ func (s *Server) runUpgrade(ctx context.Context, p upgradeParams) (any, error) {
 		})
 	}
 	return s.database(ctx, func(database *sql.DB) (any, error) {
-		return upgradeOutcome(track.UpgradeTrack(ctx, database, s.config.LibraryDir, p.Identifier, opts))
+		runCtx := ctx
+		if p.ClearTiming {
+			runCtx = progress.Range(ctx, 0, 50)
+		}
+		result, err := track.UpgradeTrack(runCtx, database, s.config.LibraryDir, p.Identifier, opts)
+		if err != nil {
+			return upgradeOutcome(result, err)
+		}
+		if p.ClearTiming {
+			analyzed, analysisErr := s.analyzeImports(ctx, database, []int64{result.Track.ID}, "")
+			if outcome, ok := analyzed[result.Track.ID]; ok {
+				result.Analysis = &outcome
+			}
+			if analysisErr != nil {
+				return upgradeOutcome(result, analysisErr)
+			}
+		}
+		return upgradeOutcome(result, nil)
 	})
 }
 
@@ -139,7 +170,65 @@ func (s *Server) applyUpgradePlan(ctx context.Context, p upgradeParams) (any, er
 			return nil, &progress.Error{Code: "upgrade_plan_stale", Cause: fmt.Errorf("prepared upgrade is unavailable for this track")}
 		}
 		defer prepared.Close()
-		return upgradeOutcome(prepared.Apply(ctx, database, p.KeepTiming, p.ClearTiming))
+		applyCtx := ctx
+		if p.ClearTiming {
+			applyCtx = progress.Range(ctx, 0, 50)
+		}
+		result, err := prepared.Apply(applyCtx, database, p.KeepTiming, p.ClearTiming)
+		if err != nil {
+			return upgradeOutcome(result, err)
+		}
+		if p.ClearTiming {
+			analyzed, analysisErr := s.analyzeImports(ctx, database, []int64{result.Track.ID}, "")
+			if outcome, ok := analyzed[result.Track.ID]; ok {
+				result.Analysis = &outcome
+			}
+			if analysisErr != nil {
+				return upgradeOutcome(result, analysisErr)
+			}
+		}
+		return upgradeOutcome(result, nil)
+	})
+}
+
+func (s *Server) upgradeAudio(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Sec-Fetch-Dest") == "audio" && r.Header.Get("Sec-Fetch-Site") != "same-origin" && r.Header.Get("Origin") == "" {
+		writeError(w, http.StatusForbidden, "origin_required", "Audio previews require an allowed browser origin.")
+		return
+	}
+	f, err := s.upgrades.open(r.PathValue("token"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "upgrade_preview_unavailable", "This prepared replacement audio is unavailable.")
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		writeError(w, http.StatusNotFound, "upgrade_preview_unavailable", "This prepared replacement audio is unavailable.")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(info.Name()))
+	typ := mime.TypeByExtension(ext)
+	if ext == ".m4a" {
+		typ = "audio/mp4"
+	}
+	if !strings.HasPrefix(typ, "audio/") {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media", "This file type is not available for preview.")
+		return
+	}
+	w.Header().Set("Content-Type", typ)
+	w.Header().Set("Cache-Control", audioCacheControl)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+}
+
+func (s *Server) createUpgradePCM(w http.ResponseWriter, r *http.Request) {
+	s.createPCM(w, r, func(w http.ResponseWriter, r *http.Request) *os.File {
+		file, err := s.upgrades.open(r.PathValue("token"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "upgrade_preview_unavailable", "This prepared replacement audio is unavailable.")
+			return nil
+		}
+		return file
 	})
 }
 

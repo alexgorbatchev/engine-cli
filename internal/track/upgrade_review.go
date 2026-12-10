@@ -15,6 +15,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
 )
 
 // PreparedUpgrade owns a private verified replacement until it is applied or discarded.
@@ -79,6 +80,14 @@ func PrepareUpgrade(ctx context.Context, database *sql.DB, libDir, identifier st
 // Close releases the private replacement. Apply must stop using it before its owner calls Close.
 func (p *PreparedUpgrade) Close() {
 	p.cleanup()
+}
+
+// OpenAudio opens the prepared replacement audio file for read-only A/B preview and PCM decoding.
+func (p *PreparedUpgrade) OpenAudio() (*os.File, error) {
+	if p == nil || p.prepared == nil || p.prepared.path == "" {
+		return nil, os.ErrNotExist
+	}
+	return regularfile.Open(p.prepared.path)
 }
 
 // Apply installs this exact verified file after rechecking the collection and the original audio.
