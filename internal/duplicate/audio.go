@@ -260,12 +260,17 @@ func (r *AudioReport) groupAudio(ctx context.Context, lib string, tracks []Track
 		}
 		progress.Item(progress.Range(ctx, 80, 99), "duplicate.compare", i+1, len(tracks))
 	}
+	hashes := make(map[int64]string, len(r.Items))
+	for _, item := range r.Items {
+		hashes[item.ID] = item.SHA256
+	}
 	var groups []Group
 	for _, t := range tracks {
 		fa, ok := available[t.ID]
 		if !ok {
 			continue
 		}
+		t.SHA256 = hashes[t.ID]
 		if fa.Duration > 0 {
 			t.DurationSeconds = fa.Duration
 		}

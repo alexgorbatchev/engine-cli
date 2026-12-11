@@ -43,6 +43,55 @@ func testDuplicateAPI(t *testing.T) (*Server, string) {
 	return s, lib
 }
 
+func TestAPIDuplicateInspectDetectsSameSizeReplacement(t *testing.T) {
+	s, lib := testDuplicateAPI(t)
+	path := filepath.Join(lib, "one.mp3")
+	writeBeatPulseWAV(t, path, 1)
+	writeBeatPulseWAV(t, filepath.Join(lib, "two.mp3"), 1)
+	inspect := func() (map[string]any, map[string]any) {
+		t.Helper()
+		job := runAPIJob(t, s, "track.duplicate.inspect", `{"ids":[1,2]}`)
+		tracks, ok := job["result"].([]any)
+		if !ok || len(tracks) != 2 {
+			t.Fatalf("inspected tracks=%+v", job)
+		}
+		return tracks[0].(map[string]any), tracks[1].(map[string]any)
+	}
+	before, otherBefore := inspect()
+	if hash, ok := before["sha256"].(string); !ok || len(hash) != 64 {
+		t.Fatalf("initial content identity missing: %+v", before)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wav, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 44; i < len(wav); i++ {
+		wav[i] = 0
+	}
+	if err := os.WriteFile(path, wav, info.Mode()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, otherAfter := inspect()
+	if hash, ok := after["sha256"].(string); !ok || len(hash) != 64 || hash == before["sha256"] {
+		t.Fatalf("replacement identity: before=%+v after=%+v", before, after)
+	}
+	for _, field := range []string{"path", "file_bytes", "duration_seconds"} {
+		if before[field] != after[field] {
+			t.Fatalf("same-size replacement changed %s: before=%v after=%v", field, before[field], after[field])
+		}
+	}
+	if otherAfter["sha256"] != otherBefore["sha256"] {
+		t.Fatalf("unchanged copy identity changed: before=%+v after=%+v", otherBefore, otherAfter)
+	}
+}
+
 func TestAPIDuplicateReadOperations(t *testing.T) {
 	s, _ := testDuplicateAPI(t)
 	for _, body := range []string{`{}`, `{"type":"metadata"}`} {

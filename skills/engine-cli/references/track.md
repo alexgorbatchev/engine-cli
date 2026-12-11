@@ -396,7 +396,7 @@ Usage: `engine-cli track duplicate [flags]`.
 
 Compare track quality, saved cues, and playlists
 
-Usage: `engine-cli track duplicate inspect <id...> [flags]`.
+Usage: `engine-cli track duplicate inspect <id...> [flags]`. Readable copies include their current file content digest as `sha256`; unavailable files omit it.
 
 - `--help, -h` (bool; default `false`): help for inspect.
 

@@ -34,6 +34,7 @@ type Track struct {
 	DurationSeconds float64  `json:"duration_seconds,omitempty"`
 	Bitrate         int64    `json:"bitrate"`
 	FileBytes       int64    `json:"file_bytes"`
+	SHA256          string   `json:"sha256,omitempty"`
 	FileType        string   `json:"file_type"`
 	BPM             float64  `json:"bpm,omitempty"`
 	Key             *int64   `json:"key,omitempty"`
@@ -251,10 +252,15 @@ func enrichGroup(ctx context.Context, lib string, g *Group, index fingerprint.In
 			if !filepath.IsAbs(p) {
 				p = filepath.Join(lib, filepath.FromSlash(p))
 			}
-			hash, err := fingerprint.FileHash(ctx, p)
-			if err != nil {
-				continue
+			hash := g.Tracks[i].SHA256
+			if hash == "" {
+				var err error
+				hash, err = fingerprint.FileHash(ctx, p)
+				if err != nil {
+					continue
+				}
 			}
+			g.Tracks[i].SHA256 = hash
 			if a, ok := index[hash]; ok && a.Profile == fingerprint.Profile {
 				cached[g.Tracks[i].ID] = a
 				if a.Duration > 0 {
@@ -408,16 +414,19 @@ func Inspect(ctx context.Context, d *sql.DB, id int64) (*Track, error) {
 	if names, ok := memberships[t.ID]; ok {
 		t.Playlists = names
 	}
-	if index, err := fingerprint.Load(lib); err == nil && len(index) > 0 {
-		p := t.Path
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(lib, filepath.FromSlash(p))
-		}
-		if hash, err := fingerprint.FileHash(ctx, p); err == nil {
+	p := t.Path
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(lib, filepath.FromSlash(p))
+	}
+	if hash, err := fingerprint.FileHash(ctx, p); err == nil {
+		t.SHA256 = hash
+		if index, err := fingerprint.Load(lib); err == nil {
 			if a, ok := index[hash]; ok && a.Profile == fingerprint.Profile && a.Duration > 0 {
 				t.DurationSeconds = a.Duration
 			}
 		}
+	} else if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return &t, nil
 }
