@@ -144,6 +144,9 @@ func TestUpdateKeepsNativeEpochDayInOtherTimeZones(t *testing.T) {
 			if err != nil || saved.ReadOnly || saved.Rules[1].Value != tc.date {
 				t.Fatalf("get got %#v, %v", saved, err)
 			}
+			if bounds := saved.DateAddedBounds; len(bounds) != 1 || bounds[1] != [2]int64{0, 86399} {
+				t.Fatalf("date bounds got %v, want rule 1 at UTC midnight through 23:59:59", bounds)
+			}
 			preview := PreviewOptions{UUID: id, Revision: saved.Revision, Document: saved.Document}
 			if _, err := Preview(ctx, d, "", preview); err != nil {
 				t.Fatalf("preview unchanged: %v", err)

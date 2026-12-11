@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
@@ -16,12 +17,13 @@ import (
 )
 
 type Details struct {
-	UUID      string `json:"uuid"`
-	Title     string `json:"title"`
-	Revision  string `json:"revision"`
-	ReadOnly  bool   `json:"read_only"`
-	Reason    string `json:"reason,omitempty"`
-	RuleCount *int   `json:"rule_count,omitempty"`
+	UUID            string           `json:"uuid"`
+	Title           string           `json:"title"`
+	Revision        string           `json:"revision"`
+	ReadOnly        bool             `json:"read_only"`
+	Reason          string           `json:"reason,omitempty"`
+	RuleCount       *int             `json:"rule_count,omitempty"`
+	DateAddedBounds map[int][2]int64 `json:"date_added_bounds,omitempty"`
 	Document
 }
 type CreateOptions struct {
@@ -58,10 +60,25 @@ func Get(ctx context.Context, d *sql.DB, id, zone string) (*Details, error) {
 		return nil, err
 	}
 	result := &Details{UUID: id, Title: title, Revision: revision(title, raw)}
-	result.Document, _, err = parse(raw, zone)
+	document, stored, err := parse(raw, zone)
 	if err != nil {
 		result.ReadOnly = true
 		result.Document, result.RuleCount, result.Reason = describeReadOnly(raw, loc)
+		return result, nil
+	}
+	result.Document = document
+	for i, rule := range document.Rules {
+		if rule.Filter != "date_added" || rule.Condition != "equal" {
+			continue
+		}
+		// parse validated both epoch seconds. Keep the exact range even when the display zone changes.
+		start, end, _ := strings.Cut(stored.Rules[i].Param, " AND ")
+		from, _ := strconv.ParseInt(start, 10, 64)
+		to, _ := strconv.ParseInt(end, 10, 64)
+		if result.DateAddedBounds == nil {
+			result.DateAddedBounds = make(map[int][2]int64)
+		}
+		result.DateAddedBounds[i] = [2]int64{from, to}
 	}
 	return result, nil
 }
