@@ -112,24 +112,38 @@ func TestRejectedPlansWriteNoSnapshotOrHistory(t *testing.T) {
 func TestMoveLibraryKeepsSidebarNameAndRetiresOldPath(t *testing.T) {
 	s, lib := testAPI(t)
 	ctx := context.Background()
+	media := []byte("audio bytes")
+	if err := os.WriteFile(filepath.Join(lib, "song.mp3"), media, 0600); err != nil {
+		t.Fatal(err)
+	}
 	name, hidden := "Club set", true
 	if err := s.state.Update(ctx, lib, &name, &hidden); err != nil {
 		t.Fatal(err)
 	}
 	destination := filepath.Join(t.TempDir(), "Moved library")
 	opts := libraryops.Options{Path: lib, Destination: destination, DryRun: true}
-	raw, _ := json.Marshal(opts)
-	result, _, err := s.RunOperation(ctx, "library.move", raw)
-	if err != nil {
-		t.Fatal(err)
+	preview := runAPIJob(t, s, "library.move", string(mustJSON(t, opts)))["result"].(map[string]any)
+	if preview["required_bytes"] != float64(len(media)) {
+		t.Fatalf("expected the move preview to total %d bytes: %+v", len(media), preview)
+	}
+	if _, ok := preview["destination_free_bytes"].(float64); !ok {
+		t.Fatalf("expected free bytes for the move destination: %+v", preview)
+	}
+	files, ok := preview["files"].([]any)
+	if !ok || len(files) != 1 {
+		t.Fatalf("expected one file in the move preview: %+v", preview)
+	}
+	file, ok := files[0].(map[string]any)
+	if !ok || file["action"] != "move" || file["size"] != float64(len(media)) {
+		t.Fatalf("expected a move of %d bytes: %+v", len(media), files[0])
 	}
 	opts.DryRun = false
-	opts.PlanToken = result.(*libraryops.Plan).PlanToken
-	raw, _ = json.Marshal(opts)
-	if _, _, err = s.RunOperation(ctx, "library.move", raw); err != nil {
+	opts.PlanToken = preview["plan_token"].(string)
+	raw, _ := json.Marshal(opts)
+	if _, _, err := s.RunOperation(ctx, "library.move", raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = os.Stat(filepath.Join(destination, "Database2", "m.db")); err != nil {
+	if _, err := os.Stat(filepath.Join(destination, "Database2", "m.db")); err != nil {
 		t.Fatalf("library not moved: %v", err)
 	}
 	entries, err := s.state.List(ctx)
@@ -148,7 +162,7 @@ func TestMoveLibraryKeepsSidebarNameAndRetiresOldPath(t *testing.T) {
 	}
 	// The retired old path no longer exists, but it must not be reported as an unavailable peer.
 	raw, _ = json.Marshal(libraryops.Options{Path: destination, DryRun: true})
-	result, _, err = s.RunOperation(ctx, "library.delete", raw)
+	result, _, err := s.RunOperation(ctx, "library.delete", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
