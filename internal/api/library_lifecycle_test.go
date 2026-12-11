@@ -120,7 +120,16 @@ func TestMoveLibraryKeepsSidebarNameAndRetiresOldPath(t *testing.T) {
 	if err := s.state.Update(ctx, lib, &name, &hidden); err != nil {
 		t.Fatal(err)
 	}
-	destination := filepath.Join(t.TempDir(), "Moved library")
+	parent := t.TempDir()
+	occupied := filepath.Join(parent, "Existing library")
+	if err := os.Mkdir(occupied, 0700); err != nil {
+		t.Fatal(err)
+	}
+	refused := libraryops.Options{Path: lib, Destination: occupied, DryRun: true}
+	if result, historyID, err := s.RunOperation(ctx, "library.move", mustJSON(t, refused)); err == nil || !strings.Contains(err.Error(), "destination must not exist") || result != nil || historyID != "" {
+		t.Fatalf("expected occupied destination refusal with no plan or history, got result=%+v history=%q error=%v", result, historyID, err)
+	}
+	destination := filepath.Join(parent, "Moved library")
 	opts := libraryops.Options{Path: lib, Destination: destination, DryRun: true}
 	preview := runAPIJob(t, s, "library.move", string(mustJSON(t, opts)))["result"].(map[string]any)
 	if preview["required_bytes"] != float64(len(media)) {
@@ -192,6 +201,23 @@ func TestStateDatabaseReachedThroughSymlinkCannotBeManaged(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(lib, "Database2", "m.db")); err != nil {
 		t.Fatalf("refused deletion changed the library: %v", err)
+	}
+}
+
+func TestMovePreviewRejectsLinkedCollectionDatabase(t *testing.T) {
+	s, lib := testAPI(t)
+	parent := t.TempDir()
+	linked := filepath.Join(parent, "Linked library")
+	if err := os.MkdirAll(filepath.Join(linked, "Database2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(lib, "Database2", "m.db"), filepath.Join(linked, "Database2", "m.db")); err != nil {
+		t.Fatal(err)
+	}
+	opts := libraryops.Options{Path: linked, Destination: filepath.Join(parent, "Moved library"), DryRun: true}
+	result, historyID, err := s.RunOperation(context.Background(), "library.move", mustJSON(t, opts))
+	if err == nil || !strings.Contains(err.Error(), "managed library database must not be a symbolic link") || result != nil || historyID != "" {
+		t.Fatalf("expected linked database refusal with no plan or history, got result=%+v history=%q error=%v", result, historyID, err)
 	}
 }
 
