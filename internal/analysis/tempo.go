@@ -198,6 +198,10 @@ func fitSegment(env []float64, s span) fittedSegment {
 
 // comb averages the envelope at every beat of the given phase and period within [lo, hi), interpolating between frames.
 func comb(env []float64, lo, hi int, phase, period float64) float64 {
+	// Fine fitting can start before the segment. Advance by whole beats to preserve phase.
+	for phase < 0 {
+		phase += period
+	}
 	var sum float64
 	var n int
 	for f := float64(lo) + phase; f < float64(hi-1); f += period {
