@@ -13,6 +13,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/migrate"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 	"github.com/nateranda/djtools/engine"
 	"github.com/nateranda/djtools/lib"
 )
@@ -164,6 +165,7 @@ func TestMigrationAPIReviewsBeforeApplyingTheReviewedPlan(t *testing.T) {
 	if token == "" || plan["can_apply"] != true || plan["export_count"] != float64(1) {
 		t.Fatalf("plan=%+v", plan)
 	}
+	assertUndoCoverage(t, plan, undocoverage.None())
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
 		t.Fatalf("review wrote output: %v %v", entries, err)
 	}

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 type smartlistRepairPlan struct {
@@ -73,6 +75,12 @@ func planSmartlistRepair(ctx context.Context, lib string) (*smartlistRepairPlan,
 	if err != nil {
 		return nil, err
 	}
+	// The collection snapshot restores each reconnected smart playlist's saved rules
+	// and brings back each one the repair removes.
+	review.UndoCoverage = undocoverage.Of(
+		undocoverage.RestoresValues(review.Reconnected, undocoverage.UnitPlaylist),
+		undocoverage.RestoresRemoved(review.Removed, undocoverage.UnitPlaylist),
+	)
 	return &smartlistRepairPlan{review: review, evidence: evidence, links: links, amendments: amendments}, nil
 }
 

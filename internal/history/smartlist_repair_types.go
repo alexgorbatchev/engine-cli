@@ -1,5 +1,7 @@
 package history
 
+import "github.com/alexgorbatchev/engine-cli/internal/undocoverage"
+
 // SmartlistRepairRow describes one reviewed native saved-playlist repair.
 type SmartlistRepairRow struct {
 	UUID          string `json:"uuid"`
@@ -10,11 +12,12 @@ type SmartlistRepairRow struct {
 
 // SmartlistRepairReview binds consent to the observed collection and history.
 type SmartlistRepairReview struct {
-	PlanToken      string               `json:"plan_token"`
-	Reconnected    int                  `json:"reconnected"`
-	Removed        int                  `json:"removed"`
-	AmendedDeletes int                  `json:"amended_deletes"`
-	Rows           []SmartlistRepairRow `json:"rows"`
+	PlanToken      string                `json:"plan_token"`
+	Reconnected    int                   `json:"reconnected"`
+	Removed        int                   `json:"removed"`
+	AmendedDeletes int                   `json:"amended_deletes"`
+	Rows           []SmartlistRepairRow  `json:"rows"`
+	UndoCoverage   undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // SmartlistRepairResult retains the reviewed impact after durable publication.

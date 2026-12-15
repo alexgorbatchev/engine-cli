@@ -14,6 +14,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 var transformFields = []string{"title", "artist", "album", "genre", "comment", "label", "composer", "remixer"}
@@ -70,18 +71,19 @@ type TrackTransform struct {
 }
 
 type MetadataTransformPlan struct {
-	Tracks              []TrackTransform     `json:"tracks"`
-	SelectedTracks      int                  `json:"selected_tracks"`
-	ChangedTracks       int                  `json:"changed_tracks"`
-	ChangedFields       int                  `json:"changed_fields"`
-	ExcludedFields      int                  `json:"excluded_fields,omitempty"`
-	IssueFields         int                  `json:"issue_fields,omitempty"`
-	KeepAsWrittenList   []string             `json:"keep_as_written_list,omitempty"`
-	KeepAsWrittenAdd    []string             `json:"keep_as_written_add,omitempty"`
-	KeepAsWrittenRemove []string             `json:"keep_as_written_remove,omitempty"`
-	KeptAsWritten       []KeptAsWrittenMatch `json:"kept_as_written,omitempty"`
-	CanApply            bool                 `json:"can_apply"`
-	PlanToken           string               `json:"plan_token"`
+	Tracks              []TrackTransform      `json:"tracks"`
+	SelectedTracks      int                   `json:"selected_tracks"`
+	ChangedTracks       int                   `json:"changed_tracks"`
+	ChangedFields       int                   `json:"changed_fields"`
+	ExcludedFields      int                   `json:"excluded_fields,omitempty"`
+	IssueFields         int                   `json:"issue_fields,omitempty"`
+	KeepAsWrittenList   []string              `json:"keep_as_written_list,omitempty"`
+	KeepAsWrittenAdd    []string              `json:"keep_as_written_add,omitempty"`
+	KeepAsWrittenRemove []string              `json:"keep_as_written_remove,omitempty"`
+	KeptAsWritten       []KeptAsWrittenMatch  `json:"kept_as_written,omitempty"`
+	CanApply            bool                  `json:"can_apply"`
+	PlanToken           string                `json:"plan_token"`
+	UndoCoverage        undocoverage.Coverage `json:"undo_coverage"`
 }
 
 type MetadataTransformResult struct {
@@ -265,9 +267,20 @@ func (t metadataTransform) plan(ctx context.Context, q db.Executor, root string,
 	if err != nil {
 		return nil, err
 	}
+	plan.UndoCoverage = plan.undoCoverage()
 	sum := sha256.Sum256(bytes)
 	plan.PlanToken = hex.EncodeToString(sum[:])
 	return plan, nil
+}
+
+// undoCoverage states what one Undo of the reviewed transform does: the changed tracks
+// get their values back, and so does the library's keep-as-written list, which
+// history preserves with the collection.
+func (p *MetadataTransformPlan) undoCoverage() undocoverage.Coverage {
+	return undocoverage.Of(
+		undocoverage.RestoresValues(p.ChangedTracks, undocoverage.UnitTrack),
+		undocoverage.RestoresValues(len(p.KeepAsWrittenAdd)+len(p.KeepAsWrittenRemove), undocoverage.UnitValue),
+	)
 }
 
 func applyMetadataTransform(ctx context.Context, tx *sql.Tx, plan *MetadataTransformPlan) (*MetadataTransformResult, error) {

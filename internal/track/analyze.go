@@ -19,6 +19,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/beatgrid"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 	"github.com/nateranda/djtools/engine"
 )
 
@@ -138,6 +139,8 @@ type AnalysisReport struct {
 	Tracks    []AnalyzedTrack `json:"tracks"`
 	PlanToken string          `json:"plan_token,omitempty"`
 	ReviewID  string          `json:"review_id,omitempty"`
+	// UndoCoverage is reported by a preview only.
+	UndoCoverage *undocoverage.Coverage `json:"undo_coverage,omitempty"`
 }
 
 // WriteGuard runs immediately before each track's analysis is written; Desktop protection uses it so a long batch
@@ -253,6 +256,8 @@ func previewAnalysis(ctx context.Context, d *sql.DB, libDir string, ids []int64,
 		return nil, err
 	}
 	report.PlanToken = fmt.Sprintf("%x", sha256.Sum256(inputs))
+	coverage := report.undoCoverage()
+	report.UndoCoverage = &coverage
 	if cache.hasSession(reviewID, bpmRange) {
 		report.ReviewID = reviewID
 	}
@@ -926,4 +931,20 @@ func saveKey(ctx context.Context, tx *sql.Tx, id, key int64) error {
 		return fmt.Errorf("saving track key: %w", err)
 	}
 	return nil
+}
+
+// undoCoverage states what one Undo of the reviewed analysis does: every track whose
+// BPM, key or grid the analysis would write gets its saved values back from the
+// collection snapshot.
+func (r *AnalysisReport) undoCoverage() undocoverage.Coverage {
+	writes := func(o *AnalysisOutcome) bool {
+		return o != nil && (o.Status == AnalysisPlanned || o.Status == AnalysisWritten)
+	}
+	tracks := 0
+	for _, t := range r.Tracks {
+		if writes(t.BPM) || writes(t.Key) || writes(t.Grid) {
+			tracks++
+		}
+	}
+	return undocoverage.Of(undocoverage.RestoresValues(tracks, undocoverage.UnitTrack))
 }

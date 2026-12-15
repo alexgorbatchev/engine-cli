@@ -17,6 +17,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const RefreshPlanStaleCode = "refresh_plan_stale"
@@ -53,17 +54,18 @@ type RefreshChange struct {
 
 // RefreshPlan is the dry-run preview for library.refresh.
 type RefreshPlan struct {
-	TotalTracks    int             `json:"total_tracks"`
-	ChangedTracks  int             `json:"changed_tracks"`
-	ChangeCount    int             `json:"change_count"`
-	IncludedCount  int             `json:"included_count"`
-	ExcludedCount  int             `json:"excluded_count"`
-	WillClearCount int             `json:"will_clear_count"`
-	MissingCount   int             `json:"missing_count"`
-	Policy         string          `json:"policy"`
-	ReplaceFields  []string        `json:"replace_fields"`
-	Items          []RefreshChange `json:"items"`
-	PlanToken      string          `json:"plan_token"`
+	TotalTracks    int                   `json:"total_tracks"`
+	ChangedTracks  int                   `json:"changed_tracks"`
+	ChangeCount    int                   `json:"change_count"`
+	IncludedCount  int                   `json:"included_count"`
+	ExcludedCount  int                   `json:"excluded_count"`
+	WillClearCount int                   `json:"will_clear_count"`
+	MissingCount   int                   `json:"missing_count"`
+	Policy         string                `json:"policy"`
+	ReplaceFields  []string              `json:"replace_fields"`
+	Items          []RefreshChange       `json:"items"`
+	PlanToken      string                `json:"plan_token"`
+	UndoCoverage   undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // RefreshResult reports applied metadata refreshes and stays compatible with SyncReport.
@@ -282,6 +284,7 @@ func PlanRefresh(ctx context.Context, database *sql.DB, musicBaseDir string, opt
 		ReplaceFields:  normalizedReplace,
 		Items:          items,
 	}
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.ChangedTracks, undocoverage.UnitTrack))
 	token, err := hashRefreshPlan(plan)
 	if err != nil {
 		return nil, err

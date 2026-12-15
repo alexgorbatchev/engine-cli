@@ -13,6 +13,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestCustomTagRejectedEditsDoNotCreateRecoveryFiles(t *testing.T) {
@@ -154,6 +155,7 @@ func TestCustomTagAPIReviewAssignmentAndUndo(t *testing.T) {
 	if preview["history_id"] != nil || impact["affected_tracks"] != float64(1) || impact["removed_assignments"] != float64(1) {
 		t.Fatalf("delete preview: %+v", preview)
 	}
+	assertUndoCoverage(t, impact, undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitCategory), undocoverage.RestoresRemoved(int(impact["removed_values"].(float64)), undocoverage.UnitValue), undocoverage.RestoresValues(1, undocoverage.UnitTrack)))
 	cleared := runAPIJob(t, s, "track.custom-tags.update", string(mustJSON(t, map[string]any{"track": "1", "revision": result["revision"], "values": []string{}})))
 	if got := cleared["result"].(map[string]any)["values"].([]any); len(got) != 0 {
 		t.Fatalf("clear retained values: %v", got)
@@ -203,6 +205,7 @@ func TestCustomTagReconciliationJobPreviewApplyAndUndo(t *testing.T) {
 	if preview["history_id"] != nil || impact["unavailable_tracks"] != float64(1) || impact["removed_assignments"] != float64(1) || impact["applied"] != false {
 		t.Fatalf("reconcile preview=%+v", preview)
 	}
+	assertUndoCoverage(t, impact, undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitTag)))
 	before, err := tags.Read(ctx, lib)
 	if err != nil || before.Revision() != assigned.Revision {
 		t.Fatalf("preview mutated assignments: %+v %v", before, err)

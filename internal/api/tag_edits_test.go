@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestTagEditReviewsAsAReadAndWritesTheReviewOnce(t *testing.T) {
@@ -54,6 +55,7 @@ func TestTagEditReviewsAsAReadAndWritesTheReviewOnce(t *testing.T) {
 		t.Fatalf("review %v history %q guard calls %d", err, id, guarded)
 	}
 	plan := review.(*track.TagEditPlan)
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresFileContents(1)))
 	if plan.ChangedFields != 1 || plan.Files[0].Changes[0].After != "After" {
 		t.Fatalf("plan %+v", plan)
 	}
@@ -90,6 +92,7 @@ func TestTagEditReviewsAsAReadAndWritesTheReviewOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan = review.(*track.TagEditPlan)
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitTrack)))
 	if plan.ChangedTracks != 1 || plan.Files[0].TrackChanges[0] != (track.TagChange{Field: "title", Before: "Curated title", After: "Before"}) {
 		t.Fatalf("take plan %+v", plan)
 	}

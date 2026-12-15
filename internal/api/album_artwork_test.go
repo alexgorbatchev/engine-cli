@@ -16,6 +16,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestApplyAlbumArtworkReviewsAlbumArtistAndPreservesFiles(t *testing.T) {
@@ -78,6 +79,7 @@ func TestApplyAlbumArtworkReviewsAlbumArtistAndPreservesFiles(t *testing.T) {
 		plan["unverified_tracks"] != float64(1) || plan["changed_tracks"] != float64(1) {
 		t.Fatalf("unexpected review: %+v", preview)
 	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitCover)))
 	for _, row := range plan["tracks"].([]any) {
 		if row.(map[string]any)["track_id"] != float64(2) {
 			t.Fatalf("review included another track: %+v", row)

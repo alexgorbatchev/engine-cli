@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -52,11 +53,12 @@ type ReconcileOptions struct {
 }
 
 type Reconciliation struct {
-	Revision           string `json:"revision"`
-	PlanToken          string `json:"plan_token"`
-	UnavailableTracks  int    `json:"unavailable_tracks"`
-	RemovedAssignments int    `json:"removed_assignments"`
-	Applied            bool   `json:"applied"`
+	Revision           string                `json:"revision"`
+	PlanToken          string                `json:"plan_token"`
+	UnavailableTracks  int                   `json:"unavailable_tracks"`
+	RemovedAssignments int                   `json:"removed_assignments"`
+	Applied            bool                  `json:"applied"`
+	UndoCoverage       undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // Assignment retains Engine's immutable origin pair rather than a local row ID.
@@ -99,13 +101,14 @@ type DeleteOptions struct {
 }
 
 type Deletion struct {
-	ID                 string `json:"id"`
-	Revision           string `json:"revision"`
-	PlanToken          string `json:"plan_token"`
-	AffectedTracks     int    `json:"affected_tracks"`
-	RemovedAssignments int    `json:"removed_assignments"`
-	RemovedValues      int    `json:"removed_values"`
-	Applied            bool   `json:"applied"`
+	ID                 string                `json:"id"`
+	Revision           string                `json:"revision"`
+	PlanToken          string                `json:"plan_token"`
+	AffectedTracks     int                   `json:"affected_tracks"`
+	RemovedAssignments int                   `json:"removed_assignments"`
+	RemovedValues      int                   `json:"removed_values"`
+	Applied            bool                  `json:"applied"`
+	UndoCoverage       undocoverage.Coverage `json:"undo_coverage"`
 }
 
 type Mutation struct {

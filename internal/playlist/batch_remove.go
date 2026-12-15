@@ -13,6 +13,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const PlaylistRemovePlanStaleCode = "playlist_remove_plan_stale"
@@ -38,11 +39,12 @@ type BatchDeleteItem struct {
 
 // BatchDeletePlan is the dry-run preview for batch playlist.rm.
 type BatchDeletePlan struct {
-	TotalCount    int               `json:"total_count"`
-	IncludedCount int               `json:"included_count"`
-	ExcludedCount int               `json:"excluded_count"`
-	Items         []BatchDeleteItem `json:"items"`
-	PlanToken     string            `json:"plan_token"`
+	TotalCount    int                   `json:"total_count"`
+	IncludedCount int                   `json:"included_count"`
+	ExcludedCount int                   `json:"excluded_count"`
+	Items         []BatchDeleteItem     `json:"items"`
+	PlanToken     string                `json:"plan_token"`
+	UndoCoverage  undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // BatchDeleteResult reports batch-removed playlists under one history entry.
@@ -137,6 +139,7 @@ func PlanBatchDelete(ctx context.Context, database *sql.DB, opts BatchDeleteOpti
 	}
 	sum := sha256.Sum256(raw)
 	plan.PlanToken = hex.EncodeToString(sum[:])
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresRemoved(removedWithDescendants(items, allPlaylists), undocoverage.UnitPlaylist))
 	return plan, nil
 }
 
@@ -186,4 +189,31 @@ func parentPath(byID map[int64]db.Playlist, parentID int64) string {
 		parentID = p.ParentListID
 	}
 	return strings.Join(parts, " / ")
+}
+
+// removedWithDescendants counts the playlists a batch removal deletes: every included
+// playlist and, since removing a folder removes what it holds, all of its descendants.
+// The collection snapshot brings each of them back with its tracks on Undo.
+func removedWithDescendants(items []BatchDeleteItem, all []db.Playlist) int {
+	children := make(map[int64][]int64, len(all))
+	for _, p := range all {
+		children[p.ParentListID] = append(children[p.ParentListID], p.ID)
+	}
+	removed := map[int64]bool{}
+	var walk func(int64)
+	walk = func(id int64) {
+		if removed[id] {
+			return
+		}
+		removed[id] = true
+		for _, child := range children[id] {
+			walk(child)
+		}
+	}
+	for _, it := range items {
+		if !it.Excluded {
+			walk(it.ID)
+		}
+	}
+	return len(removed)
 }

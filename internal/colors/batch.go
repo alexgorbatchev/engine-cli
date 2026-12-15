@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // MaxBatchTracks is the most tracks one batch color edit accepts.
@@ -35,14 +36,15 @@ type BatchTrack struct {
 
 // BatchChange is the reviewed, or applied, color change for the selected tracks.
 type BatchChange struct {
-	Revision      string       `json:"revision"`
-	TrackIDs      []int64      `json:"track_ids"`
-	Color         string       `json:"color"`
-	PlanToken     string       `json:"plan_token"`
-	ChangedTracks int          `json:"changed_tracks"`
-	ClearedTracks int          `json:"cleared_tracks"`
-	Tracks        []BatchTrack `json:"tracks"`
-	Applied       bool         `json:"applied"`
+	Revision      string                `json:"revision"`
+	TrackIDs      []int64               `json:"track_ids"`
+	Color         string                `json:"color"`
+	PlanToken     string                `json:"plan_token"`
+	ChangedTracks int                   `json:"changed_tracks"`
+	ClearedTracks int                   `json:"cleared_tracks"`
+	Tracks        []BatchTrack          `json:"tracks"`
+	Applied       bool                  `json:"applied"`
+	UndoCoverage  undocoverage.Coverage `json:"undo_coverage"`
 }
 
 func resolveBatch(ctx context.Context, engine *sql.DB, selectors []string) ([]companion.Track, error) {
@@ -112,6 +114,7 @@ func batchPlan(state State, tracks []companion.Track, options BatchOptions) (*Ba
 	}
 	hash := sha256.Sum256(data)
 	result.PlanToken = hex.EncodeToString(hash[:])
+	result.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(result.ChangedTracks, undocoverage.UnitTrack))
 	return result, next, nil
 }
 

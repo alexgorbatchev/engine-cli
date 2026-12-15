@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 type plan struct {
@@ -428,6 +430,7 @@ func buildPlan(ctx context.Context, o Options, s, d *collection) (*plan, error) 
 	tokenOptions.PlanToken = ""
 	tokenOptions.NoBackup = false
 	p.report.PlanToken = digest([]any{tokenOptions, s.Entities, d.Entities, s.Tags, d.Tags, s.Imports, d.Imports, s.Colors, d.Colors, s.State, d.State, s.Smartlists, d.Smartlists, p.playlistOrders, p.expectedSmartlists, p.artwork, p.report.Changes, p.report.Conflicts})
+	p.report.UndoCoverage = p.undoCoverage()
 	return p, nil
 }
 
@@ -605,4 +608,40 @@ func safeDestination(base, path string) error {
 		}
 	}
 	return nil
+}
+
+// undoCoverage states what one Undo of the reviewed sync does to the destination,
+// whose history records the sync: the collection snapshot removes what the sync
+// added, restores what it updated and brings back what a mirror removed; history
+// deletes each media and artwork file it copied in and restores each media file a
+// mirror deleted.
+func (p *plan) undoCoverage() undocoverage.Coverage {
+	s := p.report.Summary
+	deleted := 0
+	for key := range p.remove {
+		e := p.destination.Entities[key]
+		if e == nil || e.Kind != "track" || e.Hash == "" {
+			continue
+		}
+		shared := false
+		for otherKey, other := range p.destination.Entities {
+			if otherKey != key && other.Kind == "track" && !p.remove[otherKey] && other.File == e.File {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			deleted++
+		}
+	}
+	return undocoverage.Of(
+		undocoverage.RemovesAdded(s.TracksAdded, undocoverage.UnitTrack),
+		undocoverage.RemovesAdded(s.PlaylistsAdded+s.SmartlistsAdded, undocoverage.UnitPlaylist),
+		undocoverage.RestoresValues(s.TracksUpdated, undocoverage.UnitTrack),
+		undocoverage.RestoresValues(s.PlaylistsUpdated+s.SmartlistsUpdated, undocoverage.UnitPlaylist),
+		undocoverage.RestoresRemoved(s.TracksRemoved, undocoverage.UnitTrack),
+		undocoverage.RestoresRemoved(s.PlaylistsRemoved+s.SmartlistsRemoved, undocoverage.UnitPlaylist),
+		undocoverage.DeletesCreatedFiles(s.FilesCopied),
+		undocoverage.RestoresDeletedFiles(deleted),
+	)
 }

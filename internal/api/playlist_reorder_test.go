@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/playlist"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func reorderAPIFixture(t *testing.T) (*Server, *sql.DB, string, playlist.ReorderOptions) {
@@ -91,6 +92,7 @@ func TestPlaylistReorderAPIReviewApplyAndUndo(t *testing.T) {
 	if !plan.CanApply || !reflect.DeepEqual(plan.TrackIDs, []int64{2, 3, 1}) {
 		t.Fatalf("plan: %+v", plan)
 	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitPlaylist)))
 	assertPlaylistOrder(t, d, 1, []int64{1, 2, 3})
 	if _, err := os.Stat(filepath.Join(root, ".engine-cli")); !os.IsNotExist(err) {
 		t.Fatalf("preview created safety artifacts: %v", err)

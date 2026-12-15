@@ -19,6 +19,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const RelocatePlanStaleCode = "relocate_plan_stale"
@@ -51,18 +52,19 @@ type RelocateItem struct {
 
 // RelocatePlan is the reviewed dry-run result for track.relocate.
 type RelocatePlan struct {
-	Mode             string         `json:"mode"`
-	From             string         `json:"from,omitempty"`
-	To               string         `json:"to,omitempty"`
-	SearchRoot       string         `json:"search_root,omitempty"`
-	MatchedCount     int            `json:"matched_count"`
-	FoundCount       int            `json:"found_count"`
-	NotFoundCount    int            `json:"not_found_count"`
-	SizeDiffersCount int            `json:"size_differs_count"`
-	ApplicableCount  int            `json:"applicable_count"`
-	ExcludedCount    int            `json:"excluded_count"`
-	Items            []RelocateItem `json:"items"`
-	PlanToken        string         `json:"plan_token"`
+	Mode             string                `json:"mode"`
+	From             string                `json:"from,omitempty"`
+	To               string                `json:"to,omitempty"`
+	SearchRoot       string                `json:"search_root,omitempty"`
+	MatchedCount     int                   `json:"matched_count"`
+	FoundCount       int                   `json:"found_count"`
+	NotFoundCount    int                   `json:"not_found_count"`
+	SizeDiffersCount int                   `json:"size_differs_count"`
+	ApplicableCount  int                   `json:"applicable_count"`
+	ExcludedCount    int                   `json:"excluded_count"`
+	Items            []RelocateItem        `json:"items"`
+	PlanToken        string                `json:"plan_token"`
+	UndoCoverage     undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // RelocateResult reports the applied relocations.
@@ -134,6 +136,8 @@ func PlanRelocate(ctx context.Context, database *sql.DB, libDir string, opts Rel
 			plan.ApplicableCount++
 		}
 	}
+	// Relocation changes stored paths only; files stay where they are.
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.ApplicableCount, undocoverage.UnitPath))
 	token, err := hashRelocatePlan(plan)
 	if err != nil {
 		return nil, err

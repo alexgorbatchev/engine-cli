@@ -16,6 +16,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/rekordbox"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func apiRekordboxFixture(t *testing.T) (*Server, string, rekordbox.Options) {
@@ -49,6 +50,7 @@ func TestRekordboxImportProtectionAndConsentPrecedeArtifacts(t *testing.T) {
 	if err != nil || id != "" || !result.(*rekordbox.Review).CanApply {
 		t.Fatalf("protected preview=%#v history=%q error=%v", result, id, err)
 	}
+	assertUndoCoverage(t, result, undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitPlaylist)))
 	token := result.(*rekordbox.Review).PlanToken
 	opts.DryRun = false
 	for _, review := range []struct{ token, code string }{{"not reviewed", "rekordbox_import_stale"}, {token, "engine_desktop_running"}} {

@@ -19,6 +19,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const (
@@ -93,10 +94,11 @@ func (p *upgradePlans) close() {
 }
 
 type upgradePlanResult struct {
-	PlanToken  string `json:"plan_token"`
-	TrackID    int64  `json:"track_id"`
-	FileType   string `json:"file_type"`
-	TargetName string `json:"target_name"`
+	PlanToken    string                `json:"plan_token"`
+	TrackID      int64                 `json:"track_id"`
+	FileType     string                `json:"file_type"`
+	TargetName   string                `json:"target_name"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 	track.UpgradeComparison
 }
 
@@ -137,6 +139,7 @@ func (s *Server) runUpgrade(ctx context.Context, p upgradeParams) (any, error) {
 			}
 			return upgradePlanResult{
 				PlanToken: token, TrackID: prepared.TrackID, FileType: prepared.FileType, TargetName: prepared.TargetName,
+				UndoCoverage:      prepared.UndoCoverage(),
 				UpgradeComparison: prepared.Comparison,
 			}, nil
 		})

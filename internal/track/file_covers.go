@@ -17,6 +17,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const FileCoverOperation = "track.artwork.write"
@@ -59,15 +60,16 @@ type FileCoverTarget struct {
 }
 
 type FileCoverPlan struct {
-	Tracks              []FileCoverTarget `json:"tracks"`
-	FileReplacements    int               `json:"file_replacements"`
-	LibraryReplacements int               `json:"library_replacements"`
-	Writable            int               `json:"writable"`
-	IncludesCollection  bool              `json:"includes_collection"`
-	ResultWidth         int               `json:"result_width,omitempty"`
-	ResultHeight        int               `json:"result_height,omitempty"`
-	CanApply            bool              `json:"can_apply"`
-	PlanToken           string            `json:"plan_token"`
+	Tracks              []FileCoverTarget     `json:"tracks"`
+	FileReplacements    int                   `json:"file_replacements"`
+	LibraryReplacements int                   `json:"library_replacements"`
+	Writable            int                   `json:"writable"`
+	IncludesCollection  bool                  `json:"includes_collection"`
+	ResultWidth         int                   `json:"result_width,omitempty"`
+	ResultHeight        int                   `json:"result_height,omitempty"`
+	CanApply            bool                  `json:"can_apply"`
+	PlanToken           string                `json:"plan_token"`
+	UndoCoverage        undocoverage.Coverage `json:"undo_coverage"`
 
 	library  *artwork.Prepared
 	embedded []byte
@@ -134,6 +136,7 @@ func PreviewFileCoversForTargets(ctx context.Context, d *sql.DB, targets []Cover
 		library:      library,
 		embedded:     embedded,
 	}
+	libraryCovers := 0
 	for i, sel := range targets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -153,6 +156,7 @@ func PreviewFileCoversForTargets(ctx context.Context, d *sql.DB, targets []Cover
 			plan.Writable++
 			if item.TrackID > 0 {
 				plan.IncludesCollection = true
+				libraryCovers++
 			}
 			if item.FileCover {
 				plan.FileReplacements++
@@ -164,6 +168,12 @@ func PreviewFileCoversForTargets(ctx context.Context, d *sql.DB, targets []Cover
 		plan.Tracks = append(plan.Tracks, item)
 		progress.Item(ctx, FileCoverOperation, i+1, len(targets))
 	}
+	// History keeps every written file's original bytes; a collection track's
+	// library cover comes back from the collection snapshot.
+	plan.UndoCoverage = undocoverage.Of(
+		undocoverage.RestoresFileContents(plan.Writable),
+		undocoverage.RestoresValues(libraryCovers, undocoverage.UnitCover),
+	)
 	plan.CanApply = plan.Writable > 0
 	return plan, ctx.Err()
 }

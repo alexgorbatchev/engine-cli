@@ -14,6 +14,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // SharedLookup reports the other known libraries that reference a file and
@@ -24,18 +25,19 @@ type SharedLookup func(ctx context.Context, file string) (shared, unavailable []
 // goes, as stored paths and absolute paths, and every reason it cannot move
 // now. Applying requires its token.
 type MovePlan struct {
-	TrackID     int64    `json:"track_id"`
-	Title       string   `json:"title,omitempty"`
-	From        string   `json:"from"`
-	To          string   `json:"to"`
-	Source      string   `json:"source"`
-	Target      string   `json:"target"`
-	Conflicts   []string `json:"conflicts"`
-	SharedWith  []string `json:"shared_with"`
-	Unavailable []string `json:"unavailable"`
-	CanApply    bool     `json:"can_apply"`
-	PlanToken   string   `json:"plan_token"`
-	observed    string
+	TrackID      int64                 `json:"track_id"`
+	Title        string                `json:"title,omitempty"`
+	From         string                `json:"from"`
+	To           string                `json:"to"`
+	Source       string                `json:"source"`
+	Target       string                `json:"target"`
+	Conflicts    []string              `json:"conflicts"`
+	SharedWith   []string              `json:"shared_with"`
+	Unavailable  []string              `json:"unavailable"`
+	CanApply     bool                  `json:"can_apply"`
+	PlanToken    string                `json:"plan_token"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
+	observed     string
 }
 
 // PlanMove reviews moving a track's audio file to destination, a file path or
@@ -95,6 +97,8 @@ func PlanMove(ctx context.Context, d *sql.DB, lib, identifier, destination strin
 		}
 	}
 	plan.CanApply = len(plan.Conflicts) == 0
+	// History records the move, and the collection snapshot holds the stored path.
+	plan.UndoCoverage = undocoverage.Of(undocoverage.MovesFilesBack(1), undocoverage.RestoresValues(1, undocoverage.UnitPath))
 	data, err := json.Marshal(struct {
 		Plan     *MovePlan `json:"plan"`
 		Observed string    `json:"observed"`

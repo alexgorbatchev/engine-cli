@@ -16,6 +16,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestLookupTagsReviewsExactFieldsAndLeavesAudioAlone(t *testing.T) {
@@ -84,6 +85,7 @@ func TestLookupTagsReviewsExactFieldsAndLeavesAudioAlone(t *testing.T) {
 	if albumPlan["changed_fields"] != float64(1) || albumPlan["can_apply"] != true {
 		t.Fatalf("whitespace album must remain writable: %+v", albumPlan)
 	}
+	assertUndoCoverage(t, albumPlan, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitTrack)))
 
 	// Omit the second track and the first track's proposed album. Passing a filled field still cannot overwrite it.
 	review := track.LookupTagReview{

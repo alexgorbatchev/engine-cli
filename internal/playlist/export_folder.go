@@ -16,6 +16,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // Path mode reasons for a folder export whose path mode was left to Engine.
@@ -65,6 +66,9 @@ type ExportFolderPlan struct {
 	UnavailableCount int              `json:"unavailable_count"`
 	CanApply         bool             `json:"can_apply"`
 	PlanToken        string           `json:"plan_token"`
+	// UndoCoverage is always scope none: an export writes new files outside the
+	// library and records no history.
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // ExportFolderResult reports the files written, including those written before
@@ -196,6 +200,7 @@ func buildFolderReview(ctx context.Context, tx *sql.Tx, in folderInput) (*folder
 	if err != nil {
 		return nil, err
 	}
+	plan.UndoCoverage = undocoverage.None()
 	plan.PlanToken = token
 	return &folderReview{plan: plan, outputs: outputs}, nil
 }

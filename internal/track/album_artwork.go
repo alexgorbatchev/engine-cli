@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/sync"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // AlbumArtworkPlan lists the tracks Engine can associate with the source's album.
@@ -159,6 +160,7 @@ func planAlbumArtwork(ctx context.Context, tx *sql.Tx, root string, sourceID int
 	}
 	plan.SelectedTracks, plan.ChangedFields = len(plan.Tracks), plan.ChangedTracks
 	plan.CanApply = plan.ChangedTracks > 0
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.ChangedTracks, undocoverage.UnitCover))
 	var uuid string
 	if err := tx.QueryRowContext(ctx, "SELECT uuid FROM Information WHERE id=1").Scan(&uuid); err != nil {
 		return nil, albumCover{}, err

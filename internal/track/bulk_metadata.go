@@ -16,6 +16,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 	"github.com/nateranda/djtools/musicalkey"
 )
 
@@ -71,14 +72,15 @@ type UnresolvedTrack struct {
 
 // BatchEditPlan reviews a batch edit. It can apply only when every selector resolves and some field changes.
 type BatchEditPlan struct {
-	Tracks         []TrackEdit       `json:"tracks"`
-	Unresolved     []UnresolvedTrack `json:"unresolved"`
-	SelectedTracks int               `json:"selected_tracks"`
-	ChangedTracks  int               `json:"changed_tracks"`
-	ChangedFields  int               `json:"changed_fields"`
-	ClearedFields  int               `json:"cleared_fields,omitempty"`
-	CanApply       bool              `json:"can_apply"`
-	PlanToken      string            `json:"plan_token"`
+	Tracks         []TrackEdit           `json:"tracks"`
+	Unresolved     []UnresolvedTrack     `json:"unresolved"`
+	SelectedTracks int                   `json:"selected_tracks"`
+	ChangedTracks  int                   `json:"changed_tracks"`
+	ChangedFields  int                   `json:"changed_fields"`
+	ClearedFields  int                   `json:"cleared_fields,omitempty"`
+	CanApply       bool                  `json:"can_apply"`
+	PlanToken      string                `json:"plan_token"`
+	UndoCoverage   undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // BatchEditResult reports the committed edit from the plan it applied: the tracks it changed and, per track, each
@@ -514,6 +516,7 @@ func (e BatchMetadataEdit) plan(ctx context.Context, q db.Executor, root string,
 	if err != nil {
 		return nil, err
 	}
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.ChangedTracks, undocoverage.UnitTrack))
 	sum := sha256.Sum256(encoded)
 	plan.PlanToken = hex.EncodeToString(sum[:])
 	return plan, nil

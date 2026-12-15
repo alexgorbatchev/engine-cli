@@ -9,6 +9,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func colorBatchAPI(t *testing.T) (*Server, string) {
@@ -36,6 +37,7 @@ func TestTrackColorBatchReviewsEachTrackAndAppliesOnlyThePlan(t *testing.T) {
 	if plan["applied"] != false || plan["changed_tracks"] != float64(3) || plan["cleared_tracks"] != float64(0) || plan["color"] != "#FFA500" {
 		t.Fatalf("plan=%+v", plan)
 	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresValues(3, undocoverage.UnitTrack)))
 	rows := plan["tracks"].([]any)
 	if len(rows) != 3 || rows[1].(map[string]any)["before"] != "#FF0000" || rows[1].(map[string]any)["after"] != "#FFA500" {
 		t.Fatalf("each track's change=%+v", rows)

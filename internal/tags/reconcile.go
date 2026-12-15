@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func missingAssignments(state State, present map[companion.Origin]bool) ([]Assignment, int) {
@@ -33,7 +34,8 @@ func reconciliation(ctx context.Context, library string, state State, options Re
 	// Bind both stored revision and exact missing identities. A Desktop change
 	// can invalidate the review without changing companion bytes.
 	token := revision(State{Categories: []Category{{ID: "reconcile:" + revision(state)}}, Assignments: missing})
-	return &Reconciliation{Revision: revision(state), PlanToken: token, UnavailableTracks: count, RemovedAssignments: len(missing)}, missing, nil
+	// The companion snapshot brings back the assignments of tracks Engine no longer lists.
+	return &Reconciliation{Revision: revision(state), PlanToken: token, UnavailableTracks: count, RemovedAssignments: len(missing), UndoCoverage: undocoverage.Of(undocoverage.RestoresRemoved(len(missing), undocoverage.UnitTag))}, missing, nil
 }
 
 func CheckReconciliation(ctx context.Context, library string, options ReconcileOptions) error {

@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // MaxTagEdits is the most files one reviewed tag edit plans or writes.
@@ -102,14 +103,15 @@ type TagEditFile struct {
 // TagEditPlan is Engine's review of a reviewed tag edit: each file's before
 // and after values read from the file itself. Applying requires its token.
 type TagEditPlan struct {
-	Files              []TagEditFile `json:"files"`
-	ChangedFiles       int           `json:"changed_files"`
-	ChangedFields      int           `json:"changed_fields"`
-	ClearedFields      int           `json:"cleared_fields"`
-	ChangedTracks      int           `json:"changed_tracks"`
-	IncludesCollection bool          `json:"includes_collection"`
-	CanApply           bool          `json:"can_apply"`
-	PlanToken          string        `json:"plan_token"`
+	Files              []TagEditFile         `json:"files"`
+	ChangedFiles       int                   `json:"changed_files"`
+	ChangedFields      int                   `json:"changed_fields"`
+	ClearedFields      int                   `json:"cleared_fields"`
+	ChangedTracks      int                   `json:"changed_tracks"`
+	IncludesCollection bool                  `json:"includes_collection"`
+	CanApply           bool                  `json:"can_apply"`
+	PlanToken          string                `json:"plan_token"`
+	UndoCoverage       undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // TagEditResult reports an applied edit per file from the plan it applied.
@@ -303,6 +305,12 @@ func PreviewTagEdits(ctx context.Context, d *sql.DB, edits []TagEdit, opts TagEd
 		progress.Item(ctx, "track.tags.edit", i+1, len(edits))
 	}
 	plan.CanApply = plan.ChangedFiles > 0 || plan.ChangedTracks > 0
+	// History keeps each written file's original bytes, and the collection snapshot
+	// holds the track info the edit took from the files.
+	plan.UndoCoverage = undocoverage.Of(
+		undocoverage.RestoresFileContents(plan.ChangedFiles),
+		undocoverage.RestoresValues(plan.ChangedTracks, undocoverage.UnitTrack),
+	)
 	token, err := tagEditToken(plan)
 	if err != nil {
 		return nil, err

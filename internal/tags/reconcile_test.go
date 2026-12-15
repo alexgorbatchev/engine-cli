@@ -3,9 +3,11 @@ package tags
 import (
 	"errors"
 	"os"
+	"reflect"
 	"testing"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestEmptyReconciliationDoesNotEnrollCompanion(t *testing.T) {
@@ -39,6 +41,9 @@ func TestDeletionReviewBindsLiveIdentitiesAndCountsUnavailableAssignments(t *tes
 	preview, err := Delete(ctx, library, options, false)
 	if err != nil || preview.AffectedTracks != 1 || preview.RemovedAssignments != 2 || preview.RemovedValues != 1 {
 		t.Fatalf("deletion impact=%+v error=%v", preview, err)
+	}
+	if want := undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitValue), undocoverage.RestoresValues(1, undocoverage.UnitTrack)); !reflect.DeepEqual(preview.UndoCoverage, want) {
+		t.Fatalf("value deletion coverage=%+v, want %+v", preview.UndoCoverage, want)
 	}
 	options.DryRun, options.PlanToken = false, preview.PlanToken
 	// The count remains one, but the affected native identity has changed.

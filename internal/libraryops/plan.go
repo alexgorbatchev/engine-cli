@@ -163,6 +163,7 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 			if e == nil && hash != f.Hash {
 				return nil, fmt.Errorf("destination contains different media")
 			}
+			f.present = e == nil
 			if e != nil && !os.IsNotExist(e) {
 				return nil, e
 			}
@@ -213,6 +214,7 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 	}
 	sum := sha256.Sum256(input)
 	p.PlanToken = hex.EncodeToString(sum[:])
+	p.UndoCoverage = p.undoCoverage()
 	// Query destination free space after hashing the plan token so background OS
 	// free-space drift never invalidates a reviewed plan.
 	freeTarget := path

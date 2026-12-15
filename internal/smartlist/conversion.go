@@ -10,17 +10,19 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 type ConversionPlan struct {
-	UUID       string            `json:"uuid"`
-	Title      string            `json:"title"`
-	ParentID   int64             `json:"parent_id"`
-	ParentPath string            `json:"parent_path"`
-	TrackCount int               `json:"track_count"`
-	Tracks     []ConversionTrack `json:"tracks"`
-	CanApply   bool              `json:"can_apply"`
-	PlanToken  string            `json:"plan_token"`
+	UUID         string                `json:"uuid"`
+	Title        string                `json:"title"`
+	ParentID     int64                 `json:"parent_id"`
+	ParentPath   string                `json:"parent_path"`
+	TrackCount   int                   `json:"track_count"`
+	Tracks       []ConversionTrack     `json:"tracks"`
+	CanApply     bool                  `json:"can_apply"`
+	PlanToken    string                `json:"plan_token"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 type ConversionTrack struct {
@@ -144,6 +146,9 @@ func planConversion(ctx context.Context, d db.Reader, libraryFolder string, targ
 		return nil, err
 	}
 	plan.PlanToken = fmt.Sprintf("%x", sha256.Sum256(encoded))
+	// The conversion creates one static playlist and keeps the smart playlist; the
+	// collection snapshot removes the new playlist.
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitPlaylist))
 	return &conversion{plan: plan, inventory: inventory}, nil
 }
 

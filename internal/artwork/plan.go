@@ -22,6 +22,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const (
@@ -55,13 +56,14 @@ type NormalizePlanItem struct {
 
 // NormalizePlan is the dry-run preview for track.artwork.normalize.
 type NormalizePlan struct {
-	TotalTracks    int                 `json:"total_tracks"`
-	NonSquareCount int                 `json:"non_square_count"`
-	IncludedCount  int                 `json:"included_count"`
-	ExcludedCount  int                 `json:"excluded_count"`
-	AlreadySquare  int                 `json:"already_square"`
-	Items          []NormalizePlanItem `json:"items"`
-	PlanToken      string              `json:"plan_token"`
+	TotalTracks    int                   `json:"total_tracks"`
+	NonSquareCount int                   `json:"non_square_count"`
+	IncludedCount  int                   `json:"included_count"`
+	ExcludedCount  int                   `json:"excluded_count"`
+	AlreadySquare  int                   `json:"already_square"`
+	Items          []NormalizePlanItem   `json:"items"`
+	PlanToken      string                `json:"plan_token"`
+	UndoCoverage   undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // NormalizePlanResult extends NormalizeReport with review metadata.
@@ -92,13 +94,14 @@ type PrunePlanItem struct {
 
 // PrunePlan is the dry-run preview for library.prune.
 type PrunePlan struct {
-	TotalCount    int             `json:"total_count"`
-	IncludedCount int             `json:"included_count"`
-	ExcludedCount int             `json:"excluded_count"`
-	TotalBytes    int64           `json:"total_bytes"`
-	IncludedBytes int64           `json:"included_bytes"`
-	Items         []PrunePlanItem `json:"items"`
-	PlanToken     string          `json:"plan_token"`
+	TotalCount    int                   `json:"total_count"`
+	IncludedCount int                   `json:"included_count"`
+	ExcludedCount int                   `json:"excluded_count"`
+	TotalBytes    int64                 `json:"total_bytes"`
+	IncludedBytes int64                 `json:"included_bytes"`
+	Items         []PrunePlanItem       `json:"items"`
+	PlanToken     string                `json:"plan_token"`
+	UndoCoverage  undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // PrunePlanResult extends PruneReport with byte totals and unchanged status.
@@ -236,6 +239,7 @@ func PlanNormalize(ctx context.Context, database *sql.DB, artCacheDir string, op
 		AlreadySquare:  alreadySquare,
 		Items:          items,
 	}
+	plan.UndoCoverage = normalizeUndoCoverage(items)
 	token, err := hashNormalizePlan(plan)
 	if err != nil {
 		return nil, err
@@ -448,6 +452,7 @@ func PlanPrune(ctx context.Context, database *sql.DB, artCacheDir string, opts P
 			plan.IncludedBytes += it.SizeBytes
 		}
 	}
+	plan.UndoCoverage = pruneUndoCoverage(items)
 	token, err := hashPrunePlan(plan)
 	if err != nil {
 		return nil, err
@@ -606,4 +611,37 @@ func hashPrunePlan(plan *PrunePlan) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// normalizeUndoCoverage states what one Undo of a reviewed normalize does: covers
+// stored in the collection come back from its snapshot, and history keeps the
+// original bytes of every cached image it squares.
+func normalizeUndoCoverage(items []NormalizePlanItem) undocoverage.Coverage {
+	stored, cached := 0, 0
+	for _, it := range items {
+		switch {
+		case it.Excluded:
+		case it.Kind == "cache":
+			cached++
+		default:
+			stored++
+		}
+	}
+	return undocoverage.Of(undocoverage.RestoresValues(stored, undocoverage.UnitCover), undocoverage.RestoresFileContents(cached))
+}
+
+// pruneUndoCoverage states what one Undo of a reviewed prune does: removed image rows
+// come back from the collection snapshot, and history keeps every deleted cache file.
+func pruneUndoCoverage(items []PrunePlanItem) undocoverage.Coverage {
+	rows, files := 0, 0
+	for _, it := range items {
+		switch {
+		case it.Excluded:
+		case it.Kind == "cache_file":
+			files++
+		default:
+			rows++
+		}
+	}
+	return undocoverage.Of(undocoverage.RestoresRemoved(rows, undocoverage.UnitImage), undocoverage.RestoresDeletedFiles(files))
 }

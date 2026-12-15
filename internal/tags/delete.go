@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func deletion(ctx context.Context, library string, state State, options DeleteOptions, category bool) (*Deletion, error) {
@@ -47,6 +48,17 @@ func deletion(ctx context.Context, library string, state State, options DeleteOp
 		}
 	}
 	result.AffectedTracks = len(tracks)
+	// The companion snapshot brings back the deleted category, its values and every
+	// track's assignments.
+	removedCategories := 0
+	if category {
+		removedCategories = 1
+	}
+	result.UndoCoverage = undocoverage.Of(
+		undocoverage.RestoresRemoved(removedCategories, undocoverage.UnitCategory),
+		undocoverage.RestoresRemoved(result.RemovedValues, undocoverage.UnitValue),
+		undocoverage.RestoresValues(result.AffectedTracks, undocoverage.UnitTrack),
+	)
 	// Include deletion kind as well as state, preventing a reviewed value token
 	// from authorizing a category deletion with a different affected set. Native
 	// origin restoration changes impact without changing companion bytes.

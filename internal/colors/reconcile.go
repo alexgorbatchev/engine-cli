@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 type ReconcileOptions struct {
@@ -17,11 +18,12 @@ type ReconcileOptions struct {
 }
 
 type Reconciliation struct {
-	Revision           string `json:"revision"`
-	PlanToken          string `json:"plan_token"`
-	UnavailableTracks  int    `json:"unavailable_tracks"`
-	RemovedAssignments int    `json:"removed_assignments"`
-	Applied            bool   `json:"applied"`
+	Revision           string                `json:"revision"`
+	PlanToken          string                `json:"plan_token"`
+	UnavailableTracks  int                   `json:"unavailable_tracks"`
+	RemovedAssignments int                   `json:"removed_assignments"`
+	Applied            bool                  `json:"applied"`
+	UndoCoverage       undocoverage.Coverage `json:"undo_coverage"`
 }
 
 func reconciliation(ctx context.Context, library string, state State, options ReconcileOptions) (*Reconciliation, State, error) {
@@ -51,7 +53,8 @@ func reconciliation(ctx context.Context, library string, state State, options Re
 		return nil, State{}, err
 	}
 	sum := sha256.Sum256(data)
-	result := &Reconciliation{Revision: state.Revision(), PlanToken: hex.EncodeToString(sum[:]), UnavailableTracks: len(missing), RemovedAssignments: len(missing)}
+	// The companion snapshot brings back the colors of tracks Engine no longer lists.
+	result := &Reconciliation{Revision: state.Revision(), PlanToken: hex.EncodeToString(sum[:]), UnavailableTracks: len(missing), RemovedAssignments: len(missing), UndoCoverage: undocoverage.Of(undocoverage.RestoresRemoved(len(missing), undocoverage.UnitValue))}
 	return result, next, nil
 }
 

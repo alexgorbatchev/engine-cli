@@ -20,10 +20,14 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // MergeUndoCoverage reports the undo and backup guarantees for a reviewed batch merge.
+// It carries the shared coverage fields (scope, single_record, effects) beside the
+// merge's own fields, which existing clients read.
 type MergeUndoCoverage struct {
+	undocoverage.Coverage
 	AutomaticBackup   bool `json:"automatic_backup"`
 	SingleUndoRecord  bool `json:"single_undo_record"`
 	FilesRemainOnDisk bool `json:"files_remain_on_disk"`
@@ -303,6 +307,12 @@ func planMergeWithReader(ctx context.Context, r db.Querier, lib string, opts Mer
 		FilesRemainOnDisk: true,
 		GroupCount:        plan.IncludedGroups - plan.BlockedGroups,
 	}
+	// The collection snapshot brings back every removed copy and restores each kept
+	// track's playlists, timing and color; no file is touched.
+	plan.UndoCoverage.Coverage = undocoverage.Of(
+		undocoverage.RestoresRemoved(plan.TracksRemoved, undocoverage.UnitTrack),
+		undocoverage.RestoresValues(plan.UndoCoverage.GroupCount, undocoverage.UnitTrack),
+	)
 
 	rawDigest, err := json.Marshal(digests)
 	if err != nil {

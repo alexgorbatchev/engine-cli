@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"github.com/alexgorbatchev/engine-cli/internal/db"
-	"github.com/alexgorbatchev/engine-cli/internal/db/dbtest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/db/dbtest"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestSyncAPIPreviewApplyAndDestinationUndo(t *testing.T) {
@@ -34,6 +36,7 @@ func TestSyncAPIPreviewApplyAndDestinationUndo(t *testing.T) {
 			t.Fatalf("preview wrote state at %s: %v", path, err)
 		}
 	}
+	assertUndoCoverage(t, result, undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitPlaylist)))
 	params["dry_run"] = false
 	params["plan_token"] = result["plan_token"]
 	body, err = json.Marshal(params)

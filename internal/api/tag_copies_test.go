@@ -13,6 +13,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestTagCopiesRepairReviewsFoldsAndUndoes(t *testing.T) {
@@ -43,6 +44,7 @@ func TestTagCopiesRepairReviewsFoldsAndUndoes(t *testing.T) {
 	if len(plan.Folds) != 1 || plan.Folds[0].To != "song.mp3" || !plan.Folds[0].ReplacesOriginal {
 		t.Fatalf("plan %+v", plan)
 	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresDeletedFiles(1), undocoverage.RestoresFileContents(1), undocoverage.RestoresValues(1, undocoverage.UnitPath)))
 	var code *progress.Error
 	if _, _, err := s.RunOperation(ctx, "library.tag-copies.repair", json.RawMessage(`{"plan_token":"other"}`)); !errors.As(err, &code) || code.Code != "tag_copies_stale" || guarded != 0 {
 		t.Fatalf("stale apply %v guard calls %d", err, guarded)

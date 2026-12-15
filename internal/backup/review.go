@@ -15,6 +15,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // RestorePlanStaleCode is the stable code of a reviewed restore whose backup,
@@ -43,6 +44,10 @@ type RestoreReview struct {
 	// library back as it is now.
 	Undoable  bool   `json:"undoable"`
 	PlanToken string `json:"plan_token"`
+	// UndoCoverage states what one Undo of the restore does: the snapshot puts every
+	// database and companion store back as it is now, and history puts back each
+	// artwork file the backup replaces as it is now.
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 func storeName(name string) string {
@@ -144,6 +149,7 @@ func ReviewRestore(ctx context.Context, backupDir, lib string) (*RestoreReview, 
 			review.RollsBack = append(review.RollsBack, history.RecordOf(&entries[i]))
 		}
 	}
+	review.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitLibrary), undocoverage.RestoresFileContents(review.Contents.ArtworkFiles))
 	review.PlanToken, err = restoreToken(backupDir, sections, entries, present)
 	return review, err
 }

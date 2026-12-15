@@ -15,6 +15,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // MaxArtworkImports is the most tracks one reviewed cover import plans or
@@ -40,11 +41,12 @@ type ArtworkImportTrack struct {
 // ArtworkImportPlan reviews setting each track's library cover from the art
 // embedded in its audio file. Applying requires its token.
 type ArtworkImportPlan struct {
-	Tracks    []ArtworkImportTrack `json:"tracks"`
-	Changed   int                  `json:"changed"`
-	Replaced  int                  `json:"replaced"`
-	CanApply  bool                 `json:"can_apply"`
-	PlanToken string               `json:"plan_token"`
+	Tracks       []ArtworkImportTrack  `json:"tracks"`
+	Changed      int                   `json:"changed"`
+	Replaced     int                   `json:"replaced"`
+	CanApply     bool                  `json:"can_apply"`
+	PlanToken    string                `json:"plan_token"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // ArtworkImportResult reports the tracks whose library cover changed.
@@ -106,6 +108,7 @@ func PreviewArtworkImport(ctx context.Context, d *sql.DB, identifiers []string, 
 		progress.Item(ctx, "track.artwork.import", i+1, len(identifiers))
 	}
 	plan.CanApply = plan.Changed > 0
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.Changed, undocoverage.UnitCover))
 	token, err := artworkImportToken(plan)
 	if err != nil {
 		return nil, err

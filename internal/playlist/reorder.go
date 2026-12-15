@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // ReorderOptions describes a move in the displayed native ascending or
@@ -24,12 +25,13 @@ type ReorderOptions struct {
 // ReorderPlan reports the resolved track order without exposing missing-origin
 // memberships as selectable tracks. Their native entities remain in the plan.
 type ReorderPlan struct {
-	PlaylistID int64   `json:"playlist_id"`
-	TrackIDs   []int64 `json:"track_ids"`
-	CanApply   bool    `json:"can_apply"`
-	PlanToken  string  `json:"plan_token"`
-	entities   []int64
-	members    []orderMember
+	PlaylistID   int64                 `json:"playlist_id"`
+	TrackIDs     []int64               `json:"track_ids"`
+	CanApply     bool                  `json:"can_apply"`
+	PlanToken    string                `json:"plan_token"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
+	entities     []int64
+	members      []orderMember
 }
 
 type orderMember struct {
@@ -140,6 +142,12 @@ func planReorder(ctx context.Context, tx *sql.Tx, root string, id int64, opts Re
 		if track := byEntity[entity].TrackID; track.Valid {
 			plan.TrackIDs = append(plan.TrackIDs, track.Int64)
 		}
+	}
+	// The collection snapshot puts the playlist's saved order back.
+	if plan.CanApply {
+		plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitPlaylist))
+	} else {
+		plan.UndoCoverage = undocoverage.None()
 	}
 	plan.PlanToken, err = reorderFingerprint(ctx, tx, root, plan, opts)
 	return plan, err

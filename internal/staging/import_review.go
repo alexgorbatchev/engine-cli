@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 type ImportReviewItem struct {
@@ -43,12 +44,13 @@ type ImportReviewItem struct {
 }
 
 type ImportReview struct {
-	Items       []ImportReviewItem `json:"items"`
-	ToPlaylist  string             `json:"to_playlist"`
-	NewPlaylist string             `json:"new_playlist,omitempty"`
-	Ready       int                `json:"ready"`
-	Skipped     int                `json:"skipped"`
-	PlanToken   string             `json:"plan_token"`
+	Items        []ImportReviewItem    `json:"items"`
+	ToPlaylist   string                `json:"to_playlist"`
+	NewPlaylist  string                `json:"new_playlist,omitempty"`
+	Ready        int                   `json:"ready"`
+	Skipped      int                   `json:"skipped"`
+	PlanToken    string                `json:"plan_token"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 type importObservation struct {
@@ -210,6 +212,7 @@ func (s *Store) reviewImport(ctx context.Context, d *sql.DB, opts ImportOptions)
 	}
 	sum := sha256.Sum256(data)
 	review.PlanToken = hex.EncodeToString(sum[:])
+	review.UndoCoverage = review.undoCoverage()
 	return review, observations, nil
 }
 
@@ -228,4 +231,30 @@ func hashLocalFile(ctx context.Context, file *os.File) (string, error) {
 
 func staleImport() error {
 	return &progress.Error{Code: "staging_import_stale", Cause: fmt.Errorf("staging import no longer matches the reviewed plan")}
+}
+
+// undoCoverage states what one Undo of the reviewed import does. History registers
+// each audio file the import copies into the library and preserves each staged item
+// it removes, so Undo deletes the copies and returns the items to Staging; the
+// collection snapshot removes the imported tracks and any playlist the import created.
+func (r *ImportReview) undoCoverage() undocoverage.Coverage {
+	playlists := map[string]bool{}
+	perItem := false
+	for _, item := range r.Items {
+		if item.NewPlaylist != "" {
+			perItem = true
+			if item.Status == "ready" {
+				playlists[item.NewPlaylist] = true
+			}
+		}
+	}
+	if !perItem && r.Ready > 0 && r.NewPlaylist != "" {
+		playlists[r.NewPlaylist] = true
+	}
+	return undocoverage.Of(
+		undocoverage.RemovesAdded(r.Ready, undocoverage.UnitTrack),
+		undocoverage.RemovesAdded(len(playlists), undocoverage.UnitPlaylist),
+		undocoverage.DeletesCreatedFiles(r.Ready),
+		undocoverage.RestoresDeletedFiles(r.Ready),
+	)
 }

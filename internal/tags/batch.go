@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // MaxBatchTracks is the most tracks one batch tag read or edit accepts.
@@ -54,9 +55,10 @@ type BatchChange struct {
 	AddedAssignments   int      `json:"added_assignments"`
 	RemovedAssignments int      `json:"removed_assignments"`
 	// Replaced lists the other values of single-choice categories an added value takes the place of.
-	Replaced     []string           `json:"replaced"`
-	Applied      bool               `json:"applied"`
-	TrackChanges *BatchTrackChanges `json:"track_changes,omitempty"`
+	Replaced     []string              `json:"replaced"`
+	Applied      bool                  `json:"applied"`
+	TrackChanges *BatchTrackChanges    `json:"track_changes,omitempty"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 type BatchTrackChanges struct {
@@ -225,6 +227,7 @@ func batchPlan(state State, tracks []batchTrack, options BatchOptions) (*BatchCh
 	}
 	hash := sha256.Sum256(data)
 	result.PlanToken = hex.EncodeToString(hash[:])
+	result.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(result.ChangedTracks, undocoverage.UnitTrack))
 	if result.TrackChanges != nil {
 		data, err := json.Marshal(effects)
 		if err != nil {

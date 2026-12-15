@@ -8,6 +8,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestCustomTagMergeReviewsAppliesAndUndoes(t *testing.T) {
@@ -44,6 +45,7 @@ func TestCustomTagMergeReviewsAppliesAndUndoes(t *testing.T) {
 	if preview["history_id"] != nil || impact["affected_tracks"] != float64(1) || impact["moved_assignments"] != float64(1) || impact["applied"] != false {
 		t.Fatalf("merge preview=%+v", preview)
 	}
+	assertUndoCoverage(t, impact, undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitValue), undocoverage.RestoresValues(1, undocoverage.UnitTrack)))
 	review["dry_run"] = false
 	if _, id, err := s.RunOperation(ctx, "tag.value.merge", mustJSON(t, review)); progress.ErrorCode(err) != "tag_plan_stale" || id != "" {
 		t.Fatalf("unreviewed merge: history=%q error=%v", id, err)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const (
@@ -61,6 +62,9 @@ type ExportPlan struct {
 	UnavailableCount int           `json:"unavailable_count"`
 	CanApply         bool          `json:"can_apply"`
 	PlanToken        string        `json:"plan_token"`
+	// UndoCoverage is always scope none: an export writes a new file outside the
+	// library and records no history.
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // ExportResult reports a completed file; the source has no snapshot or undo entry.
@@ -135,6 +139,7 @@ func buildExportReview(ctx context.Context, d db.Executor, root string, pl *db.P
 		return nil, err
 	}
 	plan.PlanToken, err = exportFingerprint(ctx, d, root, plan, members, output)
+	plan.UndoCoverage = undocoverage.None()
 	if err != nil {
 		return nil, err
 	}

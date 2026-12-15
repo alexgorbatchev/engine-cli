@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/playhistory/historytest"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // playedAPI serves a library whose only track was played twice in one session
@@ -213,6 +214,7 @@ func TestSessionOperationsReadAndImportWithSnapshotAndUndo(t *testing.T) {
 	if plan["name"] != "Friday" || plan["duplicate_count"] != float64(1) || plan["missing_count"] != float64(1) || plan["can_apply"] != true {
 		t.Fatalf("plan: %+v", plan)
 	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitPlaylist)))
 	job := runAPIJob(t, s, "session.import", fmt.Sprintf(`{"session":1,"skip_missing":true,"plan_token":%q}`, plan["plan_token"]))
 	result := job["result"].(map[string]any)
 	if result["imported_count"] != float64(1) || result["name"] != "Friday" || job["history_id"] == nil {

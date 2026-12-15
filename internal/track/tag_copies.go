@@ -17,6 +17,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	enginesync "github.com/alexgorbatchev/engine-cli/internal/sync"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // Earlier tag and artwork writes installed "<name>-upgraded-<digits>.<ext>"
@@ -50,11 +51,12 @@ type TagCopySkip struct {
 
 // TagCopyPlan reviews the repair. Applying requires its plan token.
 type TagCopyPlan struct {
-	Folds     []TagCopyFold `json:"folds"`
-	Skipped   []TagCopySkip `json:"skipped"`
-	CanApply  bool          `json:"can_apply"`
-	PlanToken string        `json:"plan_token"`
-	files     []string
+	Folds        []TagCopyFold         `json:"folds"`
+	Skipped      []TagCopySkip         `json:"skipped"`
+	CanApply     bool                  `json:"can_apply"`
+	PlanToken    string                `json:"plan_token"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
+	files        []string
 }
 
 // TagCopyResult reports the applied repair from the plan it applied.
@@ -135,6 +137,7 @@ func PreviewTagCopies(ctx context.Context, d *sql.DB, lib string, runner engines
 		}
 	}
 	plan.CanApply = len(plan.Folds) > 0
+	plan.UndoCoverage = plan.undoCoverage()
 	token, err := tagCopyToken(plan)
 	if err != nil {
 		return nil, err
@@ -293,4 +296,26 @@ func absAll(lib string, stored []string) []string {
 // forward slashes on every platform.
 func storedBase(stored string) string {
 	return stored[strings.LastIndexAny(stored, `/\`)+1:]
+}
+
+// undoCoverage states what one Undo of the fold does. History preserves every file
+// the fold replaces or removes, so the copies and older copies come back, an
+// original the copy replaced gets its bytes back, a file the copy created under the
+// original name is deleted, and the collection snapshot restores the stored paths.
+func (p *TagCopyPlan) undoCoverage() undocoverage.Coverage {
+	removed, replaced, created := 0, 0, 0
+	for _, fold := range p.Folds {
+		removed += 1 + len(fold.Removes)
+		if fold.ReplacesOriginal {
+			replaced++
+		} else {
+			created++
+		}
+	}
+	return undocoverage.Of(
+		undocoverage.RestoresDeletedFiles(removed),
+		undocoverage.RestoresFileContents(replaced),
+		undocoverage.DeletesCreatedFiles(created),
+		undocoverage.RestoresValues(len(p.Folds), undocoverage.UnitPath),
+	)
 }

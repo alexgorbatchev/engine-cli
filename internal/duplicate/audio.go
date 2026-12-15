@@ -12,6 +12,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 type AudioOptions struct {
@@ -41,6 +42,10 @@ type AudioReport struct {
 	Groups               []Group      `json:"groups"`
 	Matches              []AudioMatch `json:"matches"`
 	Pairs                []AudioMatch `json:"pairs,omitempty"`
+	// UndoCoverage is reported by a scan that may store fingerprints: one Undo of it
+	// restores the fingerprint index as it was, so it removes only the fingerprints
+	// this scan added and restores any it replaced.
+	UndoCoverage *undocoverage.Coverage `json:"undo_coverage,omitempty"`
 }
 
 // AudioGroups reads only unless Generate explicitly requests missing evidence.
@@ -136,6 +141,11 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 		Groups:      []Group{},
 		Matches:     []AudioMatch{},
 	}
+	stored := make(map[string]bool, len(index))
+	for hash := range index {
+		stored[hash] = true
+	}
+	added, replaced := map[string]bool{}, map[string]bool{}
 	available := map[int64]fingerprint.Audio{}
 	dirty := false
 	ffmpegChecked := false
@@ -159,6 +169,13 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 					item.DurationSeconds = a.Duration
 				}
 				dirty = dirty || !item.Cached
+				if !item.Cached {
+					if stored[item.SHA256] {
+						replaced[item.SHA256] = true
+					} else {
+						added[item.SHA256] = true
+					}
+				}
 			}
 		}
 		r.Items = append(r.Items, item)
@@ -178,6 +195,13 @@ func AudioGroups(ctx context.Context, d *sql.DB, lib string, o AudioOptions) (*A
 		}
 	} else if o.Generate {
 		history.DiscardIfUnchanged(ctx)
+	}
+	if o.Generate {
+		coverage := undocoverage.Of(
+			undocoverage.RemovesAdded(len(added), undocoverage.UnitFingerprint),
+			undocoverage.RestoresValues(len(replaced), undocoverage.UnitFingerprint),
+		)
+		r.UndoCoverage = &coverage
 	}
 	return r, nil
 }

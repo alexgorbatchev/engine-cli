@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/alexgorbatchev/engine-cli/internal/importsource"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const (
@@ -49,10 +50,11 @@ type Review struct {
 	MissingCount        int        `json:"missing_count"`
 	ConflictCount       int        `json:"conflict_count"`
 	// StaleCount counts records whose saved mapping no longer resolves; they always block the import.
-	StaleCount      int    `json:"stale_count"`
-	AlreadyImported bool   `json:"already_imported"`
-	CanApply        bool   `json:"can_apply"`
-	PlanToken       string `json:"plan_token"`
+	StaleCount      int                   `json:"stale_count"`
+	AlreadyImported bool                  `json:"already_imported"`
+	CanApply        bool                  `json:"can_apply"`
+	PlanToken       string                `json:"plan_token"`
+	UndoCoverage    undocoverage.Coverage `json:"undo_coverage"`
 }
 
 type reviewInput struct {
@@ -86,6 +88,12 @@ func buildReview(in reviewInput) (Review, error) {
 	if err != nil {
 		return Review{}, err
 	}
+	// The collection snapshot removes the new root playlist with every playlist under
+	// it and the tracks the import added; reused tracks stay.
+	p.UndoCoverage = undocoverage.Of(
+		undocoverage.RemovesAdded(p.NewCount, undocoverage.UnitTrack),
+		undocoverage.RemovesAdded(1+countPlaylists(p.Playlists), undocoverage.UnitPlaylist),
+	)
 	return p, nil
 }
 
@@ -131,4 +139,12 @@ func countReview(p *Review) {
 			p.StaleCount++
 		}
 	}
+}
+
+func countPlaylists(nodes []Playlist) int {
+	n := len(nodes)
+	for _, node := range nodes {
+		n += countPlaylists(node.Children)
+	}
+	return n
 }

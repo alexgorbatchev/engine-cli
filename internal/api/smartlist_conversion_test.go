@@ -11,6 +11,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/smartlist"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestSmartlistConversionSnapshotAndUndo(t *testing.T) {
@@ -39,6 +40,7 @@ func TestSmartlistConversionSnapshotAndUndo(t *testing.T) {
 			if preview["title"] != "House 4" || preview["track_count"] != float64(1) || preview["can_apply"] != true || preview["parent_id"] != float64(parent) {
 				t.Fatalf("preview=%#v", preview)
 			}
+			assertUndoCoverage(t, preview, undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitPlaylist)))
 			if after := mixedNativeState(t, d); after != before {
 				t.Fatal("preview wrote native rows")
 			}

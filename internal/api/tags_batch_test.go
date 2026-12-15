@@ -12,6 +12,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestCustomTagsBatchNoChangePreflightPreservesDesktopProtection(t *testing.T) {
@@ -90,6 +91,7 @@ func TestCustomTagsBatchReviewedAtomicUndo(t *testing.T) {
 	if impact.ChangedTracks != 2 || impact.AddedAssignments != 2 || !slices.Equal(impact.TrackIDs, []int64{2, 1}) || impact.Applied {
 		t.Fatalf("impact=%+v", impact)
 	}
+	assertUndoCoverage(t, impact, undocoverage.Of(undocoverage.RestoresValues(2, undocoverage.UnitTrack)))
 	if impact.TrackChanges == nil || impact.TrackChanges.EffectToken == "" || !slices.Equal(impact.TrackChanges.ChangedTrackIDs, []int64{2, 1}) {
 		t.Fatalf("exact impact=%+v", impact.TrackChanges)
 	}

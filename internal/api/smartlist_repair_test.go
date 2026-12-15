@@ -15,6 +15,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func smartlistRepairAPIFixture(t *testing.T) (*Server, *sql.DB, string) {
@@ -65,6 +66,7 @@ func TestSmartlistRepairAPIReviewAndApply(t *testing.T) {
 	if review.PlanToken == "" || review.Removed != 1 || review.Reconnected != 0 || review.AmendedDeletes != 0 || len(review.Rows) != 1 || review.Rows[0].UUID != "broken" || review.Rows[0].Action != "remove" {
 		t.Fatalf("incorrect native review: %+v", review)
 	}
+	assertUndoCoverage(t, review, undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitPlaylist)))
 	if _, err := os.Stat(filepath.Join(lib, ".engine-cli")); !os.IsNotExist(err) {
 		t.Fatalf("preview enrolled repair storage: %v", err)
 	}

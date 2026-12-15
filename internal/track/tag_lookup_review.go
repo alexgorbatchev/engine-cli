@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // LookupTagFields are the collection fields a lookup can propose.
@@ -122,6 +123,7 @@ func (r LookupTagReview) plan(ctx context.Context, tx *sql.Tx, root string) (*Ba
 		plan.Tracks = append(plan.Tracks, track)
 	}
 	plan.CanApply = len(plan.Unresolved) == 0 && plan.ChangedFields > 0
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.ChangedTracks, undocoverage.UnitTrack))
 	encoded, err := json.Marshal(struct {
 		Operation, UUID, Root string
 		Picks                 []LookupTagPick

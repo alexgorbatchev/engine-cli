@@ -22,6 +22,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/importsource"
 	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	"github.com/alexgorbatchev/engine-cli/internal/tags"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 type Scope struct {
@@ -101,6 +102,7 @@ type Report struct {
 	Warnings      []string               `json:"warnings"`
 	AudioMatches  []AudioMatch           `json:"audio_matches"`
 	PlaylistSizes map[int64]PlaylistSize `json:"playlist_sizes,omitempty"`
+	UndoCoverage  undocoverage.Coverage  `json:"undo_coverage"`
 }
 type row map[string]any
 type entity struct {

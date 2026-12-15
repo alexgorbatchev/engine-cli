@@ -16,6 +16,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/regularfile"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // PreparedUpgrade owns a private verified replacement until it is applied or discarded.
@@ -191,4 +192,17 @@ func verifyStagedUpgrade(ctx context.Context, j *upgradeJob, candidate string) (
 		return nil, errors.New("fetch-track did not verify the staged replacement")
 	}
 	return result.Verification.replacement(candidate, upgradeMinimumHz(minimum))
+}
+
+// UndoCoverage states what one Undo of the reviewed upgrade does. History preserves the
+// original audio: a replacement with the same name is overwritten in place, so Undo
+// puts the original bytes back; one with a new extension is registered as created and
+// the original removed, so Undo deletes the replacement and restores the original. The
+// collection snapshot restores the track's stored file details and any timing.
+func (p *PreparedUpgrade) UndoCoverage() undocoverage.Coverage {
+	track := undocoverage.RestoresValues(1, undocoverage.UnitTrack)
+	if p.target == p.job.original {
+		return undocoverage.Of(undocoverage.RestoresFileContents(1), track)
+	}
+	return undocoverage.Of(undocoverage.DeletesCreatedFiles(1), undocoverage.RestoresDeletedFiles(1), track)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestFileCoverWriteRequiresAReviewAndUndoesTheWholeSelection(t *testing.T) {
@@ -100,11 +101,13 @@ func TestFileCoverWriteRequiresAReviewAndUndoesTheWholeSelection(t *testing.T) {
 	if plan := review("999"); plan.CanApply || plan.PlanToken != "" || plan.Tracks[0].ErrorCode != "not_found" {
 		t.Fatalf("missing target was not left out: %+v", plan)
 	}
+	assertUndoCoverage(t, review("999"), undocoverage.None())
 	plan := review("2", "999", "1")
 	if !plan.CanApply || plan.PlanToken == "" || plan.Writable != 2 || plan.FileReplacements != 1 ||
 		plan.Tracks[0].TrackID != 2 || plan.Tracks[1].Error == "" || plan.Tracks[2].TrackID != 1 {
 		t.Fatalf("review lost order or replacement details: %+v", plan)
 	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresFileContents(2), undocoverage.RestoresValues(2, undocoverage.UnitCover)))
 	if _, id, err := run(map[string]any{"plan_token": plan.PlanToken, "shape": "crop"}); err == nil || id != "" {
 		t.Fatalf("accepted unreviewed inputs: %v %q", err, id)
 	}

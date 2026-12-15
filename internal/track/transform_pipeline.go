@@ -689,6 +689,7 @@ func planBatchTransform(ctx context.Context, q db.Executor, libDir, root string,
 	if err != nil {
 		return nil, nil, err
 	}
+	plan.UndoCoverage = plan.undoCoverage()
 	sum := sha256.Sum256(tokenBytes)
 	plan.PlanToken = hex.EncodeToString(sum[:])
 	return plan, nextKeep, nil

@@ -21,6 +21,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/testaudio"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // reviewedIntake queues one file, waits until it is staged and returns its reviewed import parameters.
@@ -41,6 +42,7 @@ func reviewedIntake(t *testing.T, s *Server, lib, pcm string) (*intake.Service, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertUndoCoverage(t, value, undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitTrack), undocoverage.DeletesCreatedFiles(1), undocoverage.RestoresDeletedFiles(1)))
 	return service, id, map[string]any{"id": id, "plan_token": value.(*staging.ImportReview).PlanToken}
 }
 

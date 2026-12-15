@@ -10,14 +10,16 @@ import (
 	"slices"
 
 	"github.com/alexgorbatchev/engine-cli/internal/fileidentity"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // RemovalPreview describes the distinct existing audio files eligible for
 // deletion. File sizes are read from disk rather than the collection.
 type RemovalPreview struct {
-	FileCount  int    `json:"file_count"`
-	TotalBytes int64  `json:"total_bytes"`
-	PlanToken  string `json:"plan_token"`
+	FileCount    int                   `json:"file_count"`
+	TotalBytes   int64                 `json:"total_bytes"`
+	PlanToken    string                `json:"plan_token"`
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
 }
 
 type removalFile struct {
@@ -86,6 +88,10 @@ func (r *Remover) Preview(ctx context.Context, identifiers []string, expectedTok
 		return nil, err
 	}
 	preview.PlanToken = fmt.Sprintf("%x", sha256.Sum256(data))
+	// Only a removal that deletes files is reviewed. The collection snapshot brings the
+	// tracks and their playlist entries back, and history preserves each deleted file
+	// before it goes.
+	preview.UndoCoverage = undocoverage.Of(undocoverage.RestoresRemoved(len(ids), undocoverage.UnitTrack), undocoverage.RestoresDeletedFiles(preview.FileCount))
 	if expectedToken != "" && preview.PlanToken == expectedToken {
 		r.reviewed = files
 	}

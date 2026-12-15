@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const importDuplicate = "duplicate"
@@ -39,18 +40,19 @@ func (o ImportOptions) Validate() error {
 
 // ImportPlan is a read-only review; its token binds the exact session, options, and collection.
 type ImportPlan struct {
-	Session        int64    `json:"session"`
-	SessionTitle   string   `json:"session_title"`
-	Name           string   `json:"name"`
-	ParentID       int64    `json:"parent_id"`
-	SkipMissing    bool     `json:"skip_missing"`
-	Entries        []Entry  `json:"entries"`
-	TrackIDs       []int64  `json:"track_ids"`
-	DuplicateCount int      `json:"duplicate_count"`
-	MissingCount   int      `json:"missing_count"`
-	CanApply       bool     `json:"can_apply"`
-	PlanToken      string   `json:"plan_token"`
-	Plays          []string `json:"plays,omitempty"`
+	Session        int64                 `json:"session"`
+	SessionTitle   string                `json:"session_title"`
+	Name           string                `json:"name"`
+	ParentID       int64                 `json:"parent_id"`
+	SkipMissing    bool                  `json:"skip_missing"`
+	Entries        []Entry               `json:"entries"`
+	TrackIDs       []int64               `json:"track_ids"`
+	DuplicateCount int                   `json:"duplicate_count"`
+	MissingCount   int                   `json:"missing_count"`
+	CanApply       bool                  `json:"can_apply"`
+	PlanToken      string                `json:"plan_token"`
+	UndoCoverage   undocoverage.Coverage `json:"undo_coverage"`
+	Plays          []string              `json:"plays,omitempty"`
 }
 
 // ImportResult reports the committed playlist.
@@ -182,6 +184,8 @@ func planImport(ctx context.Context, libraryDir string, library db.Executor, opt
 	} else {
 		selectWholeSession(plan)
 	}
+	// The import creates one playlist; the collection snapshot removes it.
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitPlaylist))
 	plan.PlanToken, err = fingerprint(ctx, library, plan)
 	return plan, err
 }

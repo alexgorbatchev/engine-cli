@@ -23,6 +23,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/testaudio"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // installFakeDecoder makes ffmpeg stream the PCM sidecar of the requested file, or FAKE_PCM for files without one,
@@ -158,6 +159,7 @@ func TestTrackAnalyzePreviewReportsReplacementWithoutDecodingOrWriting(t *testin
 		second["grid"].(map[string]any)["status"] != "locked" {
 		t.Fatalf("locked grid=%+v", second)
 	}
+	assertUndoCoverage(t, job["result"], undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitTrack)))
 	if bpm, key := storedTempo(t, d, 1); bpm != 90 || key != -1 {
 		t.Fatalf("preview wrote bpm=%d key=%d", bpm, key)
 	}

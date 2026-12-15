@@ -18,6 +18,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
 	djsync "github.com/alexgorbatchev/engine-cli/internal/migrate/sync"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 	"github.com/nateranda/djtools/engine"
 	"github.com/nateranda/djtools/lib"
 )
@@ -78,10 +79,13 @@ type Plan struct {
 	PresentBytes  int64          `json:"present_bytes"`
 	CopyBytes     int64          `json:"copy_bytes"`
 	// FreeBytes is the destination volume's free space; nil when it cannot be read.
-	FreeBytes *int64  `json:"free_bytes"`
-	CanApply  bool    `json:"can_apply"`
-	PlanToken string  `json:"plan_token"`
-	Retained  []int64 `json:"retained,omitempty"`
+	FreeBytes *int64 `json:"free_bytes"`
+	CanApply  bool   `json:"can_apply"`
+	PlanToken string `json:"plan_token"`
+	// UndoCoverage is always scope none: an export changes no library data and
+	// records no history.
+	UndoCoverage undocoverage.Coverage `json:"undo_coverage"`
+	Retained     []int64               `json:"retained,omitempty"`
 }
 
 type scope struct {
@@ -197,6 +201,7 @@ func buildReview(ctx context.Context, opts Options) (*review, error) {
 	if opts.Resume != nil {
 		r.plan.CanApply = r.plan.CanApply && r.plan.ExportCount > len(r.plan.Retained)
 	}
+	r.plan.UndoCoverage = undocoverage.None()
 	r.plan.PlanToken, err = planToken(r.plan, opts.Resume)
 	return r, err
 }

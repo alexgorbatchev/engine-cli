@@ -16,6 +16,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
 	"github.com/alexgorbatchev/engine-cli/internal/track"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // coverRunner answers ffprobe with an attached cover and ffmpeg with square JPEGs of the size asked.
@@ -61,6 +62,7 @@ func TestArtworkImportReviewsAsAReadAndAppliesOneUndoableChange(t *testing.T) {
 	if !plan.CanApply || plan.Changed != 1 || plan.Replaced != 0 {
 		t.Fatalf("plan %+v", plan)
 	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitCover)))
 	var code *progress.Error
 	if _, _, err := s.RunOperation(ctx, "track.artwork.import", mustJSON(t, map[string]any{"identifiers": []string{"1"}, "plan_token": "stale"})); !errors.As(err, &code) || code.Code != "artwork_import_plan_stale" || guarded != 0 {
 		t.Fatalf("stale %v guard %d", err, guarded)

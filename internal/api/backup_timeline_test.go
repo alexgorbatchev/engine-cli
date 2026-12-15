@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/alexgorbatchev/engine-cli/internal/backup"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func backupReport(t *testing.T, s *Server) backup.Report {
@@ -91,6 +92,7 @@ func TestAPIRestoreReviewListsWhatItRollsBackAndAppliesItsPlan(t *testing.T) {
 	if len(review.RollsBack) != 1 || review.RollsBack[0].ID != later || review.RollsBack[0].Summary == nil || review.KeepsArtwork != 1 {
 		t.Fatalf("rolls back=%+v keeps=%d", review.RollsBack, review.KeepsArtwork)
 	}
+	assertUndoCoverage(t, review, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitLibrary), undocoverage.RestoresFileContents(review.Contents.ArtworkFiles)))
 	if trackGenre(t, lib, 1) != "House" {
 		t.Fatal("a restore review changed the library")
 	}

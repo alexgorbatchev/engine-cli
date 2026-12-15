@@ -335,6 +335,7 @@ func (s *Store) reviewMixedImport(ctx context.Context, d *sql.DB, opts MixedImpo
 	}
 	sum := sha256.Sum256(tokenPayload)
 	review.PlanToken = hex.EncodeToString(sum[:])
+	review.UndoCoverage = review.undoCoverage()
 	return review, observations, nil
 }
 

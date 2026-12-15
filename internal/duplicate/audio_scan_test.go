@@ -33,10 +33,10 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestGenerateAudioEvidence(t *testing.T) {
-	d := library(t)
-	seed(t, d)
-	lib := t.TempDir()
+// fakeFingerprintTools puts this test binary first on PATH as an ffmpeg that decodes
+// every file to the same PCM, and writes one.mp3 and two.mp3 with distinct bytes.
+func fakeFingerprintTools(t *testing.T, lib string) {
+	t.Helper()
 	bin := t.TempDir()
 	pcm := make([]byte, 20*11025*2)
 	for i := range len(pcm) / 2 {
@@ -65,6 +65,13 @@ func TestGenerateAudioEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestGenerateAudioEvidence(t *testing.T) {
+	d := library(t)
+	seed(t, d)
+	lib := t.TempDir()
+	fakeFingerprintTools(t, lib)
 	r, err := AudioGroups(context.Background(), d, lib, AudioOptions{IDs: []int64{1, 2}, Generate: true})
 	if err != nil || len(r.Groups) != 1 || r.Items[0].Cached {
 		t.Fatalf("generated groups: %+v %v", r, err)

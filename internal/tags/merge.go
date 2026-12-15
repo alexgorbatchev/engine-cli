@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // MergeOptions folds one value into another of the same category, such as a
@@ -28,9 +29,10 @@ type Merge struct {
 	// PlanToken binds the values, the stored revision and the live tracks the merge moves.
 	PlanToken string `json:"plan_token"`
 	// AffectedTracks counts present tracks holding ID; MovedAssignments those of them that do not already hold Into.
-	AffectedTracks   int  `json:"affected_tracks"`
-	MovedAssignments int  `json:"moved_assignments"`
-	Applied          bool `json:"applied"`
+	AffectedTracks   int                   `json:"affected_tracks"`
+	MovedAssignments int                   `json:"moved_assignments"`
+	Applied          bool                  `json:"applied"`
+	UndoCoverage     undocoverage.Coverage `json:"undo_coverage"`
 }
 
 func valueCategory(state State, id string) (string, bool) {
@@ -82,6 +84,9 @@ func merging(ctx context.Context, library string, state State, options MergeOpti
 		}
 	}
 	result.PlanToken = revision(State{Categories: []Category{{ID: fmt.Sprintf("merge:%s:%s:%s", options.ID, options.Into, result.Revision)}}, Assignments: moved})
+	// The merge deletes the merged value; the companion snapshot brings it back with
+	// every track's assignment.
+	result.UndoCoverage = undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitValue), undocoverage.RestoresValues(result.AffectedTracks, undocoverage.UnitTrack))
 	return result, nil
 }
 

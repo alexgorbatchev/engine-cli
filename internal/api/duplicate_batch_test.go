@@ -10,6 +10,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestAPIBatchDuplicateMergeDryRunAndApply(t *testing.T) {
@@ -46,6 +47,10 @@ func TestAPIBatchDuplicateMergeDryRunAndApply(t *testing.T) {
 	token, _ := plan["plan_token"].(string)
 	if token == "" || plan["can_apply"] != true || plan["tracks_removed"] != float64(1) {
 		t.Fatalf("unexpected dry run plan: %+v", plan)
+	}
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitTrack), undocoverage.RestoresValues(1, undocoverage.UnitTrack)))
+	if merge := plan["undo_coverage"].(map[string]any); merge["automatic_backup"] != true || merge["single_undo_record"] != true || merge["files_remain_on_disk"] != true || merge["group_count"] != float64(1) {
+		t.Fatalf("merge coverage lost its own fields: %+v", merge)
 	}
 
 	// dry_run + plan_token rejected at bind time.

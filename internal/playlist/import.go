@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 const (
@@ -49,18 +50,19 @@ type ImportEntry struct {
 // Name is the exact name the new playlist takes; RequestedName differs when
 // unique_name numbered a taken name.
 type ImportPlan struct {
-	Path            string        `json:"path"`
-	Name            string        `json:"name"`
-	RequestedName   string        `json:"requested_name"`
-	ParentID        int64         `json:"parent_id"`
-	Encoding        string        `json:"encoding"`
-	SkipMissing     bool          `json:"skip_missing"`
-	Entries         []ImportEntry `json:"entries"`
-	TrackIDs        []int64       `json:"track_ids"`
-	DuplicateCount  int           `json:"duplicate_count"`
-	UnresolvedCount int           `json:"unresolved_count"`
-	CanApply        bool          `json:"can_apply"`
-	PlanToken       string        `json:"plan_token"`
+	Path            string                `json:"path"`
+	Name            string                `json:"name"`
+	RequestedName   string                `json:"requested_name"`
+	ParentID        int64                 `json:"parent_id"`
+	Encoding        string                `json:"encoding"`
+	SkipMissing     bool                  `json:"skip_missing"`
+	Entries         []ImportEntry         `json:"entries"`
+	TrackIDs        []int64               `json:"track_ids"`
+	DuplicateCount  int                   `json:"duplicate_count"`
+	UnresolvedCount int                   `json:"unresolved_count"`
+	CanApply        bool                  `json:"can_apply"`
+	PlanToken       string                `json:"plan_token"`
+	UndoCoverage    undocoverage.Coverage `json:"undo_coverage"`
 }
 
 // ImportResult reports committed changes without a fallible post-commit entity read.
@@ -108,6 +110,8 @@ func importPlan(ctx context.Context, d db.Executor, root string, opts ImportOpti
 	plan := &ImportPlan{Path: source.path, Name: name, RequestedName: strings.TrimSpace(opts.Name), ParentID: parentID, Encoding: encoding, SkipMissing: opts.SkipMissing, Entries: source.entries, TrackIDs: []int64{}}
 	matchImportEntries(plan, byPath)
 	plan.PlanToken, err = importFingerprint(ctx, d, root, plan, source.bytes)
+	// The import creates one playlist; the collection snapshot removes it.
+	plan.UndoCoverage = undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitPlaylist))
 	return plan, err
 }
 

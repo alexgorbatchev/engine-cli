@@ -1349,6 +1349,74 @@ While any entry is pending (interrupted), `library.undo` refuses every other und
 
 `library.undo.status` takes `library?` and the `plan_token` of a reviewed apply whose response was lost. It returns `{state, history_id?}`: `applied` with the undo's history entry, `pending` while it runs or awaits recovery, `failed`, or `not_applied` when no undo applied that token.
 
+### Undo coverage of reviewed writes
+
+Every reviewed write states what one Undo of it does. The dry run of each operation that applies with a `plan_token`, the read that reviews one (`intake.import.review`, `smartlist.convert.preview`, `library.smartlist-repair.preview`), and the result of `track.duplicate.scan`, which has no dry run, carry `undo_coverage`:
+
+```json
+{
+  "scope": "both",
+  "single_record": true,
+  "effects": [
+    {"kind": "deletes_created_files", "count": 41, "unit": "file"},
+    {"kind": "restores_values", "count": 41, "unit": "path"}
+  ]
+}
+```
+
+Each effect is derived from what the write's history entry records, and the counts come from the reviewed plan, so they cover exactly what applying that plan changes. Effects with nothing to count are left out. `kind` names the history mechanism Undo uses:
+
+| `kind` | One Undo | History records |
+| --- | --- | --- |
+| `restores_values` | Puts back the values the write changed | Database and companion-store snapshots (collection, tags, colors, fingerprints, keep-as-written list) |
+| `removes_added` | Removes rows or stored values the write added | The same snapshots |
+| `restores_removed` | Brings back rows the write removed, such as tracks, playlists or tag values | The same snapshots |
+| `deletes_created_files` | Deletes files the write created | Files registered as created |
+| `restores_deleted_files` | Puts deleted files back | Each file's bytes, preserved before deletion |
+| `restores_file_contents` | Puts back the bytes of files the write overwrote in place | Each file's bytes, preserved before the write |
+| `moves_files_back` | Moves moved or renamed files, or a moved library folder, back | Recorded moves and library relocation |
+
+`unit` is a stable singular noun to pluralize: `track`, `path` (a stored track path), `cover`, `image`, `playlist`, `fingerprint`, `file`, `value`, `tag` (a custom-tag assignment), `category` or `library`. One kind can appear with several units, for example a sync that removes added tracks and added playlists.
+
+`scope` follows from the effects: `collection` when Undo changes only databases and companion stores, `files` when it changes only files, `both`, or `none` when the plan changes nothing or the write records no history. `single_record` is true when applying the plan records exactly one history entry, so one Undo reverses every listed effect. A client that splits a run into batches sends one request per batch and gets one history entry per batch; each batch's `undo_coverage` counts that batch only. Tie the batches together with `group_id` and undo them with one `library.undo` that lists every entry in `ids`.
+
+| Operation | `scope` | Effects |
+| --- | --- | --- |
+| `track.batch.update`, `track.metadata.lookup-apply`, `library.refresh`, `track.color.batch-update`, `track.custom-tags.batch-update`, `track.analyze` | `collection` | `restores_values` track |
+| `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge` | `collection` | `restores_values` track; `restores_values` value for keep-as-written spellings added or removed |
+| `track.relocate` | `collection` | `restores_values` path; files are not moved |
+| `track.move` | `both` | `moves_files_back` file; `restores_values` path |
+| `track.rm` (reviewed with `delete_file`) | `both` | `restores_removed` track; `restores_deleted_files` file |
+| `track.tags.edit` | any | `restores_file_contents` file; `restores_values` track for values taken into track info |
+| `track.artwork.write` | `files` or `both` | `restores_file_contents` file; `restores_values` cover for collection tracks |
+| `track.artwork.import`, `track.artwork.apply-album` | `collection` | `restores_values` cover |
+| `track.artwork.normalize` | `collection`, `files` or `both` | `restores_values` cover for stored covers; `restores_file_contents` file for cached images |
+| `library.prune` | `collection`, `files` or `both` | `restores_removed` image; `restores_deleted_files` file for cached images |
+| `library.tag-copies.repair` | `both` | `restores_deleted_files` file (each copy and older copy); `restores_file_contents` file (an original the copy replaced); `deletes_created_files` file (a copy saved under a free original name); `restores_values` path |
+| `library.media.aggregate` | `both` | Copy: `deletes_created_files` file. Move: `moves_files_back` file, or `restores_deleted_files` file when an identical copy was already in place. Both: `restores_values` path |
+| `library.move` | `both` | `moves_files_back` library; `restores_values` path |
+| `library.delete` | `collection` or `both` | `restores_removed` library; `restores_deleted_files` file for deleted artwork and media |
+| `library.restore` | `collection` or `both` | `restores_values` library; `restores_file_contents` file for artwork the backup replaces |
+| `library.sync` (destination) | any | `removes_added`, `restores_values` and `restores_removed` for tracks and playlists; `deletes_created_files` file for copied media and artwork; `restores_deleted_files` file for media a mirror deletes |
+| `playlist.rm` | `collection` | `restores_removed` playlist, counting every descendant of a removed folder |
+| `playlist.import`, `session.import`, `smartlist.convert` | `collection` | `removes_added` playlist |
+| `migrate.import` | `collection` | `removes_added` track for new tracks; `removes_added` playlist for the new root and every playlist under it |
+| `playlist.reorder` | `collection` | `restores_values` playlist |
+| `library.smartlist-repair.apply` | `collection` | `restores_values` playlist (reconnected); `restores_removed` playlist (removed) |
+| `tag.value.delete`, `tag.category.delete` | `collection` | `restores_removed` category (category deletion); `restores_removed` value; `restores_values` track |
+| `tag.value.merge` | `collection` | `restores_removed` value; `restores_values` track |
+| `tag.reconcile` | `collection` | `restores_removed` tag |
+| `track.color.reconcile` | `collection` | `restores_removed` value |
+| `intake.import` | `both` | `removes_added` track and playlist; `deletes_created_files` file (the library copies); `restores_deleted_files` file (the staged items) |
+| `track.upgrade` | `both` | Same name: `restores_file_contents` file. New extension: `deletes_created_files` and `restores_deleted_files` file. Both: `restores_values` track |
+| `track.duplicate.merge` | `collection` | `restores_removed` track; `restores_values` track for each kept track |
+| `track.duplicate.scan` | `collection` or `none` | `removes_added` fingerprint for new audio; `restores_values` fingerprint for fingerprints of an older profile it replaced |
+| `playlist.export`, `migrate.export` | `none` | None: exports write outside the library and record no history |
+
+`track.duplicate.merge` keeps its own `undo_coverage` fields beside the shared ones: `automatic_backup`, `single_undo_record`, `files_remain_on_disk` and `group_count`. `track.duplicate.scan` stores fingerprints by audio content and keeps the ones it already had, so its Undo removes only the fingerprints that scan added; a scan that adds none states `scope:"none"`. `track.analyze` reports `undo_coverage` on its review only, not on the applied result that shares its type; reads of audio duplicates that store nothing report none.
+
+`library.undo` reports `coverage` (Redo) instead, described above. `mix.fetch` applies a `plan_token` from a tracklist read and reports no `undo_coverage`, because the number of files it fetches is known only after it searches each source. `track.tags.update` and `tag.playlist.create` accept `dry_run` without a plan token and report none either.
+
 ### Labelled backups and restore review
 
 `library.backup` accepts `out_dir?`, `label?` (at most 120 characters, no control characters) and `reason?`. It writes a `backup.json` record into the backup with its label, reason, `kind` (`manual`) and creation time, and, for a person's backup, `history_head`: the newest history entry when it was taken. Engine's automatic backup before each write records `kind: "automatic"` and is placed by time. Cancelling stops the backup without publishing a partial folder.

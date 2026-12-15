@@ -10,6 +10,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/history"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestTrackColorReconciliationReviewApplyAndUndo(t *testing.T) {
@@ -56,6 +57,7 @@ func TestTrackColorReconciliationReviewApplyAndUndo(t *testing.T) {
 	if preview["history_id"] != nil || impact["unavailable_tracks"] != float64(1) || impact["removed_assignments"] != float64(1) || impact["applied"] != false {
 		t.Fatalf("review=%+v", preview)
 	}
+	assertUndoCoverage(t, impact, undocoverage.Of(undocoverage.RestoresRemoved(1, undocoverage.UnitValue)))
 	before, err := colors.Read(t.Context(), library)
 	if err != nil || before.Revision() != assigned.Revision {
 		t.Fatalf("review changed stored colors: %+v %v", before, err)

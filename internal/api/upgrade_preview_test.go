@@ -22,6 +22,7 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/performance"
 	"github.com/alexgorbatchev/engine-cli/internal/staging"
 	"github.com/alexgorbatchev/engine-cli/internal/systemcheck"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // Real Engine DJ Desktop-written PerformanceData row (44.1 kHz, 8 hot cues).
@@ -147,6 +148,8 @@ func TestUpgradePreviewAudioPCMAndTimingChoiceCode(t *testing.T) {
 	// Prepare a reviewed replacement.
 	prepJob := runAPIJob(t, s, "track.upgrade", fmt.Sprintf(`{"identifier":"1","dry_run":true,"staging_id":%q}`, item.ID))
 	plan := prepJob["result"].(map[string]any)
+	// The replacement has another extension, so Undo deletes it and restores the original file.
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.DeletesCreatedFiles(1), undocoverage.RestoresDeletedFiles(1), undocoverage.RestoresValues(1, undocoverage.UnitTrack)))
 	token := plan["plan_token"].(string)
 
 	// Cross-origin no-cors audio load is rejected with origin_required.
