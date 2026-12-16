@@ -1,66 +1,9 @@
 # Engine CLI mix command reference
 
-All commands inherit the root flags documented in [SKILL.md](../SKILL.md).
+- `engine-cli mix`
 
-## `engine-cli mix`
+- `engine-cli mix candidates <query>`. Flags: `--auto-install` (bool, default `false`); `--extractor` (string, default empty); `--json` (bool, default `false`); `--llm-model` (string, default empty); `--llm-provider` (string, default empty); `--no-cache` (bool, default `false`); `--skip-metadata` (bool, default `false`); `--skip-verify` (bool, default `false`); `--sources` (string, default empty).
 
-Extract tracklists and acquire ordered mixes
+- `engine-cli mix fetch <query>`. Flags: `--auto-install` (bool, default `false`); `--candidate-url` (string, default empty); `--extractor` (string, default empty); `--import` (bool, default `false`); `--json` (bool, default `false`); `--llm-model` (string, default empty); `--llm-provider` (string, default empty); `--no-cache` (bool, default `false`); `--selection-token` (string, default empty); `--skip-metadata` (bool, default `false`); `--skip-verify` (bool, default `false`); `--sources` (string, default empty); `--to-playlist` (string, default empty).
 
-Usage: `engine-cli mix [flags]`.
-
-- `--help, -h` (bool; default `false`): help for mix.
-
-## `engine-cli mix candidates`
-
-Inspect or acquire a mix using native extraction
-
-Usage: `engine-cli mix candidates <query> [flags]`.
-
-- `--auto-install` (bool; default `false`): Install missing upstream dependencies.
-- `--extractor` (string; default ``): Tracklist extractor: auto or youtube-comments.
-- `--help, -h` (bool; default `false`): help for candidates.
-- `--json` (bool; default `false`): Print compact structured results.
-- `--llm-model` (string; default ``): AI model used to extract tracklists.
-- `--llm-provider` (string; default ``): AI provider used to extract tracklists.
-- `--no-cache` (bool; default `false`): Bypass cached results.
-- `--skip-metadata` (bool; default `false`): Skip online metadata lookup.
-- `--skip-verify` (bool; default `false`): Skip audio quality verification.
-- `--sources` (string; default ``): Comma-separated audio sources.
-
-## `engine-cli mix fetch`
-
-Inspect or acquire a mix using native extraction
-
-Usage: `engine-cli mix fetch <query> [flags]`.
-
-- `--auto-install` (bool; default `false`): Install missing upstream dependencies.
-- `--candidate-url` (string; default ``): URL from the selected candidate set.
-- `--extractor` (string; default ``): Tracklist extractor: auto or youtube-comments.
-- `--help, -h` (bool; default `false`): help for fetch.
-- `--import` (bool; default `false`): Import successful downloads into the collection.
-- `--json` (bool; default `false`): Print compact structured results.
-- `--llm-model` (string; default ``): AI model used to extract tracklists.
-- `--llm-provider` (string; default ``): AI provider used to extract tracklists.
-- `--no-cache` (bool; default `false`): Bypass cached results.
-- `--selection-token` (string; default ``): Persisted candidate selection token.
-- `--skip-metadata` (bool; default `false`): Skip online metadata lookup.
-- `--skip-verify` (bool; default `false`): Skip audio quality verification.
-- `--sources` (string; default ``): Comma-separated audio sources.
-- `--to-playlist` (string; default ``): Assign imported tracks to this playlist.
-
-## `engine-cli mix inspect`
-
-Inspect or acquire a mix using native extraction
-
-Usage: `engine-cli mix inspect <query> [flags]`.
-
-- `--auto-install` (bool; default `false`): Install missing upstream dependencies.
-- `--extractor` (string; default ``): Tracklist extractor: auto or youtube-comments.
-- `--help, -h` (bool; default `false`): help for inspect.
-- `--json` (bool; default `false`): Print compact structured results.
-- `--llm-model` (string; default ``): AI model used to extract tracklists.
-- `--llm-provider` (string; default ``): AI provider used to extract tracklists.
-- `--no-cache` (bool; default `false`): Bypass cached results.
-- `--skip-metadata` (bool; default `false`): Skip online metadata lookup.
-- `--skip-verify` (bool; default `false`): Skip audio quality verification.
-- `--sources` (string; default ``): Comma-separated audio sources.
+- `engine-cli mix inspect <query>`. Flags: `--auto-install` (bool, default `false`); `--extractor` (string, default empty); `--json` (bool, default `false`); `--llm-model` (string, default empty); `--llm-provider` (string, default empty); `--no-cache` (bool, default `false`); `--skip-metadata` (bool, default `false`); `--skip-verify` (bool, default `false`); `--sources` (string, default empty).
