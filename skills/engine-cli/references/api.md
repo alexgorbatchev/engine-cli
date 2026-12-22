@@ -11,6 +11,8 @@
 
   Job responses include genuine UTC `created_at`, optional scheduler-admitted `started_at`, and terminal `finished_at` timestamps. Queued cancellation has no start time. `parameters` preserves supplied catalog-admitted inputs; `parameters_omitted` names fields withheld because they contain capability tokens, credential-related keys, or URLs with user information, query strings or fragments. Filtering never changes execution inputs.
 
+  Both API modes accept `--browse-music-folder` (stringArray, default `[]`) and `--approve-browse-volume` (stringArray, default `[]`) for Import & export path browsing. Use canonical absolute paths on the Engine computer. Remote browsing additionally requires explicit `allow_browse` approval through the companion's private control pipe. See the [browse API contract](https://github.com/alexgorbatchev/engine-cli/blob/main/docs/http-api.md#approved-import-and-export-locations).
+
 - `engine-cli api companion --origin <https-origin> --library <path>`
 
   Start the paired local API for a hosted browser.

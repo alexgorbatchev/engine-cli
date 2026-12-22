@@ -27,10 +27,11 @@ var (
 	ErrPairingDenied      = errors.New("pairing denied")
 )
 
-// Access names the library and edit permissions explicitly approved locally.
+// Access names the library and optional permissions explicitly approved locally.
 type Access struct {
-	LibraryKey string
-	AllowEdits bool
+	LibraryKey  string
+	AllowEdits  bool
+	AllowBrowse bool
 }
 
 // Session contains safe metadata for the local application. The credential is

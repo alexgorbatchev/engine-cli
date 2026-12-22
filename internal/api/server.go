@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/alexgorbatchev/engine-cli/internal/acquire"
+	"github.com/alexgorbatchev/engine-cli/internal/approvedbrowse"
 	"github.com/alexgorbatchev/engine-cli/internal/artwork"
 	"github.com/alexgorbatchev/engine-cli/internal/pcm"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
@@ -29,20 +30,23 @@ const maxEvents = 1024
 const maxRequestBytes = 1 << 20
 
 type Config struct {
-	StatePath      string
-	state          *state.Store
-	pcm            *pcm.Store
-	intake         *intakeLibraries
-	companionMode  bool
-	requestOwner   *Server
-	RequestFence   bool
-	LibraryDir     string
-	LibraryPaths   []string
-	NoBackup       bool
-	AllowedOrigins []string
-	CheckSystem    func(context.Context, []string) (*systemcheck.Report, error)
-	ArtworkRunner  artwork.CommandRunner
-	ToolRunner     enginesync.CommandRunner
+	StatePath              string
+	state                  *state.Store
+	pcm                    *pcm.Store
+	intake                 *intakeLibraries
+	companionMode          bool
+	requestOwner           *Server
+	RequestFence           bool
+	LibraryDir             string
+	LibraryPaths           []string
+	NoBackup               bool
+	AllowedOrigins         []string
+	BrowseMusicFolders     []string
+	BrowseRemovableVolumes []string
+	browseLocations        *approvedbrowse.Locations
+	CheckSystem            func(context.Context, []string) (*systemcheck.Report, error)
+	ArtworkRunner          artwork.CommandRunner
+	ToolRunner             enginesync.CommandRunner
 	// ToolInstaller replaces release downloads for managed tools.
 	ToolInstaller     godeps.Installer
 	ToolLatestVersion func(context.Context, string) (string, error)
@@ -105,6 +109,9 @@ func New(config Config) (*Server, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 			return nil, fmt.Errorf("allowed origin must be an exact http(s) origin")
 		}
+	}
+	if config.browseLocations == nil {
+		config.browseLocations = approvedbrowse.Configure(context.Background(), config.BrowseMusicFolders, config.BrowseRemovableVolumes)
 	}
 	s := &Server{config: config, mux: http.NewServeMux(), operations: make(map[string]operation), jobs: make(map[string]*job), gate: make(chan struct{}, 1), collection: semaphore.NewWeighted(collectionCapacity), analyses: track.NewAnalysisCache()}
 	if config.RequestFence && config.requestOwner == nil {
@@ -176,6 +183,7 @@ func New(config Config) (*Server, error) {
 	s.mux.HandleFunc("GET /v1/upgrades/{token}/audio", s.upgradeAudio)
 	s.mux.HandleFunc("POST /v1/upgrades/{token}/pcm", s.createUpgradePCM)
 	s.mux.HandleFunc("GET /v1/system/check", s.systemCheck)
+	s.mux.HandleFunc("GET /v1/system/browse", s.browseInterchange)
 	s.mux.HandleFunc("GET /v1/tracks", s.collectionRead(s.batchDetails("track")))
 	s.mux.HandleFunc("GET /v1/tracks/overviews", s.collectionRead(s.trackOverviews))
 	s.mux.HandleFunc("GET /v1/tracks/revision", s.collectionRead(s.trackCollectionRevision))

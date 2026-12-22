@@ -110,6 +110,10 @@ func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request,
 	request := r.Clone(r.Context())
 	request.URL.Path = "/v1/" + resource
 	_, pattern := lib.server.mux.Handler(request)
+	if pattern == "GET /v1/system/browse" {
+		lib.server.browseInterchange(w, request)
+		return
+	}
 	switch pattern {
 	case "GET /v1/tracks", "GET /v1/playlists", "GET /v1/tracks/overviews", "GET /v1/tracks/revision",
 		"GET /v1/tracks/{id}", "GET /v1/tracks/{id}/audio", "GET /v1/tracks/{id}/artwork",

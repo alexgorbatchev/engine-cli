@@ -294,6 +294,8 @@ Human and agent text results contain `copied`, `existing`, `failed`, `unavailabl
 | :--- | :--- | :--- | :--- |
 | `--port` | `-` | `8787` | Listen on this loopback port; 0 selects an available port |
 | `--allow-origin` | `-` | none | Permit exact browser origins, such as `http://localhost:3000` |
+| `--browse-music-folder` | `-` | none | Approve an absolute music folder for Import & export browsing, repeatable |
+| `--approve-browse-volume` | `-` | none | Approve a currently mounted removable volume for browsing, repeatable |
 
 `engine-cli track duplicate list`
 

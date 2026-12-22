@@ -50,6 +50,14 @@ The server can start when the configured library directory is absent so clients 
 
 The job result contains `libraries` and `warnings` arrays. Each library has `name` (for example `Local library` or `Drive: PRIME-128GB`), `source` (`local`, `drive`, or `folder`), and absolute `path` and `database` fields. Use `name` as a picker label and `path` as secondary text; names are not unique identifiers. Warnings contain `path` and `message`. Discovery does not select a library, create history, or modify databases. Start the server with the chosen `--lib-dir` to operate on it.
 
+## Approved import and export locations
+
+Enable browsing on `api serve` or `api companion` with repeatable `--browse-music-folder <path>` and `--approve-browse-volume <path>` flags. Alternatively, set `ENGINE_BROWSE_MUSIC_FOLDERS` and `ENGINE_APPROVED_BROWSE_VOLUMES` to lists separated by the OS path-list separator. Each flag overrides its corresponding environment setting. Use canonical absolute paths. Engine checks approved removable volumes against the mounted volumes at startup. A volume that is unavailable at startup or whose identity changes requires a new startup approval.
+
+Request `GET /v1/system/browse?kind=import` for approved places. To list a folder, pass its approved place as `root` and its absolute path as `path`. Use `kind=export` for folders only. Import listings include folders and regular `.xml`, `.m3u`, and `.m3u8` files. Results contain `roots` and `entries`, plus the current `path` and an optional within-root `parent`. Each entry has `name`, `path`, and `directory`. Pass `q` for case-insensitive name search and `after` with the returned `next` value for another page of up to 100 entries.
+
+Browsing excludes hidden and system entries, symlinks, and unapproved nested mounts. It lists names and paths and leaves file contents and library records untouched. The endpoint requires an entirely local request on the standalone server or an explicit [companion browse grant](companion-pairing.md) for a remote browser. Standalone proxies must preserve the original peer and host. Authorization failures return `browse_grant_required`, paths outside scope return `browse_outside_roots`, and inaccessible approved folders return `browse_unavailable`. Existing import and export jobs retain their own validation and review.
+
 ## Library state and file lifecycle
 
 `api serve --state-db <path>` selects the machine-local SQLite state database; the default is `$XDG_STATE_HOME/engine-cli/state.db`, falling back to `$HOME/.local/state/engine-cli/state.db`. Keep it outside managed library folders. It stores known paths, cosmetic names, hidden entries, and tombstones for deleted or moved paths. It never replaces Engine's collection databases.

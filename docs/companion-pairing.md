@@ -23,7 +23,9 @@ Send one JSON object per stdin line and read one JSON object per stdout line. Ke
 
 Approve after the user selects the library and scope. Display the resulting code in the controller. Codes work once and expire after five minutes. Pairing refusal returns an `error` field.
 
-During a managed update, send `{"action":"stop_for_update"}` to receive the active approvals as a private handoff and stop the subprocess. Start the replacement on the same port with the same origin and library, then send `{"action":"resume_after_update","restart":…}` with that handoff. Existing browser tabs can continue with their original grants until expiry or revocation. Hold the handoff in memory and pass it only through the private pipes. Closing the controller outside the managed update ends its grants and requires a new approval.
+During a managed update, send `{"action":"stop_for_update"}` to receive the active approvals as a private handoff and stop the subprocess. Start the replacement on the same port with the same origin and library, then send `{"action":"resume_after_update","restart":…}` with that handoff. Existing browser tabs can continue with their paired library access until expiry or revocation. Hold the handoff in memory and pass it only through the private pipes. Closing the controller outside the managed update ends its grants and requires a new approval.
+
+A controller that supports browsing can set `"allow_browse":true` in its private `approve` request after the user explicitly approves browsing the locations configured on that Engine process. The editing permission is independent. After a listener restart, request new browse approval because the configured locations may have changed.
 
 ## Browser requests
 
@@ -31,7 +33,9 @@ During a managed update, send `{"action":"stop_for_update"}` to receive the acti
 
 Use the ready message's `url` as the API base. Send `POST /v1/companion/pair` with `Content-Type: application/json` and `{"code":"…"}`. The authorized origin receives `token`, `library_key`, `allow_edits`, and `expires_at`. Use `Authorization: Bearer <token>` for subsequent requests, including PCM windows, artwork, and job event streams. The browser should keep this credential in memory for the active session. Codes and grants travel in bodies or headers. The companion requires the configured HTTPS `Origin`, its exact loopback `Host`, and a loopback connection.
 
-`GET /v1/libraries` returns the selected library with its usual Engine metadata, including its local path. `GET /v1/operations` describes the permitted operations and parameters. Use the selected library's returned URL for tracks, playlists, audio, artwork, beatgrids, saved performance, PCM, and jobs. Audio range requests use the usual partial-content response. Job and PCM identifiers are scoped to the issuing session. Browser access to local paths is limited to media referenced by the selected library.
+`GET /v1/libraries` returns the selected library with its usual Engine metadata, including its local path. `GET /v1/operations` describes the permitted operations and parameters. Use the selected library's returned URL for tracks, playlists, audio, artwork, beatgrids, saved performance, PCM, and jobs. Audio range requests use the usual partial-content response. Job and PCM identifiers are scoped to the issuing session. Media endpoints resolve only paths referenced by the selected library.
+
+A browse-enabled grant can call `GET /v1/libraries/{key}/system/browse` for the paired library. It can see only the [approved locations](http-api.md#approved-import-and-export-locations) and their eligible entries. Import and export execution permissions are separate.
 
 For a grant approved with editing, `track.update` accepts a numeric track ID in `identifier` and `rating_stars`. Engine Desktop protection, snapshots, and history are applied by the existing operation. Review `library.undo` with `{"id":"…","dry_run":true}` using the resulting job's `history_id`. Apply with the same `id` and the returned `plan_token`. Undo is limited to the session's own successful edits while the corresponding jobs are retained. Both preview and apply reject a library override or `force`. Tool installation, arbitrary filesystem operations, and library switching require the local API or controller as appropriate.
 

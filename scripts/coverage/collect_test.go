@@ -64,23 +64,36 @@ func TestCollectRunsRealTestsAndPublishesOnlySuccess(t *testing.T) {
 	}
 }
 
-func TestCollectorLimitsEachPackage(t *testing.T) {
+func TestCollectorUsesSystemTempAndLimitsEachPackage(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("complete-suite producer runs on Linux and macOS")
 	}
 	fixtureModule(t)
+	tempParent := t.TempDir()
+	t.Setenv("TMPDIR", tempParent)
+	t.Setenv("ENGINE_COVERAGE_EXPECTED_TEMP_PARENT", tempParent)
 	// go test aborts a package that is still running at its deadline.
 	write(t, "value_test.go", `package fixture
-import ("testing";"time")
+import ("os"; "path/filepath"; "testing"; "time")
 func TestValue(t *testing.T) {
  deadline,ok:=t.Deadline()
  if left:=time.Until(deadline); !ok || left<39*time.Minute || left>40*time.Minute { t.Fatalf("package deadline in %v (set: %v)", left, ok) }
+ if got, want := filepath.Dir(os.TempDir()), os.Getenv("ENGINE_COVERAGE_EXPECTED_TEMP_PARENT"); got != want {
+  t.Fatalf("test scratch parent = %q, want %q", got, want)
+ }
  if Value()!=42 { t.Fatal("wrong value") }
 }
 `)
 	var out bytes.Buffer
 	if _, err := collect(t.Context(), "", &out); err != nil {
 		t.Fatalf("collect: %v\n%s", err, out.String())
+	}
+	entries, err := os.ReadDir(tempParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("test scratch retained: %v", entries)
 	}
 }
 
@@ -101,6 +114,8 @@ func TestCollectionWithholdsManifestWhenScratchCleanupFails(t *testing.T) {
 		t.Skip("requires unprivileged Linux filesystem permissions")
 	}
 	fixtureModule(t)
+	tempParent := t.TempDir()
+	t.Setenv("TMPDIR", tempParent)
 	write(t, "value_test.go", `package fixture
 import ("testing";"os";"path/filepath")
 func TestLockedScratch(t *testing.T) {
@@ -111,7 +126,7 @@ func TestLockedScratch(t *testing.T) {
 }
 `)
 	t.Cleanup(func() {
-		matches, err := filepath.Glob(".tmp/rejected/tmp-*/locked")
+		matches, err := filepath.Glob(filepath.Join(tempParent, "engine-cli-coverage-*", "locked"))
 		if err != nil {
 			t.Error(err)
 		}

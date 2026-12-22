@@ -22,6 +22,7 @@ func newCompanionCommand() *cobra.Command {
 	var port int
 	var origin, statePath string
 	var libraries []string
+	var browse apiBrowseFlags
 	var requiredProtocol int
 	var desktopVersion string
 	command := &cobra.Command{
@@ -44,6 +45,7 @@ func newCompanionCommand() *cobra.Command {
 				}
 			}
 			config := api.Config{LibraryDir: libraries[0], LibraryPaths: libraries, StatePath: statePath}
+			browse.apply(cmd, &config)
 			return serveCompanion(cmd.Context(), config, port, origin, desktopVersion, cmd.InOrStdin(), cmd.OutOrStdout())
 		},
 	}
@@ -53,6 +55,7 @@ func newCompanionCommand() *cobra.Command {
 	command.Flags().StringVar(&statePath, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
 	command.Flags().IntVar(&requiredProtocol, "require-protocol", 0, "Require this companion protocol major before opening libraries")
 	command.Flags().StringVar(&desktopVersion, "desktop-version", "", "Version of the controlling desktop application")
+	browse.register(command)
 	command.AddCommand(&cobra.Command{
 		Use: "version", Short: "Report companion compatibility without opening a library",
 		Args: cobra.NoArgs,
@@ -64,18 +67,20 @@ func newCompanionCommand() *cobra.Command {
 }
 
 type companionControlRequest struct {
-	Restart    browsergrant.Restart `json:"restart,omitempty"`
-	Action     string               `json:"action"`
-	LibraryKey string               `json:"library_key"`
-	AllowEdits bool                 `json:"allow_edits"`
-	SessionID  string               `json:"session_id"`
+	Restart     browsergrant.Restart `json:"restart,omitempty"`
+	Action      string               `json:"action"`
+	LibraryKey  string               `json:"library_key"`
+	AllowEdits  bool                 `json:"allow_edits"`
+	AllowBrowse bool                 `json:"allow_browse"`
+	SessionID   string               `json:"session_id"`
 }
 
 type companionControlSession struct {
-	ID         string    `json:"id"`
-	LibraryKey string    `json:"library_key"`
-	AllowEdits bool      `json:"allow_edits"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	ID          string    `json:"id"`
+	LibraryKey  string    `json:"library_key"`
+	AllowEdits  bool      `json:"allow_edits"`
+	AllowBrowse bool      `json:"allow_browse,omitempty"`
+	ExpiresAt   time.Time `json:"expires_at"`
 }
 
 func serveCompanion(ctx context.Context, config api.Config, port int, origin, desktopVersion string, in io.Reader, out io.Writer) error {
@@ -143,7 +148,7 @@ func runCompanionControl(in io.Reader, out *json.Encoder, access *api.CompanionA
 					result = map[string]bool{"resumed": true}
 				}
 			case "approve":
-				code, err := access.Approve(browsergrant.Access{LibraryKey: request.LibraryKey, AllowEdits: request.AllowEdits})
+				code, err := access.Approve(browsergrant.Access{LibraryKey: request.LibraryKey, AllowEdits: request.AllowEdits, AllowBrowse: request.AllowBrowse})
 				if err != nil {
 					result = map[string]string{"error": "approval_unavailable"}
 				} else {
@@ -153,7 +158,7 @@ func runCompanionControl(in io.Reader, out *json.Encoder, access *api.CompanionA
 				active := access.Sessions()
 				sessions := make([]companionControlSession, 0, len(active))
 				for _, session := range active {
-					sessions = append(sessions, companionControlSession{session.ID, session.Access.LibraryKey, session.Access.AllowEdits, session.ExpiresAt})
+					sessions = append(sessions, companionControlSession{session.ID, session.Access.LibraryKey, session.Access.AllowEdits, session.Access.AllowBrowse, session.ExpiresAt})
 				}
 				result = map[string]any{"sessions": sessions}
 			case "revoke":

@@ -25,6 +25,7 @@ func newAPICommand() *cobra.Command {
 	var origins []string
 	var libraries []string
 	var statePath string
+	var browse apiBrowseFlags
 	serve := &cobra.Command{
 		Use: "serve", Short: "Start the HTTP API on this machine",
 		Long: "Expose all library, playlist, and track operations on 127.0.0.1.\nJobs report progress through JSON status and server-sent events.\nClose Engine DJ before changing or restoring your library.\nJob status and progress are cleared when this server stops. Library undo history is stored separately.",
@@ -45,13 +46,16 @@ func newAPICommand() *cobra.Command {
 					return err
 				}
 			}
-			return serveAPI(cmd.Context(), api.Config{StatePath: statePath, LibraryDir: libDirFlag, LibraryPaths: libraries, NoBackup: noBackupFlag, AllowedOrigins: origins}, port, cmd.OutOrStdout())
+			config := api.Config{StatePath: statePath, LibraryDir: libDirFlag, LibraryPaths: libraries, NoBackup: noBackupFlag, AllowedOrigins: origins}
+			browse.apply(cmd, &config)
+			return serveAPI(cmd.Context(), config, port, cmd.OutOrStdout())
 		},
 	}
 	serve.Flags().IntVar(&port, "port", defaultAPIPort, "Local HTTP port (0 selects an available port)")
 	serve.Flags().StringVar(&statePath, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
 	serve.Flags().StringArrayVar(&libraries, "library", nil, "Open an existing library; repeat for multiple paths (overrides semicolon-separated ENGINE_LIBRARY_PATHS)")
 	serve.Flags().StringSliceVar(&origins, "allow-origin", nil, "Exact browser origins permitted to access the API, such as http://localhost:3000")
+	browse.register(serve)
 	group.AddCommand(serve, newCompanionCommand())
 	return group
 }

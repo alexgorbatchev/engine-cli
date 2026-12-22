@@ -43,11 +43,11 @@ func testBatches(goos string) [][]string {
 	return [][]string{
 		{"-run", "^$", "./..."},
 		{"-run", "^TestRelocate|TestSmartlistInventoryFrom|TestValidateSmartlistInventory", "./internal/db"},
-		{"./internal/discovery", "./internal/systemcheck", "./internal/fileidentity", "./internal/regularfile", "./internal/intakelease", "./internal/intake", "./internal/intakecontrol", "./internal/intakestate", "./internal/watchclock", "./internal/watchfs", "./internal/watchcontrol", "./internal/pcm", "./internal/performance", "./internal/audiodecode", "./internal/browsergrant", "./internal/mediapath"},
+		{"./internal/discovery", "./internal/systemcheck", "./internal/fileidentity", "./internal/regularfile", "./internal/intakelease", "./internal/intake", "./internal/intakecontrol", "./internal/intakestate", "./internal/watchclock", "./internal/watchfs", "./internal/watchcontrol", "./internal/pcm", "./internal/performance", "./internal/audiodecode", "./internal/browsergrant", "./internal/approvedbrowse", "./internal/mediapath"},
 		{"-run", "^TestVerifyLibrary(Resolves|OfMostly|Compares)", "./internal/verify"},
 		{"-run", "TestLocal|TestImport|TestRetainedImport|TestCancelledImport|TestManifestPublication|TestStorePersistenceAndContainment", "./internal/staging"},
 		{"-run", "TestIntake|TestInvalidIntake|TestCollectionUndoRetainsIntake|TestExplicitIntake|TestUndoReplacement|TestUndoRefusesForeignQueue|TestUndoRelocation|TestWatch|TestHistoryEntryPublication|TestUndoPreservesLaterChangesAndForce|TestHistoryOwnersPreserveEmpty|TestSmartlist(ReadLease|Projection|Observation)", "./internal/backup", "./internal/history"},
-		{"-run", "^TestAPI(Intake|Watch|QueueOwned)|PCM|TestCapture|TestAPIFixtureCapture|TestLibraryFixtureCapture|TestPreparedImport|TestRekordboxImport|^TestCompanion", "./internal/api", "./internal/fixturecapture", "./internal/rekordbox"},
+		{"-run", "^TestAPI(Intake|Watch|QueueOwned)|PCM|TestCapture|TestAPIFixtureCapture|TestLibraryFixtureCapture|TestPreparedImport|TestRekordboxImport|^TestCompanion|^TestStandaloneBrowse", "./internal/api", "./internal/fixturecapture", "./internal/rekordbox"},
 		{"-run", "^TestIntake(CLI|WatchCLI)|TestLibraryFixtureCapture|TestRekordboxImport|TestSyncCLI(Rechecks|Explains)|^TestCompanionCommand", "./cmd/engine-cli"},
 		{"-run", "^TestSyncPreviewApplyUndo$|TestSmartlist|TestSyncSourceRecoveryCheckedBeforeDestinationOwner|TestSyncFailedNativeTransaction", "./internal/transfer"},
 	}
@@ -88,7 +88,9 @@ func collect(ctx context.Context, output string, out io.Writer) (result string, 
 	if err != nil {
 		return "", err
 	}
-	tmp, err := os.MkdirTemp(output, "tmp-")
+	// Keep fixtures out of the hidden coverage output hierarchy while retaining
+	// one owned directory for compiler and test scratch.
+	tmp, err := os.MkdirTemp("", "engine-cli-coverage-")
 	if err != nil {
 		return "", err
 	}

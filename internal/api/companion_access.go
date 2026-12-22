@@ -49,6 +49,11 @@ func (c *CompanionAccess) Approve(access browsergrant.Access) (string, error) {
 }
 
 func (c *CompanionAccess) Resume(saved browsergrant.Restart) error {
+	// The new listener may have a different set of approved locations.
+	// A fresh local approval is required before browsing that set.
+	for i := range saved.Grants {
+		saved.Grants[i].Access.AllowBrowse = false
+	}
 	return c.ResumeAfterUpdate(saved, c.libraryOpen)
 }
 
