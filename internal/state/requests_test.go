@@ -557,66 +557,105 @@ func TestReplaceEpochNeedsAConfirmedLoss(t *testing.T) {
 }
 
 func TestReplacementsRacingAdmissionsAdmitNothingUnderTheLostEpoch(t *testing.T) {
-	ctx := context.Background()
-	path := fencePath(t)
-	owner, pruner := openFence(t, path), openFence(t, path)
-	epoch := startEpoch(t, owner, fenceStart)
-	later := fenceStart.Add(RequestRetention)
 	const callers = 20
-	var group sync.WaitGroup
-	results := make([]AdmitResult, callers)
-	replacements := make([]RequestEpoch, callers)
-	failures := make(chan error, 2*callers+1)
-	group.Go(func() {
-		if _, err := pruner.StartEpoch(ctx, later); err != nil {
-			failures <- err
-		}
-	})
-	for n := range callers {
-		group.Go(func() {
-			var err error
-			if results[n], err = owner.Admit(ctx, Admission{Epoch: epoch, ID: fenceID(epoch, n), JobID: "job", Now: later}); err != nil {
-				failures <- err
+	for _, scenario := range []struct {
+		name  string
+		keeps bool
+	}{
+		{"prune an idle epoch", false},
+		{"preserve an epoch that just admitted a request", true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := fencePath(t)
+			owner, pruner := openFence(t, path), openFence(t, path)
+			epoch := startEpoch(t, owner, fenceStart)
+			later := fenceStart.Add(RequestRetention)
+			if scenario.keeps {
+				first, err := owner.Admit(ctx, Admission{Epoch: epoch, ID: fenceID(epoch, callers), JobID: "job", Now: later})
+				if err != nil || first.Outcome != AdmitGranted {
+					t.Fatalf("admit before the prune: %+v %v", first, err)
+				}
+			}
+
+			// Let the pruner take the write lock before the callers pile up.
+			// This tests calls overlapping the prune without depending on SQLite
+			// granting a second connection a fair turn under filesystem load.
+			atCommit, release := make(chan struct{}), make(chan struct{})
+			pruned := make(chan error, 1)
+			pruner.InjectRequestFault(func(point RequestFault) error {
+				if point == (RequestFault{Step: StepStartEpoch, Phase: FaultBeforeCommit}) {
+					close(atCommit)
+					<-release
+				}
+				return nil
+			})
+			go func() {
+				_, err := pruner.StartEpoch(ctx, later)
+				pruned <- err
+			}()
+			select {
+			case <-atCommit:
+			case err := <-pruned:
+				t.Fatalf("pruner did not reach commit: %v", err)
+			}
+
+			var group sync.WaitGroup
+			results := make([]AdmitResult, callers)
+			replacements := make([]RequestEpoch, callers)
+			started := make(chan struct{}, 2*callers)
+			failures := make(chan error, 2*callers)
+			for n := range callers {
+				group.Go(func() {
+					started <- struct{}{}
+					var err error
+					if results[n], err = owner.Admit(ctx, Admission{Epoch: epoch, ID: fenceID(epoch, n), JobID: "job", Now: later}); err != nil {
+						failures <- err
+					}
+				})
+				group.Go(func() {
+					started <- struct{}{}
+					var err error
+					if replacements[n], _, err = owner.ReplaceEpoch(ctx, epoch, later); err != nil {
+						failures <- err
+					}
+				})
+			}
+			for range 2 * callers {
+				<-started
+			}
+			close(release)
+			group.Wait()
+			if err := <-pruned; err != nil {
+				t.Fatal(err)
+			}
+			close(failures)
+			for err := range failures {
+				t.Error(err)
+			}
+			if t.Failed() {
+				return
+			}
+			_, survived := storedEpoch(t, owner, epoch)
+			if survived != scenario.keeps {
+				t.Fatalf("epoch survived: %t, want %t", survived, scenario.keeps)
+			}
+			for n, result := range results {
+				request, stored := storedRequest(t, owner, fenceID(epoch, n))
+				if survived {
+					if result.Outcome != AdmitGranted || !stored || request.State != RequestAdmitted {
+						t.Errorf("admission %d under retained epoch: %+v, stored %v, request %+v", n, result, stored, request)
+					}
+				} else if result.Outcome != AdmitEpochLost || stored {
+					t.Errorf("admission %d under lost epoch: %+v, stored %v", n, result, stored)
+				}
+			}
+			for n, replacement := range replacements {
+				if _, found := storedEpoch(t, owner, replacement); !found || (replacement == epoch) != survived {
+					t.Errorf("replacement %d = %s, stored %t, old epoch retained %t", n, replacement, found, survived)
+				}
 			}
 		})
-		group.Go(func() {
-			var err error
-			if replacements[n], _, err = owner.ReplaceEpoch(ctx, epoch, later); err != nil {
-				failures <- err
-			}
-		})
-	}
-	group.Wait()
-	close(failures)
-	for err := range failures {
-		t.Fatal(err)
-	}
-	_, survived := storedEpoch(t, owner, epoch)
-	for n, result := range results {
-		request, stored := storedRequest(t, owner, fenceID(epoch, n))
-		switch result.Outcome {
-		case AdmitGranted:
-			// Granted before the prune: the admission moved the epoch's activity,
-			// so the prune that followed kept the epoch and the row.
-			if !survived || !stored || request.State != RequestAdmitted {
-				t.Fatalf("admission %d was granted but its row is %+v (stored %v, epoch kept %v)", n, request, stored, survived)
-			}
-		case AdmitEpochLost:
-			if stored {
-				t.Fatalf("admission %d was refused but stored", n)
-			}
-		default:
-			t.Fatalf("admission %d: %+v", n, result)
-		}
-	}
-	for n, replacement := range replacements {
-		// A replacement that ran before the loss kept the epoch it was asked about.
-		if _, found := storedEpoch(t, owner, replacement); !found && replacement != epoch {
-			t.Fatalf("replacement %d returned a new epoch that is not stored", n)
-		}
-		if survived && replacement != epoch {
-			t.Fatalf("replacement %d replaced an epoch that was never lost", n)
-		}
 	}
 }
 
