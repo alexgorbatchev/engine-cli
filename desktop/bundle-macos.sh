@@ -19,7 +19,8 @@ bundle_parent="$PWD/.dist/companion-macos"
 mkdir -p "$bundle_parent"
 decoder="$(bash desktop/ffmpeg-macos.sh "$bundle_parent/ffmpeg")"
 stage="$(mktemp -d "$bundle_parent/stage.XXXXXX")"
-trap 'rm -rf "$stage"' EXIT
+target=""
+trap 'rm -rf "$stage" ${target:+"$target"}' EXIT
 bundle="$stage/Engine Companion.app"
 executables="$bundle/Contents/MacOS"
 resources="$bundle/Contents/Resources"
@@ -31,8 +32,11 @@ if "$release"; then
     exit 1
   fi
   : "${ENGINE_COMPANION_SIGNING_IDENTITY:?Set the Developer ID Application signing identity}"
-  cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$bundle_parent/target" --target aarch64-apple-darwin
-  cp "$bundle_parent/target/aarch64-apple-darwin/release/engine-companion" "$executables/"
+  # Rust records source paths and Metal records its build folder. Keep this account's folders out of both.
+  target="$(mktemp -d /tmp/engine-companion.XXXXXX)"
+  CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build" \
+    cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir "$target" --target aarch64-apple-darwin
+  cp "$target/aarch64-apple-darwin/release/engine-companion" "$executables/"
   GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$executables/engine-cli" ./cmd/engine-cli
   [[ "$(xcrun lipo -archs "$executables/engine-companion")" == arm64 ]]
   [[ "$(xcrun lipo -archs "$executables/engine-cli")" == arm64 ]]
@@ -45,6 +49,10 @@ cp "$decoder" "$executables/ffmpeg"
 [[ "$(xcrun lipo -archs "$executables/ffmpeg")" == "$(xcrun lipo -archs "$executables/engine-companion")" ]]
 if otool -L "$executables/ffmpeg" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib|/System/Library)/'; then
   echo "The bundled FFmpeg needs a library that other Macs may not have." >&2
+  exit 1
+fi
+if "$release" && grep -alF "$HOME/" "$executables"/*; then
+  echo "The programs above contain paths from this Mac." >&2
   exit 1
 fi
 version="$("$executables/engine-companion" --version)"
@@ -88,9 +96,10 @@ else
 fi
 codesign --verify --deep --strict "$bundle"
 # The signed decoder must work with the empty environment and piped file Engine CLI gives it.
-env -i "$executables/ffmpeg" -v error -nostdin -protocol_whitelist fd -i fd: -map 0:a:0 \
+decoded="$(env -i "$executables/ffmpeg" -v error -nostdin -protocol_whitelist fd -i fd: -map 0:a:0 \
   -af aresample=48000:out_sample_fmt=flt:out_chlayout=stereo -c:a pcm_f32le -f framecrc pipe:1 \
-  < /System/Library/Sounds/Ping.aiff | grep -q '^0, '
+  < /System/Library/Sounds/Ping.aiff)"
+grep -q '^0, ' <<< "$decoded"
 if "$release"; then
   release_dir="$bundle_parent/release-$version"
   mkdir "$release_dir"
