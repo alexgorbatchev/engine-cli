@@ -1,10 +1,11 @@
 [package]
 name = "engine-companion"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 dirs = "5"
 ely-core = { version = "0.2", default-features = false, features = ["platform"] }
 gpui = { package = "gpui-pre", version = "0.3", default-features = false }

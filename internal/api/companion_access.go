@@ -145,6 +145,21 @@ func (w companionResponse) FlushError() error {
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
+// browserName labels a grant for the local approval list. It never affects access.
+// Other Chromium browsers can present themselves as Chrome.
+func browserName(userAgent string) string {
+	// Browsers name the engines they derive from, so the most specific token comes first.
+	for _, browser := range []struct{ token, name string }{
+		{"Edg/", "Edge"}, {"OPR/", "Opera"}, {"Firefox/", "Firefox"},
+		{"Chrome/", "Chrome"}, {"Version/", "Safari"},
+	} {
+		if strings.Contains(userAgent, browser.token) {
+			return browser.name
+		}
+	}
+	return ""
+}
+
 type companionPairResponse struct {
 	Token      string    `json:"token"`
 	LibraryKey string    `json:"library_key"`
@@ -172,7 +187,7 @@ func (c *CompanionAccess) pair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "supply a pairing code in the request body")
 		return
 	}
-	session, token, err := c.Exchange(c.origin, body.Code)
+	session, token, err := c.Exchange(c.origin, body.Code, browserName(r.UserAgent()))
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "companion_pairing_denied", "request a new code from the companion")
 		return

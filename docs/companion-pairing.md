@@ -18,7 +18,7 @@ Send one JSON object per stdin line and read one JSON object per stdout line. Ke
 | Request | Response |
 | --- | --- |
 | `{"action":"approve","library_key":"…","allow_edits":false}` | `{"code":"…"}` for an open library |
-| `{"action":"sessions"}` | `{"sessions":[…]}` with each active session's `id`, `library_key`, `allow_edits`, and `expires_at` |
+| `{"action":"sessions"}` | `{"sessions":[…]}` with each active session's `id`, `library_key`, `allow_edits`, and `expires_at`, plus `browser` when its name is recognized |
 | `{"action":"revoke","session_id":"…"}` | `{"revoked":true}` when the session was active |
 
 Approve after the user selects the library and scope. Display the resulting code in the controller. Codes work once and expire after five minutes. Pairing refusal returns an `error` field.

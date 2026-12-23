@@ -65,7 +65,7 @@ func approveCompanionLibrary(t *testing.T, app *CompanionAccess, key string, edi
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, token, err := app.Exchange(companionTestOrigin, code)
+	session, token, err := app.Exchange(companionTestOrigin, code, "Safari")
 	if err != nil {
 		t.Fatal(err)
 	}

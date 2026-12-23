@@ -84,7 +84,7 @@ func TestCompanionBrowseRequiresExplicitVerifiedScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, browse, err := app.Exchange(companionTestOrigin, code)
+	session, browse, err := app.Exchange(companionTestOrigin, code, "Safari")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestCompanionBrowseRequiresExplicitVerifiedScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, browse, err = app.Exchange(companionTestOrigin, code)
+	_, browse, err = app.Exchange(companionTestOrigin, code, "Safari")
 	if err != nil {
 		t.Fatal(err)
 	}

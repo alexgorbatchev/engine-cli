@@ -22,8 +22,8 @@ use std::{
     cell::Cell,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, LazyLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
@@ -41,10 +41,30 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Matches how long Engine CLI honors an unused code.
+const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
 struct PairingPrompt {
     code: String,
     browser_url: String,
-    copied: bool,
+    allow_edits: bool,
+    issued: Instant,
+    copied: Option<Copied>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Copied {
+    Code,
+    Link,
+}
+
+type SharedService = Arc<Mutex<service::Service>>;
+
+fn access_label(allow_edits: bool) -> &'static str {
+    if allow_edits {
+        "Browse, play and rate tracks"
+    } else {
+        "Browse and play only"
+    }
 }
 
 struct Desktop {
@@ -58,8 +78,12 @@ struct Desktop {
     connection: String,
     checking: bool,
     starting: bool,
-    service: Option<service::Service>,
+    service: Option<SharedService>,
     testing_connection: bool,
+    browsers: Vec<service::Browser>,
+    browser_labels: Vec<(String, String)>,
+    allow_edits: bool,
+    inviting: bool,
     pairing: Option<PairingPrompt>,
     pairing_open: bool,
     fitted_height: Rc<Cell<Option<Pixels>>>,
@@ -93,7 +117,15 @@ impl Desktop {
             let selection = picker.await;
             let _ = this.update(cx, |app, cx| {
                 match selection {
-                    Ok(Ok(Some(folders))) => app.library = folders.into_iter().next(),
+                    Ok(Ok(Some(folders))) => {
+                        app.library = folders.into_iter().next();
+                        app.connection = app
+                            .library
+                            .as_deref()
+                            .and_then(service::library_problem)
+                            .unwrap_or_default()
+                            .into();
+                    }
                     Ok(Ok(None)) => {}
                     _ => app.connection = "Could not open the folder picker.".into(),
                 }
@@ -105,7 +137,7 @@ impl Desktop {
 
     fn save_connection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(origin) = hosted_origin(self.hosted_address.read(cx).text()) else {
-            self.connection = "Enter the HTTPS address of your hosted Engine web app.".into();
+            self.connection = "Enter the web app address, starting with https://.".into();
             cx.notify();
             return false;
         };
@@ -193,10 +225,11 @@ impl Desktop {
                     false
                 };
                 if app.required() {
-                    if let Some(mut service) = app.service.take()
+                    app.browsers.clear();
+                    if let Some(service) = app.service.take()
                         && !app.testing_connection
                     {
-                        match service.stop_for_update() {
+                        match stop_for_update(&service) {
                             Ok(state) => app.restart = Some(state),
                             Err(error) => {
                                 app.release_note = error;
@@ -238,11 +271,8 @@ impl Desktop {
     }
 
     fn connect(&mut self, test: bool, cx: &mut Context<Self>) {
-        if self.service.take().is_some() {
-            self.testing_connection = false;
-            self.pairing = None;
-            self.pairing_open = false;
-            self.connection.clear();
+        if self.service.is_some() {
+            self.end_connection("");
             cx.notify();
             return;
         }
@@ -270,12 +300,14 @@ impl Desktop {
         };
         self.starting = true;
         let restart = if test { None } else { self.restart.take() };
+        // A connection test never needs to change the library.
+        let allow_edits = self.allow_edits && !test;
         let work = cx.background_executor().spawn(async move {
-            let result = service::start(&origin, &library, restart.as_ref());
-            (result, restart, origin)
+            let result = service::start(&origin, &library, allow_edits, restart.as_ref());
+            (result, restart)
         });
         cx.spawn(async move |this, cx| {
-            let (result, restart, origin) = work.await;
+            let (result, restart) = work.await;
             let _ = this.update(cx, |app, cx| {
                 app.starting = false;
                 if app.required() {
@@ -284,30 +316,15 @@ impl Desktop {
                     }
                 } else {
                     match result {
-                        Ok((service, code, port)) => {
-                            app.service = Some(service);
+                        Ok((service, invitation)) => {
+                            app.service = Some(Arc::new(Mutex::new(service)));
                             app.testing_connection = test;
-                            app.pairing = code.map(|code| {
-                                let fragment = url::form_urlencoded::Serializer::new(String::new())
-                                    .append_pair("code", &code)
-                                    .finish();
-                                PairingPrompt {
-                                    code,
-                                    browser_url: format!(
-                                        "{origin}/local?desktop={port}#{fragment}"
-                                    ),
-                                    copied: false,
-                                }
-                            });
-                            app.pairing_open = app.pairing.is_some();
-                            app.connection = if test {
-                                "Connection test is running."
-                            } else if app.pairing_open {
-                                "Read-only pairing is open."
+                            if let Some(invitation) = invitation {
+                                app.show_invitation(invitation, allow_edits);
                             } else {
-                                "Browser connection restored."
+                                app.connection = "Browser connection restored.".into();
                             }
-                            .into();
+                            app.watch_browsers(cx);
                         }
                         Err(message) => {
                             if !test {
@@ -328,19 +345,349 @@ impl Desktop {
         cx.notify();
     }
 
+    fn end_connection(&mut self, message: impl Into<String>) {
+        self.service = None;
+        self.testing_connection = false;
+        self.inviting = false;
+        self.browsers.clear();
+        self.pairing = None;
+        self.pairing_open = false;
+        self.connection = message.into();
+    }
+
+    fn show_invitation(&mut self, invitation: service::Invitation, allow_edits: bool) {
+        self.pairing = Some(PairingPrompt {
+            code: invitation.code,
+            browser_url: invitation.browser_url,
+            allow_edits,
+            issued: Instant::now(),
+            copied: None,
+        });
+        self.pairing_open = true;
+        self.connection.clear();
+    }
+
+    /// Runs a request to the local service off the UI thread. The reply is
+    /// dropped when the connection it belongs to has ended.
+    fn ask<T: Send + 'static>(
+        &self,
+        request: impl FnOnce(&mut service::Service) -> Result<T, String> + Send + 'static,
+        reply: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            let result = request(&mut service.lock().unwrap_or_else(PoisonError::into_inner));
+            (service, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (service, result) = work.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.connected_to(&service) {
+                    reply(app, result, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn connected_to(&self, service: &SharedService) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, service))
+    }
+
+    fn watch_browsers(&self, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let service = Arc::downgrade(&service);
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Some(current) = service.upgrade() else {
+                    break;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = current
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .browsers();
+                        (current, result)
+                    })
+                    .await;
+                let watching = this.update(cx, |app, cx| {
+                    let (current, result) = result;
+                    if !app.connected_to(&current) {
+                        return false;
+                    }
+                    match result {
+                        Ok(browsers) => app.show_browsers(browsers, cx),
+                        Err(message) => {
+                            app.end_connection(message);
+                            cx.notify();
+                        }
+                    }
+                    app.service.is_some()
+                });
+                if !matches!(watching, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn show_browsers(&mut self, browsers: Vec<service::Browser>, cx: &mut Context<Self>) {
+        let approved = newly_approved(&self.browsers, &browsers).map(|b| b.name().to_owned());
+        if self.pairing.is_some()
+            && let Some(name) = approved
+        {
+            // The code works once, so it has nothing left to offer.
+            self.pairing = None;
+            self.pairing_open = false;
+            self.connection = if self.testing_connection {
+                format!("The test worked. {name} connected.")
+            } else {
+                format!("{name} is now approved.")
+            };
+            cx.notify();
+        } else if self
+            .pairing
+            .as_ref()
+            .is_some_and(|prompt| prompt.issued.elapsed() >= CODE_LIFETIME)
+        {
+            self.pairing = None;
+            self.pairing_open = false;
+            self.connection = "The pairing code expired.".into();
+            cx.notify();
+        }
+        let now = chrono::Utc::now();
+        let labels = |browsers: &[service::Browser]| -> Vec<_> {
+            browsers
+                .iter()
+                .map(|browser| (browser.id.clone(), browser.time_left(now)))
+                .collect()
+        };
+        if self.browser_labels != labels(&browsers) {
+            self.browser_labels = labels(&browsers);
+            cx.notify();
+        }
+        self.browsers = browsers;
+    }
+
+    fn invite(&mut self, cx: &mut Context<Self>) {
+        if self.inviting {
+            return;
+        }
+        self.inviting = true;
+        let allow_edits = self.allow_edits;
+        self.ask(
+            move |service| service.invite(allow_edits),
+            move |app, result, _| {
+                app.inviting = false;
+                match result {
+                    Ok(invitation) => app.show_invitation(invitation, allow_edits),
+                    Err(message) => app.connection = message,
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn revoke(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        self.ask(
+            move |service| service.revoke(&id),
+            move |app, result, cx| match result {
+                Ok(browsers) => {
+                    app.show_browsers(browsers, cx);
+                    app.connection = format!("{name} no longer has access.");
+                }
+                Err(message) => app.end_connection(message),
+            },
+            cx,
+        );
+    }
+
+    fn browsers_section(
+        &self,
+        colors: &Palette,
+        can_edit: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut section = section(colors, IconName::Globe, "Browsers");
+        let connected = self.service.is_some() && !self.testing_connection;
+        if connected && !self.connection.is_empty() {
+            section = section.child(self.status(colors));
+        } else if connected && self.browsers.is_empty() {
+            section = section.child(
+                div()
+                    .text_color(colors.fg_muted)
+                    .child("No browser has access."),
+            );
+        }
+        for (index, browser) in self.browsers.iter().enumerate().filter(|_| connected) {
+            let (id, name) = (browser.id.clone(), browser.name().to_owned());
+            let detail = format!(
+                "{} · {}",
+                access_label(browser.allow_edits),
+                browser.time_left(chrono::Utc::now())
+            );
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(name.clone())
+                            .child(div().text_color(colors.fg_muted).child(detail)),
+                    )
+                    .child(
+                        Button::new(("revoke", index), "Remove access")
+                            .name(format!("Remove access for {name}"))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.revoke(id.clone(), name.clone(), cx);
+                            })),
+                    ),
+            );
+        }
+        let choosing = !self.testing_connection && self.pairing.is_none();
+        if choosing {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(connected && !self.browsers.is_empty(), |choice| {
+                        choice
+                            .mt_1()
+                            .pt_4()
+                            .border_t_1()
+                            .border_color(colors.border)
+                    })
+                    .child("The next browser you pair can")
+                    .child(
+                        RadioGroup::new(
+                            "access",
+                            [
+                                Choice::new("read", access_label(false)),
+                                Choice::new("edit", access_label(true)),
+                            ],
+                        )
+                        .selected(if self.allow_edits { "edit" } else { "read" })
+                        .on_change(cx.listener(
+                            |app, selected: &gpui::SharedString, _, cx| {
+                                app.allow_edits = selected.as_ref() == "edit";
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        }
+        let ready = self.library.is_some()
+            && hosted_origin(self.hosted_address.read(cx).text()).is_some()
+            && !self.required()
+            && self.dependency.is_ok();
+        section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(choosing, |actions| {
+                    actions.child(
+                        Button::new(
+                            "pair",
+                            if self.browsers.is_empty() {
+                                "Pair a browser"
+                            } else {
+                                "Pair another browser"
+                            },
+                        )
+                        .icon(IconName::Shield)
+                        .primary()
+                        .disabled(if connected {
+                            self.inviting
+                        } else {
+                            !ready || !can_edit || self.checking
+                        })
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            if app.service.is_some() {
+                                app.invite(cx);
+                            } else {
+                                app.connect(false, cx);
+                            }
+                        })),
+                    )
+                })
+                .when(connected && self.pairing.is_some(), |actions| {
+                    actions.child(self.show_code_button(cx))
+                })
+                .when(self.testing_connection, |actions| {
+                    actions.child(
+                        div()
+                            .text_color(colors.fg_muted)
+                            .child("End the connection test to pair a browser."),
+                    )
+                }),
+        )
+    }
+
+    fn status(&self, colors: &Palette) -> gpui::Div {
+        div()
+            .text_color(colors.fg_muted)
+            .child(self.connection.clone())
+    }
+
+    fn show_code_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("show-pairing-code", "Show pairing code").on_click(cx.listener(
+            |app, _, _, cx| {
+                app.pairing_open = true;
+                if let Some(prompt) = &mut app.pairing {
+                    prompt.copied = None;
+                }
+                cx.notify();
+            },
+        ))
+    }
+
     fn pairing_dialog(&self, cx: &mut Context<Self>) -> Option<Dialog> {
         let prompt = self.pairing.as_ref().filter(|_| self.pairing_open)?;
         let close = cx.listener(|app, _: &(), _, cx| {
             app.pairing_open = false;
             cx.notify();
         });
-        let copy = cx.listener(|app, _, _, cx| {
-            if let Some(prompt) = &mut app.pairing {
-                cx.write_to_clipboard(ClipboardItem::new_string(prompt.code.clone()));
-                prompt.copied = true;
-                cx.notify();
-            }
-        });
+        let copy_button = |id: &'static str, label: &'static str, copied: Copied| {
+            let done = prompt.copied == Some(copied);
+            Button::new(id, if done { "Copied" } else { label })
+                .icon(if done {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(prompt) = &mut app.pairing {
+                        let text = match copied {
+                            Copied::Code => &prompt.code,
+                            Copied::Link => &prompt.browser_url,
+                        };
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        prompt.copied = Some(copied);
+                        cx.notify();
+                    }
+                }))
+        };
+        let copy_code = copy_button("copy-pairing-code", "Copy code", Copied::Code);
+        let copy_link = copy_button("copy-pairing-link", "Copy link", Copied::Link);
         let browser_url = prompt.browser_url.clone();
         let colors = cx.theme().colors.clone();
         Some(
@@ -349,13 +696,18 @@ impl Desktop {
                 if self.testing_connection {
                     "Test the connection"
                 } else {
-                    "Pair this browser"
+                    "Pair a browser"
                 },
                 move |window, cx| close(&(), window, cx),
             )
-            .detail(
-                "Open the web app on this device and select Connect. This code expires in five minutes.",
-            )
+            .detail(format!(
+                "Open the web app with this code and select Connect. To pair a browser that isn’t your default, paste the link into it. It will be able to {}. The code works once and expires in five minutes.",
+                if prompt.allow_edits {
+                    "browse, play and rate tracks"
+                } else {
+                    "browse and play only"
+                }
+            ))
             .child(
                 div()
                     .flex()
@@ -373,21 +725,11 @@ impl Desktop {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(prompt.code.clone()),
                     )
-                    .child(
-                        Button::new(
-                            "copy-pairing-code",
-                            if prompt.copied { "Copied" } else { "Copy code" },
-                        )
-                        .icon(if prompt.copied {
-                            IconName::Check
-                        } else {
-                            IconName::Copy
-                        })
-                        .on_click(copy),
-                    ),
+                    .child(copy_code),
             )
-            .action(move |_| {
-                Button::new("open-pairing-browser", "Open web app")
+            .action(|close| Button::new("close-pairing", "Close").on_click(move |_, window, cx| close(window, cx)))
+ .action(move |_| copy_link)
+ .action(move |_| { Button::new("open-pairing-browser", "Open web app")
                     .primary()
                     .trailing_icon(IconName::ExternalLink)
                     .on_click(move |_, _, cx| cx.open_url(&browser_url))
@@ -408,10 +750,11 @@ impl Desktop {
                 let result = result.and_then(|update| {
                     use std::io::Write;
 
-                    if let Some(mut service) = app.service.take()
+                    app.browsers.clear();
+                    if let Some(service) = app.service.take()
                         && !app.testing_connection
                     {
-                        app.restart = Some(service.stop_for_update()?);
+                        app.restart = Some(stop_for_update(&service)?);
                     }
                     app.pairing = None;
                     app.pairing_open = false;
@@ -466,6 +809,21 @@ impl Desktop {
     }
 }
 
+fn stop_for_update(service: &SharedService) -> Result<service::Restart, String> {
+    service
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .stop_for_update()
+}
+
+fn newly_approved<'a>(
+    before: &[service::Browser],
+    now: &'a [service::Browser],
+) -> Option<&'a service::Browser> {
+    now.iter()
+        .find(|browser| before.iter().all(|known| known.id != browser.id))
+}
+
 fn update_needed(local: &Version, available: &Version, dependency_compatible: bool) -> bool {
     available > local || (available == local && !dependency_compatible)
 }
@@ -476,10 +834,6 @@ impl Render for Desktop {
         let colors = theme.colors.clone();
         let font = theme.font_family.clone();
         let can_edit = self.service.is_none() && !self.starting && !self.installing;
-        if self.hosted_address.read(cx).is_disabled() == can_edit {
-            self.hosted_address
-                .update(cx, |input, cx| input.set_disabled(!can_edit, cx));
-        }
         let library = self.library.as_ref().map_or_else(
             || "No folder selected".into(),
             |path| path.display().to_string(),
@@ -490,8 +844,15 @@ impl Render for Desktop {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child("Hosted web app address")
-                    .child(Input::new(&self.hosted_address)),
+                    .child("Web app address")
+                    .child(if can_edit {
+                        Input::new(&self.hosted_address).into_any_element()
+                    } else {
+                        div()
+                            .text_color(colors.fg_muted)
+                            .child(self.hosted_address.read(cx).text().to_owned())
+                            .into_any_element()
+                    }),
             )
             .child(
                 div()
@@ -535,58 +896,47 @@ impl Render for Desktop {
                     },
                 )));
         }
-        if self.service.is_some() || (can_edit && !self.required() && self.dependency.is_ok()) {
-            if self.service.is_some() {
-                actions = actions
-                    .when(self.pairing.is_some(), |actions| {
-                        actions.child(
-                            Button::new("show-pairing-code", "Show pairing code").on_click(
-                                cx.listener(|app, _, _, cx| {
-                                    app.pairing_open = true;
-                                    if let Some(prompt) = &mut app.pairing {
-                                        prompt.copied = false;
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    })
-                    .child(
-                        Button::new(
-                            "connect",
-                            if self.testing_connection {
-                                "End test"
-                            } else {
-                                "Disconnect"
-                            },
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
-                    );
-            } else {
-                let configured = self.library.is_some()
-                    && hosted_origin(self.hosted_address.read(cx).text()).is_some();
-                actions = actions
-                    .child(
-                        Button::new("test", "Test connection")
-                            .disabled(!configured || self.checking)
-                            .on_click(cx.listener(|app, _, _, cx| app.connect(true, cx))),
-                    )
-                    .child(
-                        Button::new("connect", "Allow read-only pairing")
-                            .icon(IconName::Shield)
-                            .primary()
-                            .disabled(!configured || self.checking)
-                            .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
-                    );
-            }
-        }
-        connection = connection.child(actions);
-        if !self.connection.is_empty() {
-            connection = connection.child(
-                div()
-                    .text_color(colors.fg_muted)
-                    .child(self.connection.clone()),
+        if self.testing_connection {
+            actions = actions
+                .when(self.pairing.is_some(), |actions| {
+                    actions.child(self.show_code_button(cx))
+                })
+                .child(
+                    Button::new("end-test", "End test")
+                        .on_click(cx.listener(|app, _, _, cx| app.connect(true, cx))),
+                );
+        } else if can_edit && !self.required() && self.dependency.is_ok() {
+            let configured = self.library.is_some()
+                && hosted_origin(self.hosted_address.read(cx).text()).is_some();
+            actions = actions.child(
+                Button::new("test", "Test connection")
+                    .disabled(!configured || self.checking)
+                    .on_click(cx.listener(|app, _, _, cx| app.connect(true, cx))),
             );
+        }
+
+        if self.service.is_some() && !self.testing_connection {
+            connection =
+                connection.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().text_color(colors.fg_muted).child(
+                            "Disconnect to change these settings. Every browser loses access.",
+                        ))
+                        .child(
+                            Button::new("disconnect", "Disconnect")
+                                .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
+                        ),
+                );
+        } else if can_edit || self.testing_connection {
+            connection = connection.child(actions);
+        }
+
+        let browsers = self.browsers_section(&colors, can_edit, cx);
+        if (self.service.is_none() || self.testing_connection) && !self.connection.is_empty() {
+            connection = connection.child(self.status(&colors));
         }
 
         let update_actions = div()
@@ -652,7 +1002,6 @@ impl Render for Desktop {
         let content = div()
             .w_full()
             .flex_none()
-            .font_family(font)
             .bg(colors.bg)
             .text_color(colors.fg)
             .text_sm()
@@ -701,6 +1050,7 @@ impl Render for Desktop {
                     ),
             )
             .child(connection)
+            .child(browsers)
             .child(updates);
         let settings = div()
             .on_children_prepainted({
@@ -731,6 +1081,7 @@ impl Render for Desktop {
         FocusScope::new(&self.focus)
             .root()
             .size_full()
+            .font_family(font)
             .child(settings)
             .children(self.pairing_dialog(cx))
     }
@@ -786,9 +1137,11 @@ fn initialize_ui(cx: &mut App) {
     }
     Theme::update(cx, |theme| theme.font_family = "JetBrains Mono".into());
     let mut light_palette = Palette::light(false);
+    light_palette.border = rgb(0xc4c2c0).into();
     light_palette.border_strong = rgb(0x909090).into();
     Theme::set_palette(Mode::Light, Some(light_palette), cx);
     let mut dark_palette = Palette::dark(false);
+    dark_palette.border = rgb(0x5a5a5a).into();
     dark_palette.border_strong = rgb(0x797979).into();
     Theme::set_palette(Mode::Dark, Some(dark_palette), cx);
 }
@@ -831,13 +1184,13 @@ fn main() {
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.spawn(async |cx| {
-                        let _ = cx.update(|cx| cx.quit());
+                        cx.update(|cx| cx.quit());
                     })
                     .detach();
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(580.), px(420.)), cx);
+            let bounds = Bounds::centered(None, size(px(580.), px(640.)), cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(gpui::TitlebarOptions {
@@ -856,7 +1209,7 @@ fn main() {
                         let origin = origin.or_else(|| settings.origin.clone());
                         let hosted_address = cx.new(|cx| {
                             let mut input = TextInput::new(window, cx)
-                                .label("Hosted web app address")
+                                .label("Web app address")
                                 .placeholder("https://music.example.com");
                             input.set_text(origin.unwrap_or_default(), cx);
                             input
@@ -880,6 +1233,10 @@ fn main() {
                             starting: false,
                             service: None,
                             testing_connection: false,
+                            browsers: Vec::new(),
+                            browser_labels: Vec::new(),
+                            allow_edits: false,
+                            inviting: false,
                             pairing: None,
                             pairing_open: false,
                             fitted_height: Rc::default(),
@@ -935,7 +1292,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{hosted_origin, update_needed};
+    use super::{hosted_origin, newly_approved, service::Browser, update_needed};
     use semver::Version;
 
     #[test]
@@ -949,6 +1306,21 @@ mod tests {
         assert!(!update_needed(&installed, &installed, true));
         assert!(!update_needed(&installed, &older, true));
         assert!(!update_needed(&installed, &older, false));
+    }
+
+    #[test]
+    fn a_used_code_is_recognized_by_the_browser_it_approved() {
+        let browser = |id: &str| -> Browser {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "allow_edits": false, "expires_at": "2026-01-01T12:00:00Z"
+            }))
+            .unwrap()
+        };
+        let before = [browser("one"), browser("two")];
+        assert_eq!(newly_approved(&before, &before), None);
+        assert_eq!(newly_approved(&before, &before[1..]), None);
+        let now = [browser("two"), browser("three")];
+        assert_eq!(newly_approved(&before, &now), Some(&now[1]));
     }
 
     #[test]

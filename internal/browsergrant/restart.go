@@ -11,6 +11,7 @@ import (
 type RestartGrant struct {
 	Digest    [sha256.Size]byte
 	ID        string
+	Browser   string
 	Access    Access
 	ExpiresAt time.Time
 }
@@ -27,7 +28,7 @@ func (p *Pairing) StopForUpdate() Restart {
 	result := Restart{Origin: p.origin}
 	p.closed = true
 	for digest, grant := range p.grants {
-		result.Grants = append(result.Grants, RestartGrant{digest, grant.session.ID, grant.session.Access, grant.session.ExpiresAt})
+		result.Grants = append(result.Grants, RestartGrant{digest, grant.session.ID, grant.session.Browser, grant.session.Access, grant.session.ExpiresAt})
 		grant.cancel()
 	}
 	clear(p.pending)
@@ -52,7 +53,7 @@ func (p *Pairing) ResumeAfterUpdate(saved Restart, allowed func(string) bool) er
 			continue
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), saved.ExpiresAt)
-		p.grants[saved.Digest] = grant{Session{saved.ID, saved.Access, saved.ExpiresAt, ctx}, cancel}
+		p.grants[saved.Digest] = grant{Session{saved.ID, saved.Browser, saved.Access, saved.ExpiresAt, ctx}, cancel}
 	}
 	return nil
 }

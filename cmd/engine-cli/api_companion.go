@@ -77,6 +77,7 @@ type companionControlRequest struct {
 
 type companionControlSession struct {
 	ID          string    `json:"id"`
+	Browser     string    `json:"browser,omitempty"`
 	LibraryKey  string    `json:"library_key"`
 	AllowEdits  bool      `json:"allow_edits"`
 	AllowBrowse bool      `json:"allow_browse,omitempty"`
@@ -158,7 +159,7 @@ func runCompanionControl(in io.Reader, out *json.Encoder, access *api.CompanionA
 				active := access.Sessions()
 				sessions := make([]companionControlSession, 0, len(active))
 				for _, session := range active {
-					sessions = append(sessions, companionControlSession{session.ID, session.Access.LibraryKey, session.Access.AllowEdits, session.Access.AllowBrowse, session.ExpiresAt})
+					sessions = append(sessions, companionControlSession{session.ID, session.Browser, session.Access.LibraryKey, session.Access.AllowEdits, session.Access.AllowBrowse, session.ExpiresAt})
 				}
 				result = map[string]any{"sessions": sessions}
 			case "revoke":

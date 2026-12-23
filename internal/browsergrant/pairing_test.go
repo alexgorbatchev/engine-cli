@@ -44,18 +44,18 @@ func TestPairingBindsAccessToOriginAndConsumesCode(t *testing.T) {
 	}
 	access := Access{LibraryKey: "studio", AllowEdits: true}
 	code := approveLibrary(t, pairing, access)
-	if _, _, err := pairing.Exchange("https://other.example", code); !errors.Is(err, ErrPairingDenied) {
+	if _, _, err := pairing.Exchange("https://other.example", code, "Safari"); !errors.Is(err, ErrPairingDenied) {
 		t.Fatal("foreign origin redeemed code", err)
 	}
 	if !regexp.MustCompile(`^[A-Z]{4} [0-9]{4}$`).MatchString(code) {
 		t.Fatalf("unexpected code format %q", code)
 	}
 	typed := strings.ToLower(strings.ReplaceAll(code, " ", ""))
-	session, secret, err := pairing.Exchange(hostedOrigin, typed)
+	session, secret, err := pairing.Exchange(hostedOrigin, typed, "Safari")
 	if err != nil || secret == code || secret == session.ID || session.Access != access || session.ID == "" {
 		t.Fatal("session did not preserve a distinct identity and scope", err)
 	}
-	if _, _, err := pairing.Exchange(hostedOrigin, code); !errors.Is(err, ErrPairingDenied) {
+	if _, _, err := pairing.Exchange(hostedOrigin, code, "Safari"); !errors.Is(err, ErrPairingDenied) {
 		t.Fatal("consumed code redeemed twice", err)
 	}
 	for _, denied := range []string{"", "invalid", code, session.ID} {
@@ -74,7 +74,7 @@ func TestPairingBindsAccessToOriginAndConsumesCode(t *testing.T) {
 	if !ok || !deadline.Equal(session.ExpiresAt) {
 		t.Fatal("session context does not expire with the grant")
 	}
-	other, otherSecret, err := pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, Access{LibraryKey: "annex"}))
+	other, otherSecret, err := pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, Access{LibraryKey: "annex"}), "Safari")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestPairingExchangeIsSingleUseUnderConcurrency(t *testing.T) {
 	var requests sync.WaitGroup
 	for range 12 {
 		requests.Go(func() {
-			if _, _, err := pairing.Exchange(hostedOrigin, code); err == nil {
+			if _, _, err := pairing.Exchange(hostedOrigin, code, "Safari"); err == nil {
 				successes.Add(1)
 			} else if !errors.Is(err, ErrPairingDenied) {
 				t.Error(err)
@@ -121,11 +121,11 @@ func TestPairingExpiresCodesAndGrantsAndClosesOnShutdown(t *testing.T) {
 	expired := pairing.pending[codeKey]
 	expired.expiresAt = time.Now().Add(-time.Minute)
 	pairing.pending[codeKey] = expired
-	if _, _, err := pairing.Exchange(hostedOrigin, expiredCode); !errors.Is(err, ErrPairingDenied) {
+	if _, _, err := pairing.Exchange(hostedOrigin, expiredCode, "Safari"); !errors.Is(err, ErrPairingDenied) {
 		t.Fatal("expired code could be redeemed", err)
 	}
 
-	session, secret, err := pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, access))
+	session, secret, err := pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, access), "Safari")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestPairingExpiresCodesAndGrantsAndClosesOnShutdown(t *testing.T) {
 		t.Fatal("expired grant retained access or active work", err)
 	}
 
-	active, secret, err := pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, access))
+	active, secret, err := pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, access), "Safari")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestPairingExpiresCodesAndGrantsAndClosesOnShutdown(t *testing.T) {
 	if !pairing.Revoke(active.ID) {
 		t.Fatal("could not free capacity by revoking a grant")
 	}
-	active, secret, err = pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, access))
+	active, secret, err = pairing.Exchange(hostedOrigin, approveLibrary(t, pairing, access), "Safari")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,15 +174,15 @@ func TestPairingCodeRunsOutOfAttempts(t *testing.T) {
 	pairing := pairingForTest(t)
 	code := approveLibrary(t, pairing, Access{LibraryKey: "studio"})
 	for range maxCodeAttempts {
-		if _, _, err := pairing.Exchange(hostedOrigin, "wrong"); !errors.Is(err, ErrPairingDenied) {
+		if _, _, err := pairing.Exchange(hostedOrigin, "wrong", "Safari"); !errors.Is(err, ErrPairingDenied) {
 			t.Fatal("incorrect code accepted", err)
 		}
 	}
-	if _, _, err := pairing.Exchange(hostedOrigin, code); !errors.Is(err, ErrPairingDenied) {
+	if _, _, err := pairing.Exchange(hostedOrigin, code, "Safari"); !errors.Is(err, ErrPairingDenied) {
 		t.Fatal("code survived too many incorrect attempts", err)
 	}
 	newCode := approveLibrary(t, pairing, Access{LibraryKey: "studio"})
-	if _, _, err := pairing.Exchange(hostedOrigin, newCode); err != nil {
+	if _, _, err := pairing.Exchange(hostedOrigin, newCode, "Safari"); err != nil {
 		t.Fatal("new approval did not recover after failed attempts", err)
 	}
 }

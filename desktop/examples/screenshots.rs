@@ -22,16 +22,51 @@ mod companion {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Settings,
+        Pairing { allow_edits: bool },
+        Approved,
+        Revoked,
+    }
+
+    /// Holds the connected state open without serving anything.
+    fn idle_service() -> SharedService {
+        use std::process::{Command, Stdio};
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start fixture service");
+        let service = service::Service::attach(child, "https://music.example.com")
+            .expect("attach fixture service");
+        Arc::new(Mutex::new(service))
+    }
+
+    fn browsers() -> Vec<service::Browser> {
+        let expires = |minutes| chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        serde_json::from_value(serde_json::json!([
+            {"id": "one", "browser": "Safari", "allow_edits": false, "expires_at": expires(35)},
+            {"id": "two", "browser": "Chrome", "allow_edits": true, "expires_at": expires(12 * 60)},
+        ]))
+        .expect("fixture browsers")
+    }
+
     fn fixture(
         scratch: &tempfile::TempDir,
         window: &mut Window,
         cx: &mut Context<Desktop>,
-        show_pairing: bool,
+        state: State,
     ) -> Desktop {
+        let connected = state != State::Settings;
+        let pairing = match state {
+            State::Pairing { allow_edits } => Some(allow_edits),
+            _ => None,
+        };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let hosted_address = cx.new(|cx| {
-            let mut input = TextInput::new(window, cx).label("Hosted web app address");
+            let mut input = TextInput::new(window, cx).label("Web app address");
             input.set_text("https://music.example.com", cx);
             input
         });
@@ -47,23 +82,44 @@ mod companion {
             dependency: Ok("1.0.0".into()),
             release_note: String::new(),
             update_fallback: false,
-            connection: String::new(),
+            connection: if state == State::Revoked {
+                "Firefox no longer has access.".into()
+            } else {
+                String::new()
+            },
             checking: false,
             starting: false,
-            service: None,
+            service: connected.then(idle_service),
             testing_connection: false,
-            pairing: show_pairing.then(|| PairingPrompt {
+            browsers: if matches!(state, State::Approved) {
+                browsers()
+            } else {
+                Vec::new()
+            },
+            browser_labels: Vec::new(),
+            allow_edits: pairing.unwrap_or_default(),
+            inviting: false,
+            pairing: pairing.map(|allow_edits| PairingPrompt {
                 code: "123 456".into(),
                 browser_url: "https://music.example.com/local".into(),
-                copied: false,
+                allow_edits,
+                issued: Instant::now(),
+                copied: None,
             }),
-            pairing_open: show_pairing,
+            pairing_open: pairing.is_some(),
             fitted_height: Rc::default(),
             restart: None,
             installing: false,
             hosted_address,
             library: Some(PathBuf::from("/Example/Engine Library")),
         }
+    }
+
+    fn scene(name: &'static str, state: State) -> Scene<tempfile::TempDir, Desktop> {
+        Scene::new(name)
+            .size(580.0, 800.0)
+            .light()
+            .view(move |scratch, window, cx| cx.new(|cx| fixture(scratch, window, cx, state)))
     }
 
     fn runner() -> Runner<tempfile::TempDir, Desktop> {
@@ -88,18 +144,14 @@ mod companion {
             driver.sleep(ely_core::motion::BASE);
             driver.settle()
         })
-        .scene(
-            Scene::new("settings")
-                .size(580.0, 540.0)
-                .light()
-                .view(|scratch, window, cx| cx.new(|cx| fixture(scratch, window, cx, false))),
-        )
-        .scene(
-            Scene::new("pairing")
-                .size(580.0, 540.0)
-                .light()
-                .view(|scratch, window, cx| cx.new(|cx| fixture(scratch, window, cx, true))),
-        )
+        .scene(scene("settings", State::Settings))
+        .scene(scene("pairing", State::Pairing { allow_edits: false }))
+        .scene(scene(
+            "pairing-ratings",
+            State::Pairing { allow_edits: true },
+        ))
+        .scene(scene("browsers", State::Approved))
+        .scene(scene("revoked", State::Revoked))
     }
 
     #[cfg(not(test))]

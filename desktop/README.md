@@ -1,12 +1,12 @@
 # Engine Companion
 
-Engine Companion runs Engine CLI on your computer and grants the hosted web UI read-only access to a selected local Engine library.
+Engine Companion runs Engine CLI on your computer and lets browsers you approve use a selected local Engine library through the hosted web app. You choose whether each browser can only browse and play, or can also rate tracks.
 
 ## Download
 
 ### macOS (Apple Silicon)
 
-When **Download companion** is available in the hosted web app's Settings, download the disk image. Open it, drag **Engine Companion** into **Applications**, and open it from Finder. The app includes Engine CLI. Enter the hosted web app address, choose your Engine library folder, and save the connection settings.
+When **Download companion** is available in the hosted web app's Settings, download the disk image. Open it, drag **Engine Companion** into **Applications**, and open it from Finder. The app includes Engine CLI. Enter the web app address, choose your Engine library folder, and save the connection settings.
 
 ### Linux (x86_64)
 
@@ -14,7 +14,13 @@ When **Download companion** is available in the hosted web app's Settings, downl
 
 ## Connect
 
-On macOS, select **Allow read-only pairing**, then enter the displayed code in the browser tab the companion opens. **Check for updates** installs available updates and restarts the app. An open, approved browser tab can keep its existing pairing through the restart.
+On macOS, choose what the next browser can do under **Browsers**, then select **Pair a browser**. New browsers can only browse and play unless you choose **Browse, play and rate tracks**. Select **Open web app**, then **Connect** in the browser tab. To pair a browser that isn't your default, select **Copy link** and paste the link into that browser. Each code works for one browser and expires after five minutes.
+
+**Browsers** lists every browser with access, what it can do, and how long its access lasts. **Remove access** ends access for one browser immediately. **Disconnect** ends access for every browser and lets you change the web app address or library folder. The app names a browser from what it reports, so some browsers built on Chromium appear as Chrome.
+
+If your library is on a removable drive, connect the drive before you pair a browser. Removing the app leaves your library untouched.
+
+**Check for updates** installs available updates and restarts the app. An open, approved browser tab can keep its existing pairing through the restart.
 
 The app embeds [JetBrains Mono](https://github.com/google/fonts/tree/2e05c1cf00a6e4f40a4b931600a90881c26e15cd/ofl/jetbrainsmono) under the [SIL Open Font License](assets/OFL.txt).
 
@@ -30,6 +36,6 @@ cargo run --locked --manifest-path desktop/Cargo.toml --example screenshots -- c
 agent-snip image diff .tmp/companion-before/settings.png .tmp/companion-after/settings.png
 ```
 
-Use the same scene, size and theme on both revisions. Open both PNGs when reviewing the change. The scenes render the real settings view and pairing dialog with local fixtures. They use an isolated settings directory and skip service startup and update checks. Linux headless capture needs a Vulkan driver and the Fontconfig, FreeType and xkbcommon development libraries. For native window chrome or the folder picker, run the app on the target desktop and capture the relevant window with `agent-snip screen capture --window <id>` using an ID from `agent-snip window list`.
+Use the same scene, size and theme on both revisions. Open both PNGs when reviewing the change. The scenes render the real settings view, approved browsers and pairing dialogs with local fixtures. They use an isolated settings directory and skip service startup and update checks. Linux headless capture needs a Vulkan driver and the Fontconfig, FreeType and xkbcommon development libraries. For native window chrome or the folder picker, run the app on the target desktop and capture the relevant window with `agent-snip screen capture --window <id>` using an ID from `agent-snip window list`.
 
 Run the rendered pairing-code contrast check with `cargo test --locked --manifest-path desktop/Cargo.toml --example screenshots -- --verify-contrast`.

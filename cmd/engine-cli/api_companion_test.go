@@ -53,6 +53,7 @@ func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Header.Set("Origin", origin)
+		r.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:145.0) Gecko/20100101 Firefox/145.0")
 		if body != "" {
 			r.Header.Set("Content-Type", "application/json")
 		}
@@ -105,7 +106,7 @@ func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 	call("/v1/libraries", http.MethodGet, "", token, http.StatusOK, nil)
 	var active struct{ Sessions []companionControlSession }
 	ctl(companionControlRequest{Action: "sessions"}, &active)
-	if len(active.Sessions) != 1 || active.Sessions[0].LibraryKey != ready.Libraries[0].Key {
+	if len(active.Sessions) != 1 || active.Sessions[0].LibraryKey != ready.Libraries[0].Key || active.Sessions[0].Browser != "Firefox" {
 		t.Fatal("unexpected session listing", active)
 	}
 	var revoked map[string]bool

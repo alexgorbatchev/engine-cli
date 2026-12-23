@@ -38,6 +38,7 @@ type Access struct {
 // returned only by Exchange and never stored in this value.
 type Session struct {
 	ID        string
+	Browser   string // Display name reported at pairing; empty when unrecognized.
 	Access    Access
 	ExpiresAt time.Time
 	Context   context.Context
@@ -122,7 +123,7 @@ func pairingCodeKey(code string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(strings.ToUpper(strings.Join(strings.Fields(code), ""))))
 }
 
-func (p *Pairing) Exchange(origin, code string) (Session, string, error) {
+func (p *Pairing) Exchange(origin, code, browser string) (Session, string, error) {
 	if origin != p.origin || code == "" {
 		return Session{}, "", ErrPairingDenied
 	}
@@ -147,7 +148,7 @@ func (p *Pairing) Exchange(origin, code string) (Session, string, error) {
 	delete(p.pending, key)
 	expiresAt := now.Add(sessionLifetime)
 	ctx, cancel := context.WithDeadline(context.Background(), expiresAt)
-	session := Session{ID: rand.Text(), Access: approved.access, ExpiresAt: expiresAt, Context: ctx}
+	session := Session{ID: rand.Text(), Browser: browser, Access: approved.access, ExpiresAt: expiresAt, Context: ctx}
 	secret := rand.Text()
 	p.grants[sha256.Sum256([]byte(secret))] = grant{session: session, cancel: cancel}
 	return session, secret, nil

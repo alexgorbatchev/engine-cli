@@ -14,7 +14,7 @@ func TestManagedRestartPreservesOnlyLiveApprovedCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, token, err := old.Exchange(origin, code)
+		s, token, err := old.Exchange(origin, code, "Safari")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -36,7 +36,7 @@ func TestManagedRestartPreservesOnlyLiveApprovedCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := next.Authorize(origin, token)
-	if err != nil || got.ID != keep.ID || got.Access != keep.Access || !got.ExpiresAt.Equal(keep.ExpiresAt) {
+	if err != nil || got.ID != keep.ID || got.Browser != "Safari" || got.Access != keep.Access || !got.ExpiresAt.Equal(keep.ExpiresAt) {
 		t.Fatal(got, err)
 	}
 	if _, err := next.Authorize(origin, denied); err == nil {
