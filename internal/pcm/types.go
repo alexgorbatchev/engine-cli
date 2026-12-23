@@ -9,8 +9,11 @@ import (
 )
 
 const (
-	Channels        = 2
-	BytesPerFrame   = Channels * 4
+	Channels      = 2
+	BytesPerFrame = Channels * 4
+	// Float is the native sample format. Int16 halves the bytes for slow connections.
+	Float           = "f32le"
+	Int16           = "s16le"
 	PageSeconds     = 2
 	MaxWindowFrames = 96000
 	maxGenerations  = 8
@@ -82,6 +85,7 @@ type Store struct {
 	active     int
 	closed     bool
 	stop       chan struct{}
+	streaming  chan struct{}
 	workers    sync.WaitGroup
 	janitor    sync.WaitGroup
 }

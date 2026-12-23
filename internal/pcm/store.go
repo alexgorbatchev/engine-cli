@@ -16,7 +16,7 @@ func New(program string) *Store {
 	if program == "" {
 		program = "ffmpeg"
 	}
-	s := &Store{program: program, items: make(map[string]*generation), stop: make(chan struct{})}
+	s := &Store{program: program, items: make(map[string]*generation), stop: make(chan struct{}), streaming: make(chan struct{}, 1)}
 	s.janitor.Add(1)
 	go func() {
 		defer s.janitor.Done()
@@ -36,8 +36,9 @@ func New(program string) *Store {
 
 // Create takes ownership of file on every path. The API must open it while
 // holding its collection read barrier, then release the barrier before decoding.
-func (s *Store) Create(ctx context.Context, owner string, file *os.File, rate int) (Metadata, error) {
-	g, err := s.add(owner, file, rate)
+// format is the sample format its windows are returned in, Float or Int16.
+func (s *Store) Create(ctx context.Context, owner string, file *os.File, rate int, format string) (Metadata, error) {
+	g, err := s.add(owner, file, rate, format)
 	if err != nil {
 		_ = file.Close()
 		return Metadata{}, err
@@ -66,8 +67,8 @@ func (s *Store) Create(ctx context.Context, owner string, file *os.File, rate in
 	return metadata, nil
 }
 
-func (s *Store) add(owner string, file *os.File, rate int) (*generation, error) {
-	if rate != 44100 && rate != 48000 {
+func (s *Store) add(owner string, file *os.File, rate int, format string) (*generation, error) {
+	if (rate != 44100 && rate != 48000) || (format != Float && format != Int16) {
 		return nil, ErrInvalid
 	}
 	info, err := file.Stat()
@@ -83,7 +84,7 @@ func (s *Store) add(owner string, file *os.File, rate int) (*generation, error) 
 		return nil, err
 	}
 	g := &generation{owner: owner, file: file, info: info, identity: identity, used: time.Now(), pages: make(map[int64]*page)}
-	g.metadata = Metadata{ID: hex.EncodeToString(token[:]), SampleRate: rate, Channels: Channels, Format: "f32le", MaxWindowFrames: MaxWindowFrames}
+	g.metadata = Metadata{ID: hex.EncodeToString(token[:]), SampleRate: rate, Channels: Channels, Format: format, MaxWindowFrames: MaxWindowFrames}
 	if err := unchanged(g); err != nil {
 		return nil, err
 	}

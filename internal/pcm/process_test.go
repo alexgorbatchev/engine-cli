@@ -12,10 +12,12 @@ import (
 	"time"
 )
 
-func TestPCMHelperProcess(t *testing.T) {
+// TestMain turns the test binary into a stand-in decoder when a test starts it as one. It runs before flags are parsed,
+// so it accepts FFmpeg's arguments.
+func TestMain(m *testing.M) {
 	mode := os.Getenv("PCM_HELPER_MODE")
 	if mode == "" {
-		return
+		os.Exit(m.Run())
 	}
 	switch mode {
 	case "output":
@@ -33,7 +35,7 @@ func TestPCMHelperProcess(t *testing.T) {
 		if err != nil {
 			os.Exit(21)
 		}
-		child := exec.Command(program, "-test.run=^TestPCMHelperProcess$")
+		child := exec.Command(program)
 		child.Env = append(os.Environ(), "PCM_HELPER_MODE=descendant")
 		child.Stdout = os.Stdout
 		if err := child.Start(); err != nil {
@@ -72,7 +74,7 @@ func TestCancellationWithDescendantHoldingOutput(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	finished := make(chan error, 1)
-	go func() { _, err := s.run(ctx, g, []string{"-test.run=^TestPCMHelperProcess$"}, 1024); finished <- err }()
+	go func() { _, err := s.run(ctx, g, []string{"helper"}, 1024); finished <- err }()
 	waitForChild(t, started)
 	pidBytes, err := os.ReadFile(started)
 	if err != nil {
@@ -116,7 +118,7 @@ func TestDirectChildOutputBudgetAndWait(t *testing.T) {
 			}
 			s.program = program
 			g := testGeneration(t, s, "library")
-			data, err := s.run(t.Context(), g, []string{"-test.run=^TestPCMHelperProcess$"}, tt.limit)
+			data, err := s.run(t.Context(), g, []string{"helper"}, tt.limit)
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("data=%q error=%v", data, err)
 			}
@@ -142,7 +144,7 @@ func TestDirectChildCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	finished := make(chan error, 1)
-	go func() { _, err := s.run(ctx, g, []string{"-test.run=^TestPCMHelperProcess$"}, 1024); finished <- err }()
+	go func() { _, err := s.run(ctx, g, []string{"helper"}, 1024); finished <- err }()
 	waitForChild(t, started)
 	cancel()
 	awaitChild(t, finished)
@@ -162,7 +164,7 @@ func TestCancelledBeforeStartDoesNotReportMissingDecoder(t *testing.T) {
 	g := testGeneration(t, s, "library")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = s.run(ctx, g, []string{"-test.run=^TestPCMHelperProcess$"}, 1024)
+	_, err = s.run(ctx, g, []string{"helper"}, 1024)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
 		t.Fatalf("cancelled start misclassified: %v", err)
 	}
@@ -220,7 +222,7 @@ func TestTeardownCancelsAndJoinsActiveChild(t *testing.T) {
 			}
 			finished := make(chan error, 1)
 			go func() {
-				_, err := s.run(ctx, g, []string{"-test.run=^TestPCMHelperProcess$"}, 1024)
+				_, err := s.run(ctx, g, []string{"helper"}, 1024)
 				finish(err)
 				finished <- err
 			}()

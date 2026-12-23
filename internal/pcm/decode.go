@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -16,13 +17,29 @@ func (s *Store) run(ctx context.Context, g *generation, args []string, limit int
 	if _, err := g.file.Seek(0, io.SeekStart); err != nil {
 		return nil, ErrChanged
 	}
+	var data []byte
+	err := s.decode(ctx, g.file, args, func(stdout io.Reader) (err error) {
+		data, err = io.ReadAll(io.LimitReader(stdout, int64(limit)+1))
+		if len(data) > limit {
+			return ErrTimeline
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// decode runs FFmpeg on file, hands read its output, and joins the child on every path.
+func (s *Store) decode(ctx context.Context, file *os.File, args []string, read func(io.Reader) error) error {
 	cmd := exec.CommandContext(ctx, s.program, args...)
 	cmd.WaitDelay = 5 * time.Second
-	cmd.Stdin = g.file
+	cmd.Stdin = file
 	cmd.Stderr = io.Discard
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("PCM output: %w", err)
+		return fmt.Errorf("PCM output: %w", err)
 	}
 	cmd.Cancel = func() error {
 		// A launcher descendant can retain stdout after the direct child exits.
@@ -32,29 +49,26 @@ func (s *Store) run(ctx context.Context, g *generation, args []string, limit int
 	}
 	if err := cmd.Start(); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	data, readErr := io.ReadAll(io.LimitReader(stdout, int64(limit)+1))
-	if len(data) > limit {
-		readErr = ErrTimeline
-	}
+	readErr := read(stdout)
 	if readErr != nil {
 		_ = stdout.Close()
 		_ = cmd.Process.Kill() /* Wait below joins the producer on every path. */
 	}
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return ctx.Err()
 	}
 	if readErr != nil {
-		return nil, readErr
+		return readErr
 	}
 	if waitErr != nil {
-		return nil, fmt.Errorf("%w: %w", ErrDecode, waitErr)
+		return fmt.Errorf("%w: %w", ErrDecode, waitErr)
 	}
-	return data, nil
+	return nil
 }
 
 func decoderArgs(aligned int64) []string {

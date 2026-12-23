@@ -2,6 +2,7 @@ package pcm
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
 	"time"
 )
@@ -56,7 +57,25 @@ func (s *Store) read(ctx context.Context, g *generation, start int64, count int)
 	if err := unchanged(g); err != nil {
 		return Window{}, err
 	}
-	return Window{Metadata: cloneMetadata(g.metadata), StartFrame: start, FrameCount: len(data) / BytesPerFrame, Data: data}, nil
+	window := Window{Metadata: cloneMetadata(g.metadata), StartFrame: start, FrameCount: len(data) / BytesPerFrame, Data: data}
+	if g.metadata.Format == Int16 {
+		window.Data = int16Samples(data)
+	}
+	return window, nil
+}
+
+// int16Samples rounds float samples to sixteen bits. Samples past full scale, which lossy audio can decode to, clip as
+// they do at the speaker's converter.
+func int16Samples(data []byte) []byte {
+	rounded := make([]byte, 0, len(data)/2)
+	for i := 0; i < len(data); i += 4 {
+		sample := float64(math.Float32frombits(binary.LittleEndian.Uint32(data[i:])))
+		if math.IsNaN(sample) {
+			sample = 0
+		}
+		rounded = binary.LittleEndian.AppendUint16(rounded, uint16(int16(math.RoundToEven(max(-1, min(1, sample))*math.MaxInt16))))
+	}
+	return rounded
 }
 
 func (s *Store) readPage(ctx context.Context, g *generation, start int64) ([]byte, error) {

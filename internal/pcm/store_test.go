@@ -24,7 +24,7 @@ func testGeneration(t *testing.T, s *Store, owner string) *generation {
 	if f.Fd() == ^uintptr(0) {
 		t.Fatal("open fixture has an invalid native descriptor")
 	}
-	g, err := s.add(owner, f, 48000)
+	g, err := s.add(owner, f, 48000, Float)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestStoreBoundsAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(t.Context(), "other", f, 48000); !errors.Is(err, ErrBusy) {
+	if _, err := s.Create(t.Context(), "other", f, 48000, Float); !errors.Is(err, ErrBusy) {
 		t.Fatalf("generation cap: %v", err)
 	}
 	assertFileClosed(t, f)
@@ -145,15 +145,22 @@ func TestInvalidWindowsAndSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(t.Context(), "library", f, 48000); !errors.Is(err, ErrInvalid) {
+	if _, err := s.Create(t.Context(), "library", f, 48000, Float); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("directory: %v", err)
 	}
 	f, err = os.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(t.Context(), "library", f, 96000); !errors.Is(err, ErrInvalid) {
+	if _, err := s.Create(t.Context(), "library", f, 96000, Float); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("unsupported rate: %v", err)
+	}
+	f, err = os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(t.Context(), "library", f, 48000, "mp3"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unsupported format: %v", err)
 	}
 }
 
@@ -177,7 +184,7 @@ func TestCreateRejectsClosedFileAndClosedStore(t *testing.T) {
 	if err := g.file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(t.Context(), "library", g.file, 48000); !errors.Is(err, ErrInvalid) {
+	if _, err := s.Create(t.Context(), "library", g.file, 48000, Float); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("closed source: %v", err)
 	}
 	closed := testGeneration(t, s, "library")
@@ -186,7 +193,7 @@ func TestCreateRejectsClosedFileAndClosedStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(t.Context(), "library", file, 48000); !errors.Is(err, ErrClosed) {
+	if _, err := s.Create(t.Context(), "library", file, 48000, Float); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed store: %v", err)
 	}
 	assertFileClosed(t, file)

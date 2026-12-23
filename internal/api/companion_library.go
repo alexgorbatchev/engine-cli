@@ -130,7 +130,7 @@ func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request,
 	switch pattern {
 	case "GET /v1/tracks", "GET /v1/playlists", "GET /v1/tracks/overviews", "GET /v1/tracks/revision",
 		"GET /v1/tracks/{id}", "GET /v1/tracks/{id}/audio", "GET /v1/tracks/{id}/artwork",
-		"GET /v1/tracks/{id}/beatgrid", "GET /v1/tracks/{id}/performance",
+		"GET /v1/tracks/{id}/beatgrid", "GET /v1/tracks/{id}/performance", "GET /v1/tracks/{id}/waveform",
 		"POST /v1/tracks/{id}/pcm", "GET /v1/pcm/{generation}", "GET /v1/pcm/{generation}/windows", "DELETE /v1/pcm/{generation}",
 		"GET /v1/jobs/{id}", "POST /v1/jobs/{id}/cancel", "GET /v1/jobs/{id}/events", "POST /v1/operations/{operation}":
 		lib.server.mux.ServeHTTP(libraryResponse{ResponseWriter: w, prefix: lib.URL}, request)

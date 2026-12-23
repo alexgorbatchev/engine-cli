@@ -21,6 +21,7 @@ func TestPCMRequestsAreScopedAndValidated(t *testing.T) {
 	}{
 		{"POST", "/v1/tracks/1/pcm", `{}`, "pcm_invalid_request", 400},
 		{"POST", "/v1/tracks/1/pcm", `{"sample_rate":96000}`, "pcm_invalid_request", 400},
+		{"POST", "/v1/tracks/1/pcm", `{"sample_rate":48000,"format":"mp3"}`, "pcm_invalid_request", 400},
 		{"POST", "/v1/tracks/1/pcm", `{"sample_rate":48000,"path":"/secret"}`, "pcm_invalid_request", 400},
 		{"POST", "/v1/tracks/1/pcm", `{"sample_rate":48000} {}`, "pcm_invalid_request", 400},
 		{"POST", "/v1/tracks/0/pcm", `{"sample_rate":48000}`, "invalid_track", 400},

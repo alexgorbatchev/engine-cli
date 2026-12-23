@@ -205,6 +205,7 @@ func New(config Config) (*Server, error) {
 	s.mux.HandleFunc("PUT /v1/tracks/{id}", s.editTrackUpload)
 	s.mux.HandleFunc("GET /v1/tracks/{id}/audio", s.trackAudio)
 	s.mux.HandleFunc("POST /v1/tracks/{id}/pcm", s.createTrackPCM)
+	s.mux.HandleFunc("GET /v1/tracks/{id}/waveform", s.trackWaveform)
 	s.mux.HandleFunc("GET /v1/pcm/{generation}", s.pcmMetadata)
 	s.mux.HandleFunc("GET /v1/pcm/{generation}/windows", s.pcmWindow)
 	s.mux.HandleFunc("DELETE /v1/pcm/{generation}", s.releasePCM)
@@ -260,7 +261,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Expose-Headers", "Location, X-PCM-Generation, X-PCM-Sample-Rate, X-PCM-Channels, X-PCM-Start-Frame, X-PCM-Frame-Count, X-PCM-Length-Frames")
+		w.Header().Set("Access-Control-Expose-Headers", "Location, X-PCM-Generation, X-PCM-Sample-Rate, X-PCM-Channels, X-PCM-Start-Frame, X-PCM-Frame-Count, X-PCM-Length-Frames, ETag, X-Waveform-Sample-Rate, X-Waveform-Block-Frames, X-Waveform-Frames")
 		w.Header().Set("Vary", "Origin")
 	}
 	if r.Method == http.MethodOptions {

@@ -59,7 +59,7 @@ func createNative(t *testing.T, s *Store, path string, rate int) Metadata {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := s.Create(t.Context(), "library", file, rate)
+	m, err := s.Create(t.Context(), "library", file, rate, Float)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestNativeRejectsDiscontinuousAndCorruptSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(t.Context(), "library", file, 48000); !errors.Is(err, ErrTimeline) {
+	if _, err := s.Create(t.Context(), "library", file, 48000, Float); !errors.Is(err, ErrTimeline) {
 		t.Fatalf("gap: %v", err)
 	}
 	bad := filepath.Join(t.TempDir(), "bad.m4a")
@@ -263,7 +263,7 @@ func TestNativeRejectsDiscontinuousAndCorruptSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(context.Background(), "library", file, 48000); !errors.Is(err, ErrDecode) {
+	if _, err := s.Create(context.Background(), "library", file, 48000, Float); !errors.Is(err, ErrDecode) {
 		t.Fatalf("corruption: %v", err)
 	}
 }

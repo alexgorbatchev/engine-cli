@@ -19,7 +19,8 @@ import (
 )
 
 type pcmRequest struct {
-	SampleRate int `json:"sample_rate"`
+	SampleRate int    `json:"sample_rate"`
+	Format     string `json:"format"`
 }
 
 func readPCMRequest(w http.ResponseWriter, r *http.Request) (pcmRequest, bool) {
@@ -36,6 +37,13 @@ func readPCMRequest(w http.ResponseWriter, r *http.Request) (pcmRequest, bool) {
 		return request, false
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF || (request.SampleRate != 44100 && request.SampleRate != 48000) {
+		writePCMError(w, pcm.ErrInvalid)
+		return request, false
+	}
+	if request.Format == "" {
+		request.Format = pcm.Float
+	}
+	if request.Format != pcm.Float && request.Format != pcm.Int16 {
 		writePCMError(w, pcm.ErrInvalid)
 		return request, false
 	}
@@ -110,7 +118,7 @@ func (s *Server) createPCM(w http.ResponseWriter, r *http.Request, open func(htt
 	if file == nil {
 		return
 	}
-	metadata, err := s.pcm.Create(r.Context(), s.pcmOwner(r.Context()), file, request.SampleRate)
+	metadata, err := s.pcm.Create(r.Context(), s.pcmOwner(r.Context()), file, request.SampleRate, request.Format)
 	if err != nil {
 		writePCMError(w, err)
 		return

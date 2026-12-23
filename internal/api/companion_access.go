@@ -72,7 +72,7 @@ func (c *CompanionAccess) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Access-Control-Allow-Origin", c.origin)
-	w.Header().Set("Access-Control-Expose-Headers", "Location, Accept-Ranges, Content-Range, X-PCM-Generation, X-PCM-Sample-Rate, X-PCM-Channels, X-PCM-Start-Frame, X-PCM-Frame-Count, X-PCM-Length-Frames")
+	w.Header().Set("Access-Control-Expose-Headers", "Location, Accept-Ranges, Content-Range, X-PCM-Generation, X-PCM-Sample-Rate, X-PCM-Channels, X-PCM-Start-Frame, X-PCM-Frame-Count, X-PCM-Length-Frames, ETag, X-Waveform-Sample-Rate, X-Waveform-Block-Frames, X-Waveform-Frames")
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, Range")
