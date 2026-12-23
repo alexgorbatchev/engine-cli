@@ -700,16 +700,10 @@ impl Desktop {
                 },
                 move |window, cx| close(&(), window, cx),
             )
-            .detail(format!(
-                "Use Chrome or Firefox. If Safari opens, paste the link into one of them \
-                 instead. Select Connect, then Allow if asked. This browser can {}. \
-                 The code works once and expires in five minutes.",
-                if prompt.allow_edits {
-                    "browse, play and rate tracks"
-                } else {
-                    "browse and play only"
-                }
-            ))
+            .detail(
+                "Open the web app in Chrome or Firefox and select Connect on that page. \
+                 The code is filled in for you. Choose Allow if the browser asks.",
+            )
             .child(
                 div()
                     .flex()
@@ -729,6 +723,15 @@ impl Desktop {
                     )
                     .child(copy_code),
             )
+            .child(div().text_xs().text_color(colors.fg_muted).child(format!(
+                "If Safari opens, select Copy link and paste it into Chrome or Firefox. \
+                 The browser you pair can {}. The code works once and expires in five minutes.",
+                if prompt.allow_edits {
+                    "browse, play and rate tracks"
+                } else {
+                    "browse and play only"
+                }
+            )))
             .action(|close| {
                 Button::new("close-pairing", "Close")
                     .on_click(move |_, window, cx| close(window, cx))
@@ -929,7 +932,7 @@ impl Render for Desktop {
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().min_w_0().text_color(colors.fg_muted).child(
-                            "Disconnect to change these settings. Every browser loses access.",
+                            "Your library is ready for approved browsers. To change these settings, disconnect. That removes access for every browser.",
                         ))
                         .child(
                             Button::new("disconnect", "Disconnect")
