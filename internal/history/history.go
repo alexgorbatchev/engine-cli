@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -77,6 +78,10 @@ func storeDir(lib string) (string, error) {
 		return "", err
 	}
 	info, err := os.Stat(abs)
+	if errors.Is(err, fs.ErrNotExist) {
+		// The folder goes away with its drive. A missing file inside it has other codes.
+		return "", &progress.Error{Code: "library_unavailable", Cause: err}
+	}
 	if err != nil {
 		return "", err
 	}

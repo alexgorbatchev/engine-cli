@@ -339,7 +339,7 @@ Progress events, acquisition results (including per-track, tag-file, and depende
 | `library_refresh_write_failed` | Refresh stopped because a track update could not be saved. Check library access, then review the partial result and history before retrying or undoing saved changes. |
 | `library_refresh_stat_failed` | Refresh could not inspect an audio file. Check its drive and access permissions, then review the partial result before retrying. This is not counted as a missing file. |
 | `library_refresh_scan_failed` | Refresh could not finish scanning the library folder. Restore access and review the partial result before retrying; earlier track updates remain saved. |
-| `library_unavailable` | The library could not be opened. Check the selected library and drive. |
+| `library_unavailable` | The library could not be opened, or its folder is missing because its drive is disconnected. Reconnect the drive, then try again. |
 | `overview_unavailable` | Engine has not stored an overview waveform for this track; Engine DJ builds one when it analyzes or loads the track. Draw no preview. |
 | `invalid_overview` | The stored overview waveform is damaged or truncated. Draw no preview; analyzing the track in Engine DJ rewrites it. Nothing is changed by this read. |
 | `playlist_not_empty` | The folder contains ordinary child playlists or saved Smartlists. Inspect its contents before explicitly choosing recursive removal (`force:true` or `playlist rm --force`). Nothing is removed by this refusal. |
