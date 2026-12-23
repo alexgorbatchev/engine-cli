@@ -175,7 +175,7 @@ mod companion {
     }
 
     fn runner() -> Runner<tempfile::TempDir, Desktop> {
-        Runner::<_, Desktop>::with_setup("engine-companion-screenshots", |_| {
+        let runner = Runner::<_, Desktop>::with_setup("engine-companion-screenshots", |_| {
             Ok(tempfile::tempdir()?)
         })
         .assets(Assets)
@@ -203,29 +203,33 @@ mod companion {
             State::Pairing { allow_edits: true },
         ))
         .scene(scene("browsers", State::Approved))
-        .scene(scene("revoked", State::Revoked))
-        .scene(remote_scene("remote-off", |_| {}))
-        .scene(remote_scene("remote-code", |panel| {
-            panel.view = remote::View::Code {
-                code: "ABCD 1234".into(),
-                browser_url: "https://music.example.com/remote/enroll".into(),
-                copied: false,
-            };
-        }))
-        .scene(remote_scene("remote-approve", |panel| {
-            panel.view = remote::View::Approve(example_account());
-        }))
-        .scene(remote_scene("remote-on", |panel| remote_on(panel, true)))
-        .scene(remote_scene("remote-offline", |panel| {
-            remote_on(panel, false);
-        }))
-        .scene(remote_scene("remote-turn-off", |panel| {
-            remote_on(panel, true);
-            panel.confirming_removal = true;
-        }))
-        .scene(remote_scene("remote-removed", |panel| {
-            panel.note = "This laptop was removed from the account, so your other devices can no longer use it. Turn on remote access to add it again.".into();
-        }))
+        .scene(scene("revoked", State::Revoked));
+        if !remote::ENABLED {
+            return runner;
+        }
+        runner
+            .scene(remote_scene("remote-off", |_| {}))
+            .scene(remote_scene("remote-code", |panel| {
+                panel.view = remote::View::Code {
+                    code: "ABCD 1234".into(),
+                    browser_url: "https://music.example.com/remote/enroll".into(),
+                    copied: false,
+                };
+            }))
+            .scene(remote_scene("remote-approve", |panel| {
+                panel.view = remote::View::Approve(example_account());
+            }))
+            .scene(remote_scene("remote-on", |panel| remote_on(panel, true)))
+            .scene(remote_scene("remote-offline", |panel| {
+                remote_on(panel, false);
+            }))
+            .scene(remote_scene("remote-turn-off", |panel| {
+                remote_on(panel, true);
+                panel.confirming_removal = true;
+            }))
+            .scene(remote_scene("remote-removed", |panel| {
+                panel.note = "This laptop was removed from the account, so your other devices can no longer use it. Turn on remote access to add it again.".into();
+            }))
     }
 
     #[cfg(not(test))]

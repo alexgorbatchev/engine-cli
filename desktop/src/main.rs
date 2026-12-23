@@ -12,16 +12,16 @@ use ely_core::{
     theme::{ActiveTheme, Mode, Palette, Theme},
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Image, ImageFormat,
-    PathPromptOptions, Pixels, Window, WindowAppearance, WindowBounds, WindowOptions, div, img,
-    prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Image, ImageFormat, KeyBinding, Menu,
+    MenuItem, PathPromptOptions, Pixels, Window, WindowAppearance, WindowBounds, WindowOptions,
+    div, img, prelude::*, px, rgb, size,
 };
 use releases::{Appearance, Release, Settings};
 use semver::Version;
 use std::{
     borrow::Cow,
     cell::Cell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -93,6 +93,13 @@ struct Desktop {
     hosted_address: Entity<TextInput>,
     library: Option<PathBuf>,
     remote: remote::Panel,
+}
+
+fn saved_note(library: Option<&Path>) -> String {
+    let saved = "Connection settings saved.";
+    library
+        .and_then(service::library_problem)
+        .map_or_else(|| saved.into(), |problem| format!("{saved} {problem}"))
 }
 
 fn hosted_origin(value: &str) -> Option<String> {
@@ -906,7 +913,7 @@ impl Render for Desktop {
                 .child(Button::new("save", "Save settings").on_click(cx.listener(
                     |app, _, _, cx| {
                         if app.save_connection(cx) {
-                            app.connection = "Connection settings saved.".into();
+                            app.connection = saved_note(app.library.as_deref());
                             cx.notify();
                         }
                     },
@@ -1067,7 +1074,7 @@ impl Render for Desktop {
             )
             .child(connection)
             .child(browsers)
-            .child(self.remote_section(cx))
+            .when(remote::ENABLED, |body| body.child(self.remote_section(cx)))
             .child(updates);
         let settings = div()
             .on_children_prepainted({
@@ -1143,6 +1150,20 @@ fn apply_appearance(appearance: Appearance, cx: &mut App) {
     Theme::set_mode_now(mode, cx);
 }
 
+gpui::actions!(engine_companion, [Quit]);
+
+/// Closing the only window also quits, so its shortcut does the same.
+fn install_menu(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([
+        KeyBinding::new("secondary-q", Quit, None),
+        KeyBinding::new("secondary-w", Quit, None),
+    ]);
+    cx.set_menus([
+        Menu::new("Engine Companion").items([MenuItem::action("Quit Engine Companion", Quit)])
+    ]);
+}
+
 fn initialize_ui(cx: &mut App) {
     ely_core::init(cx).expect("initialize Ely");
     if let Err(error) = cx
@@ -1187,6 +1208,7 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             initialize_ui(cx);
+            install_menu(cx);
             let path = Settings::path().expect("user state directory");
             let (settings, release_note) = match Settings::load_from_disk(&path) {
                 Ok(settings) => (settings, String::new()),
@@ -1312,7 +1334,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{hosted_origin, newly_approved, service::Browser, update_needed};
+    use super::{hosted_origin, newly_approved, saved_note, service::Browser, update_needed};
     use semver::Version;
 
     #[test]
@@ -1326,6 +1348,18 @@ mod tests {
         assert!(!update_needed(&installed, &installed, true));
         assert!(!update_needed(&installed, &older, true));
         assert!(!update_needed(&installed, &older, false));
+    }
+
+    #[test]
+    fn saving_a_folder_that_is_not_a_library_says_so() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(saved_note(Some(folder.path())).contains("not an Engine library"));
+        std::fs::create_dir(folder.path().join("Database2")).unwrap();
+        std::fs::write(folder.path().join("Database2/m.db"), "").unwrap();
+        assert_eq!(
+            saved_note(Some(folder.path())),
+            "Connection settings saved."
+        );
     }
 
     #[test]

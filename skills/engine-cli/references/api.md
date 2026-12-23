@@ -21,6 +21,7 @@
 
   - `--require-protocol` (int) requires the given protocol major before opening any libraries. Omit it to skip the version check.
   - `--desktop-version` (string) reports the controlling application's release to the approved browser origin.
+  - `--ffmpeg` (string; default ``) names the full path of the FFmpeg that decodes playback. Omit it to use `ffmpeg` on PATH.
 
   Launch as a desktop child process and keep its stdin and stdout private. Read the bound loopback URL and available library keys from the `ready` event. Issue a one-use code after local approval of a library and its access level. Codes last five minutes and browser grants last twelve hours. Revoke a grant through stdin. Closing stdin shuts down the listener and invalidates all grants. Use the [companion pairing contract](https://github.com/alexgorbatchev/engine-cli/blob/main/docs/companion-pairing.md) for control messages, browser headers, allowed operations, and error codes.
 

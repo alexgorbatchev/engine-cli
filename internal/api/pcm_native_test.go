@@ -135,3 +135,39 @@ func TestNativePCMCompanionGrantOwnsGenerations(t *testing.T) {
 		t.Fatal("revoked grant could read PCM", w.Code)
 	}
 }
+
+func TestNativePCMDecodesWithoutPATH(t *testing.T) {
+	_, lib := testAPI(t)
+	var program string
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		found, err := exec.LookPath(filepath.Join(dir, "ffmpeg"))
+		if err != nil {
+			continue
+		}
+		// Tool managers install launcher scripts that need PATH themselves.
+		probe := exec.CommandContext(t.Context(), found, "-version")
+		probe.Env = []string{"PATH="}
+		if probe.Run() == nil {
+			program = found
+			break
+		}
+	}
+	if program == "" {
+		t.Fatal("no FFmpeg on PATH runs on its own")
+	}
+	cmd := exec.CommandContext(t.Context(), program, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=277:sample_rate=48000:duration=0.2", "-c:a", "pcm_s16le", "-f", "wav", filepath.Join(lib, "song.mp3"))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture: %v %s", err, output)
+	}
+	t.Setenv("PATH", "")
+	for decoder, status := range map[string]int{program: http.StatusCreated, "": http.StatusServiceUnavailable} {
+		s, err := New(Config{LibraryDir: lib, NoBackup: true, FFmpeg: decoder})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		if w := requestAPI(t, s, http.MethodPost, "/v1/tracks/1/pcm", `{"sample_rate":48000}`); w.Code != status {
+			t.Fatalf("decoder %q: %d %s", decoder, w.Code, w.Body)
+		}
+	}
+}

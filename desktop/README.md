@@ -6,11 +6,11 @@ Engine Companion runs Engine CLI on your computer and lets browsers you approve 
 
 ### macOS (Apple Silicon)
 
-When **Download companion** is available in the hosted web app's Settings, download the disk image. Open it, drag **Engine Companion** into **Applications**, and open it from Finder. The app includes Engine CLI. Enter the web app address, choose your Engine library folder, and save the connection settings.
+When **Download companion** is available in the hosted web app's Settings, download the disk image. Open it, drag **Engine Companion** into **Applications**, and open it from Finder. The app includes everything it needs to browse and play your library. Enter the web app address, choose your Engine library folder, and save the connection settings.
 
 ### Linux (x86_64)
 
-[Download Engine Companion 1.0.0 for Linux x86_64](https://github.com/alexgorbatchev/engine-cli/releases/download/companion-v1.0.0/engine-companion-linux-x86_64.tar.gz). Extract both executables into a directory you can write to. This Linux release takes the hosted app address and library folder as launch arguments.
+[Download Engine Companion 1.0.0 for Linux x86_64](https://github.com/alexgorbatchev/engine-cli/releases/download/companion-v1.0.0/engine-companion-linux-x86_64.tar.gz). Extract both executables into a directory you can write to. This Linux release takes the hosted app address and library folder as launch arguments, and needs `ffmpeg` installed to play tracks.
 
 ## Connect
 
@@ -26,11 +26,13 @@ If your library is on a removable drive, connect the drive before you pair a bro
 
 ## Use from your other devices
 
-This needs a hosted web app that has accounts. Save the connection settings, then select **Turn on remote access**. Open the web app, sign in and enter the code. Back in the companion, check that the account shown is yours, choose whether your devices can also rate tracks, and approve. Nothing is shared before you approve.
+This is still in development and isn't in the released app yet.
+
+It needs a hosted web app that has accounts. Save the connection settings, then select **Turn on remote access**. Open the web app, sign in and enter the code. Back in the companion, check that the account shown is yours, choose whether your devices can also rate tracks, and approve. Nothing is shared before you approve.
 
 **Turn off remote access** ends it for every other device. Removing the laptop in the web app's Settings does the same. Neither changes your library or pairing on this computer. See the [remote access contract](../docs/companion-remote-access.md).
 
-The app embeds [JetBrains Mono](https://github.com/google/fonts/tree/2e05c1cf00a6e4f40a4b931600a90881c26e15cd/ofl/jetbrainsmono) under the [SIL Open Font License](assets/OFL.txt).
+The app embeds [JetBrains Mono](https://github.com/google/fonts/tree/2e05c1cf00a6e4f40a4b931600a90881c26e15cd/ofl/jetbrainsmono) under the [SIL Open Font License](assets/OFL.txt). The macOS app includes [FFmpeg](https://ffmpeg.org) as a separate program that decodes audio for playback, under the GNU Lesser General Public License 2.1 or later. The license, source and build details are in the app's `Contents/Resources` folder, and each macOS release includes the FFmpeg source.
 
 [Maintainer release procedure](../docs/internal/references/companion-macos-release.md)
 
@@ -44,6 +46,6 @@ cargo run --locked --manifest-path desktop/Cargo.toml --example screenshots -- c
 agent-snip image diff .tmp/companion-before/settings.png .tmp/companion-after/settings.png
 ```
 
-Use the same scene, size and theme on both revisions. Open both PNGs when reviewing the change. The scenes render the real settings view, approved browsers and pairing dialogs with local fixtures. They use an isolated settings directory and skip service startup and update checks. Linux headless capture needs a Vulkan driver and the Fontconfig, FreeType and xkbcommon development libraries. For native window chrome or the folder picker, run the app on the target desktop and capture the relevant window with `agent-snip screen capture --window <id>` using an ID from `agent-snip window list`.
+Use the same scene, size and theme on both revisions. Open both PNGs when reviewing the change. The scenes render the real settings view, approved browsers and pairing dialogs with local fixtures. They use an isolated settings directory and skip service startup and update checks. Remote access scenes need `--features remote-access`. Linux headless capture needs a Vulkan driver and the Fontconfig, FreeType and xkbcommon development libraries. For native window chrome or the folder picker, run the app on the target desktop and capture the relevant window with `agent-snip screen capture --window <id>` using an ID from `agent-snip window list`.
 
 Run the rendered pairing-code contrast check with `cargo test --locked --manifest-path desktop/Cargo.toml --example screenshots -- --verify-contrast`.

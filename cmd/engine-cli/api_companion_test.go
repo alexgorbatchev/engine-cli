@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,11 +18,18 @@ import (
 func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 	const origin = "https://music.example.com"
 	library := createTestLibrary(t)
+	// The desktop app opens from Finder with a minimal PATH and names its own decoder.
+	// This program starts but cannot decode, unlike one that is missing.
+	decoder, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "")
 	controlIn, commands := io.Pipe()
 	responses, controlOut := io.Pipe()
 	t.Cleanup(func() { _ = commands.Close(); _ = responses.Close() })
 	command := newAPICommand()
-	command.SetArgs([]string{"companion", "--desktop-version", "1.2.3", "--require-protocol", "1", "--origin", origin, "--library", library, "--state-db", filepath.Join(t.TempDir(), "state.db")})
+	command.SetArgs([]string{"companion", "--desktop-version", "1.2.3", "--require-protocol", "1", "--origin", origin, "--library", library, "--ffmpeg", decoder, "--state-db", filepath.Join(t.TempDir(), "state.db")})
 	command.SetIn(controlIn)
 	command.SetOut(controlOut)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -104,6 +112,11 @@ func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 	call("/v1/companion/pair", http.MethodPost, `{"code":"`+code["code"]+`"}`, "", http.StatusOK, &paired)
 	token, _ := paired["token"].(string)
 	call("/v1/libraries", http.MethodGet, "", token, http.StatusOK, nil)
+	var failure struct{ Error struct{ Code string } }
+	call("/v1/libraries/"+ready.Libraries[0].Key+"/tracks/1/pcm", http.MethodPost, `{"sample_rate":48000}`, token, http.StatusUnprocessableEntity, &failure)
+	if failure.Error.Code != "pcm_decode_failed" {
+		t.Fatal("playback did not use the named decoder", failure)
+	}
 	var active struct{ Sessions []companionControlSession }
 	ctl(companionControlRequest{Action: "sessions"}, &active)
 	if len(active.Sessions) != 1 || active.Sessions[0].LibraryKey != ready.Libraries[0].Key || active.Sessions[0].Browser != "Firefox" {
@@ -150,5 +163,16 @@ func TestCompanionProtocolPreflight(t *testing.T) {
 	cmd.SetArgs([]string{"companion", "--require-protocol", "999"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "install the matching Engine CLI") {
 		t.Fatal(err)
+	}
+}
+
+func TestCompanionRefusesAnUnusableDecoder(t *testing.T) {
+	library := createTestLibrary(t)
+	for _, decoder := range []string{"ffmpeg", library, filepath.Join(library, "absent")} {
+		cmd := newAPICommand()
+		cmd.SetArgs([]string{"companion", "--origin", "https://music.example.com", "--library", library, "--ffmpeg", decoder})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--ffmpeg") {
+			t.Fatalf("%s: %v", decoder, err)
+		}
 	}
 }

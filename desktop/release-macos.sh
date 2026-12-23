@@ -32,6 +32,8 @@ asset="engine-companion-v$version-macos-arm64.dmg"
 output="$PWD/.dist/companion-macos"
 staged="$output/release-$version"
 manifest=desktop/releases.json
+# The LGPL source offer for the bundled FFmpeg: the exact archive it was built from.
+source_archive="$(sed -n 's/^version=/ffmpeg-/p' desktop/ffmpeg-macos.sh).tar.xz"
 
 if "$publish"; then
   case "$(git remote get-url origin)" in
@@ -70,6 +72,7 @@ if "$publish"; then
 fi
 if [[ ! -d "$staged" ]]; then
   bash desktop/bundle-macos.sh --release
+  cp "$output/ffmpeg/$source_archive" "$staged/"
   printf '%s\n' "$revision" > "$staged/source-revision"
 fi
 if [[ ! -f "$staged/source-revision" || "$(cat "$staged/source-revision")" != "$revision" ]]; then
@@ -119,13 +122,13 @@ jq -e --arg revision "$revision" '.targetCommitish == $revision' "$scratch/relea
 }
 if jq -e '.isDraft' "$scratch/release.json" >/dev/null; then
   gh release view "$tag" --repo "$repo" --json assets > "$scratch/assets.json"
-  for file in "$asset" "$asset.sha256"; do
+  for file in "$asset" "$asset.sha256" "$source_archive"; do
     if ! jq -e --arg file "$file" 'any(.assets[]; .name == $file)' "$scratch/assets.json" >/dev/null; then
       gh release upload "$tag" "$staged/$file" --repo "$repo"
     fi
   done
 fi
-for file in "$asset" "$asset.sha256"; do
+for file in "$asset" "$asset.sha256" "$source_archive"; do
   gh release download "$tag" --repo "$repo" --pattern "$file" --dir "$scratch"
   cmp "$staged/$file" "$scratch/$file"
 done

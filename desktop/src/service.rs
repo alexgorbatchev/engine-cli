@@ -245,6 +245,14 @@ struct Approval {
     code: String,
 }
 
+/// The FFmpeg that the macOS app carries beside Engine CLI. Apps opened from Finder
+/// get a minimal PATH, so Engine CLI receives this program's full path. The Linux
+/// package carries none and uses the one on PATH.
+fn bundled_decoder(engine: &Path) -> Option<PathBuf> {
+    let path = engine.with_file_name(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
+    (cfg!(target_os = "macos") && path.is_absolute() && path.is_file()).then_some(path)
+}
+
 /// Explains a folder that cannot be opened as an Engine library.
 pub fn library_problem(library: &Path) -> Option<&'static str> {
     if !library.is_dir() {
@@ -284,6 +292,11 @@ pub fn start(
                 "--library",
             ])
             .arg(library)
+            .args(
+                bundled_decoder(&executable())
+                    .iter()
+                    .flat_map(|path| ["--ffmpeg".as_ref(), path.as_os_str()]),
+            )
             .args(["--port", &restart.map_or(0, |s| s.port).to_string()]);
     })?;
     let line = control.line()?;
@@ -412,6 +425,20 @@ mod tests {
             let now = expires_at - chrono::Duration::seconds(seconds);
             assert_eq!(browser.time_left(now), want, "{seconds}");
         }
+    }
+
+    #[test]
+    fn only_a_decoder_beside_the_engine_is_bundled() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("engine-cli");
+        assert_eq!(bundled_decoder(&engine), None);
+        assert_eq!(bundled_decoder(Path::new("engine-cli")), None);
+        let decoder = dir.path().join("ffmpeg");
+        std::fs::write(&decoder, "").unwrap();
+        assert_eq!(
+            bundled_decoder(&engine),
+            cfg!(target_os = "macos").then_some(decoder)
+        );
     }
 
     #[test]

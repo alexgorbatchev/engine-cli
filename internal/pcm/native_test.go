@@ -71,7 +71,7 @@ func TestNativeSeekableFDWindowsAndEOF(t *testing.T) {
 	path := nativeWAV(t)
 	for _, rate := range []int{44100, 48000} {
 		t.Run(stringRate(rate), func(t *testing.T) {
-			s := New()
+			s := New("")
 			t.Cleanup(s.Close)
 			m := createNative(t, s, path, rate)
 			if m.LengthFrames != nil {
@@ -109,7 +109,7 @@ func stringRate(rate int) string {
 }
 
 func TestNativeOvershotTailDoesNotProveAbsentFrames(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	m := createNative(t, s, nativeWAV(t), 48000)
 	overshot, err := s.Read(t.Context(), "library", m.ID, 10*48000, 1)
@@ -148,7 +148,7 @@ func TestNativeVariableBitrateMP3(t *testing.T) {
 
 func checkNativeCodecPages(t *testing.T, path string, rate int) {
 	t.Helper()
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	m := createNative(t, s, path, rate)
 	oracle := nativeOutput(t, "-i", path, "-map", "0:a:0", "-af", resampleFilter(rate, 0), "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1")
@@ -192,7 +192,7 @@ func checkNativeCodecPages(t *testing.T, path string, rate int) {
 }
 
 func TestNativeEmptyFarSeekDoesNotInventEOF(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	m := createNative(t, s, nativeWAV(t), 48000)
 	if _, err := s.Read(t.Context(), "library", m.ID, 32*48000, 1); !errors.Is(err, ErrExtentUnknown) {
@@ -220,7 +220,7 @@ func TestNativeAACPresentationOrigin(t *testing.T) {
 }
 
 func TestNativeCacheEvictionPreservesActiveWindow(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	m := createNative(t, s, nativeWAV(t), 48000)
 	other := testGeneration(t, s, "other")
@@ -246,7 +246,7 @@ func TestNativeRejectsDiscontinuousAndCorruptSources(t *testing.T) {
 	source := nativeWAV(t)
 	path := filepath.Join(t.TempDir(), "gap.m4a")
 	nativeOutput(t, "-i", source, "-af", "asetpts=PTS+gte(T\\,2)*10/TB", "-c:a", "aac", path)
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	file, err := os.Open(path)
 	if err != nil {

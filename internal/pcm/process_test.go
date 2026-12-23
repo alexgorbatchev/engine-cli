@@ -61,7 +61,7 @@ func TestCancellationWithDescendantHoldingOutput(t *testing.T) {
 	t.Setenv("PCM_HELPER_MODE", "launcher")
 	started := filepath.Join(t.TempDir(), "descendant")
 	t.Setenv("PCM_HELPER_STARTED", started)
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	program, err := os.Executable()
 	if err != nil {
@@ -108,7 +108,7 @@ func TestDirectChildOutputBudgetAndWait(t *testing.T) {
 	}{{"output", 9, nil}, {"output", 8, ErrTimeline}, {"error", 8, ErrDecode}} {
 		t.Run(fmt.Sprintf("%s-%d", tt.mode, tt.limit), func(t *testing.T) {
 			t.Setenv("PCM_HELPER_MODE", tt.mode)
-			s := New()
+			s := New("")
 			t.Cleanup(s.Close)
 			program, err := os.Executable()
 			if err != nil {
@@ -131,7 +131,7 @@ func TestDirectChildCancellation(t *testing.T) {
 	t.Setenv("PCM_HELPER_MODE", "wait")
 	started := filepath.Join(t.TempDir(), "started")
 	t.Setenv("PCM_HELPER_STARTED", started)
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	program, err := os.Executable()
 	if err != nil {
@@ -152,7 +152,7 @@ func TestCancelledBeforeStartDoesNotReportMissingDecoder(t *testing.T) {
 	t.Setenv("PCM_HELPER_MODE", "wait")
 	started := filepath.Join(t.TempDir(), "started")
 	t.Setenv("PCM_HELPER_STARTED", started)
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	program, err := os.Executable()
 	if err != nil {
@@ -206,7 +206,7 @@ func TestTeardownCancelsAndJoinsActiveChild(t *testing.T) {
 			t.Setenv("PCM_HELPER_MODE", "wait")
 			started := filepath.Join(t.TempDir(), "started")
 			t.Setenv("PCM_HELPER_STARTED", started)
-			s := New()
+			s := New("")
 			t.Cleanup(s.Close)
 			program, err := os.Executable()
 			if err != nil {
@@ -246,7 +246,7 @@ func TestTeardownCancelsAndJoinsActiveChild(t *testing.T) {
 }
 
 func TestDecoderStartAndClosedFile(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	g := testGeneration(t, s, "library")
 	s.program = filepath.Join(t.TempDir(), "absent")

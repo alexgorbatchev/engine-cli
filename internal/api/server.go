@@ -52,6 +52,8 @@ type Config struct {
 	ToolLatestVersion func(context.Context, string) (string, error)
 	HarnessProbe      func(context.Context, string) acquire.HarnessObservation
 	FFmpegProbe       func(context.Context) acquire.DependencyContext
+	// FFmpeg is the absolute path of the program that decodes playback. Empty uses PATH.
+	FFmpeg string
 }
 
 type Server struct {
@@ -135,7 +137,7 @@ func New(config Config) (*Server, error) {
 	s.libraries = make(map[string]openedLibrary)
 	s.pcm = config.pcm
 	if s.pcm == nil {
-		s.pcm = pcm.New()
+		s.pcm = pcm.New(config.FFmpeg)
 		s.ownsPCM = true
 		s.config.pcm = s.pcm
 	}

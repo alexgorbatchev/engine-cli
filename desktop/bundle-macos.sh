@@ -17,6 +17,7 @@ esac
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 bundle_parent="$PWD/.dist/companion-macos"
 mkdir -p "$bundle_parent"
+decoder="$(bash desktop/ffmpeg-macos.sh "$bundle_parent/ffmpeg")"
 stage="$(mktemp -d "$bundle_parent/stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Engine Companion.app"
@@ -40,9 +41,16 @@ else
   cp "$bundle_parent/target/release/engine-companion" "$executables/"
   go build -ldflags "-s -w" -o "$executables/engine-cli" ./cmd/engine-cli
 fi
+cp "$decoder" "$executables/ffmpeg"
+[[ "$(xcrun lipo -archs "$executables/ffmpeg")" == "$(xcrun lipo -archs "$executables/engine-companion")" ]]
+if otool -L "$executables/ffmpeg" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib|/System/Library)/'; then
+  echo "The bundled FFmpeg needs a library that other Macs may not have." >&2
+  exit 1
+fi
 version="$("$executables/engine-companion" --version)"
 cp LICENSE "$resources/EngineCLI-LICENSE.txt"
 cp desktop/assets/OFL.txt "$resources/JetBrainsMono-LICENSE.txt"
+cp "$(dirname "$decoder")"/FFmpeg-*.txt "$resources/"
 
 iconset="$stage/EngineCompanion.iconset"
 mkdir "$iconset"
@@ -69,13 +77,20 @@ plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$version" "$plist"
 
 if "$release"; then
-  codesign --force --options runtime --timestamp --sign "$ENGINE_COMPANION_SIGNING_IDENTITY" "$executables/engine-cli"
+  for program in ffmpeg engine-cli; do
+    codesign --force --options runtime --timestamp --sign "$ENGINE_COMPANION_SIGNING_IDENTITY" "$executables/$program"
+  done
   codesign --force --options runtime --timestamp --sign "$ENGINE_COMPANION_SIGNING_IDENTITY" "$bundle"
 else
+  codesign --force --sign - "$executables/ffmpeg"
   codesign --force --sign - "$executables/engine-cli"
   codesign --force --sign - "$bundle"
 fi
 codesign --verify --deep --strict "$bundle"
+# The signed decoder must work with the empty environment and piped file Engine CLI gives it.
+env -i "$executables/ffmpeg" -v error -nostdin -protocol_whitelist fd -i fd: -map 0:a:0 \
+  -af aresample=48000:out_sample_fmt=flt:out_chlayout=stereo -c:a pcm_f32le -f framecrc pipe:1 \
+  < /System/Library/Sounds/Ping.aiff | grep -q '^0, '
 if "$release"; then
   release_dir="$bundle_parent/release-$version"
   mkdir "$release_dir"

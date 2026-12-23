@@ -11,8 +11,12 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/fileidentity"
 )
 
-func New() *Store {
-	s := &Store{program: "ffmpeg", items: make(map[string]*generation), stop: make(chan struct{})}
+// New decodes with the FFmpeg at program, or with the one on PATH when it is empty.
+func New(program string) *Store {
+	if program == "" {
+		program = "ffmpeg"
+	}
+	s := &Store{program: program, items: make(map[string]*generation), stop: make(chan struct{})}
 	s.janitor.Add(1)
 	go func() {
 		defer s.janitor.Done()

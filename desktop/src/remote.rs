@@ -16,6 +16,10 @@ use std::{
     time::Duration,
 };
 
+/// The hosted account service this needs is not public yet, so released packages
+/// leave remote access out. Build with `--features remote-access` to work on it.
+pub(crate) const ENABLED: bool = cfg!(feature = "remote-access");
+
 const POLL: Duration = Duration::from_secs(2);
 /// How soon this app notices that the account removed the laptop.
 const REFRESH: Duration = Duration::from_secs(60);
@@ -260,7 +264,7 @@ impl Desktop {
         else {
             return;
         };
-        if self.required() || self.dependency.is_err() || self.installing {
+        if !ENABLED || self.required() || self.dependency.is_err() || self.installing {
             return;
         }
         self.remote.busy = true;

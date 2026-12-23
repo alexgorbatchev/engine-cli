@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -19,7 +21,7 @@ import (
 
 func newCompanionCommand() *cobra.Command {
 	var port int
-	var origin, statePath string
+	var origin, statePath, ffmpeg string
 	var libraries []string
 	var browse apiBrowseFlags
 	var requiredProtocol int
@@ -36,6 +38,12 @@ func newCompanionCommand() *cobra.Command {
 			if len(libraries) == 0 {
 				return errors.New("specify at least one existing library with --library")
 			}
+			if ffmpeg != "" {
+				info, err := os.Stat(ffmpeg)
+				if err != nil || !filepath.IsAbs(ffmpeg) || !info.Mode().IsRegular() {
+					return errors.New("--ffmpeg must be the full path of an FFmpeg program")
+				}
+			}
 			if statePath == "" {
 				var err error
 				statePath, err = state.DefaultPath()
@@ -43,7 +51,7 @@ func newCompanionCommand() *cobra.Command {
 					return err
 				}
 			}
-			config := api.Config{LibraryDir: libraries[0], LibraryPaths: libraries, StatePath: statePath}
+			config := api.Config{LibraryDir: libraries[0], LibraryPaths: libraries, StatePath: statePath, FFmpeg: ffmpeg}
 			browse.apply(cmd, &config)
 			return serveCompanion(cmd.Context(), config, port, origin, desktopVersion, cmd.InOrStdin(), cmd.OutOrStdout())
 		},
@@ -54,6 +62,7 @@ func newCompanionCommand() *cobra.Command {
 	command.Flags().StringVar(&statePath, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
 	command.Flags().IntVar(&requiredProtocol, "require-protocol", 0, "Require this companion protocol major before opening libraries")
 	command.Flags().StringVar(&desktopVersion, "desktop-version", "", "Version of the controlling desktop application")
+	command.Flags().StringVar(&ffmpeg, "ffmpeg", "", "Full path of the FFmpeg that decodes playback (default: ffmpeg on PATH)")
 	browse.register(command)
 	command.AddCommand(&cobra.Command{
 		Use: "version", Short: "Report companion compatibility without opening a library",

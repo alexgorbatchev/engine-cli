@@ -33,7 +33,7 @@ func testGeneration(t *testing.T, s *Store, owner string) *generation {
 }
 
 func TestStoreScopeMutationAndExpiry(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	g := testGeneration(t, s, "library-a")
 	if _, err := s.Metadata(t.Context(), "library-b", g.metadata.ID); !errors.Is(err, ErrMissing) {
@@ -57,7 +57,7 @@ func TestStoreScopeMutationAndExpiry(t *testing.T) {
 }
 
 func TestStoreBoundsAndCancellation(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	var generations []*generation
 	for range maxGenerations {
@@ -105,7 +105,7 @@ func TestStoreBoundsAndCancellation(t *testing.T) {
 }
 
 func TestObservedReplacement(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	g := testGeneration(t, s, "library")
 	path := g.file.Name()
@@ -131,7 +131,7 @@ func TestObservedReplacement(t *testing.T) {
 }
 
 func TestInvalidWindowsAndSources(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	for _, request := range []struct {
 		start int64
@@ -171,7 +171,7 @@ func TestSourceExtentRejectsConflictingObservations(t *testing.T) {
 }
 
 func TestCreateRejectsClosedFileAndClosedStore(t *testing.T) {
-	s := New()
+	s := New("")
 	t.Cleanup(s.Close)
 	g := testGeneration(t, s, "library")
 	if err := g.file.Close(); err != nil {
