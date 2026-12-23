@@ -2,7 +2,6 @@ package api
 
 import (
 	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -46,7 +45,7 @@ func TestAPIIntakeLifetimeChild(t *testing.T) {
 func TestAPIIntakeRestoreRefusesForeignServiceBeforeHistory(t *testing.T) {
 	s, library := testAPI(t)
 	s.config.NoBackup = false
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := waitContext(t)
 	defer cancel()
 	queue, err := intake.Open(ctx, library)
 	if err != nil {

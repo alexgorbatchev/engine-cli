@@ -57,6 +57,16 @@ func requestAPI(t *testing.T, s http.Handler, method, path, body string) *httpte
 // jobReportMargin leaves time to report an unfinished job before go test times out.
 const jobReportMargin = 5 * time.Second
 
+// waitContext bounds a wait for background work by the go test deadline, so a
+// slow machine never fails it and a stuck wait is still reported by its test.
+func waitContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	if deadline, bounded := t.Deadline(); bounded {
+		return context.WithDeadline(t.Context(), deadline.Add(-jobReportMargin))
+	}
+	return context.WithCancel(t.Context())
+}
+
 func awaitAPIJob(t *testing.T, s http.Handler, id string) map[string]any {
 	t.Helper()
 	// Jobs sync every snapshot and history write, so parallel test packages

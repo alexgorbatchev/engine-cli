@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -64,7 +63,7 @@ func testAPIIntakeRestoreJoinsActualImport(t *testing.T, s *Server, lib string) 
 	if _, err := writer.ExecContext(t.Context(), "UPDATE Track SET title=title"); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := waitContext(t)
 	defer cancel()
 	importBody := mustJSON(t, intakeImport{ID: 1, PlanToken: review.PlanToken})
 	restoreBody := mustJSON(t, map[string]string{"path": snapshot.Path})

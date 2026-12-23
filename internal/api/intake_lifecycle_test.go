@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -81,7 +80,7 @@ func testIntakeRestoreStopsBeforeScheduler(t *testing.T, direct bool) {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := waitContext(t)
 	defer cancel()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
@@ -140,7 +139,7 @@ func testIntakeRestoreStopsBeforeScheduler(t *testing.T, direct bool) {
 
 func waitIntakeItem(t *testing.T, service *intake.Service, id int64, status string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := waitContext(t)
 	defer cancel()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
