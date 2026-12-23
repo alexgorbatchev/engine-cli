@@ -27,8 +27,8 @@ const (
 // 1.12.1 is the first release whose quality verdict (meets_minimum and
 // low_quality_reasons) applies the 145 kbps Opus floor, which nominal 160 kbps
 // VBR reaches, on top of the measured cutoff; 1.12.0 compared Opus averages
-// with 160 kbps. Tag Track 1.2.0 is the first that can update tags without an
-// online lookup.
+// with 160 kbps. Tag Track 1.6.0 is the first that reports how an
+// online lookup ended, so a file name is never mistaken for a match.
 type requirement struct {
 	minVersion string
 	repo       string
@@ -43,7 +43,7 @@ var requirements = map[string]requirement{
 	agentAskTool:  {minVersion: "2.0.0", repo: "agent-ask-cli", binary: agentAskExecutable},
 	"fetch-track": {minVersion: "1.12.1", repo: "fetch-track-cli"},
 	"fetch-mix":   {minVersion: "2.1.4", repo: "fetch-mix-cli"},
-	"tag-track":   {minVersion: "1.2.0", repo: "tag-track-cli"},
+	"tag-track":   {minVersion: "1.6.0", repo: "tag-track-cli"},
 }
 
 // UseManagedTools selects satisfying external or managed releases at startup.

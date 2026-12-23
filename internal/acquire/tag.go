@@ -14,6 +14,15 @@ const (
 	LookupReplace = "replace"
 )
 
+// Outcomes of an online lookup, as Tag Track reports them. Only LookupAudio and
+// LookupText identified the file; the other two carry values from its file name.
+const (
+	LookupAudio   = "audio"
+	LookupText    = "text"
+	LookupNoMatch = "no_match"
+	LookupFailed  = "failed"
+)
+
 type TagOptions struct {
 	// Lookup is LookupReplace to replace untouched fields with an online match.
 	Lookup          string  `json:"lookup"`
@@ -110,7 +119,16 @@ type TagMetadata struct {
 	Source         string    `json:"source"`
 	AudioSourceURL string    `json:"audioSourceUrl,omitempty"`
 	FetchedAt      time.Time `json:"fetchedAt,omitempty"`
+	// Lookup is how an online lookup ended; it is empty when none ran.
+	Lookup string `json:"lookup,omitempty"`
 }
+
+// Identified reports whether an online lookup matched the file, rather than
+// falling back to its file name.
+func (m *TagMetadata) Identified() bool {
+	return m != nil && m.Lookup != LookupNoMatch && m.Lookup != LookupFailed
+}
+
 type TagFile struct {
 	InputFile  string       `json:"input_file"`
 	OutputFile string       `json:"output_file,omitempty"`

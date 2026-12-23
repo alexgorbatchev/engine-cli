@@ -27,11 +27,11 @@ func TestLookupTagsReviewsExactFieldsAndLeavesAudioAlone(t *testing.T) {
 	}
 	defer d.Close()
 	if _, err := d.Exec(`UPDATE Track SET path='one.mp3', title='Night Drive', artist='DJ One', album='   ', genre='Library genre' WHERE id=1;
-		INSERT INTO Track(id,title,artist,path) VALUES (2,'Another Track','DJ Two','two.mp3'), (3,'Different version','DJ Three','three.mp3'), (4,'Missing audio','DJ Four','four.mp3');
+		INSERT INTO Track(id,title,artist,path) VALUES (2,'Another Track','DJ Two','two.mp3'), (3,'Different version','DJ Three','three.mp3'), (4,'Missing audio','DJ Four','four.mp3'), (6,'Unknown tune','DJ Six','six.mp3'), (7,'Unanswered tune','DJ Seven','seven.mp3');
 		INSERT INTO PlaylistEntity(listId,trackId,databaseUuid) SELECT 1,originTrackId,originDatabaseUuid FROM Track WHERE id=2`); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"one.mp3", "two.mp3", "three.mp3"} {
+	for _, name := range []string{"one.mp3", "two.mp3", "three.mp3", "six.mp3", "seven.mp3"} {
 		if err := os.WriteFile(filepath.Join(lib, name), []byte("original audio bytes"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +49,7 @@ func TestLookupTagsReviewsExactFieldsAndLeavesAudioAlone(t *testing.T) {
 			return nil, err
 		}
 		defer conn.Close()
-		meta := map[string]string{"source": "MusicBrainz", "genre": "House", "releaseYear": "2024", "album": "First EP"}
+		meta := map[string]string{"source": "MusicBrainz", "genre": "House", "releaseYear": "2024", "album": "First EP", "lookup": "text"}
 		switch filepath.Base(args[len(args)-1]) {
 		case "one.mp3":
 			meta["title"], meta["artist"] = " NIGHT  DRIVE ", "DJ One"
@@ -57,14 +57,19 @@ func TestLookupTagsReviewsExactFieldsAndLeavesAudioAlone(t *testing.T) {
 			meta["title"], meta["artist"], meta["album"] = "Another Track", "DJ Two", "Second EP"
 		case "three.mp3":
 			meta["title"], meta["artist"] = "Different version (Remix)", "DJ Three"
+		// Tag Track fills these from the file name, so the title and artist agree without any match.
+		case "six.mp3":
+			meta["title"], meta["artist"], meta["lookup"] = "Unknown tune", "DJ Six", "no_match"
+		case "seven.mp3":
+			meta["title"], meta["artist"], meta["lookup"] = "Unanswered tune", "DJ Seven", "failed"
 		default:
 			t.Errorf("unexpected media path: %v", args)
 		}
 		return mustJSON(t, map[string]any{"status": "success", "results": []any{map[string]any{"status": "success", "metadata": meta, "dry_run": true}}}), nil
 	}
-	job := runAPIJob(t, s, "track.metadata.lookup", `{"track_ids":[2,1,3,4,5]}`)
+	job := runAPIJob(t, s, "track.metadata.lookup", `{"track_ids":[2,1,3,4,5,6,7]}`)
 	rows := job["result"].(map[string]any)["tracks"].([]any)
-	for index, status := range []string{"matched", "matched", "no_match", "file_unavailable", "track_missing"} {
+	for index, status := range []string{"matched", "matched", "no_match", "file_unavailable", "track_missing", "no_match", "lookup_failed"} {
 		if row := rows[index].(map[string]any); row["status"] != status {
 			t.Fatalf("row %d: %+v", index, row)
 		}

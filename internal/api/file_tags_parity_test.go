@@ -80,6 +80,9 @@ func TestFileTagsLoosePathsLookupProbeCoversAndFilesScopeUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	unknownPath, unansweredPath := filepath.Join(looseDir, "unknown.flac"), filepath.Join(looseDir, "unanswered.flac")
+	unidentified := map[string]string{unknownPath: acquire.LookupNoMatch, unansweredPath: acquire.LookupFailed}
+
 	s.config.ToolRunner = func(_ context.Context, tool string, args ...string) ([]byte, error) {
 		switch tool {
 		case "ffmpeg":
@@ -113,7 +116,10 @@ func TestFileTagsLoosePathsLookupProbeCoversAndFilesScopeUndo(t *testing.T) {
 			return []byte(`{"status":"success","results":[{"status":"success","inspection":{"title":"Before","artist":"Artist","raw_tags":{"publisher":"Kompakt","composer":"J. Doe","remixer":"Dub","track":"4","album_artist":"VA"}}}]}`), nil
 		}
 		if slices.Contains(args, "--dry-run") {
-			return []byte(`{"status":"success","results":[{"status":"success","dry_run":true,"metadata":{"title":"Looked Up","artist":"Artist","album":"EP","genre":"Techno","releaseDate":"2024","source":"MusicBrainz"}}]}`), nil
+			if outcome, ok := unidentified[args[len(args)-1]]; ok {
+				return []byte(`{"status":"success","results":[{"status":"success","dry_run":true,"metadata":{"title":"file name","source":"Filename Fallback","lookup":"` + outcome + `"}}]}`), nil
+			}
+			return []byte(`{"status":"success","results":[{"status":"success","dry_run":true,"metadata":{"title":"Looked Up","artist":"Artist","album":"EP","genre":"Techno","releaseDate":"2024","source":"MusicBrainz","lookup":"text"}}]}`), nil
 		}
 		outIdx := slices.Index(args, "--out-dir")
 		ext := filepath.Ext(args[len(args)-1])
@@ -155,13 +161,29 @@ func TestFileTagsLoosePathsLookupProbeCoversAndFilesScopeUndo(t *testing.T) {
 	}
 
 	// 3. track.tags.lookup is a read-only online lookup (works while Desktop runs, writes nothing).
-	lookupRes, lookupHist, err := s.RunOperation(ctx, "track.tags.lookup", json.RawMessage(`{"paths":[`+jsonString(t, loosePath)+`]}`))
+	lookupRes, lookupHist, err := s.RunOperation(ctx, "track.tags.lookup", json.RawMessage(`{"paths":[`+jsonString(t, loosePath)+`,`+jsonString(t, unknownPath)+`,`+jsonString(t, unansweredPath)+`]}`))
 	if err != nil || lookupHist != "" {
 		t.Fatalf("track.tags.lookup failed: %v hist=%q", err, lookupHist)
 	}
 	lookupBatch := lookupRes.(*MediaBatchResult)
-	if lookupBatch.Succeeded != 1 {
+	if lookupBatch.Succeeded != 3 {
 		t.Fatalf("unexpected lookup batch: %+v", lookupBatch)
+	}
+	looked := func(index int) acquire.TagMetadata {
+		return *lookupBatch.Results[index]["result"].(*acquire.TagResult).Results[0].Metadata
+	}
+	if match := looked(0); match.Lookup != acquire.LookupText || match.Title != "Looked Up" {
+		t.Fatalf("a match must keep its values and how it was found: %+v", match)
+	}
+	// Values from the file name are not suggestions, so a file no service identified reports only its outcome.
+	for index, outcome := range map[int]string{1: acquire.LookupNoMatch, 2: acquire.LookupFailed} {
+		if got := looked(index); got != (acquire.TagMetadata{Lookup: outcome}) {
+			t.Fatalf("unidentified file: got %+v, want only %q", got, outcome)
+		}
+	}
+	single, _, err := s.RunOperation(ctx, "track.tags.lookup", json.RawMessage(`{"path":`+jsonString(t, unknownPath)+`}`))
+	if err != nil || *single.(*acquire.TagResult).Results[0].Metadata != (acquire.TagMetadata{Lookup: acquire.LookupNoMatch}) {
+		t.Fatalf("single unidentified file: %+v, %v", single, err)
 	}
 
 	// 4. track.tags.edit on a loose file succeeds while Desktop runs, with IncludesCollection=false and ScopeFiles history.

@@ -168,7 +168,11 @@ func lookupTagRow(ctx context.Context, client acquire.Client, library string, id
 		return row
 	}
 	metadata := result.Results[0].Metadata
-	if metadata == nil || strings.TrimSpace(metadata.Source) == "" || strings.Contains(strings.ToLower(metadata.Source), "filename fallback") ||
+	if metadata != nil && metadata.Lookup == acquire.LookupFailed {
+		row.Status = "lookup_failed"
+		return row
+	}
+	if !metadata.Identified() || strings.TrimSpace(metadata.Source) == "" ||
 		lookupTagName(metadata.Title) != lookupTagName(trackRow.Title.String) || lookupTagName(metadata.Artist) != lookupTagName(trackRow.Artist.String) {
 		return row
 	}

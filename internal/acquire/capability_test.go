@@ -63,7 +63,7 @@ func TestInspectToolNativeCapability(t *testing.T) {
 }
 
 func TestInspectToolReportsSupportedReleaseForMissingContract(t *testing.T) {
-	for tool, minimum := range map[string]string{"fetch-track": "1.12.1", "fetch-mix": "2.1.4", "tag-track": "1.2.0"} {
+	for tool, minimum := range map[string]string{"fetch-track": "1.12.1", "fetch-mix": "2.1.4", "tag-track": "1.6.0"} {
 		t.Run(tool, func(t *testing.T) {
 			client := Client{Runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name != tool {

@@ -176,8 +176,10 @@ func (s *Server) precheckAudioPath(path string) error {
 	return nil
 }
 
-// tagLookupItem runs a read-only online lookup via tag-track --dry-run and
-// returns per-field suggestions without modifying any file.
+// lookupTagSelection runs a read-only online lookup via tag-track --dry-run and
+// returns per-field suggestions without modifying any file. A file the lookup
+// did not identify keeps only its outcome: Tag Track fills the other fields
+// from the file name, which is not a suggestion.
 func (s *Server) lookupTagSelection(ctx context.Context, p mediaSelection, opts acquire.TagOptions) (any, error) {
 	opts.Lookup = acquire.LookupReplace
 	opts.DryRun = true
@@ -200,6 +202,9 @@ func (s *Server) lookupTagSelection(ctx context.Context, p mediaSelection, opts 
 			if classErr := track.ClassifyAudioPath(path); classErr != nil {
 				return nil, classErr
 			}
+		}
+		if err == nil && res.Results[0].Metadata != nil && !res.Results[0].Metadata.Identified() {
+			res.Results[0].Metadata = &acquire.TagMetadata{Lookup: res.Results[0].Metadata.Lookup}
 		}
 		return res, err
 	}
