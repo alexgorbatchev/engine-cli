@@ -146,16 +146,16 @@ func TestPruningALargeEpochSharesTheBusyWait(t *testing.T) {
 	defer timer.Stop()
 
 	now := fenceStart.Add(RequestRetention)
-	var attemptedCommit bool
+	var began, attemptedCommit time.Time
 	store.InjectRequestFault(func(point RequestFault) error {
 		if point == (RequestFault{Step: StepStartEpoch, Phase: FaultBeforeCommit}) {
-			attemptedCommit = true
+			attemptedCommit = time.Now()
 		}
 		return nil
 	})
-	began := time.Now()
+	began = time.Now()
 	epoch, err := store.StartEpoch(ctx, now)
-	waited := time.Since(began)
+	ended := time.Now()
 	store.InjectRequestFault(nil)
 	if releaseErr := <-released; releaseErr != nil {
 		t.Fatal(releaseErr)
@@ -163,13 +163,16 @@ func TestPruningALargeEpochSharesTheBusyWait(t *testing.T) {
 	if !busyStore(err) || epoch != (RequestEpoch{}) {
 		t.Fatalf("pruning behind a writer and reader: %v %v", epoch, err)
 	}
-	if !attemptedCommit {
+	if attemptedCommit.IsZero() {
 		t.Fatal("pruning did not reach the commit blocked by the reader")
 	}
-	// The busy handler may return before its budget expires. The writer's wait
-	// and reader's wait still share a single upper bound.
-	if waited > busyWait+2*time.Second {
-		t.Fatalf("pruning waited %s, want at most one busy timeout of %s", waited, busyWait)
+	// The commit may wait only for what the writer's hold and the deletion left
+	// of the budget. The deletion's own duration depends on the machine, so it
+	// is not bounded here. A fresh timeout at commit would wait 5s after the
+	// writer's 3s hold.
+	left := max(busyWait-attemptedCommit.Sub(began), 0)
+	if waited := ended.Sub(attemptedCommit); waited > left+2*time.Second {
+		t.Fatalf("the commit waited %s, want at most the %s left of one busy timeout", waited, left)
 	}
 	reader.run("ROLLBACK")
 	if rows, counted := countRequests(t, store); rows != 24000 || counted != rows {
