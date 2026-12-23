@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/alexgorbatchev/engine-cli/internal/testtemp"
 )
 
 func createDir(t *testing.T, parent, name string) string {
@@ -28,6 +30,7 @@ func createFile(t *testing.T, parent, name string) {
 
 func physicalTemp(t *testing.T) string {
 	t.Helper()
+	testtemp.UseDisk(t) // Browsing refuses system locations such as /dev/shm.
 	path, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

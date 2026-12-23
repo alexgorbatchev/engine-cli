@@ -6,12 +6,15 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/alexgorbatchev/engine-cli/internal/testtemp"
 )
 
 func TestLibraryRelocationAcrossFilesystemsAndUndo(t *testing.T) {
 	if info, err := os.Stat("/dev/shm"); err != nil || !info.IsDir() {
 		t.Skip("separate temporary filesystem is unavailable")
 	}
+	testtemp.UseDisk(t) // The destination is /dev/shm.
 	source, d, media := fixture(t)
 	if err := d.Close(); err != nil {
 		t.Fatal(err)

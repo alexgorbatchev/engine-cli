@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexgorbatchev/engine-cli/internal/testtemp"
 	"github.com/alexgorbatchev/godeps/v2"
 )
 
@@ -21,6 +22,10 @@ const manifestName = "manifest.json"
 // packageTimeout aborts a hanging package. Full-suite instrumentation on a busy
 // machine takes internal/api past go test's 10-minute default.
 const packageTimeout = 40 * time.Minute
+
+// scratchSpace is the free memory-backed space a complete run may need for
+// compiler and test scratch.
+const scratchSpace = 16 << 30
 
 type collection struct {
 	Source      string              `json:"source_sha256"`
@@ -90,20 +95,37 @@ func collect(ctx context.Context, output string, out io.Writer) (result string, 
 	}
 	// Keep fixtures out of the hidden coverage output hierarchy while retaining
 	// one owned directory for compiler and test scratch.
-	tmp, err := os.MkdirTemp("", "engine-cli-coverage-")
+	// An explicit TMPDIR wins over memory-backed scratch.
+	memory := ""
+	if os.Getenv("TMPDIR") == "" {
+		memory = memoryScratch("/dev/shm", scratchSpace)
+	}
+	tmp, err := os.MkdirTemp(memory, "engine-cli-coverage-")
 	if err != nil {
 		return "", err
 	}
-	cleanup := func() error { // Only the temporary directory created by this call.
-		dir := tmp
-		tmp = ""
-		if err := os.RemoveAll(dir); err != nil {
-			return fmt.Errorf("removing test scratch: %w", err)
+	scratch := []string{tmp}
+	cleanup := func() error { // Only the temporary directories created by this call.
+		directories := scratch
+		scratch = nil
+		var failed error
+		for _, dir := range directories {
+			if err := os.RemoveAll(dir); err != nil {
+				failed = errors.Join(failed, fmt.Errorf("removing test scratch: %w", err))
+			}
 		}
-		return nil
+		return failed
 	}
 	defer func() { resultErr = errors.Join(resultErr, cleanup()) }()
 	env := append(os.Environ(), "GOTMPDIR="+tmp, "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
+	if memory != "" {
+		disk, err := os.MkdirTemp("", "engine-cli-coverage-disk-")
+		if err != nil {
+			return "", err
+		}
+		scratch = append(scratch, disk)
+		env = append(env, testtemp.DiskVariable+"="+disk)
+	}
 	for key, value := range testEnvironment(runtime.GOOS) {
 		env = append(env, key+"="+value)
 	}

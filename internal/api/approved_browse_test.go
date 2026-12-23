@@ -10,6 +10,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/approvedbrowse"
 	"github.com/alexgorbatchev/engine-cli/internal/browsergrant"
+	"github.com/alexgorbatchev/engine-cli/internal/testtemp"
 )
 
 func TestStandaloneBrowseVerifiesLocalRequests(t *testing.T) {
@@ -126,6 +127,7 @@ func TestCompanionBrowseRequiresExplicitVerifiedScope(t *testing.T) {
 
 func browseFixture(t *testing.T) (*Server, string) {
 	t.Helper()
+	testtemp.UseDisk(t) // Browsing refuses system locations such as /dev/shm.
 	s, library := testAPI(t)
 	physical, err := filepath.EvalSymlinks(library)
 	if err != nil {
