@@ -17,6 +17,9 @@ func decodeRule(saved storedRule, loc *time.Location) (Rule, error) {
 	if f.ID == "" {
 		return Rule{}, invalid()
 	}
+	if f.Editor == "number" {
+		saved.Param = unpadNumbers(saved.Param)
+	}
 	r := Rule{Filter: f.ID, Value: saved.Param}
 	for _, c := range f.Conditions {
 		if operators[c.ID] == saved.Con {
@@ -93,6 +96,22 @@ func decodeRule(saved storedRule, loc *time.Location) (Rule, error) {
 		return Rule{}, invalid()
 	}
 	return r, nil
+}
+
+// unpadNumbers drops the leading zeros Desktop saves as typed and ignores when
+// it binds each number, so "0100 AND 0130" reads as "100 AND 130".
+func unpadNumbers(param string) string {
+	parts := strings.Split(param, " AND ")
+	for i, part := range parts {
+		if !digits.MatchString(part) {
+			continue
+		}
+		parts[i] = strings.TrimLeft(part, "0")
+		if parts[i] == "" {
+			parts[i] = "0"
+		}
+	}
+	return strings.Join(parts, " AND ")
 }
 func unescape(value string) (string, error) {
 	var result strings.Builder

@@ -45,6 +45,64 @@ func TestDesktopFixturesRoundTrip(t *testing.T) {
 		}
 	}
 }
+func TestDesktopPaddedNumbersStayEditable(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "fixturecapture", "testdata", "desktop-5.1.0-paths", "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Cases []struct{ Name, Rules string }
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]Rule{
+		"bpm-equal-padded":  {Filter: "bpm", Condition: "equal", Value: "120"},
+		"year-equal-padded": {Filter: "year", Condition: "equal", Value: "199"},
+		"bpm-range-padded":  {Filter: "bpm", Condition: "range", Value: "100", Upper: "130"},
+	}
+	if len(fixture.Cases) != len(want) {
+		t.Fatalf("cases=%d, want %d", len(fixture.Cases), len(want))
+	}
+	for _, c := range fixture.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			doc, saved, err := parse(c.Rules, "UTC")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rule := doc.Rules[0]
+			rule.OriginalIndex = nil
+			if rule != want[c.Name] {
+				t.Fatalf("rule=%+v, want %+v", rule, want[c.Name])
+			}
+			if got, err := updatedRules(c.Rules, doc); err != nil || got != c.Rules {
+				t.Fatalf("unchanged save rewrote the rules: %v\n%s", err, got)
+			}
+			doc.Rules = append(doc.Rules, Rule{Filter: "title", Condition: "contains", Value: "x"})
+			updated, err := updatedRules(c.Rules, doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, after, err := parse(updated, "UTC")
+			if err != nil || after.Rules[0] != saved.Rules[0] {
+				t.Fatalf("editing another rule changed the padded one: %v\n%s", err, updated)
+			}
+		})
+	}
+}
+
+func TestPaddedNumberBounds(t *testing.T) {
+	for param, want := range map[string]string{"000": "0", "0009999": "9999", "00010000": "", "0 1": "", "-01": "", "": ""} {
+		rule, err := decodeRule(storedRule{Col: "year", Con: "=", Param: param, Version: ruleVersion}, time.UTC)
+		if want == "" && err == nil || want != "" && (err != nil || rule.Value != want) {
+			t.Errorf("param %q: value=%q err=%v, want %q", param, rule.Value, err, want)
+		}
+	}
+	reversed := storedRule{Col: "year", Con: "BETWEEN", Param: "0200 AND 0100", Version: ruleVersion}
+	if _, err := decodeRule(reversed, time.UTC); err == nil {
+		t.Error("a reversed range was read as editable")
+	}
+}
 func TestRuleCatalogEncodesEveryCondition(t *testing.T) {
 	for _, f := range RuleCatalog().Filters {
 		for _, c := range f.Conditions {

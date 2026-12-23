@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "desktop": "5.1.0",
+  "ruleVersion": "2.20.0",
+  "runDates": [
+    "2026-12-23"
+  ],
+  "scope": "Desktop-written stored audio paths, and padded BPM and Year Smartlist rules with observed memberships",
+  "sources": {
+    "mainDatabaseSHA256": "83cdfb1619efb6c54e978802239bae643833d51365dc2e4b9380ff79ec627474",
+    "volumeDatabaseSHA256": "ae7420d33f08f240289d2f7b9f2c89e82f6dc22c0fa420d8c5d4ec36a1e4fcb2"
+  },
+  "trackValueEncoding": "SQLite storage type plus exact string data; TEXT data is base64, NULL has no data",
+  "libraries": [
+    {
+      "name": "main",
+      "parent": "the user's Music folder",
+      "storedPaths": [
+        {
+          "fixtureNumber": 1,
+          "path": "../Beside/beside-library.mp3"
+        },
+        {
+          "fixtureNumber": 2,
+          "path": "Music/in-library.mp3"
+        }
+      ]
+    },
+    {
+      "name": "volume",
+      "parent": "the root of a second writable volume",
+      "storedPaths": [
+        {
+          "fixtureNumber": 3,
+          "path": "../other-volume.mp3"
+        }
+      ]
+    }
+  ],
+  "tracks": [
+    {
+      "fixtureNumber": 1,
+      "fileName": "beside-library.mp3",
+      "values": {
+        "title": {
+          "type": "text",
+          "data": "Rml4dHVyZSBiZXNpZGUtbGlicmFyeQ=="
+        },
+        "artist": {
+          "type": "text",
+          "data": "Rml4dHVyZQ=="
+        },
+        "album": {
+          "type": "text",
+          "data": "UGF0aHM="
+        },
+        "genre": {
+          "type": "null"
+        },
+        "comment": {
+          "type": "null"
+        },
+        "label": {
+          "type": "null"
+        },
+        "bpmAnalyzed": {
+          "type": "real",
+          "data": "120.0"
+        },
+        "year": {
+          "type": "integer",
+          "data": "1999"
+        },
+        "length": {
+          "type": "integer",
+          "data": "60"
+        },
+        "rating": {
+          "type": "integer",
+          "data": "0"
+        },
+        "key": {
+          "type": "integer",
+          "data": "14"
+        },
+        "fileType": {
+          "type": "text",
+          "data": "bXAz"
+        },
+        "isAnalyzed": {
+          "type": "integer",
+          "data": "1"
+        },
+        "dateAdded": {
+          "type": "integer",
+          "data": "1797984000"
+        }
+      }
+    },
+    {
+      "fixtureNumber": 2,
+      "fileName": "in-library.mp3",
+      "values": {
+        "title": {
+          "type": "text",
+          "data": "Rml4dHVyZSBpbi1saWJyYXJ5"
+        },
+        "artist": {
+          "type": "text",
+          "data": "Rml4dHVyZQ=="
+        },
+        "album": {
+          "type": "text",
+          "data": "UGF0aHM="
+        },
+        "genre": {
+          "type": "null"
+        },
+        "comment": {
+          "type": "null"
+        },
+        "label": {
+          "type": "null"
+        },
+        "bpmAnalyzed": {
+          "type": "real",
+          "data": "120.0"
+        },
+        "year": {
+          "type": "integer",
+          "data": "1999"
+        },
+        "length": {
+          "type": "integer",
+          "data": "60"
+        },
+        "rating": {
+          "type": "integer",
+          "data": "0"
+        },
+        "key": {
+          "type": "integer",
+          "data": "6"
+        },
+        "fileType": {
+          "type": "text",
+          "data": "bXAz"
+        },
+        "isAnalyzed": {
+          "type": "integer",
+          "data": "1"
+        },
+        "dateAdded": {
+          "type": "integer",
+          "data": "1797984000"
+        }
+      }
+    },
+    {
+      "fixtureNumber": 3,
+      "fileName": "other-volume.mp3",
+      "values": {
+        "title": {
+          "type": "text",
+          "data": "Rml4dHVyZSBvdGhlci12b2x1bWU="
+        },
+        "artist": {
+          "type": "text",
+          "data": "Rml4dHVyZQ=="
+        },
+        "album": {
+          "type": "text",
+          "data": "UGF0aHM="
+        },
+        "genre": {
+          "type": "null"
+        },
+        "comment": {
+          "type": "null"
+        },
+        "label": {
+          "type": "null"
+        },
+        "bpmAnalyzed": {
+          "type": "real",
+          "data": "120.0"
+        },
+        "year": {
+          "type": "integer",
+          "data": "1999"
+        },
+        "length": {
+          "type": "integer",
+          "data": "60"
+        },
+        "rating": {
+          "type": "integer",
+          "data": "0"
+        },
+        "key": {
+          "type": "integer",
+          "data": "8"
+        },
+        "fileType": {
+          "type": "text",
+          "data": "bXAz"
+        },
+        "isAnalyzed": {
+          "type": "integer",
+          "data": "1"
+        },
+        "dateAdded": {
+          "type": "integer",
+          "data": "1797984000"
+        }
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "bpm-equal-padded",
+      "rules": "{\"match\":\"all\",\"rules\":[{\"col\":\"ROUND(bpmAnalyzed)\",\"con\":\"=\",\"param\":\"0120\",\"v\":\"2.20.0\"}],\"rv\":2}",
+      "expectedFixtureNumbers": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "name": "year-equal-padded",
+      "rules": "{\"match\":\"all\",\"rules\":[{\"col\":\"year\",\"con\":\"=\",\"param\":\"0199\",\"v\":\"2.20.0\"}],\"rv\":2}",
+      "expectedFixtureNumbers": []
+    },
+    {
+      "name": "bpm-range-padded",
+      "rules": "{\"match\":\"all\",\"rules\":[{\"col\":\"ROUND(bpmAnalyzed)\",\"con\":\"BETWEEN\",\"param\":\"0100 AND 0130\",\"v\":\"2.20.0\"}],\"rv\":2}",
+      "expectedFixtureNumbers": [
+        1,
+        2,
+        3
+      ]
+    }
+  ]
+}

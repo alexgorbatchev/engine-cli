@@ -15,7 +15,7 @@ import (
 )
 
 func TestDesktopMemberships(t *testing.T) {
-	for _, name := range []string{"desktop-5.1.0", "desktop-5.1.0-addendum"} {
+	for _, name := range []string{"desktop-5.1.0", "desktop-5.1.0-addendum", "desktop-5.1.0-paths"} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join("..", "fixturecapture", "testdata", name, "cases.json"))
 			if err != nil {

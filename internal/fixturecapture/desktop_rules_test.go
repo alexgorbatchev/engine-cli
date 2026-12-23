@@ -17,6 +17,7 @@ func TestCaptureDesktopWrittenRulesRoundTrip(t *testing.T) {
 	}{
 		{directory: "desktop-5.1.0", rules: 38},
 		{directory: "desktop-5.1.0-addendum", rules: 9},
+		{directory: "desktop-5.1.0-paths", rules: 3},
 	} {
 		t.Run(capture.directory, func(t *testing.T) {
 			assertDesktopRulesRoundTrip(t, filepath.Join("testdata", capture.directory, "cases.json"), capture.rules)
