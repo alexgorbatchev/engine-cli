@@ -82,7 +82,8 @@ impl Session {
                     &origin,
                     "--library",
                 ])
-                .arg(&library);
+                .arg(&library)
+                .args(service::decoder_args());
         })?;
         let ready: Ready = serde_json::from_str(&control.line()?)
             .map_err(|_| "Could not start remote access. Check for updates, then try again.")?;

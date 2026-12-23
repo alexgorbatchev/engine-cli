@@ -1,5 +1,6 @@
-// Package remoteaccess enrolls this computer with a remote access service and
-// keeps the credential and the approvals its owner gave here.
+// Package remoteaccess enrolls this computer with a remote access service, keeps
+// the credential and the approvals its owner gave here, and carries the requests
+// those approvals allow.
 package remoteaccess
 
 import (
@@ -17,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -77,12 +79,31 @@ type saved struct {
 
 func (s saved) key() ed25519.PrivateKey { return ed25519.NewKeyFromSeed(s.Seed) }
 
-// Access is one computer's relationship with one service. One caller uses it at a time.
+func (s *saved) approved(key string) (Library, bool) {
+	for _, library := range s.Libraries {
+		if library.Key == key {
+			return library, true
+		}
+	}
+	return Library{Key: key}, false
+}
+
+// Access is one computer's relationship with one service.
 type Access struct {
-	client     *client
-	path       string
+	client *client
+	path   string
+	timing timing
+
+	mu         sync.Mutex // held for one whole operation, including its requests
 	enrollment string
 	claimed    *Account
+	ended      bool // the service ended the enrollment and no Status has said so
+
+	// What Serve may share now. It has its own lock so that sharing can stop
+	// while an operation still waits for the service.
+	shareMu sync.Mutex
+	current *saved
+	changed chan struct{}
 }
 
 // Open prepares access for one hosted origin. It neither creates a credential nor contacts the service.
@@ -92,7 +113,69 @@ func Open(origin, stateDir string) (*Access, error) {
 		return nil, err
 	}
 	digest := sha256.Sum256([]byte(origin))
-	return &Access{client: client, path: filepath.Join(stateDir, "remote-access", hex.EncodeToString(digest[:16])+".json")}, nil
+	a := &Access{
+		client: client, path: filepath.Join(stateDir, "remote-access", hex.EncodeToString(digest[:16])+".json"),
+		timing: contractTiming, changed: make(chan struct{}),
+	}
+	state, _ := a.load() // Status reports an unreadable file. Nothing is shared until then.
+	a.share(state)
+	return a, nil
+}
+
+// share replaces what Serve may share. Unfinished enrollments share nothing.
+func (a *Access) share(state *saved) {
+	if state != nil && state.DeviceID == "" {
+		state = nil
+	}
+	a.shareMu.Lock()
+	defer a.shareMu.Unlock()
+	if old := a.current; old == state || (old != nil && state != nil &&
+		slices.Equal(old.Seed, state.Seed) && slices.Equal(old.Libraries, state.Libraries)) {
+		return
+	}
+	if state != nil {
+		state = &saved{Seed: slices.Clone(state.Seed), DeviceID: state.DeviceID, Libraries: slices.Clone(state.Libraries)}
+	}
+	a.current = state
+	close(a.changed)
+	a.changed = make(chan struct{})
+}
+
+// sharing returns what may be shared now, or nil, and a channel that closes when that changes.
+func (a *Access) sharing() (*saved, <-chan struct{}) {
+	a.shareMu.Lock()
+	defer a.shareMu.Unlock()
+	return a.current, a.changed
+}
+
+func (a *Access) approved(key string) (Library, bool) {
+	state, _ := a.sharing()
+	if state == nil {
+		return Library{Key: key}, false
+	}
+	return state.approved(key)
+}
+
+// reread follows approvals that another process on this computer saved.
+func (a *Access) reread() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, _ := a.load()
+	a.share(state)
+}
+
+// endedByService deletes the credential that the service refused. An operation
+// may have replaced it already, and that one stays.
+func (a *Access) endedByService(refused *saved) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.load()
+	if err != nil || state == nil || !slices.Equal(state.Seed, refused.Seed) {
+		a.share(state)
+		return
+	}
+	a.ended = true
+	_ = a.forget() // Sharing has stopped. Status finds a file that could not be deleted and asks again.
 }
 
 func (a *Access) load() (*saved, error) {
@@ -108,10 +191,15 @@ func (a *Access) load() (*saved, error) {
 }
 
 func (a *Access) save(ctx context.Context, state *saved) error {
-	return sidecar.WriteJSON(ctx, a.path, state)
+	if err := sidecar.WriteJSON(ctx, a.path, state); err != nil {
+		return err
+	}
+	a.share(state)
+	return nil
 }
 
 func (a *Access) forget() error {
+	a.share(nil)
 	a.enrollment, a.claimed = "", nil
 	if err := os.Remove(a.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -122,9 +210,15 @@ func (a *Access) forget() error {
 // Status asks the service whether this computer is still enrolled. A removed
 // computer deletes its credential. An unreachable service leaves it alone.
 func (a *Access) Status(ctx context.Context) (Status, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	state, err := a.load()
 	if err != nil {
 		return Status{}, err
+	}
+	if state == nil && a.ended {
+		a.ended = false
+		return Status{State: Removed, Reachable: true}, nil
 	}
 	if state == nil || (a.enrollment != "" && state.DeviceID == "") {
 		return Status{State: Off}, nil
@@ -188,6 +282,9 @@ func (a *Access) publish(ctx context.Context, state *saved) (Status, error) {
 
 // Enroll asks for a code that a signed-in browser can claim. Nothing is shared yet.
 func (a *Access) Enroll(ctx context.Context, name string) (Enrollment, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ended = false
 	for replaced := false; ; replaced = true {
 		state, err := a.load()
 		if err != nil {
@@ -228,6 +325,8 @@ func (a *Access) Enroll(ctx context.Context, name string) (Enrollment, error) {
 
 // Poll reports whether a browser claimed the code, and for which account.
 func (a *Access) Poll(ctx context.Context) (Status, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	state, err := a.load()
 	if err != nil {
 		return Status{}, err
@@ -256,6 +355,8 @@ func (a *Access) Poll(ctx context.Context) (Status, error) {
 // Approve shares libraries with the account that Poll reported. The approval is
 // saved here first, so a lost reply can never leave a library shared unknowingly.
 func (a *Access) Approve(ctx context.Context, accountID string, libraries []Library) (Status, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if len(libraries) == 0 {
 		return Status{}, ErrNoLibraries
 	}
@@ -296,6 +397,8 @@ func (a *Access) Approve(ctx context.Context, accountID string, libraries []Libr
 
 // SetLibraries replaces the approval. It takes effect here even when the service cannot be told yet.
 func (a *Access) SetLibraries(ctx context.Context, libraries []Library) (Status, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	state, err := a.load()
 	if err != nil {
 		return Status{}, err
@@ -313,6 +416,8 @@ func (a *Access) SetLibraries(ctx context.Context, libraries []Library) (Status,
 // Cancel ends a pending enrollment. An approval whose reply was lost may have
 // succeeded, so cancelling that one removes the computer instead.
 func (a *Access) Cancel(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	state, err := a.load()
 	if err != nil {
 		return err
@@ -321,7 +426,7 @@ func (a *Access) Cancel(ctx context.Context) error {
 		return nil
 	}
 	if len(state.Libraries) > 0 {
-		told, err := a.Remove(ctx)
+		told, err := a.remove(ctx)
 		if err == nil && !told {
 			return ErrUnreachable
 		}
@@ -336,6 +441,13 @@ func (a *Access) Cancel(ctx context.Context) error {
 // Remove deletes the credential here whatever the service answers. It reports
 // whether the service knows, because otherwise the account still lists this computer.
 func (a *Access) Remove(ctx context.Context) (told bool, err error) {
+	a.share(nil) // Sharing stops now, not when the service has answered.
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.remove(ctx)
+}
+
+func (a *Access) remove(ctx context.Context) (told bool, err error) {
 	state, err := a.load()
 	if err == nil && state != nil {
 		var reply struct{}

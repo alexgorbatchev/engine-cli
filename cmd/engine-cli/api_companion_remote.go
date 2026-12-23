@@ -6,27 +6,32 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/api"
+	"github.com/alexgorbatchev/engine-cli/internal/browsergrant"
 	"github.com/alexgorbatchev/engine-cli/internal/remoteaccess"
 	"github.com/alexgorbatchev/engine-cli/internal/state"
 	"github.com/spf13/cobra"
 )
 
 func newCompanionRemoteCommand() *cobra.Command {
-	var origin, statePath string
+	var origin, statePath, ffmpeg string
 	var libraries []string
 	command := &cobra.Command{
 		Use:   "remote",
-		Short: "Enroll this computer with a remote access service",
-		Long:  "Control this computer's enrollment with the account service of a hosted app. The desktop companion sends approvals through stdin and reads results from stdout.",
+		Short: "Share approved libraries through a remote access service",
+		Long:  "Enroll this computer with the account service of a hosted app and answer that account's requests for approved libraries. The desktop companion sends approvals through stdin and reads results from stdout. It connects out and opens no port.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if len(libraries) == 0 {
 				return errors.New("specify at least one existing library with --library")
+			}
+			if err := checkDecoder(ffmpeg); err != nil {
+				return err
 			}
 			if statePath == "" {
 				var err error
@@ -38,16 +43,27 @@ func newCompanionRemoteCommand() *cobra.Command {
 			if err != nil {
 				return errors.New("origin must be the exact HTTPS origin of the hosted app")
 			}
-			app, err := api.NewCompanionServer(api.Config{LibraryDir: libraries[0], LibraryPaths: libraries, StatePath: statePath})
+			app, err := api.NewCompanionServer(api.Config{LibraryDir: libraries[0], LibraryPaths: libraries, StatePath: statePath, FFmpeg: ffmpeg})
 			if err != nil {
 				return err
 			}
 			defer app.Close()
-			return serveCompanionRemote(cmd.Context(), access, app.CompanionLibraries(), cmd.InOrStdin(), cmd.OutOrStdout())
+			ctx, cancel := context.WithCancel(cmd.Context())
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				access.Serve(ctx, func(w http.ResponseWriter, r *http.Request, browser string, library remoteaccess.Library) {
+					app.ServeRemoteRequest(w, r, browser, browsergrant.Access{LibraryKey: library.Key, AllowEdits: library.AllowEdits})
+				})
+			}()
+			// The app must stay open until the last remote request has stopped.
+			defer func() { cancel(); <-served }()
+			return serveCompanionRemote(ctx, access, app.CompanionLibraries(), cmd.InOrStdin(), cmd.OutOrStdout())
 		},
 	}
 	command.Flags().StringVar(&origin, "origin", "", "Exact HTTPS origin of the hosted app")
 	command.Flags().StringArrayVar(&libraries, "library", nil, "Offer an existing library for approval; repeat for multiple paths")
+	command.Flags().StringVar(&ffmpeg, "ffmpeg", "", decoderFlagHelp)
 	command.Flags().StringVar(&statePath, "state-db", "", "Library preferences database; the credential is kept beside it")
 	return command
 }

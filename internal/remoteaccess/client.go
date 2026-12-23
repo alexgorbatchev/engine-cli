@@ -115,8 +115,12 @@ func (c *client) send(ctx context.Context, method, path string, header http.Head
 	if response.StatusCode == http.StatusOK && json.Unmarshal(data, reply) == nil {
 		return nil
 	}
+	return refusal(response.StatusCode, data)
+}
+
+func refusal(status int, data []byte) Failure {
 	var refused struct{ Error struct{ Code string } }
-	if response.StatusCode >= 400 && response.StatusCode < 500 && json.Unmarshal(data, &refused) == nil && failureCode.MatchString(refused.Error.Code) {
+	if status >= 400 && status < 500 && json.Unmarshal(data, &refused) == nil && failureCode.MatchString(refused.Error.Code) {
 		return Failure(refused.Error.Code)
 	}
 	return ErrUnreachable

@@ -32,8 +32,9 @@
 
 - `engine-cli api companion remote --origin <https-origin> --library <path>`
 
-  Enroll this computer with the account service of a hosted app, for use from other devices. Launch it as a desktop child process and keep its stdin and stdout private. It opens no listener. The `ready` event lists the libraries that can be approved. Send `status`, `enroll`, `poll`, `approve`, `libraries`, `cancel` or `remove` as one JSON object per line. Approve only after the person confirms the account that `poll` returned. The private key stays in a file beside the state database and never appears in output. Use the [remote access contract](https://github.com/alexgorbatchev/engine-cli/blob/main/docs/companion-remote-access.md) for messages and error codes.
+  Enroll this computer with the account service of a hosted app and answer that account's requests for approved libraries. Launch it as a desktop child process and keep its stdin and stdout private. It connects out and opens no listener. Closing stdin stops remote use and keeps the enrollment. The `ready` event lists the libraries that can be approved. Send `status`, `enroll`, `poll`, `approve`, `libraries`, `cancel` or `remove` as one JSON object per line. Approve only after the person confirms the account that `poll` returned. The private key stays in a file beside the state database and never appears in output. Use the [remote access contract](https://github.com/alexgorbatchev/engine-cli/blob/main/docs/companion-remote-access.md) for messages and error codes.
 
+  - `--ffmpeg` (string; default ``) sets the full path of the FFmpeg that decodes playback. Without it, `ffmpeg` on `PATH` is used.
   - `--library` (stringArray; default `[]`) offers an existing library for approval. Required and repeatable.
   - `--origin` (string; default ``) sets the exact HTTPS origin of the hosted app. Required.
   - `--state-db` (string; default ``) overrides the library preferences database. The credential is kept beside it.

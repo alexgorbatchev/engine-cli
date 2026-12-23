@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/netip"
@@ -58,6 +60,17 @@ func (s *Server) CompanionHandler(addr netip.AddrPort, origin string) (*Companio
 		access.libraryOpen = func(key string) bool { return s.companionLibrary(key).server != nil }
 	}
 	return access, err
+}
+
+// ServeRemoteRequest answers one request that a remote access service relayed.
+// The caller names the library and access from an approval given on this
+// computer. The browser label keeps one signed-in browser's jobs and playback
+// apart from every other session, and stays the same when it reconnects.
+func (s *Server) ServeRemoteRequest(w http.ResponseWriter, r *http.Request, browser string, access browsergrant.Access) {
+	digest := sha256.Sum256([]byte("remote\n" + browser + "\n" + access.LibraryKey))
+	session := browsergrant.Session{ID: "remote-" + hex.EncodeToString(digest[:]), Access: access, Context: r.Context()}
+	ctx := context.WithValue(r.Context(), companionSessionKey{}, session)
+	s.companionLibraryRequest(companionResponse{ResponseWriter: w, ctx: ctx}, r.WithContext(ctx), session)
 }
 
 func (s *Server) companionLibrary(key string) openedLibrary {

@@ -1,6 +1,6 @@
 ---
 created_on: 2026-10-25 08:41
-last_modified: 2026-11-17 16:18
+last_modified: 2026-12-23 08:00
 status: current
 ---
 
@@ -206,7 +206,7 @@ The overview's library-count supplement reviews committed CLI `deebcfb055d6356bb
 
 The [overview](overview.html) documents the paired companion ingress at committed CLI `37feed453bec63a3b828619d9c5b3739f04e31a6`. An optional Engine CLI child runs on the library owner's device. The desktop controller approves and revokes in-memory grants over private process pipes. The browser uses the loopback listener with the approved origin and library grant. Existing Engine CLI ownership covers collection reads, audio, protected rating edits and reviewed Undo. The hosted asset server stays outside the library data path.
 
-Remote enrollment is a separate child, `engine-cli api companion remote`, controlled over the same kind of private pipes. It opens no listener. `internal/remoteaccess` owns the device key and the approvals in one private file for each hosted origin beside the state database, and calls the account service over HTTPS. It reads no library content and writes none. The [contract](../../companion-remote-access.md) covers its messages and how it ends.
+Remote enrollment is a separate child, `engine-cli api companion remote`, controlled over the same kind of private pipes. It opens no listener. `internal/remoteaccess` owns the device key and the approvals in one private file for each hosted origin beside the state database, and calls the account service over HTTPS. While enrolled, it also keeps one outbound WebSocket and answers the relayed requests through the same scoped library handler as pairing. Existing Engine CLI ownership of reads, protected edits, jobs and Undo is unchanged. Job identity comes from the browser session and library, so it survives a reconnect. The [contract](../../companion-remote-access.md) covers its messages and how it ends.
 
 Companion startup leaves standalone intake and library discovery preferences under their existing owners. A two-library test verifies that already enrolled queues resume in standalone startup and remain untouched by the companion at committed CLI `a44588d41e91d1d0e6dd125cb8711b173a6ada81`.
 

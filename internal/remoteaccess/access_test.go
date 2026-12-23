@@ -13,7 +13,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/coder/websocket"
 )
 
 // The hosted service tests this same vector. Change both together.
@@ -72,10 +75,12 @@ type service struct {
 	refuse   string // answer this action with refuseAs
 	refuseAs string
 	status   int
+	mu       sync.Mutex
+	laptops  chan *websocket.Conn
 }
 
 func startService(t *testing.T) *service {
-	s := &service{t: t, keys: map[string]string{}, status: http.StatusOK}
+	s := &service{t: t, keys: map[string]string{}, status: http.StatusOK, laptops: make(chan *websocket.Conn, 8)}
 	s.server = httptest.NewServer(http.HandlerFunc(s.handle))
 	t.Cleanup(s.server.Close)
 	return s
@@ -88,6 +93,8 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"challenge": "once"})
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.calls = append(s.calls, action)
 	sent := r.Header.Get("Engine-Device-Key")
 	public, _ := base64.RawURLEncoding.DecodeString(sent)
@@ -133,6 +140,14 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch action {
+		case "connect":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				s.t.Error(err)
+				return
+			}
+			s.laptops <- conn
+			return
 		case "self":
 			reply = map[string]any{"device_id": "device-1", "name": "Renamed laptop", "account": s.account, "libraries": s.shared}
 		case "libraries":
@@ -153,6 +168,8 @@ func (s *service) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *service) removeAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for key := range s.keys {
 		s.keys[key] = "removed"
 	}

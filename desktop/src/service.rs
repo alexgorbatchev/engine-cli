@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsString,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
@@ -253,6 +254,13 @@ fn bundled_decoder(engine: &Path) -> Option<PathBuf> {
     (cfg!(target_os = "macos") && path.is_absolute() && path.is_file()).then_some(path)
 }
 
+/// Names the bundled FFmpeg for a process that decodes playback.
+pub(crate) fn decoder_args() -> Vec<OsString> {
+    bundled_decoder(&executable())
+        .map(|path| vec!["--ffmpeg".into(), path.into_os_string()])
+        .unwrap_or_default()
+}
+
 /// Explains a folder that cannot be opened as an Engine library.
 pub fn library_problem(library: &Path) -> Option<&'static str> {
     if !library.is_dir() {
@@ -292,11 +300,7 @@ pub fn start(
                 "--library",
             ])
             .arg(library)
-            .args(
-                bundled_decoder(&executable())
-                    .iter()
-                    .flat_map(|path| ["--ffmpeg".as_ref(), path.as_os_str()]),
-            )
+            .args(decoder_args())
             .args(["--port", &restart.map_or(0, |s| s.port).to_string()]);
     })?;
     let line = control.line()?;

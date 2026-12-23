@@ -19,6 +19,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const decoderFlagHelp = "Full path of the FFmpeg that decodes playback (default: ffmpeg on PATH)"
+
+func checkDecoder(path string) error {
+	if path == "" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || !filepath.IsAbs(path) || !info.Mode().IsRegular() {
+		return errors.New("--ffmpeg must be the full path of an FFmpeg program")
+	}
+	return nil
+}
+
 func newCompanionCommand() *cobra.Command {
 	var port int
 	var origin, statePath, ffmpeg string
@@ -38,11 +51,8 @@ func newCompanionCommand() *cobra.Command {
 			if len(libraries) == 0 {
 				return errors.New("specify at least one existing library with --library")
 			}
-			if ffmpeg != "" {
-				info, err := os.Stat(ffmpeg)
-				if err != nil || !filepath.IsAbs(ffmpeg) || !info.Mode().IsRegular() {
-					return errors.New("--ffmpeg must be the full path of an FFmpeg program")
-				}
+			if err := checkDecoder(ffmpeg); err != nil {
+				return err
 			}
 			if statePath == "" {
 				var err error
@@ -62,7 +72,7 @@ func newCompanionCommand() *cobra.Command {
 	command.Flags().StringVar(&statePath, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
 	command.Flags().IntVar(&requiredProtocol, "require-protocol", 0, "Require this companion protocol major before opening libraries")
 	command.Flags().StringVar(&desktopVersion, "desktop-version", "", "Version of the controlling desktop application")
-	command.Flags().StringVar(&ffmpeg, "ffmpeg", "", "Full path of the FFmpeg that decodes playback (default: ffmpeg on PATH)")
+	command.Flags().StringVar(&ffmpeg, "ffmpeg", "", decoderFlagHelp)
 	browse.register(command)
 	command.AddCommand(&cobra.Command{
 		Use: "version", Short: "Report companion compatibility without opening a library",
