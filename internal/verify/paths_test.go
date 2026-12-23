@@ -2,6 +2,7 @@ package verify
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,6 +73,41 @@ func TestVerifyLibraryResolvesStoredPaths(t *testing.T) {
 			for _, diagnostic := range []string{"permission denied", "open ", "no such file"} {
 				if strings.Contains(issue.Description, diagnostic) {
 					t.Fatalf("description carries the system error: %q", issue.Description)
+				}
+			}
+		})
+	}
+}
+
+func TestVerifyLibraryResolvesDesktopWrittenPaths(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "fixturecapture", "testdata", "desktop-5.1.0-paths", "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Libraries []struct {
+			StoredPaths []struct{ Path string }
+		}
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.Libraries) != 2 {
+		t.Fatalf("libraries=%d, want 2", len(fixture.Libraries))
+	}
+	for _, captured := range fixture.Libraries {
+		t.Run(captured.StoredPaths[0].Path, func(t *testing.T) {
+			library := filepath.Join(t.TempDir(), "Engine Library")
+			for _, track := range captured.StoredPaths {
+				audio := writeAudio(t, filepath.Join(library, filepath.FromSlash(track.Path)))
+				if report := verifyTrack(t, library, track.Path); !report.IsHealthy {
+					t.Fatalf("reachable audio reported: %+v", report.Issues)
+				}
+				if err := os.Remove(audio); err != nil {
+					t.Fatal(err)
+				}
+				if report := verifyTrack(t, library, track.Path); report.MissingOnDiskCount != 1 {
+					t.Fatalf("missing audio %q not reported: %+v", track.Path, report.Issues)
 				}
 			}
 		})

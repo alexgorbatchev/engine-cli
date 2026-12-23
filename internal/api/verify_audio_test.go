@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,33 @@ func TestAPIVerifyAgreesWithTrackAudio(t *testing.T) {
 		{"absolute", filepath.Join(external, "external.mp3"), ""},
 		{"relative missing", "Music/gone.mp3", "missing_on_disk"},
 		{"absolute missing", filepath.Join(external, "gone.mp3"), "missing_on_disk"},
+	}
+	data, err := os.ReadFile(filepath.Join("..", "fixturecapture", "testdata", "desktop-5.1.0-paths", "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Libraries []struct {
+			StoredPaths []struct{ Path string }
+		}
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.Libraries) != 2 {
+		t.Fatalf("libraries=%d, want 2", len(fixture.Libraries))
+	}
+	for _, captured := range fixture.Libraries {
+		for _, track := range captured.StoredPaths {
+			path := filepath.Join(lib, filepath.FromSlash(track.Path))
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cases = append(cases, struct{ name, stored, issue string }{"Desktop " + track.Path, track.Path, ""})
+		}
 	}
 	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		// Reading the file's details still works; only opening it is refused.
