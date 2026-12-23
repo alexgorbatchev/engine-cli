@@ -1153,12 +1153,22 @@ fn apply_appearance(appearance: Appearance, cx: &mut App) {
 gpui::actions!(engine_companion, [Quit]);
 
 /// Closing the only window also quits, so its shortcut does the same.
+/// `KeyBinding::new` panics on GPUI's `secondary-` prefix, which needs the system named.
+fn quit_keys() -> [KeyBinding; 2] {
+    let (quit, close) = if cfg!(target_os = "macos") {
+        ("cmd-q", "cmd-w")
+    } else {
+        ("ctrl-q", "ctrl-w")
+    };
+    [
+        KeyBinding::new(quit, Quit, None),
+        KeyBinding::new(close, Quit, None),
+    ]
+}
+
 fn install_menu(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.bind_keys([
-        KeyBinding::new("secondary-q", Quit, None),
-        KeyBinding::new("secondary-w", Quit, None),
-    ]);
+    cx.bind_keys(quit_keys());
     cx.set_menus([
         Menu::new("Engine Companion").items([MenuItem::action("Quit Engine Companion", Quit)])
     ]);
@@ -1334,8 +1344,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{hosted_origin, newly_approved, saved_note, service::Browser, update_needed};
+    use super::{
+        hosted_origin, newly_approved, quit_keys, saved_note, service::Browser, update_needed,
+    };
     use semver::Version;
+
+    #[test]
+    fn quit_shortcuts_use_the_platform_key() {
+        for (binding, key) in quit_keys().iter().zip(["q", "w"]) {
+            let [keystroke] = binding.keystrokes() else {
+                panic!("one keystroke");
+            };
+            assert_eq!(keystroke.key(), key);
+            assert_eq!(keystroke.modifiers().platform, cfg!(target_os = "macos"));
+            assert_eq!(keystroke.modifiers().control, !cfg!(target_os = "macos"));
+        }
+    }
 
     #[test]
     fn installs_newer_releases_or_repairs_the_current_package() {
