@@ -46,7 +46,7 @@ mod companion {
     fn browsers() -> Vec<service::Browser> {
         let expires = |minutes| chrono::Utc::now() + chrono::Duration::minutes(minutes);
         serde_json::from_value(serde_json::json!([
-            {"id": "one", "browser": "Safari", "allow_edits": false, "expires_at": expires(35)},
+            {"id": "one", "browser": "Firefox", "allow_edits": false, "expires_at": expires(35)},
             {"id": "two", "browser": "Chrome", "allow_edits": true, "expires_at": expires(12 * 60)},
         ]))
         .expect("fixture browsers")

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"strconv"
 	"time"
 
@@ -104,10 +103,7 @@ func serveCompanion(ctx context.Context, config api.Config, port int, origin, de
 	}
 	defer access.Close()
 	access.DesktopVersion = desktopVersion
-	server := &http.Server{
-		Handler: access, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
-	}
+	server := loopbackServer(limitBodyTime(access))
 	defer server.Close()
 	encoder := json.NewEncoder(out)
 	if err := encoder.Encode(struct {

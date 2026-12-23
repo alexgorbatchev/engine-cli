@@ -14,7 +14,9 @@ When **Download companion** is available in the hosted web app's Settings, downl
 
 ## Connect
 
-On macOS, choose what the next browser can do under **Browsers**, then select **Pair a browser**. New browsers can only browse and play unless you choose **Browse, play and rate tracks**. Select **Open web app**, then **Connect** in the browser tab. To pair a browser that isn't your default, select **Copy link** and paste the link into that browser. Each code works for one browser and expires after five minutes.
+On macOS, choose what the next browser can do under **Browsers**, then select **Pair a browser**. New browsers can only browse and play unless you choose **Browse, play and rate tracks**. Select **Open web app**, then **Connect** in the browser tab. If the browser asks to access other apps and services on this device, choose **Allow**. To pair a browser that isn't your default, select **Copy link** and paste the link into that browser. Each code works for one browser and expires after five minutes.
+
+Use Chrome or Firefox. Safari blocks web pages from connecting to apps on the same device, so it can't pair with Engine Companion.
 
 **Browsers** lists every browser with access, what it can do, and how long its access lasts. **Remove access** ends access for one browser immediately. **Disconnect** ends access for every browser and lets you change the web app address or library folder. The app names a browser from what it reports, so some browsers built on Chromium appear as Chrome.
 

@@ -701,7 +701,9 @@ impl Desktop {
                 move |window, cx| close(&(), window, cx),
             )
             .detail(format!(
-                "Open the web app with this code and select Connect. To pair a browser that isn’t your default, paste the link into it. It will be able to {}. The code works once and expires in five minutes.",
+                "Use Chrome or Firefox. If Safari opens, paste the link into one of them \
+                 instead. Select Connect, then Allow if asked. This browser can {}. \
+                 The code works once and expires in five minutes.",
                 if prompt.allow_edits {
                     "browse, play and rate tracks"
                 } else {
@@ -727,9 +729,13 @@ impl Desktop {
                     )
                     .child(copy_code),
             )
-            .action(|close| Button::new("close-pairing", "Close").on_click(move |_, window, cx| close(window, cx)))
- .action(move |_| copy_link)
- .action(move |_| { Button::new("open-pairing-browser", "Open web app")
+            .action(|close| {
+                Button::new("close-pairing", "Close")
+                    .on_click(move |_, window, cx| close(window, cx))
+            })
+            .action(move |_| copy_link)
+            .action(move |_| {
+                Button::new("open-pairing-browser", "Open web app")
                     .primary()
                     .trailing_icon(IconName::ExternalLink)
                     .on_click(move |_, _, cx| cx.open_url(&browser_url))
