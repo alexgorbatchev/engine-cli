@@ -1,5 +1,7 @@
 # Companion pairing
 
+Pairing works only on the same computer and needs no account. To reach a library from another device, see [companion remote access](companion-remote-access.md).
+
 The hosted page serves the application over HTTPS. Its browser session makes requests directly to Engine CLI on the user's device. Engine CLI opens the selected library and streams its media from the local filesystem. The web host can serve static assets for this flow.
 
 ## Local control

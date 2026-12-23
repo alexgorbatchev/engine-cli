@@ -38,9 +38,11 @@ mod companion {
             .stdout(Stdio::piped())
             .spawn()
             .expect("start fixture service");
-        let service = service::Service::attach(child, "https://music.example.com")
-            .expect("attach fixture service");
-        Arc::new(Mutex::new(service))
+        let control = service::Control::attach(child).expect("attach fixture service");
+        Arc::new(Mutex::new(service::Service::attach(
+            control,
+            "https://music.example.com",
+        )))
     }
 
     fn browsers() -> Vec<service::Browser> {
@@ -63,6 +65,8 @@ mod companion {
             State::Pairing { allow_edits } => Some(allow_edits),
             _ => None,
         };
+        let mut remote = remote::Panel::default();
+        remote.view = remote::View::Off;
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let hosted_address = cx.new(|cx| {
@@ -76,6 +80,9 @@ mod companion {
             settings: Settings {
                 weekly: false,
                 appearance: appearance_for(cx.theme().mode()),
+                // Connecting saves these first.
+                origin: connected.then(|| "https://music.example.com".into()),
+                library: connected.then(|| PathBuf::from("/Example/Engine Library")),
                 ..Settings::default()
             },
             local: Version::parse(VERSION).expect("package version"),
@@ -112,6 +119,7 @@ mod companion {
             installing: false,
             hosted_address,
             library: Some(PathBuf::from("/Example/Engine Library")),
+            remote,
         }
     }
 
@@ -120,6 +128,48 @@ mod companion {
             .size(580.0, 800.0)
             .light()
             .view(move |scratch, window, cx| cx.new(|cx| fixture(scratch, window, cx, state)))
+    }
+
+    fn remote_scene(
+        name: &'static str,
+        seed: fn(&mut remote::Panel),
+    ) -> Scene<tempfile::TempDir, Desktop> {
+        Scene::new(name)
+            .size(580.0, 960.0)
+            .light()
+            .view(move |scratch, window, cx| {
+                cx.new(|cx| {
+                    let mut app = fixture(scratch, window, cx, State::Settings);
+                    app.settings.origin = Some("https://music.example.com".into());
+                    app.settings.library = app.library.clone();
+                    app.remote.selected = Some(("a".into(), "Engine Library".into()));
+                    seed(&mut app.remote);
+                    app
+                })
+            })
+    }
+
+    fn example_account() -> remote::Account {
+        remote::Account {
+            id: "a".into(),
+            name: "Avery Example".into(),
+            email: "avery@example.com".into(),
+            email_verified: false,
+            provider: "id.example.com".into(),
+        }
+    }
+
+    fn remote_on(panel: &mut remote::Panel, reachable: bool) {
+        panel.view = remote::View::On {
+            name: "Studio laptop".into(),
+            account: Some(example_account()),
+            libraries: vec![remote::Library {
+                key: "a".into(),
+                name: "Engine Library".into(),
+                allow_edits: false,
+            }],
+            reachable,
+        };
     }
 
     fn runner() -> Runner<tempfile::TempDir, Desktop> {
@@ -152,6 +202,28 @@ mod companion {
         ))
         .scene(scene("browsers", State::Approved))
         .scene(scene("revoked", State::Revoked))
+        .scene(remote_scene("remote-off", |_| {}))
+        .scene(remote_scene("remote-code", |panel| {
+            panel.view = remote::View::Code {
+                code: "ABCD 1234".into(),
+                browser_url: "https://music.example.com/remote/enroll".into(),
+                copied: false,
+            };
+        }))
+        .scene(remote_scene("remote-approve", |panel| {
+            panel.view = remote::View::Approve(example_account());
+        }))
+        .scene(remote_scene("remote-on", |panel| remote_on(panel, true)))
+        .scene(remote_scene("remote-offline", |panel| {
+            remote_on(panel, false);
+        }))
+        .scene(remote_scene("remote-turn-off", |panel| {
+            remote_on(panel, true);
+            panel.confirming_removal = true;
+        }))
+        .scene(remote_scene("remote-removed", |panel| {
+            panel.note = "This laptop was removed from the account, so your other devices can no longer use it. Turn on remote access to add it again.".into();
+        }))
     }
 
     #[cfg(not(test))]

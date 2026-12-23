@@ -1,5 +1,6 @@
 pub(crate) mod install;
 pub(crate) mod releases;
+pub(crate) mod remote;
 pub(crate) mod service;
 
 use ely_core::{
@@ -91,6 +92,7 @@ struct Desktop {
     installing: bool,
     hosted_address: Entity<TextInput>,
     library: Option<PathBuf>,
+    remote: remote::Panel,
 }
 
 fn hosted_origin(value: &str) -> Option<String> {
@@ -167,6 +169,10 @@ impl Desktop {
         }
         if changed {
             self.restart = None;
+            self.remote.stop();
+        }
+        if self.remote.selected.is_none() {
+            self.remote_request(serde_json::json!({"action": "status"}), cx);
         }
         true
     }
@@ -765,6 +771,7 @@ impl Desktop {
                     {
                         app.restart = Some(stop_for_update(&service)?);
                     }
+                    app.remote.stop();
                     app.pairing = None;
                     app.pairing_open = false;
                     let handoff = app
@@ -1060,6 +1067,7 @@ impl Render for Desktop {
             )
             .child(connection)
             .child(browsers)
+            .child(self.remote_section(cx))
             .child(updates);
         let settings = div()
             .on_children_prepainted({
@@ -1093,6 +1101,7 @@ impl Render for Desktop {
             .font_family(font)
             .child(settings)
             .children(self.pairing_dialog(cx))
+            .children(self.remote_dialog(cx))
     }
 }
 
@@ -1253,7 +1262,9 @@ fn main() {
                             installing: false,
                             hosted_address,
                             library,
+                            remote: remote::Panel::default(),
                         };
+                        app.remote_request(serde_json::json!({"action": "status"}), cx);
                         if app.restart.is_some() {
                             app.connect(false, cx);
                         }

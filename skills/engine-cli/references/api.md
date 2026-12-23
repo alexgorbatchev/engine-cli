@@ -28,3 +28,11 @@
   - `--origin` (string; default ``) sets the exact HTTPS origin of the hosted UI. Required.
   - `--port` (int; default `0`) selects the loopback port. Zero requests an available port.
   - `--state-db` (string; default ``) overrides the persistent library preferences database in the XDG state directory.
+
+- `engine-cli api companion remote --origin <https-origin> --library <path>`
+
+  Enroll this computer with the account service of a hosted app, for use from other devices. Launch it as a desktop child process and keep its stdin and stdout private. It opens no listener. The `ready` event lists the libraries that can be approved. Send `status`, `enroll`, `poll`, `approve`, `libraries`, `cancel` or `remove` as one JSON object per line. Approve only after the person confirms the account that `poll` returned. The private key stays in a file beside the state database and never appears in output. Use the [remote access contract](https://github.com/alexgorbatchev/engine-cli/blob/main/docs/companion-remote-access.md) for messages and error codes.
+
+  - `--library` (stringArray; default `[]`) offers an existing library for approval. Required and repeatable.
+  - `--origin` (string; default ``) sets the exact HTTPS origin of the hosted app. Required.
+  - `--state-db` (string; default ``) overrides the library preferences database. The credential is kept beside it.

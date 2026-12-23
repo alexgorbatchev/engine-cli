@@ -64,9 +64,58 @@ fn probe(path: &Path) -> Result<Probe, String> {
         .ok_or_else(|| "Install a compatible Engine CLI, then check again.".into())
 }
 
-pub struct Service {
+/// An Engine CLI child controlled through its private pipes. Dropping it ends the child.
+pub(crate) struct Control {
     child: Child,
     output: BufReader<ChildStdout>,
+}
+
+impl Control {
+    pub(crate) fn spawn(configure: impl FnOnce(&mut Command)) -> Result<Self, String> {
+        let mut command = Command::new(executable());
+        configure(&mut command);
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Self::attach(child)
+    }
+
+    /// Takes over a started process whose stdin and stdout are piped.
+    pub(crate) fn attach(mut child: Child) -> Result<Self, String> {
+        let output = BufReader::new(child.stdout.take().ok_or("Missing service output")?);
+        Ok(Self { child, output })
+    }
+
+    pub(crate) fn line(&mut self) -> Result<String, String> {
+        let mut line = String::new();
+        self.output
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        Ok(line)
+    }
+
+    pub(crate) fn request(&mut self, request: &serde_json::Value) -> Result<String, String> {
+        writeln!(
+            self.child.stdin.as_mut().ok_or("Missing control channel")?,
+            "{request}"
+        )
+        .map_err(|e| e.to_string())?;
+        self.line()
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        // EOF closes the server and its sessions.
+        let _ = self.child.wait();
+    }
+}
+
+pub struct Service {
+    control: Control,
     origin: String,
     library_key: String,
     port: u16,
@@ -120,33 +169,24 @@ pub struct Restart {
 }
 
 impl Service {
-    /// Takes over a started companion process whose stdin and stdout are piped.
-    pub(crate) fn attach(mut child: Child, origin: &str) -> Result<Self, String> {
-        let output = BufReader::new(child.stdout.take().ok_or("Missing service output")?);
-        Ok(Self {
-            child,
-            output,
+    pub(crate) fn attach(control: Control, origin: &str) -> Self {
+        Self {
+            control,
             origin: origin.to_owned(),
             library_key: String::new(),
             port: 0,
-        })
+        }
     }
 
-    fn control(&mut self, request: serde_json::Value) -> Result<String, String> {
-        writeln!(
-            self.child.stdin.as_mut().ok_or("Missing control channel")?,
-            "{request}"
-        )
-        .map_err(|_| STOPPED)?;
-        let mut line = String::new();
-        match self.output.read_line(&mut line) {
-            Ok(count) if count > 0 => Ok(line),
+    fn request(&mut self, request: serde_json::Value) -> Result<String, String> {
+        match self.control.request(&request) {
+            Ok(line) if !line.is_empty() => Ok(line),
             _ => Err(STOPPED.into()),
         }
     }
 
     pub fn invite(&mut self, allow_edits: bool) -> Result<Invitation, String> {
-        let line = self.control(serde_json::json!({
+        let line = self.request(serde_json::json!({
             "action": "approve", "library_key": self.library_key, "allow_edits": allow_edits
         }))?;
         let approval: Approval = serde_json::from_str(&line)
@@ -165,7 +205,7 @@ impl Service {
         struct Sessions {
             sessions: Vec<Browser>,
         }
-        let line = self.control(serde_json::json!({"action":"sessions"}))?;
+        let line = self.request(serde_json::json!({"action":"sessions"}))?;
         serde_json::from_str::<Sessions>(&line)
             .map(|active| active.sessions)
             .map_err(|_| "Could not read the approved browsers.".into())
@@ -173,12 +213,12 @@ impl Service {
 
     /// Ends one browser's access and returns the browsers that remain.
     pub fn revoke(&mut self, id: &str) -> Result<Vec<Browser>, String> {
-        self.control(serde_json::json!({"action":"revoke","session_id":id}))?;
+        self.request(serde_json::json!({"action":"revoke","session_id":id}))?;
         self.browsers()
     }
 
     pub fn stop_for_update(&mut self) -> Result<Restart, String> {
-        let line = self.control(serde_json::json!({"action":"stop_for_update"}))?;
+        let line = self.request(serde_json::json!({"action":"stop_for_update"}))?;
         let result: serde_json::Value =
             serde_json::from_str(&line).map_err(|_| "Could not preserve browser approval.")?;
         if !result["Origin"].is_string() {
@@ -190,14 +230,6 @@ impl Service {
         })
     }
 }
-impl Drop for Service {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        // EOF closes the server and its sessions.
-        let _ = self.child.wait();
-    }
-}
-
 #[derive(Deserialize)]
 struct Ready {
     event: String,
@@ -238,30 +270,24 @@ pub fn start(
         return Err(problem.into());
     }
     check()?;
-    let child = Command::new(executable())
-        .args([
-            "api",
-            "companion",
-            "--require-protocol",
-            &PROTOCOL.to_string(),
-            "--desktop-version",
-            env!("CARGO_PKG_VERSION"),
-            "--origin",
-            origin,
-            "--library",
-        ])
-        .arg(library)
-        .args(["--port", &restart.map_or(0, |s| s.port).to_string()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut service = Service::attach(child, origin)?;
-    let mut line = String::new();
-    service
-        .output
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
+    let mut control = Control::spawn(|command| {
+        command
+            .args([
+                "api",
+                "companion",
+                "--require-protocol",
+                &PROTOCOL.to_string(),
+                "--desktop-version",
+                env!("CARGO_PKG_VERSION"),
+                "--origin",
+                origin,
+                "--library",
+            ])
+            .arg(library)
+            .args(["--port", &restart.map_or(0, |s| s.port).to_string()]);
+    })?;
+    let line = control.line()?;
+    let mut service = Service::attach(control, origin);
     let ready: Ready = serde_json::from_str(&line)
         .map_err(|_| "Could not open this library. Check the web app address and the library folder, then try again.")?;
     let library = ready
@@ -277,7 +303,7 @@ pub fn start(
         .ok_or("Invalid companion port")?;
     if let Some(saved) = restart {
         let line = service
-            .control(serde_json::json!({"action":"resume_after_update","restart":saved.grants}))?;
+            .request(serde_json::json!({"action":"resume_after_update","restart":saved.grants}))?;
         let result: serde_json::Value =
             serde_json::from_str(&line).map_err(|_| "Invalid recovery response.")?;
         if result["resumed"] != true {
@@ -300,7 +326,8 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut service = Service::attach(child, "https://music.example.com").unwrap();
+        let mut service =
+            Service::attach(Control::attach(child).unwrap(), "https://music.example.com");
         service.library_key = "ab12".into();
         service.port = 4711;
         service

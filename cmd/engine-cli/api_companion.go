@@ -62,6 +62,7 @@ func newCompanionCommand() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"engine_version": version, "protocol": api.CompanionProtocol})
 		},
 	})
+	command.AddCommand(newCompanionRemoteCommand())
 	return command
 }
 

@@ -24,6 +24,12 @@ If your library is on a removable drive, connect the drive before you pair a bro
 
 **Check for updates** installs available updates and restarts the app. An open, approved browser tab can keep its existing pairing through the restart.
 
+## Use from your other devices
+
+This needs a hosted web app that has accounts. Save the connection settings, then select **Turn on remote access**. Open the web app, sign in and enter the code. Back in the companion, check that the account shown is yours, choose whether your devices can also rate tracks, and approve. Nothing is shared before you approve.
+
+**Turn off remote access** ends it for every other device. Removing the laptop in the web app's Settings does the same. Neither changes your library or pairing on this computer. See the [remote access contract](../docs/companion-remote-access.md).
+
 The app embeds [JetBrains Mono](https://github.com/google/fonts/tree/2e05c1cf00a6e4f40a4b931600a90881c26e15cd/ofl/jetbrainsmono) under the [SIL Open Font License](assets/OFL.txt).
 
 [Maintainer release procedure](../docs/internal/references/companion-macos-release.md)
