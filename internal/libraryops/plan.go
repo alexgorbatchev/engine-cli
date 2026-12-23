@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/alexgorbatchev/engine-cli/internal/diskspace"
@@ -77,6 +79,17 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 			return nil, err
 		}
 	}
+	entries := mediaEntries{}
+	resolved := map[string]bool{}
+	for i := range tracks {
+		// A move stores each file's resolved path, which Engine DJ allows only once.
+		if resolved[tracks[i].path] && opts.Action == "move" && p.Applicable {
+			p.Applicable = false
+			p.Warnings = append(p.Warnings, "duplicate_track_files")
+		}
+		resolved[tracks[i].path] = true
+		tracks[i].path = entries.canonical(tracks[i].path)
+	}
 	shared := map[string][]Library{}
 	seen := map[string]bool{path: true}
 	for _, lib := range known {
@@ -101,19 +114,39 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 		p.databases[lib.Path] = hash
 		references := map[string]bool{}
 		for _, t := range other {
-			if !references[t.path] {
-				shared[t.path] = append(shared[t.path], lib)
-				references[t.path] = true
+			media := entries.canonical(t.path)
+			if !references[media] {
+				shared[media] = append(shared[media], lib)
+				references[media] = true
 			}
 		}
 	}
 	byPath := map[string]*File{}
+	// Engine DJ stores a path only once per collection, so tracks that spell one
+	// file differently cannot all take its single new path.
+	respelled := map[string][]*File{}
 	for _, t := range tracks {
 		if f := byPath[t.path]; f != nil {
-			f.IDs = append(f.IDs, t.id)
+			if t.stored == f.stored || opts.Action != "aggregate" || f.Action == "keep" {
+				f.IDs = append(f.IDs, t.id)
+				continue
+			}
+			extra := respelled[t.path]
+			if i := slices.IndexFunc(extra, func(e *File) bool { return e.stored == t.stored }); i >= 0 {
+				extra[i].IDs = append(extra[i].IDs, t.id)
+				continue
+			}
+			// Gathering gives each of these tracks its own copy of the file.
+			own := *f
+			own.IDs, own.Title, own.Artist, own.stored, own.Action = []int64{t.id}, t.title, t.artist, t.stored, "copy"
+			own.Destination = gatheredPath(path, t.path, t.path+"\x00"+t.stored)
+			if own.present, err = checkGathered(ctx, path, own); err != nil {
+				return nil, err
+			}
+			respelled[t.path] = append(extra, &own)
 			continue
 		}
-		f := &File{Path: t.path, IDs: []int64{t.id}, Title: t.title, Artist: t.artist, Libraries: shared[t.path], Action: "keep"}
+		f := &File{Path: t.path, IDs: []int64{t.id}, Title: t.title, Artist: t.artist, Libraries: shared[t.path], Action: "keep", stored: t.stored}
 		if f.Libraries == nil {
 			f.Libraries = []Library{}
 		}
@@ -124,8 +157,7 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 			}
 		case "aggregate":
 			if !inside(path, t.path) {
-				hash := sha256.Sum256([]byte(t.path))
-				f.Destination = filepath.Join(path, "Media", hex.EncodeToString(hash[:]), filepath.Base(t.path))
+				f.Destination = gatheredPath(path, t.path, t.path)
 				f.Action = opts.Mode
 				if opts.Mode == "move" && opts.SharedMode == "copy" && (len(f.Libraries) > 0 || len(p.UnavailableLibraries) > 0) {
 					f.Action = "copy"
@@ -150,28 +182,18 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 			return nil, err
 		}
 		if f.Destination != "" && opts.Action == "aggregate" {
-			for target := f.Destination; target != path; target = filepath.Dir(target) {
-				info, e := os.Lstat(target)
-				if e != nil && !os.IsNotExist(e) {
-					return nil, e
-				}
-				if e == nil && info.Mode()&os.ModeSymlink != 0 {
-					return nil, fmt.Errorf("media destination must not contain symbolic links")
-				}
-			}
-			hash, e := digest(ctx, f.Destination)
-			if e == nil && hash != f.Hash {
-				return nil, fmt.Errorf("destination contains different media")
-			}
-			f.present = e == nil
-			if e != nil && !os.IsNotExist(e) {
-				return nil, e
+			if f.present, err = checkGathered(ctx, path, *f); err != nil {
+				return nil, err
 			}
 		}
 		byPath[t.path] = f
 	}
+	files := slices.Collect(maps.Values(byPath))
+	for _, extra := range respelled {
+		files = append(files, extra...)
+	}
 	affected := map[string]Library{}
-	for _, f := range byPath {
+	for _, f := range files {
 		p.Files = append(p.Files, *f)
 		if f.Action == "copy" || f.Action == "move" {
 			p.RequiredBytes += f.Size
@@ -196,7 +218,12 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 			return nil, err
 		}
 	}
-	sort.Slice(p.Files, func(i, j int) bool { return p.Files[i].Path < p.Files[j].Path })
+	sort.Slice(p.Files, func(i, j int) bool {
+		if p.Files[i].Path != p.Files[j].Path {
+			return p.Files[i].Path < p.Files[j].Path
+		}
+		return p.Files[i].Destination < p.Files[j].Destination
+	})
 	sort.Slice(p.AffectedLibraries, func(i, j int) bool { return p.AffectedLibraries[i].Path < p.AffectedLibraries[j].Path })
 	sort.Slice(p.UnavailableLibraries, func(i, j int) bool { return p.UnavailableLibraries[i].Path < p.UnavailableLibraries[j].Path })
 	opts.Path = path
@@ -227,6 +254,37 @@ func Preview(ctx context.Context, opts Options, known []Library) (*Plan, error) 
 		}
 	}
 	return p, nil
+}
+
+// gatheredPath is the deterministic path under Media that key's audio gathers to.
+func gatheredPath(library, media, key string) string {
+	hash := sha256.Sum256([]byte(key))
+	return filepath.Join(library, "Media", hex.EncodeToString(hash[:]), filepath.Base(media))
+}
+
+// checkGathered refuses a gathered file's unsafe destination and reports whether
+// it already holds the same media.
+func checkGathered(ctx context.Context, library string, f File) (present bool, err error) {
+	for target := f.Destination; target != library; target = filepath.Dir(target) {
+		info, err := os.Lstat(target)
+		if err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("media destination must not contain symbolic links")
+		}
+	}
+	hash, err := digest(ctx, f.Destination)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if hash != f.Hash {
+		return false, fmt.Errorf("destination contains different media")
+	}
+	return true, nil
 }
 
 // MoveDestination validates a vacant canonical move target before acquiring

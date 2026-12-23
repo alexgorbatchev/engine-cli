@@ -29,14 +29,21 @@ func Apply(ctx context.Context, opts Options, known []Library) error {
 }
 
 func aggregate(ctx context.Context, p *Plan) error {
-	for i, file := range p.Files {
-		if file.Action == "keep" {
-			continue
+	// Copies come first: a move can take away the file another track copies.
+	installed := 0
+	for _, isMove := range []bool{false, true} {
+		for _, file := range p.Files {
+			if (file.Action == "move") != isMove {
+				continue
+			}
+			if file.Action != "keep" {
+				if err := installMedia(ctx, file); err != nil {
+					return err
+				}
+			}
+			installed++
+			progress.Item(ctx, "library.media.aggregate", installed, len(p.Files))
 		}
-		if err := installMedia(ctx, file); err != nil {
-			return err
-		}
-		progress.Item(ctx, "library.media.aggregate", i+1, len(p.Files))
 	}
 	d, err := collection(ctx, p.Path, false)
 	if err != nil {

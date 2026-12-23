@@ -27,14 +27,15 @@ func Known(entries []state.Library) []Library {
 // reference file, and the known libraries it could not read. Moving or removing
 // a shared file breaks those libraries, and an unreadable library might share it.
 func SharedWith(ctx context.Context, file, self string, known []Library) (shared, unavailable []Library, err error) {
-	file = mediaPath("", file)
+	entries := mediaEntries{}
+	file = entries.canonical(mediaPath("", file))
 	media, unavailable, err := referencedMedia(ctx, self, known)
 	if err != nil {
 		return nil, nil, err
 	}
 	shared = []Library{}
 	for _, lib := range media {
-		if slices.ContainsFunc(lib.tracks, func(t trackPath) bool { return t.path == file }) {
+		if slices.ContainsFunc(lib.tracks, func(t trackPath) bool { return entries.canonical(t.path) == file }) {
 			shared = append(shared, lib.Library)
 		}
 	}

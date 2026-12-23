@@ -5,7 +5,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/fileidentity"
 	"github.com/alexgorbatchev/engine-cli/internal/mediapath"
@@ -132,7 +131,7 @@ func (a *taggedAudioAliases) resolve(ctx context.Context) (map[string]string, er
 			return nil, err
 		}
 		for _, other := range byIdentity[id] {
-			if sameAudioEntry(resolved, other) {
+			if fileidentity.SameEntry(resolved, other) {
 				return nil, undoConflict("undo changes the same audio through %s and %s; undo these operations one at a time", other, path)
 			}
 		}
@@ -163,7 +162,7 @@ func (a *taggedAudioAliases) resolve(ctx context.Context) (map[string]string, er
 		}
 		resolved := resolvedAudioName(path, 0)
 		for _, target := range byIdentity[id] {
-			if resolved != "" && sameAudioEntry(resolved, target) {
+			if resolved != "" && fileidentity.SameEntry(resolved, target) {
 				matched[path] = byName[target]
 				break
 			}
@@ -209,39 +208,4 @@ func resolvedAudioName(path string, depth int) string {
 		return resolvedAudioName(mediapath.Resolve(dir, target), depth+1)
 	}
 	return name
-}
-
-// sameAudioEntry compares names whose existing files already have equal
-// native identities. Verify case-only spellings against the filesystem so
-// distinct hard links on a case-sensitive directory remain distinct.
-func sameAudioEntry(first, second string) bool {
-	if first == second {
-		return true
-	}
-	firstBase, secondBase := filepath.Base(first), filepath.Base(second)
-	if !strings.EqualFold(firstBase, secondBase) {
-		return false
-	}
-	firstDir, secondDir := filepath.Dir(first), filepath.Dir(second)
-	if firstDir != secondDir {
-		a, errA := os.Stat(firstDir)
-		b, errB := os.Stat(secondDir)
-		if errA != nil || errB != nil || !os.SameFile(a, b) {
-			return false
-		}
-	}
-	if firstBase == secondBase {
-		return true
-	}
-	entries, err := os.ReadDir(secondDir)
-	if err != nil {
-		return false
-	}
-	spellings := 0
-	for _, entry := range entries {
-		if strings.EqualFold(entry.Name(), firstBase) {
-			spellings++
-		}
-	}
-	return spellings == 1
 }

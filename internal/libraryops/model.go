@@ -34,6 +34,8 @@ type File struct {
 	IDs         []int64   `json:"-"`
 	// present is true when an aggregate destination already holds the same media.
 	present bool
+	// stored is the path as the collection stores it.
+	stored string
 }
 
 type Plan struct {
