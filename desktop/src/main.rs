@@ -714,7 +714,7 @@ impl Desktop {
                 move |window, cx| close(&(), window, cx),
             )
             .detail(
-                "Open the web app in Chrome or Firefox and select Connect on that page. \
+                "Open the web app in Chrome and select Connect on that page. \
                  The code is filled in for you. Choose Allow if the browser asks.",
             )
             .child(
@@ -737,7 +737,7 @@ impl Desktop {
                     .child(copy_code),
             )
             .child(div().text_xs().text_color(colors.fg_muted).child(format!(
-                "If Safari opens, select Copy link and paste it into Chrome or Firefox. \
+                "If another browser opens, select Copy link and paste it into Chrome. \
                  The browser you pair can {}. The code works once and expires in five minutes.",
                 if prompt.allow_edits {
                     "browse, play and rate tracks"
