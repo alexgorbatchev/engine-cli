@@ -1,4 +1,6 @@
-use companion::{install, releases, service};
+#[cfg(not(target_os = "macos"))]
+use companion::install;
+use companion::{releases, service};
 
 // Compile the production views in this development-only target so scenes can
 // seed private view state without adding screenshot entry points to the app.

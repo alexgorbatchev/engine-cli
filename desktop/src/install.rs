@@ -2,10 +2,12 @@ use crate::releases::Release;
 #[cfg(not(target_os = "macos"))]
 use semver::Version;
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "macos"))]
+use std::path::PathBuf;
 use std::{
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 
