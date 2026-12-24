@@ -1,0 +1,26 @@
+/* This file belongs to the project: change it to suit the application, with a value for both themes.
+   Everything else on the page comes from glossary.css, which updates replace. */
+@font-face {
+  font-family: "Cormorant Garamond";
+  src: url("cormorant-garamond-latin-600-italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 600;
+  font-display: swap;
+}
+
+/* Engine Companion's own colors. */
+:root {
+  --ink: light-dark(#181613, #f3f1f0);
+  --muted: light-dark(#605d5a, #c4c2c0);
+  --paper: light-dark(#fcfaf7, #252525);
+  --line: light-dark(#e1dfdd, #3f3f3f);
+  --edge: light-dark(#82807d, #82807d);
+  --empty: light-dark(#e9e7e5, #202020);
+  --accent: light-dark(#2863ab, #8ab8f5);
+
+  /* The page title only. */
+  --title-font: italic 600 1em/0.98 "Cormorant Garamond", Georgia, serif;
+  --title-size: clamp(64px, 7vw, 100px);
+  --title-size-narrow: clamp(43px, 13vw, 68px);
+  --title-spacing: -0.045em;
+}

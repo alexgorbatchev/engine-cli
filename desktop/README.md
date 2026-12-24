@@ -36,16 +36,20 @@ The app embeds [JetBrains Mono](https://github.com/google/fonts/tree/2e05c1cf00a
 
 [Maintainer release procedure](../docs/internal/references/companion-macos-release.md)
 
+## Interface glossary
+
+The [interface glossary](../glossary/site/entries.js) names the parts and states of the window, each with a permanent code and a picture, so that a request like “Make B02 shorter” is complete. Run `devhost start glossary` from the repository root and open the address it prints. After changing a listed part, run `just glossary <code>...` to photograph it again. This needs Node 22 or newer, FFmpeg with `ffprobe`, and what the scenes below need.
+
 ## Capture UI evidence
 
 From the repository root, list the development-only scenes and capture them without a display:
 
 ```sh
-cargo run --locked --manifest-path desktop/Cargo.toml --example screenshots -- list
-cargo run --locked --manifest-path desktop/Cargo.toml --example screenshots -- capture .tmp/companion-after --manifest
+just companion-screenshots -- list
+just companion-screenshots -- capture .tmp/companion-after --manifest
 agent-snip image diff .tmp/companion-before/settings.png .tmp/companion-after/settings.png
 ```
 
-Use the same scene, size and theme on both revisions. Open both PNGs when reviewing the change. The scenes render the real settings view, approved browsers and pairing dialogs with local fixtures. They use an isolated settings directory and skip service startup and update checks. Remote access scenes need `--features remote-access`. Linux headless capture needs a Vulkan driver and the Fontconfig, FreeType and xkbcommon development libraries. For native window chrome or the folder picker, run the app on the target desktop and capture the relevant window with `agent-snip screen capture --window <id>` using an ID from `agent-snip window list`.
+Use the same scene, size and theme on both revisions. Open both PNGs when reviewing the change. The scenes render the real settings view, approved browsers and pairing dialogs with local fixtures. They use an isolated settings directory and skip service startup and update checks. Remote access scenes need `--features remote-access` before the first `--`. Linux headless capture needs a Vulkan driver and the Fontconfig and xkbcommon libraries, but not their development packages. For native window chrome or the folder picker, run the app on the target desktop and capture the relevant window with `agent-snip screen capture --window <id>` using an ID from `agent-snip window list`.
 
 Run the rendered pairing-code contrast check with `cargo test --locked --manifest-path desktop/Cargo.toml --example screenshots -- --verify-contrast`.

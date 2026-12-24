@@ -1,0 +1,133 @@
+{
+  "B01": {
+    "desktop/src/main.rs#fn browsers_section(": "e6de43f4c4d7"
+  },
+  "B02": {
+    "desktop/src/main.rs#for (index, browser) in self.browsers.iter()": "16b83cfd6a11"
+  },
+  "B03": {
+    "desktop/src/main.rs#if choosing {": "6466e9802226",
+    "desktop/src/main.rs#fn access_label(": "a6befe46fa27"
+  },
+  "B04": {
+    "desktop/src/main.rs#.when(choosing, |actions| {": "2bfba7caab6a"
+  },
+  "B05": {
+    "desktop/src/main.rs#.when(choosing, |actions| {": "2bfba7caab6a",
+    "desktop/src/main.rs#let ready = self.library.is_some()": "ebdc6e8a3245"
+  },
+  "B06": {
+    "desktop/src/main.rs#fn show_browsers(": "9c14cae042db",
+    "desktop/src/main.rs#if connected && !self.connection.is_empty() {": "62087f116e78"
+  },
+  "C01": {
+    "desktop/src/main.rs#let mut connection = section(": "97fd770b639f"
+  },
+  "C02": {
+    "desktop/src/main.rs#.id(\"library-path\")": "206ea739a5f0"
+  },
+  "C03": {
+    "desktop/src/main.rs#Button::new(\"library\", \"Choose folder…\")": "46445c6160f0",
+    "desktop/src/main.rs#Button::new(\"save\", \"Save settings\")": "6eac7df4b52b",
+    "desktop/src/main.rs#Button::new(\"test\", \"Test connection\")": "ed320c2aac6b"
+  },
+  "C04": {
+    "desktop/src/main.rs#|| \"No folder selected\".into()": "2f4ff47475b4",
+    "desktop/src/main.rs#Button::new(\"library\", \"Choose folder…\")": "46445c6160f0"
+  },
+  "C05": {
+    "desktop/src/main.rs#fn status(": "8cb40000263c",
+    "desktop/src/main.rs#fn saved_note(": "7c6fb9f22506"
+  },
+  "C06": {
+    "desktop/src/main.rs#fn saved_note(": "7c6fb9f22506",
+    "desktop/src/service.rs#pub fn library_problem(": "d52aee3d4577"
+  },
+  "C07": {
+    "desktop/src/main.rs#if self.service.is_some() && !self.testing_connection {": "22f2bc6affb5"
+  },
+  "C08": {
+    "desktop/src/main.rs#Button::new(\"end-test\", \"End test\")": "d94e22dbe038"
+  },
+  "P01": {
+    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+  },
+  "P02": {
+    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+  },
+  "P03": {
+    "desktop/src/main.rs#let copy_button = |id": "0d8d41f96337"
+  },
+  "P04": {
+    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+  },
+  "P05": {
+    "desktop/src/main.rs#fn show_code_button(": "e82e7ce1cf92"
+  },
+  "P06": {
+    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+  },
+  "R01": {
+    "desktop/src/remote.rs#fn remote_section(": "b793e5bdce6d"
+  },
+  "R02": {
+    "desktop/src/remote.rs#fn remote_dialog(": "252c0cb469b4"
+  },
+  "R03": {
+    "desktop/src/remote.rs#View::Approve(account) => {": "4473e1acb820"
+  },
+  "R04": {
+    "desktop/src/remote.rs#fn remote_section(": "b793e5bdce6d"
+  },
+  "R05": {
+    "desktop/src/remote.rs#if !reachable {": "99eed499c484"
+  },
+  "R06": {
+    "desktop/src/remote.rs#if self.remote.confirming_removal {": "94be29a92d6c"
+  },
+  "U01": {
+    "desktop/src/main.rs#let updates = section(": "f611e91ec22f"
+  },
+  "U02": {
+    "desktop/src/main.rs#Checkbox::new(\"weekly\"": "0c3e7221222c"
+  },
+  "U03": {
+    "desktop/src/main.rs#let update_actions = div()": "82b3ae571822"
+  },
+  "U04": {
+    "desktop/src/main.rs#let updates_note = if": "f3fbe59a9cd4",
+    "desktop/src/main.rs#fn check_updates(": "cc9800a4fe3a"
+  },
+  "U05": {
+    "desktop/src/main.rs#let updates_note = if": "f3fbe59a9cd4",
+    "desktop/src/main.rs#fn required(": "d7be65652f7b"
+  },
+  "U06": {
+    "desktop/src/main.rs#fn release_link(": "7b82e2cbcd0b"
+  },
+  "W01": {
+    "desktop/src/main.rs#impl Render for Desktop {": "bd12a8ec211a"
+  },
+  "W02": {
+    "desktop/src/main.rs#.child(img(APP_ICON.clone())": "a6daf426af34",
+    "desktop/src/main.rs#.child(format!(\"v{VERSION}\"))": "0cedf2ed5571"
+  },
+  "W03": {
+    "desktop/src/main.rs#[Choice::new(\"light\", \"Light\")": "758691b278e0",
+    "desktop/src/main.rs#fn set_appearance(": "0f8fcc2c853e"
+  },
+  "W04": {
+    "desktop/src/main.rs#fn apply_appearance(": "84b2db894eaf"
+  },
+  "W05": {
+    "desktop/src/main.rs#fn section(": "9387d865a639"
+  },
+  "W06": {
+    "desktop/src/main.rs#FocusScope::new(&self.focus)": "ca9280892c3f"
+  },
+  "shared": {
+    "desktop/src/main.rs#fn initialize_ui": "fc893b1f693d",
+    "desktop/src/main.rs#fn section(": "9387d865a639",
+    "desktop/examples/screenshots.rs#fn fixture(": "da0ed94f8851"
+  }
+}

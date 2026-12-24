@@ -56,7 +56,7 @@ fmt-check:
 
 # Check the host; optional collection directories additionally require full native certification
 [positional-arguments]
-check *directories: fmt-check lint test
+check *directories: fmt-check glossary-check lint test
     @if [ "$#" -gt 0 ]; then go run ./scripts/coverage check "$@"; fi
 
 # Clean build outputs while preserving session-owned scratch
@@ -88,3 +88,22 @@ architecture-serve *args:
 
 architecture-stop:
     devhost stop
+
+# List or capture Engine Companion's scenes without a display; build options go before `--`
+[positional-arguments]
+companion-screenshots *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Load Fontconfig at run time and link installed libraries, so that Linux needs no -dev packages.
+    bash scripts/link-linux-libs.sh
+    export RUST_FONTCONFIG_DLOPEN=on LIBRARY_PATH="$PWD/.cache/linkdeps${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    exec cargo run --locked --manifest-path desktop/Cargo.toml --example screenshots "$@"
+
+# Photograph Engine Companion's named interface parts again; all of them, or only the given codes
+[positional-arguments]
+glossary *args:
+    node glossary/refresh.mjs "$@"
+
+# Check that the interface glossary's entries, captures and pictures agree
+glossary-check:
+    node glossary/refresh.mjs --offline

@@ -3,3 +3,7 @@ name = "engine-cli"
 [services.architecture]
 serve = "docs/internal/architecture"
 host = "engine-cli-archify"
+
+[services.glossary]
+serve = "glossary/site"
+host = "engine-cli-glossary"

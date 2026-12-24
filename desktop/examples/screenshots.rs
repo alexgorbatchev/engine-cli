@@ -72,7 +72,9 @@ mod companion {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let hosted_address = cx.new(|cx| {
-            let mut input = TextInput::new(window, cx).label("Web app address");
+            let mut input = TextInput::new(window, cx)
+                .label("Web app address")
+                .placeholder("https://music.example.com");
             input.set_text("https://music.example.com", cx);
             input
         });
@@ -80,7 +82,6 @@ mod companion {
             focus,
             path: scratch.path().join("settings.json"),
             settings: Settings {
-                weekly: false,
                 appearance: appearance_for(cx.theme().mode()),
                 // Connecting saves these first.
                 origin: connected.then(|| "https://music.example.com".into()),
@@ -125,19 +126,100 @@ mod companion {
         }
     }
 
-    fn scene(name: &'static str, state: State) -> Scene<tempfile::TempDir, Desktop> {
+    /// The app fits its window to its content, so each scene gives the `height` that does.
+    fn scene(name: &'static str, height: f32, state: State) -> Scene<tempfile::TempDir, Desktop> {
         Scene::new(name)
-            .size(580.0, 800.0)
+            .size(580.0, height)
             .light()
             .view(move |scratch, window, cx| cx.new(|cx| fixture(scratch, window, cx, state)))
     }
 
+    /// A scene of a connection or update state that needs more than a [`State`].
+    fn seeded(
+        name: &'static str,
+        height: f32,
+        state: State,
+        seed: fn(&mut Desktop, &mut Context<Desktop>),
+    ) -> Scene<tempfile::TempDir, Desktop> {
+        Scene::new(name)
+            .size(580.0, height)
+            .light()
+            .view(move |scratch, window, cx| {
+                cx.new(|cx| {
+                    let mut app = fixture(scratch, window, cx, state);
+                    seed(&mut app, cx);
+                    app
+                })
+            })
+    }
+
+    /// An available release this app is too old to connect without.
+    fn required_release() -> Release {
+        let versions = serde_json::json!({"latest": "99.0.0", "minimum": "99.0.0", "sha256": ""});
+        let mut release = versions.clone();
+        release["macos_arm64"] = versions;
+        serde_json::from_value(release).expect("fixture release")
+    }
+
+    fn state_scenes() -> [Scene<tempfile::TempDir, Desktop>; 13] {
+        let pairing = State::Pairing { allow_edits: false };
+        [
+            scene("settings-dark", 670.0, State::Settings).dark(),
+            seeded("first-run", 670.0, State::Settings, |app, cx| {
+                app.library = None;
+                app.hosted_address
+                    .update(cx, |input, cx| input.set_text("", cx));
+            }),
+            seeded("saved", 705.0, State::Settings, |app, _| {
+                app.connection = saved_note(None);
+            }),
+            seeded("folder-problem", 750.0, State::Settings, |app, _| {
+                app.connection = saved_note(app.library.as_deref());
+            }),
+            seeded("testing", 567.0, pairing, |app, _| {
+                app.testing_connection = true;
+                app.pairing_open = false;
+            }),
+            seeded("approved", 873.0, State::Approved, |app, _| {
+                app.connection = "Chrome is now approved.".into();
+            }),
+            seeded("pairing-copied", 646.0, pairing, |app, _| {
+                if let Some(prompt) = &mut app.pairing {
+                    prompt.copied = Some(Copied::Code);
+                }
+            }),
+            seeded("pairing-closed", 646.0, pairing, |app, _| {
+                app.pairing_open = false
+            }),
+            seeded("checking", 670.0, State::Settings, |app, _| {
+                app.checking = true
+            }),
+            seeded("up-to-date", 705.0, State::Settings, |app, _| {
+                app.release_note = "You’re up to date.".into();
+            }),
+            seeded("update-required", 705.0, State::Settings, |app, _| {
+                app.settings.release = Some(required_release());
+            }),
+            seeded("update-failed", 727.0, State::Settings, |app, _| {
+                app.release_note =
+                    "Could not install the update. Try again or download the companion package."
+                        .into();
+                app.update_fallback = true;
+            }),
+            seeded("keyboard-focus", 670.0, State::Settings, |_, _| {}).step(|driver, _| {
+                driver.press("tab tab tab")?;
+                Ok(())
+            }),
+        ]
+    }
+
     fn remote_scene(
         name: &'static str,
+        height: f32,
         seed: fn(&mut remote::Panel),
     ) -> Scene<tempfile::TempDir, Desktop> {
         Scene::new(name)
-            .size(580.0, 960.0)
+            .size(580.0, height)
             .light()
             .view(move |scratch, window, cx| {
                 cx.new(|cx| {
@@ -196,38 +278,44 @@ mod companion {
             driver.sleep(ely_core::motion::BASE);
             driver.settle()
         })
-        .scene(scene("settings", State::Settings))
-        .scene(scene("pairing", State::Pairing { allow_edits: false }))
+        .scene(scene("settings", 670.0, State::Settings))
+        .scene(scene(
+            "pairing",
+            646.0,
+            State::Pairing { allow_edits: false },
+        ))
         .scene(scene(
             "pairing-ratings",
+            646.0,
             State::Pairing { allow_edits: true },
         ))
-        .scene(scene("browsers", State::Approved))
-        .scene(scene("revoked", State::Revoked));
+        .scene(scene("browsers", 841.0, State::Approved))
+        .scene(scene("revoked", 739.0, State::Revoked))
+        .scenes(state_scenes());
         if !remote::ENABLED {
             return runner;
         }
         runner
-            .scene(remote_scene("remote-off", |_| {}))
-            .scene(remote_scene("remote-code", |panel| {
+            .scene(remote_scene("remote-off", 840.0, |_| {}))
+            .scene(remote_scene("remote-code", 840.0, |panel| {
                 panel.view = remote::View::Code {
                     code: "ABCD 1234".into(),
                     browser_url: "https://music.example.com/remote/enroll".into(),
                     copied: false,
                 };
             }))
-            .scene(remote_scene("remote-approve", |panel| {
+            .scene(remote_scene("remote-approve", 840.0, |panel| {
                 panel.view = remote::View::Approve(example_account());
             }))
-            .scene(remote_scene("remote-on", |panel| remote_on(panel, true)))
-            .scene(remote_scene("remote-offline", |panel| {
+            .scene(remote_scene("remote-on", 885.0, |panel| remote_on(panel, true)))
+            .scene(remote_scene("remote-offline", 964.0, |panel| {
                 remote_on(panel, false);
             }))
-            .scene(remote_scene("remote-turn-off", |panel| {
+            .scene(remote_scene("remote-turn-off", 885.0, |panel| {
                 remote_on(panel, true);
                 panel.confirming_removal = true;
             }))
-            .scene(remote_scene("remote-removed", |panel| {
+            .scene(remote_scene("remote-removed", 960.0, |panel| {
                 panel.note = "This laptop was removed from the account, so your other devices can no longer use it. Turn on remote access to add it again.".into();
             }))
     }

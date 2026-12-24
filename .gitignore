@@ -19,5 +19,6 @@ Thumbs.db
 /.codegraph
 /.workspaces/
 /.archify/
+/.cache/
 /.dist/companion-macos/
 docs/internal/architecture/**/*.delivery*.json

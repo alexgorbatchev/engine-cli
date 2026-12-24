@@ -14,7 +14,7 @@ pub(crate) fn pairing_code_has_contrast_in_both_themes() {
         let probe = Command::new("agent-snip")
             .args(["image", "probe"])
             .arg(output.join("pairing.png"))
-            .args(["--box", "210,738,175,50", "--json"])
+            .args(["--box", "210,584,175,50", "--json"])
             .output()
             .expect("run agent-snip");
         assert!(
