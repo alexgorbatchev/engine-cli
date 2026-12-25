@@ -117,6 +117,11 @@ func collect(ctx context.Context, output string, out io.Writer) (result string, 
 		return failed
 	}
 	defer func() { resultErr = errors.Join(resultErr, cleanup()) }()
+	// Tests compare these paths with physical media and library paths.
+	tmp, err = filepath.EvalSymlinks(tmp)
+	if err != nil {
+		return "", fmt.Errorf("resolving test scratch: %w", err)
+	}
 	env := append(os.Environ(), "GOTMPDIR="+tmp, "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
 	if memory != "" {
 		disk, err := os.MkdirTemp("", "engine-cli-coverage-disk-")
@@ -124,6 +129,10 @@ func collect(ctx context.Context, output string, out io.Writer) (result string, 
 			return "", err
 		}
 		scratch = append(scratch, disk)
+		disk, err = filepath.EvalSymlinks(disk)
+		if err != nil {
+			return "", fmt.Errorf("resolving disk test scratch: %w", err)
+		}
 		env = append(env, testtemp.DiskVariable+"="+disk)
 	}
 	for key, value := range testEnvironment(runtime.GOOS) {

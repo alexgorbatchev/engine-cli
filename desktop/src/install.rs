@@ -70,7 +70,7 @@ fn download(url: &str, digest: &str, dir: &Path) -> Result<tempfile::NamedTempFi
         file.write_all(&buffer[..count])
             .map_err(|e| e.to_string())?;
     }
-    if format!("{:x}", hash.finalize()) != digest.to_ascii_lowercase() {
+    if !hex::encode(hash.finalize()).eq_ignore_ascii_case(digest) {
         return Err("Download checksum mismatch.".into());
     }
     #[cfg(unix)]

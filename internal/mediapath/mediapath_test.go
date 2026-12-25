@@ -67,13 +67,17 @@ func TestVolumeName(t *testing.T) {
 		{"linux", "/run/media/alex/USB/song.mp3", "USB"},
 		{"linux", "/media/alex/Sets/song.mp3", "Sets"},
 		{"linux", "/home/alex/Music/song.mp3", ""},
-		{"windows", `D:\Music\song.mp3`, ""},
 	} {
 		t.Run(test.goos+test.path, func(t *testing.T) {
 			if got := volumeName(test.goos, test.path, alex); got != test.want {
 				t.Fatalf("volumeName=%q, want %q", got, test.want)
 			}
 		})
+	}
+	if runtime.GOOS == "windows" {
+		if got := VolumeName(`D:\Music\song.mp3`); got != "D:" {
+			t.Fatalf("VolumeName returned %q for drive D:", got)
+		}
 	}
 	if got := VolumeName(absentVolume(t)); got == "" {
 		t.Fatalf("VolumeName returned empty for absent volume")

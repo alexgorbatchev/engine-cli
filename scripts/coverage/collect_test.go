@@ -69,8 +69,15 @@ func TestCollectorUsesSystemTempAndLimitsEachPackage(t *testing.T) {
 		t.Skip("complete-suite producer runs on Linux and macOS")
 	}
 	fixtureModule(t)
-	tempParent := t.TempDir()
-	t.Setenv("TMPDIR", tempParent)
+	tempParent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempAlias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(tempParent, tempAlias); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tempAlias)
 	t.Setenv("ENGINE_COVERAGE_EXPECTED_TEMP_PARENT", tempParent)
 	// go test aborts a package that is still running at its deadline.
 	write(t, "value_test.go", `package fixture
