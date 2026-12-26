@@ -1,10 +1,4 @@
----
-created_on: 2026-10-18 16:45
-last_modified: 2026-10-18 16:52
-status: current
----
-
-# Library migration
+# Library migration (`internal/migrate`)
 
 - Keep Engine DJ to Rekordbox export in `engine-cli`, exposed through `migrate export` and the HTTP `migrate.export` operation. Use one shared implementation for both; run without a TUI or a standalone migration executable.
 - Read source databases without modifying them. Copy audio byte-for-byte, verify existing content before resuming, and retain playlists, cues, beat grids, and exact absolute destination XML URIs.
