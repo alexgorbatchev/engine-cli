@@ -176,3 +176,39 @@ func TestBrowseRejectsReplacementRoot(t *testing.T) {
 		t.Fatalf("replacement root returned %+v, %v", got, err)
 	}
 }
+
+func TestBrowseRejectsChangedMountAndClosedDirectory(t *testing.T) {
+	dir := physicalTemp(t)
+	createDir(t, dir, "music")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	mount, err := mountID(root, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := Request{Path: dir}
+	got, _, err := page(t.Context(), root, mount, req)
+	if err != nil || len(got) != 1 || got[0].Name != "music" {
+		t.Fatalf("expected one browsable directory, got %+v, %v", got, err)
+	}
+	// Simulate a different volume replacing the approved one after configuration.
+	if child, err := openChild(root, "music", mount+1); child != nil || !errors.Is(err, ErrOutside) {
+		t.Fatalf("opened a child on a different mount: %v, %v", child, err)
+	}
+	got, next, err := page(t.Context(), root, mount+1, req)
+	if err != nil || len(got) != 0 || next != "" {
+		t.Fatalf("listed entries from a different mount: %+v, %q, %v", got, next, err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountID(root, "."); err == nil {
+		t.Fatal("mount identity succeeded after the directory was closed")
+	}
+	if _, _, err := page(t.Context(), root, mount, req); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("closed directory error = %v, want ErrUnavailable", err)
+	}
+}

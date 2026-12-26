@@ -79,3 +79,19 @@ func TestBrowseLinuxRemovableBlockDevice(t *testing.T) {
 		})
 	}
 }
+
+func TestMountIDRejectsRemovedChild(t *testing.T) {
+	dir := physicalTemp(t)
+	child := createDir(t, dir, "music")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountID(root, "music"); !os.IsNotExist(err) {
+		t.Fatalf("mount identity after removal: %v, want not exist", err)
+	}
+}

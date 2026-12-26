@@ -428,3 +428,57 @@ func TestMixPlanImportLetsOtherWritesFinishAndUndoRestagesDownload(t *testing.T)
 		t.Fatalf("undo left imported track %d in the collection: %d %v", row.TrackID, count, err)
 	}
 }
+
+func TestMixPlanRejectsChangedSelectionBeforeDownloading(t *testing.T) {
+	s, _ := testAPI(t)
+	ctx := t.Context()
+	calls := 0
+	s.config.ToolRunner = func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		calls++
+		if tool != "fetch-mix" || !slices.Contains(args, "--dry-run") {
+			t.Fatalf("unexpected tool call %s %v", tool, args)
+		}
+		return []byte(`{"status":"preview","title":"Mix","tracks":[{"index":1,"artist":"Artist","title":"Opening"},{"index":2,"title":"ID ?"}]}`), nil
+	}
+	if _, _, err := s.RunOperation(ctx, "mix.inspect", json.RawMessage(`{"query":"Mix","with_plan":true,"auto_install":true}`)); err == nil || !strings.Contains(err.Error(), "auto_install") {
+		t.Fatalf("unexpected auto-install result: %v", err)
+	}
+	preview, _, err := s.RunOperation(ctx, "mix.inspect", json.RawMessage(`{"query":"Mix","with_plan":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := preview.(mixPlanReport).PlanToken
+	for _, tc := range []struct{ name, selection, want string }{
+		{"changed query", `"query":"Another mix","tracks":[1]`, "query changed"},
+		{"unidentified title", `"tracks":[2]`, "unidentified"},
+		{"retry of unselected track", `"tracks":[1],"candidates":{"2":{"selection_token":"unused","candidate_url":"https://example.test/other"}}`, "retry source"},
+		{"missing playlist", `"tracks":[1],"to_playlist":"99999"`, "playlist no longer exists"},
+		{"unknown placement", `"owned":{"3":1},"to_playlist":"1"`, "placement is missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := json.RawMessage(fmt.Sprintf(`{"plan_token":%q,"import":true,%s}`, token, tc.selection))
+			_, id, err := s.RunOperation(ctx, "mix.fetch", input)
+			if id != "" || progress.ErrorCode(err) != "mix_plan_selection_invalid" || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("history %q, error %v", id, err)
+			}
+		})
+	}
+	if calls != 1 {
+		t.Fatalf("expected only the initial preview, got %d tool calls", calls)
+	}
+}
+
+func TestAnalysisOfReviewedMixIgnoresTracksThatWereNotImported(t *testing.T) {
+	s, _ := testAPI(t)
+	report := &acquisition.ReviewedMixReport{Tracks: []acquisition.MixDownloadResult{
+		{Status: "collection", TrackID: 1}, {Status: "staged"}, {Status: "failed"},
+	}}
+	// An invalid range is only an error when the mix actually needs analysis.
+	if err := s.analyzeReviewedMix(t.Context(), "1-2", report); err != nil {
+		t.Fatalf("analyzed a mix without imports: %v", err)
+	}
+	report.Tracks[0].Status = "imported"
+	if err := s.analyzeReviewedMix(t.Context(), "1-2", report); err == nil || !strings.Contains(err.Error(), "range") {
+		t.Fatalf("expected invalid range for imported track, got %v", err)
+	}
+}

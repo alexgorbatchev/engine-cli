@@ -194,3 +194,109 @@ func TestPlanAndApplyNormalizeAndPrune(t *testing.T) {
 		t.Fatal("expected canceled error from PlanPrune")
 	}
 }
+
+func TestNormalizeSkipsDisappearingAndInvalidCacheFiles(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "Artwork")
+	if err := os.MkdirAll(filepath.Join(cache, "archive.jpg"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(filepath.Join(dir, "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := db.InitSchema(t.Context(), database); err != nil {
+		t.Fatal(err)
+	}
+	wide := makeJPEG(t, 32, 16)
+	gone := filepath.Join(cache, "gone.jpg")
+	invalid := filepath.Join(cache, "invalid.jpg")
+	keep := filepath.Join(cache, "keep.jpg")
+	for name, data := range map[string][]byte{gone: wide, invalid: wide, keep: wide, filepath.Join(cache, "empty.jpg"): nil} {
+		if err := os.WriteFile(name, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := false
+	ctx := progress.WithReporter(t.Context(), func(e progress.Event) {
+		if e.Phase != "artwork.normalize.apply" || changed {
+			return
+		}
+		changed = true
+		if err := os.Remove(gone); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(invalid, []byte("bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	result, err := ApplyNormalize(ctx, database, cache, NormalizeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NormalizedCount != 1 || result.ErrorCount != 2 || result.Unchanged {
+		t.Fatalf("unexpected report: %+v", result)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Fatalf("removed file was recreated: %v", err)
+	}
+	if data, err := os.ReadFile(invalid); err != nil || string(data) != "bad" {
+		t.Fatalf("invalid file changed: %q, %v", data, err)
+	}
+	data, err := os.ReadFile(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil || img.Width != 16 || img.Height != 16 {
+		t.Fatalf("remaining image not cropped: %+v, %v", img, err)
+	}
+	plan, err := PlanPrune(t.Context(), database, cache, PruneOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Items) != 3 {
+		t.Fatalf("expected three files with no directories: %+v", plan.Items)
+	}
+}
+
+func TestArtworkApplyRequiresReadableLibrary(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "Artwork")
+	if err := os.Mkdir(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(cache, "cover.jpg")
+	wide := makeJPEG(t, 32, 16)
+	if err := os.WriteFile(name, wide, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := ApplyPrune(ctx, nil, cache, PruneOptions{}); err == nil || result != nil {
+		t.Fatalf("prune with no database: %v, %v", result, err)
+	}
+	if result, err := ApplyNormalize(ctx, nil, cache, NormalizeOptions{}); err == nil || result != nil {
+		t.Fatalf("normalize with no database: %v, %v", result, err)
+	}
+	database, err := db.Open(filepath.Join(dir, "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := db.InitSchema(ctx, database); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, "DROP TABLE AlbumArt"); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := ApplyPrune(ctx, database, cache, PruneOptions{}); err == nil || result != nil {
+		t.Fatalf("prune without AlbumArt: %v, %v", result, err)
+	}
+	if result, err := ApplyNormalize(ctx, database, cache, NormalizeOptions{}); err == nil || result != nil {
+		t.Fatalf("normalize without AlbumArt: %v, %v", result, err)
+	}
+	if data, err := os.ReadFile(name); err != nil || !bytes.Equal(data, wide) {
+		t.Fatalf("cache file was changed: %v", err)
+	}
+}

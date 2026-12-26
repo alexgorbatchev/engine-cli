@@ -81,3 +81,26 @@ func TestRetainedDescriptorIdentitySurvivesPathReplacement(t *testing.T) {
 		t.Fatal("closed descriptor produced a physical identity")
 	}
 }
+
+func TestSameEntryDistinguishesDirectoryAliasesFromHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.Mkdir("other", 0700); err != nil {
+		t.Fatal(err)
+	}
+	const name = "song.mp3"
+	if err := os.WriteFile(name, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join("other", name)
+	if err := os.Link(name, link); err != nil {
+		t.Fatal(err)
+	}
+	absolute := filepath.Join(dir, name)
+	if !SameEntry(name, absolute) {
+		t.Fatal("absolute and relative paths to one entry were treated as distinct")
+	}
+	if SameEntry(absolute, link) || SameEntry(link, absolute) {
+		t.Fatal("same-name hard links in different directories were treated as one entry")
+	}
+}

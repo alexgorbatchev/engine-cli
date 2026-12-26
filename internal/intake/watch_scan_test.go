@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
 func TestWatchScanOverlapsDeduplicateAndExcludeLibraryOutputs(t *testing.T) {
@@ -154,5 +156,100 @@ func TestWatchScanCountsOnlyNewHandoffEffects(t *testing.T) {
 	items, err := s.List(t.Context())
 	if err != nil || len(items) != 1 {
 		t.Fatalf("scan changed deduplication: %+v %v", items, err)
+	}
+}
+
+func TestWatchScanDiscardsObservationsAfterRevocation(t *testing.T) {
+	s, _ := queueFixture(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"song.wav", "nested/other.wav"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("audio"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := s.WatchAdd(ctx, WatchAddOptions{Path: dir, Recursive: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, identity, err := s.pinnedWatchRoot(ctx, state.Roots[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, dirs, err := s.scanWatchRoot(ctx, root, identity)
+	if err != nil || len(dirs) != 1 || len(sources) != 1 || filepath.Base(sources[0].Path) != "song.wav" {
+		t.Fatalf("non-recursive scan: %v, %v, %v", sources, dirs, err)
+	}
+	disabled, err := s.WatchSetEnabled(ctx, WatchRootOptions{ID: root.ID, Revision: state.Revision}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDiscarded := func(revision int64) {
+		t.Helper()
+		observed, err := s.observeWatchRoot(ctx, root, revision, sources)
+		if progress.ErrorCode(err) != "watch_revision_changed" || len(observed) != 0 {
+			t.Fatalf("observations after revocation: %v, %v", observed, err)
+		}
+	}
+	assertDiscarded(state.Revision)
+	assertDiscarded(disabled.Revision)
+	retired, err := s.WatchRemove(ctx, WatchRootOptions{ID: root.ID, Revision: disabled.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDiscarded(retired.Revision)
+}
+
+func TestWatchScanRollsBackAliasReplacementOnConflict(t *testing.T) {
+	s, _ := queueFixture(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old.wav")
+	if err := os.WriteFile(old, []byte("original audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.WatchAdd(ctx, WatchAddOptions{Path: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, identity, err := s.pinnedWatchRoot(ctx, state.Roots[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, _, err := s.scanWatchRoot(ctx, root, identity)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("initial scan: %v, %v", sources, err)
+	}
+	first, err := s.observeWatchRoot(ctx, root, state.Revision, sources)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("initial observation: %v, %v", first, err)
+	}
+	if err := os.Rename(old, filepath.Join(dir, "new.wav")); err != nil {
+		t.Fatal(err)
+	}
+	replacement, _, err := s.scanWatchRoot(ctx, root, identity)
+	if err != nil || len(replacement) != 1 {
+		t.Fatalf("second scan: %v, %v", replacement, err)
+	}
+	// The second insert conflicts after deleting the prior scan's aliases.
+	if _, err := s.observeWatchRoot(ctx, root, state.Revision, append(replacement, replacement[0])); err == nil {
+		t.Fatal("accepted duplicate alias")
+	}
+	d, err := openWatch(ctx, s.library)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var count int
+	var path string
+	var version int64
+	if err := d.QueryRowContext(ctx, "SELECT COUNT(*), MIN(path), MIN(version_id) FROM WatchAlias WHERE root_id=?", root.ID).Scan(&count, &path, &version); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || path != sources[0].Path || version != first[0].version {
+		t.Fatalf("prior scan lost: %d aliases, path %q, version %d", count, path, version)
 	}
 }

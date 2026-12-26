@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -281,4 +282,34 @@ func TestCoverageCLIValidation(t *testing.T) {
 		dirs = append(dirs, collectionFixture(t, goos))
 	}
 	wantError(t, run(t.Context(), dirs, &out, &out), "")
+}
+
+func TestCheckRejectsDifferentNativeStatementCounts(t *testing.T) {
+	fixtureModule(t)
+	linux := collectionFixture(t, "linux")
+	darwin := collectionFixture(t, "darwin")
+	m := loadCollection(t, darwin)
+	replaceProfile(t, darwin, &m, "mode: atomic\nexample.test/fixture/value.go:2.1,2.35 2 1\n")
+	var out bytes.Buffer
+	wantError(t, check(t.Context(), []string{linux, darwin}, false, &out), "coverage block changed")
+}
+
+func TestCheckRequiresFreshSourceAndInventory(t *testing.T) {
+	fixtureModule(t)
+	dir := collectionFixture(t, runtime.GOOS)
+	var out bytes.Buffer
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := check(ctx, []string{dir}, true, &out); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled verification: %v", err)
+	}
+
+	// The producer's source stamp still matches, but its build target is invalid.
+	m := loadCollection(t, dir)
+	m.GOARCH = "unknown-arch"
+	saveCollection(t, dir, m)
+	wantError(t, check(t.Context(), []string{dir}, true, &out), "go [list")
+	if out.Len() != 0 {
+		t.Fatalf("reported coverage without current source and inventory: %s", out.String())
+	}
 }

@@ -92,7 +92,7 @@ func TestValue(t *testing.T) {
 }
 `)
 	var out bytes.Buffer
-	if _, err := collect(t.Context(), "", &out); err != nil {
+	if err := run(t.Context(), []string{"collect"}, &out, &out); err != nil {
 		t.Fatalf("collect: %v\n%s", err, out.String())
 	}
 	entries, err := os.ReadDir(tempParent)
@@ -148,5 +148,41 @@ func TestLockedScratch(t *testing.T) {
 	wantError(t, err, "removing test scratch")
 	if _, err := os.Stat(filepath.Join(".tmp/rejected", manifestName)); !os.IsNotExist(err) {
 		t.Fatalf("failed cleanup published a completion manifest: %v", err)
+	}
+}
+
+func TestCollectRejectsUnusableScratch(t *testing.T) {
+	fixtureModule(t)
+	var out bytes.Buffer
+	write(t, ".tmp", "existing file")
+	if _, err := collect(t.Context(), "", &out); err == nil {
+		t.Fatal("collector accepted a file as its output parent")
+	}
+	if data, err := os.ReadFile(".tmp"); err != nil || string(data) != "existing file" {
+		t.Fatalf("collector overwrote existing path: %q, %v", data, err)
+	}
+	if err := os.Remove(".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, key := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(key, missing)
+	}
+	if _, err := collect(t.Context(), ".tmp/rejected", &out); err == nil {
+		t.Fatal("collector ignored an unavailable explicit scratch directory")
+	}
+	if entries, err := os.ReadDir(".tmp/rejected"); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected output after scratch failure: %v, %v", entries, err)
+	}
+}
+
+func TestCollectWithholdsReportWhenInventoryFails(t *testing.T) {
+	fixtureModule(t)
+	write(t, "go.mod", "module example.test/fixture\ninvalid-directive\n")
+	var out bytes.Buffer
+	_, err := collect(t.Context(), ".tmp/invalid", &out)
+	wantError(t, err, "invalid-directive")
+	if _, err := os.Stat(filepath.Join(".tmp/invalid", manifestName)); !os.IsNotExist(err) {
+		t.Fatalf("invalid module published a manifest: %v", err)
 	}
 }
