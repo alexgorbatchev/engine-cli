@@ -1063,6 +1063,30 @@ test "literal batch text uses simple Unicode folding and retains exact replaceme
     assert trim_metadata_space(" 　\t").is_empty()
 }
 
+test "regex batch text expands captures with leftmost-first matching" {
+    let suffix = batch_compile_regex("^(.+) \\(Live\\)$", "$1", false)?
+    assert batch_replace_regex("Night Drive (LIVE)", suffix)? == "Night Drive"
+    let exact = batch_compile_regex("^(.+) \\(Live\\)$", "$1", true)?
+    assert batch_replace_regex("Night Drive (LIVE)", exact)? == "Night Drive (LIVE)"
+    let named = batch_compile_regex("(?P<artist>[^:]+): (.+)", "$${artist}/$2/$$$$", true)?
+    assert batch_replace_regex("Søren: Café", named)? == "Søren/Café/$"
+    let ordered = batch_compile_regex("a|ab", "X", true)?
+    assert batch_replace_regex("ab ab", ordered)? == "Xb Xb"
+    let empty = batch_compile_regex("a*", "X", true)?
+    assert batch_replace_regex("aé", empty)? == "XéX"
+    let anchored = batch_compile_regex("^|$", "-", true)?
+    assert batch_replace_regex("ø", anchored)? == "-ø-"
+}
+
+test "regex batch text rejects replacements exceeding the value limit" {
+    let compiled = batch_compile_regex("^(.+)$", "$1$1$1", true)?
+    let source = std.text.Builder.new()
+    for _ in 0..22000 { source.push_str("a") }
+    let value = source.finish()
+    assert try { let _ = batch_replace_regex(value, compiled)?; false }
+        catch { OperationError { message } => message.starts_with("metadata_transform_too_large") }
+}
+
 test "metadata number flags retain Go base-zero values" {
     assert metadata_number("010")? == 8
     assert metadata_number("+0X7_EA")? == 2026

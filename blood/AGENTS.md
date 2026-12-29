@@ -2,7 +2,7 @@
 
 ## User-accepted issue: Go regex parity
 
-`track batch find-replace` currently supports literal matching. Use Blood's native regex package for regex support. Do not add a Go runtime, bridge, or compatibility layer to reproduce Go's regex behavior.
+Use Blood's native regex package for `track batch find-replace --mode regex`. Do not add a Go runtime, bridge, or compatibility layer to reproduce Go's regex behavior.
 
 On every Blood version upgrade, compile and run a probe against the upgraded native regex package. Verify that `^(.+) \(Live\)$` with replacement `$1` turns `Night Drive (Live)` into `Night Drive`. Recheck these accepted differences and record the actual results with the upgrade verification.
 

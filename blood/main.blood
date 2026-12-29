@@ -97,7 +97,7 @@ priv fn spec() -> cli.Spec {
     flag(mut tree, update_grid, "reset", "Restore the default saved beat grid")
     let batch = cli.sub(mut tree, track, "batch", "Review and edit selected tracks together")
     let update_batch = cli.sub(mut tree, batch, "update", "Update selected tracks atomically with one snapshot and undo receipt")
-    let replace_batch = cli.sub(mut tree, batch, "find-replace", "Review and replace literal text in selected tracks")
+    let replace_batch = cli.sub(mut tree, batch, "find-replace", "Review and replace matching text in selected tracks")
     let capitalize_batch = cli.sub(mut tree, batch, "capitalize", "Review casing changes to selected track fields")
     for leaf in [update_batch, replace_batch, capitalize_batch] {
         operands(mut tree, leaf, "tracks", "ID|REF|PATH", .Many)
@@ -108,9 +108,9 @@ priv fn spec() -> cli.Spec {
     for leaf in [replace_batch, capitalize_batch] {
         repeat_option(mut tree, leaf, "fields", "Text fields to edit; repeat or separate names with commas")
     }
-    option(mut tree, replace_batch, "find", "", "Nonempty literal text to find")
-    option(mut tree, replace_batch, "replacement", "", "Literal replacement; an empty value removes matches")
-    option(mut tree, replace_batch, "mode", "", "Literal matching (default)")
+    option(mut tree, replace_batch, "find", "", "Nonempty text or regular expression to find")
+    option(mut tree, replace_batch, "replacement", "", "Replacement text with capture references in regex mode; empty removes matches")
+    option(mut tree, replace_batch, "mode", "", "literal (default) or regex using Blood's native syntax")
     flag(mut tree, replace_batch, "match-case", "Match case exactly")
     option(mut tree, capitalize_batch, "recipe", "", "Upper or lower casing")
     option(mut tree, capitalize_batch, "language", "", "Neutral (default) or tr for Turkish")

@@ -156,6 +156,9 @@ priv fn batch_review(db: engine_library.Database, library: str, args: Vec<str>, 
     needs { std.sys.Process, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let update = intent.transform is .Update
+    let compiled: Option<BatchRegex> = if intent.transform is .Regex { find, replacement, match_case } {
+        .Some(batch_compile_regex(find, replacement, match_case)?)
+    } else { .None }
     let columns = if update { Vec<str>.new() } else { batch_text_fields() }
     let desired = Vec<str>.new()
     if update {
@@ -222,7 +225,7 @@ priv fn batch_review(db: engine_library.Database, library: str, args: Vec<str>, 
             }
             if !update && before == "n" { continue }
             let after = if update { desired[field_index].clone() }
-                else { batch_text(batch_transform_text(batch_decode(before)?, intent.transform)?) }
+                else { batch_text(batch_transform_text(batch_decode(before)?, intent.transform, compiled)?) }
             output_bytes += after.len()
             if output_bytes > 8388608 { fail batch_size_error() }
             if before != after {
