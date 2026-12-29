@@ -60,7 +60,15 @@ priv fn spec() -> cli.Spec {
     let system = cli.sub(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
     let check = cli.sub(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
     option(mut tree, check, "checks", "", "Runtime check to run (engine_desktop)")
-    for command in [inspect_playlist, rename, reorder, inspect_track, inspect_cue, update, verify, restore, history, undo, check] {
+    let create = cli.sub(mut tree, playlist, "create", "Create a playlist or folder")
+    operands(mut tree, create, "name", "NAME", .One)
+    option(mut tree, create, "parent", "p", "Parent playlist ID or reference")
+    flag(mut tree, create, "folder", "Create a folder container")
+    let relocate = cli.sub(mut tree, playlist, "move", "Move a playlist or folder in the saved hierarchy")
+    operands(mut tree, relocate, "id", "ID|REF", .One)
+    option(mut tree, relocate, "to", "", "Destination parent ID or reference, or 0 for the library root")
+    option(mut tree, relocate, "before", "", "Destination sibling ID or reference; omitted appends")
+    for command in [inspect_playlist, create, relocate, rename, reorder, inspect_track, inspect_cue, update, verify, restore, history, undo, check] {
         flag(mut tree, command, "json", "Print structured results")
     }
     tree
@@ -174,6 +182,14 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         ("playlist", "list") => playlist_tree(db, mode)?,
         ("playlist", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, true, json)?,
         ("track", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, false, json)?,
+        ("playlist", "create") => edit_structure(db, library, StructureRequest {
+            creating: true, subject: value(matches, command, "name"), parent: value(matches, command, "parent"),
+            before: "", folder: enabled(matches, command, "folder"),
+        }, no_backup, json, mode)?,
+        ("playlist", "move") => edit_structure(db, library, StructureRequest {
+            creating: false, subject: value(matches, command, "id"), parent: value(matches, command, "to"),
+            before: value(matches, command, "before"), folder: false,
+        }, no_backup, json, mode)?,
         ("playlist", "rename") => rename_playlist(db, library, id_from(value(matches, command, "id"))?,
             value(matches, command, "title"), no_backup, json)?,
         ("playlist", "reorder") => reorder_playlist(db, library, playlist_selector(db, library, value(matches, command, "id"))?,

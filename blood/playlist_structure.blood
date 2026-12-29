@@ -1,0 +1,491 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct PlaylistNode {
+    id: i64
+    title: str
+    parent: Option<i64>
+    next: Option<i64>
+    persisted: Option<i64>
+    edited: str
+    exported: Option<i64>
+}
+
+@derive(std.Json)
+priv struct SmartlistLink {
+    id: str
+    parent: Option<str>
+    next: Option<str>
+    next_uuid: Option<str>
+    content: str
+}
+
+@derive(std.Json)
+priv struct StructureState {
+    playlists: Vec<PlaylistNode>
+    smartlists: Vec<SmartlistLink>
+    members: str
+}
+
+@derive(std.Json)
+priv struct StructureReceipt {
+    version: i64
+    history_id: str
+    library_uuid: str
+    created_at: str
+    operation: str
+    id: i64
+    has_smartlists: bool
+    before: StructureState
+    after: StructureState
+}
+
+@derive(std.Json)
+priv struct StructureRead {
+    uuid: str
+    state: str
+    last_id: i64
+    moved_at: str
+}
+
+priv fn structure_sql(has_smartlists: bool, id: i64) -> str {
+    let saved = if has_smartlists { "(SELECT json_group_array(json(item)) FROM (
+        SELECT json_object('id',listUuid,'parent',parentPlaylistPath,'next',nextPlaylistPath,'next_uuid',nextListUuid,
+            'content',''||json_array(title,typeof(rules),hex(rules),lastEditTime)) AS item FROM Smartlist ORDER BY listUuid))"
+    } else { "'[]'" }
+    "json_object('playlists',json((SELECT json_group_array(json(item)) FROM (
+        SELECT json_object('id',id,'title',title,'parent',parentListId,'next',nextListId,
+            'persisted',isPersisted,'edited',''||json_quote(lastEditTime),'exported',isExplicitlyExported) AS item
+        FROM Playlist ORDER BY id))), 'smartlists',json($saved), 'members',
+        (SELECT ''||json_group_array(json(item)) FROM (
+        SELECT json_array(id,listId,trackId,databaseUuid,nextEntityId,membershipReference) AS item
+        FROM PlaylistEntity WHERE listId=$id ORDER BY id)))"
+}
+
+priv fn smartlist_schema(db: engine_library.Database) -> bool
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let exists = engine_library.query_json(db, "SELECT type AS data FROM sqlite_schema WHERE lower(name)='smartlist';")?
+    if exists == "[]" { return false }
+    if std.json.decode<Vec<DataRow>>(exists)?[0].data != "table" {
+        fail OperationError { message: "Unsupported Smartlist schema. Use the released CLI." }
+    }
+    true
+}
+
+priv fn structure_error(message: str) -> OperationError { OperationError { message: message.clone() } }
+
+priv fn node_index(nodes: Vec<PlaylistNode>) -> Map<i64, PlaylistNode> {
+    let index = Map<i64, PlaylistNode>.new()
+    for node in nodes { index.insert(node.id, node.clone()) }
+    move index
+}
+
+priv fn require_node(index: Map<i64, PlaylistNode>, id: i64) -> PlaylistNode fails { OperationError } {
+    let .Some(node) = index.get_cloned(id) else { fail structure_error("No playlist with ID $id") }
+    move node
+}
+
+priv fn ancestry(index: Map<i64, PlaylistNode>, start: i64, excluded: i64) -> Vec<i64> fails { OperationError } {
+    let visited = Set<i64>.new()
+    let parents = Vec<i64>.new()
+    let id = start
+    while id != 0 {
+        if id == excluded || !visited.insert(id) {
+            fail structure_error("playlist_move_invalid: destination would create a circular hierarchy")
+        }
+        parents.push(id)
+        id = require_node(index, id)?.parent.unwrap_or(0)
+    }
+    move parents
+}
+
+priv fn structure_paths(nodes: Vec<PlaylistNode>) -> Map<i64, str> fails { OperationError } {
+    let index = node_index(nodes)
+    let paths = Map<i64, str>.new()
+    paths.insert(0, "")
+    for node in nodes {
+        let parts = Vec<str>.new()
+        let chain = ancestry(index, node.id, 0)?
+        for offset in 0..chain.len() {
+            parts.push(require_node(index, chain[chain.len() - 1 - offset])?.title.clone())
+        }
+        paths.insert(node.id, "${std.text.join(parts, ";")};")
+    }
+    move paths
+}
+
+// Match the saved-order reader. Detached heads retain their database order.
+priv fn sibling_ids(nodes: Vec<PlaylistNode>, parent: i64) -> Vec<i64> fails { OperationError } {
+    let links = Map<i64, i64>.new()
+    let incoming = Set<i64>.new()
+    for node in nodes {
+        if node.parent.unwrap_or(0) != parent { continue }
+        let next = node.next.unwrap_or(0)
+        links.insert(node.id, next)
+        if next != 0 { incoming.insert(next) }
+    }
+    let visited = Set<i64>.new()
+    let ids = Vec<i64>.new()
+    for node in nodes {
+        if !links.contains(node.id) || incoming.contains(node.id) { continue }
+        let cursor = node.id
+        while links.get_cloned(cursor) is .Some(next) && visited.insert(cursor) {
+            ids.push(cursor)
+            cursor = next
+        }
+    }
+    if ids.len() != links.len() {
+        fail structure_error("playlist_order_invalid: cyclic sibling order under playlist $parent")
+    }
+    move ids
+}
+
+priv fn move_links(mut links: Map<i64, i64>, order: Vec<i64>) {
+    for i in 0..order.len() {
+        links.insert(order[i], if i + 1 < order.len() { order[i + 1] } else { 0 })
+    }
+}
+
+priv fn playlist_collision(nodes: Vec<PlaylistNode>, parent: i64, title: str, except: i64)
+    fails { OperationError } {
+    for node in nodes {
+        if node.id != except && node.parent == .Some(parent) && node.title == title {
+            fail structure_error("A playlist with that title already exists in the destination.")
+        }
+    }
+}
+
+priv fn saved_chain_head(smartlists: Vec<SmartlistLink>, parent: str, next_path: str) -> str fails { OperationError } {
+    let lookup = Map<str, str>.new()
+    let head = ""
+    for row in smartlists {
+        if row.parent != .Some(parent.clone()) { continue }
+        let .Some(next_uuid) = row.next_uuid else { continue }
+        if next_uuid.is_empty() {
+            if row.next == .Some(next_path.clone()) { head = row.id.clone() }
+        } else {
+            if lookup.contains(next_uuid) {
+                fail structure_error("playlist_order_invalid: ambiguous Smartlist sibling order")
+            }
+            lookup.insert(next_uuid.clone(), row.id.clone())
+        }
+    }
+    let seen = Set<str>.new()
+    while !head.is_empty() {
+        if !seen.insert(head.clone()) { fail structure_error("playlist_order_invalid: cyclic Smartlist sibling order") }
+        let .Some(previous) = lookup.get_cloned(head) else { break }
+        head = move previous
+    }
+    head
+}
+
+priv fn moved_smartlist_links(state: StructureState, nodes: Vec<PlaylistNode>, source: PlaylistNode, parent: i64, before: i64)
+    -> Vec<SmartlistLink> fails { OperationError } {
+    let original = structure_paths(state.playlists)?
+    let updated = structure_paths(nodes)?
+    let next_path = original.get_cloned(source.next.unwrap_or(0)) ?? ""
+    let old_parent = original.get_cloned(source.parent.unwrap_or(0)) ?? ""
+    let old_path = original.get_cloned(source.id) ?? ""
+    let new_parent = original.get_cloned(parent) ?? ""
+    let insertion = original.get_cloned(before) ?? ""
+    let head = saved_chain_head(state.smartlists, old_parent, next_path)?
+    let changes = Map<str, str>.new()
+    for row in state.playlists {
+        let from = original.get_cloned(row.id) ?? ""
+        let to = updated.get_cloned(row.id) ?? ""
+        if from != to { changes.insert(from, to) }
+    }
+    let updated_links = Vec<SmartlistLink>.new()
+    for row in state.smartlists {
+        let link = row.clone()
+        if link.next == .Some(old_path.clone()) && link.next_uuid == .Some("") {
+            link.next = .Some(if head.is_empty() { next_path.clone() } else { "" })
+            link.next_uuid = .Some(head.clone())
+        }
+        if link.parent == .Some(new_parent.clone()) && link.next == .Some(insertion.clone()) && link.next_uuid == .Some("") {
+            link.next = .Some("$new_parent${source.title};")
+        }
+        if !changes.is_empty() {
+            let .Some(parent_path) = link.parent else {
+                fail structure_error("Smartlist has a missing parent path. Use the released CLI to inspect it.")
+            }
+            let .Some(next_path) = link.next else {
+                fail structure_error("Smartlist has a missing sibling path. Use the released CLI to inspect it.")
+            }
+            link.parent = .Some(changes.get_cloned(parent_path) ?? parent_path.clone())
+            link.next = .Some(changes.get_cloned(next_path) ?? next_path.clone())
+        }
+        updated_links.push(move link)
+    }
+    move updated_links
+}
+
+priv fn moved_structure(state: StructureState, source: PlaylistNode, parent: i64, before: i64, timestamp: str) -> StructureState
+    fails { OperationError } {
+    let index = node_index(state.playlists)
+    let parents = ancestry(index, parent, source.id)?
+    if before != 0 && (before == source.id || require_node(index, before)?.parent.unwrap_or(0) != parent) {
+        fail structure_error("playlist_move_invalid: insertion sibling is not in the destination folder")
+    }
+    playlist_collision(state.playlists, parent, source.title, source.id)?
+    let old_parent = source.parent.unwrap_or(0)
+    let old_order = sibling_ids(state.playlists, old_parent)?
+    let destination = if old_parent == parent { old_order.clone() } else { sibling_ids(state.playlists, parent)? }
+    let order = Vec<i64>.new()
+    for id in destination {
+        if id == source.id { continue }
+        if id == before { order.push(source.id) }
+        order.push(id)
+    }
+    if before == 0 { order.push(source.id) }
+    if old_parent == parent && old_order == order { return state.clone() }
+    let links = Map<i64, i64>.new()
+    if old_parent != parent {
+        let remaining = Vec<i64>.new()
+        for id in old_order { if id != source.id { remaining.push(id) } }
+        move_links(mut links, remaining)
+    }
+    move_links(mut links, order)
+    let nodes = Vec<PlaylistNode>.new()
+    for row in state.playlists {
+        let node = row.clone()
+        if links.get_cloned(row.id) is .Some(next) { node.next = .Some(next) }
+        if row.id == source.id {
+            node.parent = .Some(parent)
+            node.edited = std.json.encode(timestamp)
+        }
+        if old_parent != parent && source.persisted == .Some(1) && parents.contains(row.id) { node.persisted = .Some(1) }
+        nodes.push(move node)
+    }
+    let smartlists = moved_smartlist_links(state, nodes, source, parent, before)?
+    StructureState { playlists: move nodes, smartlists: move smartlists, members: state.members.clone() }
+}
+
+priv fn created_structure(state: StructureState, id: i64, parent: i64, title: str, timestamp: str) -> StructureState
+    fails { OperationError } {
+    let index = node_index(state.playlists)
+    let parents = ancestry(index, parent, id)?
+    let _ = sibling_ids(state.playlists, parent)?
+    playlist_collision(state.playlists, parent, title, id)?
+    let nodes = Vec<PlaylistNode>.new()
+    for row in state.playlists {
+        let node = row.clone()
+        if node.parent == .Some(parent) && node.next == .Some(0) { node.next = .Some(id) }
+        if parents.contains(node.id) { node.persisted = .Some(1) }
+        nodes.push(move node)
+    }
+    nodes.push(PlaylistNode { id, title: title.clone(), parent: .Some(parent), next: .Some(0),
+        persisted: .Some(1), edited: std.json.encode(timestamp), exported: .Some(1) })
+    StructureState { playlists: move nodes, smartlists: state.smartlists.clone(), members: state.members.clone() }
+}
+
+priv fn structure_revision(receipt: StructureReceipt, expected: StructureState) -> str {
+    let uuid = engine_library.sql_text(receipt.library_uuid)
+    let schema = if receipt.has_smartlists {
+        "EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='smartlist' AND type='table')"
+    } else { "NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='smartlist')" }
+    let revision = same_json(structure_sql(receipt.has_smartlists, receipt.id), engine_library.sql_text(std.json.encode(expected)))
+    "$schema AND EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=$uuid) AND $revision"
+}
+
+priv fn structure_value(value: Option<i64>) -> str {
+    if value is .Some(number) { "$number" } else { "NULL" }
+}
+
+priv fn structure_path_value(value: Option<str>) -> str {
+    if value is .Some(path) { engine_library.sql_text(path) } else { "NULL" }
+}
+
+priv fn structure_timestamp(encoded: str) -> str {
+    "json_extract(${engine_library.sql_text(encoded)},'$')"
+}
+
+priv fn structure_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fails { OperationError } {
+    let before = if reverse { receipt.after } else { receipt.before }
+    let after = if reverse { receipt.before } else { receipt.after }
+    let old_nodes = node_index(before.playlists)
+    let new_nodes = node_index(after.playlists)
+    let id = receipt.id
+    let guard = structure_revision(receipt, before)
+    let postcondition = structure_revision(receipt, after)
+    let statements = ["CREATE TEMP TABLE blood_structure_check(ok INT NOT NULL CHECK(ok=1));",
+        "INSERT INTO blood_structure_check SELECT ($guard);"].to_vec()
+    // Free unique sibling slots before changing the parent or assigning links.
+    for node in before.playlists {
+        let updated = new_nodes.get_cloned(node.id)
+        if updated.is_none() || (updated is .Some(next) && (node.next != next.next || node.parent != next.parent)) {
+            statements.push("UPDATE Playlist SET nextListId=NULL WHERE id=${node.id};")
+        }
+    }
+    if receipt.operation == "playlist.create" {
+        if reverse {
+            statements.push("INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=$id)
+                AND NOT EXISTS(SELECT 1 FROM PlaylistEntity WHERE listId=$id);")
+            statements.push("DELETE FROM Playlist WHERE id=$id;")
+        } else {
+            let created = require_node(new_nodes, id)?
+            statements.push("INSERT INTO blood_structure_check SELECT $id > COALESCE(
+                (SELECT seq FROM sqlite_sequence WHERE name='Playlist'),0);")
+            statements.push("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+                VALUES($id,${engine_library.sql_text(created.title)},${structure_value(created.parent)},1,NULL,
+                ${structure_timestamp(created.edited)},1);")
+        }
+    } else {
+        let target = require_node(new_nodes, id)?
+        statements.push("UPDATE Playlist SET parentListId=${structure_value(target.parent)},
+            lastEditTime=${structure_timestamp(target.edited)} WHERE id=$id;")
+    }
+    for node in after.playlists {
+        let previous = old_nodes.get_cloned(node.id)
+        let set_link = previous.is_none() || (previous is .Some(old) && (old.next != node.next || old.parent != node.parent))
+        if set_link {
+            statements.push("UPDATE Playlist SET nextListId=${structure_value(node.next)} WHERE id=${node.id};")
+        }
+        if previous is .Some(old) && old.persisted != node.persisted {
+            let persisted = structure_value(node.persisted)
+            statements.push("UPDATE Playlist SET isPersisted=$persisted WHERE id=${node.id} AND isPersisted IS NOT $persisted;")
+        }
+    }
+    let smart_updates = Vec<str>.new()
+    for i in 0..after.smartlists.len() {
+        let was = before.smartlists[i]
+        let now = after.smartlists[i]
+        if was.parent == now.parent && was.next == now.next && was.next_uuid == now.next_uuid { continue }
+        let list = engine_library.sql_text(now.id)
+        statements.push("UPDATE Smartlist SET parentPlaylistPath=NULL,nextPlaylistPath=NULL,nextListUuid=NULL WHERE listUuid=$list;")
+        smart_updates.push("UPDATE Smartlist SET parentPlaylistPath=${structure_path_value(now.parent)},
+            nextPlaylistPath=${structure_path_value(now.next)},nextListUuid=${structure_path_value(now.next_uuid)}
+            WHERE listUuid=$list;")
+    }
+    for statement in smart_updates { statements.push(statement.clone()) }
+    statements.push("INSERT INTO blood_structure_check SELECT ($postcondition);")
+    std.text.join(statements, "\n")
+}
+
+priv fn structure_receipt_path(history: str, token: str) -> str { std.path.join(history, "$token.structure.json") }
+
+priv fn read_structure_receipt(path: str, token: str) -> StructureReceipt
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    validate_history_id(token)?
+    if std.sys.Fs.lstat(path)?.kind != .File { fail structure_error("Expected a regular history receipt") }
+    let receipt = std.json.decode<StructureReceipt>(std.sys.Fs.read_text(path)?)?
+    if receipt.version != 1 || receipt.history_id != token || receipt.id <= 0
+        || (receipt.operation != "playlist.create" && receipt.operation != "playlist.move")
+        || receipt.before.smartlists.len() != receipt.after.smartlists.len() {
+        fail structure_error("Invalid playlist structure receipt")
+    }
+    move receipt
+}
+
+priv fn structure_receipt_state(db: engine_library.Database, history: str, receipt: StructureReceipt) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    if receipt.has_smartlists != smartlist_schema(db)? { return "conflict" }
+    let reversing = std.sys.Fs.exists(undo_marker(history, receipt.history_id))?
+    let applied = structure_revision(receipt, receipt.after)
+    if engine_library.query_json(db, "SELECT 1 AS present WHERE $applied;")? != "[]" {
+        return if reversing { "undo_pending" } else { "applied" }
+    }
+    let unchanged = structure_revision(receipt, receipt.before)
+    if engine_library.query_json(db, "SELECT 1 AS present WHERE $unchanged;")? != "[]" {
+        return if reversing { "undone" } else { "unchanged" }
+    }
+    "conflict"
+}
+
+priv fn undo_structure(db: engine_library.Database, library: str, history: str, receipt: StructureReceipt, dry_run: bool, no_backup: bool, json: bool)
+    -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let token = receipt.history_id
+    if dry_run { return undo_preview(token, structure_receipt_state(db, history, receipt)?, json) }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if structure_receipt_state(db, history, receipt)? != "applied" {
+        fail structure_error("Undo conflict: the playlist structure or memberships have changed, or the edit was already reverted")
+    }
+    let sql = structure_edit_sql(receipt, true)?
+    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
+    let writer = open_collection(library, true)?
+    require_desktop_closed(DesktopProbe.status())?
+    write_history_file(undo_marker(history, token), "undo started\n")?
+    engine_library.transaction(writer, sql)?
+    undo_success(token, json)
+}
+
+priv struct StructureRequest {
+    creating: bool
+    subject: str
+    parent: str
+    before: str
+    folder: bool
+}
+
+priv fn edit_structure(db: engine_library.Database, library: str, request: StructureRequest,
+    no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
+    require_desktop_closed(DesktopProbe.status())?
+    let operation = if request.creating { "playlist.create" } else { "playlist.move" }
+    let subject = request.subject.trim()
+    if request.creating && subject.is_empty() { fail structure_error("Playlist title must not be empty") }
+    if !request.creating && request.parent.trim().is_empty() { fail structure_error("Specify the destination with --to <ID|REF|0>") }
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let parent = if request.parent.trim().is_empty() || (!request.creating && request.parent.trim() == "0") { 0 }
+        else { playlist_selector(db, library, request.parent)? }
+    let before_id = if request.before.trim().is_empty() { 0 } else { playlist_selector(db, library, request.before)? }
+    let target = if request.creating { 0 } else { playlist_selector(db, library, subject)? }
+    let has_smartlists = smartlist_schema(db)?
+    let last_id = if request.creating {
+        "MAX(COALESCE((SELECT max(id) FROM Playlist),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='Playlist'),0))"
+    } else { "0" }
+    let rows = std.json.decode<Vec<StructureRead>>(engine_library.query_json(db,
+        "SELECT uuid,${structure_sql(has_smartlists, target)} AS state,$last_id AS last_id,
+            CURRENT_TIMESTAMP AS moved_at FROM Information WHERE id=1;")?)?
+    let .Some(read) = rows.get_cloned(0) else { fail structure_error("The collection has no Engine database UUID") }
+    if read.uuid.is_empty() { fail structure_error("The collection has no Engine database UUID") }
+    if request.creating && read.last_id == std.i64.MAX { fail structure_error("No unused playlist ID is available") }
+    let id = if request.creating { read.last_id + 1 } else { target }
+    let current = std.json.decode<StructureState>(read.state)?
+    let index = node_index(current.playlists)
+    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let title = if request.creating { subject.clone() } else { require_node(index, id)?.title }
+    let parent_name = if parent == 0 { "Collection" } else { require_node(index, parent)?.title }
+    let next = if request.creating {
+        created_structure(current, id, parent, title, created_at)?
+    } else {
+        moved_structure(current, require_node(index, id)?, parent, before_id, read.moved_at)?
+    }
+    let token = ""
+    let snapshot_path = ""
+    if std.json.encode(current) != std.json.encode(next) {
+        token = edit_id()?
+        let receipt = StructureReceipt { version: 1, history_id: token.clone(), library_uuid: read.uuid.clone(),
+            created_at, operation, id, has_smartlists, before: move current, after: move next }
+        let sql = structure_edit_sql(receipt, false)?
+        if !no_backup {
+            snapshot_edit(db, library, token)?
+            snapshot_path = std.path.join(library, ".engine-cli/backups/blood-$token")
+        }
+        let writer = open_collection(library, true)?
+        require_desktop_closed(DesktopProbe.status())?
+        write_history_file(structure_receipt_path(history, token), std.json.encode(receipt))?
+        engine_library.transaction(writer, sql)?
+    }
+    if json {
+        let folder = if request.creating { ",\"is_folder\":${request.folder}" } else { "" }
+        return "{\"id\":$id,\"title\":${std.json.encode(title)},\"parent_id\":$parent$folder,\"undo_id\":${std.json.encode(token)}}"
+    }
+    if mode == .Agent {
+        let snapshot_line = if snapshot_path.is_empty() { "" } else { "backup_snapshot: ${cli_command_kit.display_message(snapshot_path)}\n" }
+        let folder = if request.creating { "\nis_folder: ${request.folder}" } else { "" }
+        let undo = if token.is_empty() { "" } else { "\nundo_id: $token" }
+        return "${snapshot_line}status: ok\nid: $id\ntitle: ${cli_command_kit.display_message(title)}\nparent_id: $parent$folder$undo"
+    }
+    let kind = if request.folder { "folder" } else { "playlist" }
+    let label = std.json.encode(title)
+    let description = if request.creating { "[OK] Created $kind $label [id:$id]" }
+        else { "[OK] Moved playlist $label [id:$id] under ${std.json.encode(parent_name)}" }
+    "$description${undo_hint(token)}"
+}

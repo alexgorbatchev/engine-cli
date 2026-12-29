@@ -362,3 +362,106 @@ test "restore persists its safety snapshot and records the affected destinations
         assert false
     }
 }
+
+priv fn test_create_playlist(name: str, parent: str, folder: bool) -> StructureRequest {
+    StructureRequest { creating: true, subject: name.clone(), parent: parent.clone(), before: "", folder }
+}
+
+priv fn test_move_playlist(id: str, parent: str, before: str) -> StructureRequest {
+    StructureRequest { creating: false, subject: id.clone(), parent: parent.clone(), before: before.clone(), folder: false }
+}
+
+test "playlist structure preserves native links, Smartlist paths and undo revisions" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-structure")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(std.path.join(directory, "m.db"))?
+        let folder = edit_structure(db, root, test_create_playlist("Sets", "", true), false, true, .Agent)?
+        let receipt = std.json.decode<StructureOutput>(folder)?
+        assert receipt.id == 1
+        assert structure_receipt_state(db, temp.join(".engine-cli/blood-history")?,
+            read_structure_receipt(temp.join(".engine-cli/blood-history/${receipt.undo_id}.structure.json")?, receipt.undo_id)?)? == "applied"
+        let archive = engine_library.open(temp.join(".engine-cli/backups/blood-${receipt.undo_id}/Database2/m.db")?, false)?
+        assert engine_library.playlists(archive, 0)?.is_empty()
+        let _ = edit_structure(db, root, test_create_playlist("First", "1", false), true, true, .Agent)?
+        let _ = edit_structure(db, root, test_create_playlist("Second", "1", false), true, true, .Agent)?
+        let _ = edit_structure(db, root, test_create_playlist("Destination", "", true), true, true, .Agent)?
+        let _ = edit_structure(db, root, test_create_playlist("Anchor", "4", false), true, true, .Agent)?
+        let track = engine_library.insert_track(db, "../Audio/Synthetic.mp3", "Synthetic.mp3", .Some("Synthetic"))?
+        engine_library.add_membership(db, 2, track)?
+        engine_library.transaction(db, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules)
+            VALUES ('old','Old','Sets;','Sets;First;','','{}'),
+                   ('inside','Inside','Sets;First;','','','{}'),
+                   ('new','New','Destination;','Destination;Anchor;','','{}');")?
+        let memberships = engine_library.memberships(db, 2)?
+        let relocated = std.json.decode<StructureOutput>(edit_structure(db, root, test_move_playlist("2", "4", "5"), true, true, .Agent)?)?
+        assert engine_library.playlists(db, 1)?[0].id == 3
+        assert engine_library.playlists(db, 4)?[0].id == 2
+        assert engine_library.playlists(db, 4)?[1].id == 5
+        assert std.json.encode(engine_library.memberships(db, 2)?) == std.json.encode(memberships)
+        let links = engine_library.query_json(db, "SELECT parentPlaylistPath,nextPlaylistPath FROM Smartlist ORDER BY listUuid;")?
+        assert links.contains("Destination;First;")
+        assert links.contains("Sets;Second;")
+        assert undo(db, root, relocated.undo_id, true, false, true)?.contains("\"can_undo\":true")
+        assert undo(db, root, relocated.undo_id, false, true, true)?.contains("\"undone\":true")
+        assert engine_library.playlists(db, 1)?[0].id == 2
+        assert engine_library.query_json(db, "SELECT parentPlaylistPath FROM Smartlist WHERE listUuid='inside';")?.contains("Sets;First;")
+        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
+        assert undo(db, root, receipt.undo_id, true, false, true)?.contains("\"can_undo\":false")
+        assert try { edit_structure(db, root, test_move_playlist("1", "2", ""), true, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("circular hierarchy"), error => fail error }
+        assert try { edit_structure(db, root, test_create_playlist("First", "1", false), true, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("already exists"), error => fail error }
+        engine_library.transaction(db, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules)
+            VALUES ('nullable','Nullable',NULL,NULL,NULL,'{}');")?
+        let nullable = engine_library.query_json(db, "SELECT * FROM Smartlist WHERE listUuid='nullable';")?
+        let added = std.json.decode<StructureOutput>(edit_structure(db, root, test_create_playlist("Extra", "4", false), true, true, .Agent)?)?
+        let unchanged = std.json.decode<StructureOutput>(edit_structure(db, root, test_move_playlist("3", "1", ""), true, true, .Agent)?)?
+        assert unchanged.undo_id.is_empty()
+        assert try { edit_structure(db, root, test_move_playlist("2", "4", ""), true, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("missing parent path"), error => fail error }
+        assert undo(db, root, added.undo_id, false, true, true)?.contains("\"undone\":true")
+        assert engine_library.query_json(db, "SELECT * FROM Smartlist WHERE listUuid='nullable';")? == nullable
+    }
+}
+
+@derive(std.Json)
+priv struct StructureOutput { id: i64, undo_id: str }
+
+test "playlist structure rolls back an interrupted relink and guards against a newer membership" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-structure-refusal")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(std.path.join(directory, "m.db"))?
+        let _ = engine_library.create_playlist(db, "Source", 0)?
+        let _ = engine_library.create_playlist(db, "Destination", 0)?
+        let move_request = StructureRequest { creating: false, subject: "1", parent: "2", before: "", folder: false }
+        let original = engine_library.query_json(db, "SELECT * FROM Playlist ORDER BY id;")?
+        engine_library.transaction(db, "CREATE TRIGGER reject_link BEFORE UPDATE OF nextListId ON Playlist
+            WHEN NEW.id=1 AND NEW.parentListId=2 AND NEW.nextListId=0
+            BEGIN SELECT RAISE(ABORT,'fixture refused link'); END;")?
+        assert try { edit_structure(db, root, move_request, true, true, .Agent)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("fixture refused link"), error => fail error }
+        assert engine_library.query_json(db, "SELECT * FROM Playlist ORDER BY id;")? == original
+        assert history_list(db, root, true)?.contains("\"status\":\"unchanged\"")
+        engine_library.transaction(db, "DROP TRIGGER reject_link;")?
+        let created = std.json.decode<StructureOutput>(edit_structure(db, root,
+            StructureRequest { creating: true, subject: "New", parent: "", before: "", folder: false }, true, true, .Agent)?)?
+        assert undo(db, root, created.undo_id, true, false, true)?.contains("\"can_undo\":true")
+        let track = engine_library.insert_track(db, "../Audio/Synthetic.mp3", "Synthetic.mp3", .Some("Synthetic"))?
+        engine_library.add_membership(db, created.id, track)?
+        assert undo(db, root, created.undo_id, true, false, true)?.contains("\"can_undo\":false")
+        assert try { undo(db, root, created.undo_id, false, true, true)?; false }
+            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
+        provide { DesktopProbe.Running } {
+            assert try { edit_structure(db, root, move_request, true, true, .Agent)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
+        }
+    }
+}

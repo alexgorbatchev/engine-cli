@@ -365,6 +365,14 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
         }
         files.sort()
         for file in files {
+            if file.ends_with(".structure.json") {
+                let name = file[0..file.len - 15].clone()
+                let edit = read_structure_receipt(std.path.join(history, file), name)?
+                let state = structure_receipt_state(db, history, edit)?
+                rows.push("{\"id\":\"$name\",\"operation\":\"${edit.operation}\",\"entity_id\":${edit.id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+                lines.push("$name ${edit.operation} ${edit.id} $state")
+                continue
+            }
             if file.ends_with(".memberships.json") {
                 let name = file[0..file.len - 17].clone()
                 validate_history_id(name)?
@@ -396,6 +404,10 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     validate_history_id(token)?
     if stat_if_present(std.path.join(history, "$token.restore-start"))? is .Some(_) {
         fail OperationError { message: "Restore receipts do not support automatic undo. Inspect the restore receipt and its safety backup." }
+    }
+    let structure_path = structure_receipt_path(history, token)
+    if std.sys.Fs.exists(structure_path)? {
+        return undo_structure(db, library, history, read_structure_receipt(structure_path, token)?, dry_run, no_backup, json)?
     }
     let membership_path = std.path.join(history, "$token.memberships.json")
     if std.sys.Fs.exists(membership_path)? {
