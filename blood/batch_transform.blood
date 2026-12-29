@@ -17,6 +17,35 @@ priv fn batch_text_fields() -> Vec<str> {
     ["title", "artist", "album", "genre", "comment", "label", "composer", "remixer"].to_vec()
 }
 
+priv fn batch_fields(values: Vec<str>) -> Vec<Field> fails { OperationError } {
+    let supported = batch_text_fields()
+    let fields = Vec<Field>.new()
+    let seen = Set<str>.new()
+    for raw in values {
+        if raw.is_empty() { continue }
+        // Go's flag reads the first nonblank CSV record of each occurrence.
+        // A supported name contains no comma, quote, or newline, so a quoted name
+        // needs only its enclosing quotes removed. Other CSV fields cannot be valid names.
+        let found = for line in std.text.split(raw, "\n") {
+            let record = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+            if record.is_empty() { continue }
+            for cell in std.text.split(record, ",") {
+                let name = if cell.len() >= 2 && cell.starts_with("\"") && cell.ends_with("\"") {
+                    cell[1..cell.len() - 1].clone()
+                } else { cell.clone() }
+                if !supported.contains(name) || !seen.insert(name.clone()) {
+                    fail OperationError { message: "Choose each supported text field at most once." }
+                }
+                fields.push(Field { name: move name, encoded: "" })
+            }
+            break true
+        } else { false }
+        if !found { fail OperationError { message: "Supply a text field in each nonempty --fields value." } }
+    }
+    if fields.is_empty() { fail OperationError { message: "Choose text fields with --fields." } }
+    fields
+}
+
 priv fn batch_operation(transform: BatchTransform) -> str {
     match transform {
         .Update => "track.batch.update",
@@ -30,18 +59,7 @@ priv fn batch_intent(matches: cli.Matches, leaf: cli.CmdId, action: str) -> Batc
     if action == "update" {
         return BatchIntent { fields: track_changes(matches, leaf)?, transform: .Update }
     }
-    let supported = batch_text_fields()
-    let fields = Vec<Field>.new()
-    let seen = Set<str>.new()
-    for raw in cli.texts(matches, leaf, "fields") {
-        for name in std.text.split(raw, ",") {
-            if !supported.contains(name) || !seen.insert(name.clone()) {
-                fail OperationError { message: "Choose each supported text field at most once." }
-            }
-            fields.push(Field { name: name.clone(), encoded: "" })
-        }
-    }
-    if fields.is_empty() { fail OperationError { message: "Choose text fields with --fields." } }
+    let fields = batch_fields(cli.texts(matches, leaf, "fields"))?
     let transform = if action == "find-replace" {
         let matching = value(matches, leaf, "mode")
         if matching != "" && matching != "literal" {
