@@ -1,28 +1,27 @@
 Package {
     name: "engine_cli"
     version: "0.1.0"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     entry: "engine_cli.main"
     caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio]
     deps: [
         Dep { name: "engine_library", source: .Git {
             url: "https://github.com/alexgorbatchev/engine-library-blood.git",
-            rev: "51627776788ea6cb4724033cde3ef832fdd4870c",
+            rev: "c173b1a45efc0873c2eba075cd6b75853e8dfa7e",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "djtools", source: .Git {
             url: "https://github.com/alexgorbatchev/djtools-blood.git",
-            rev: "2dd555cfecf0f2c8d423e851599a6aac2fae02d6",
+            rev: "396bb9eb5dc5d10fd87ff43c7549e8d85e5ab7e9",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "cli_command_kit", source: .Git {
             url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git",
-            rev: "e6bd0331f4f0a1c2665e136f235e4d0d9de99da3",
+            rev: "a72e5650d0bec42c43b2b09f677a3fad62390b9b",
         }, caps: [.Env, .Fs, .Process, .Stdio] },
-        Dep { name: "time", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/time" }, caps: [.Fs] },
+        Dep { name: "time", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "5e39bf1df33b6f948a10ad29dc8060682bf0233d", path: "pkg/time" }, caps: [.Fs] },
     ]
     grants: [
         Grant { via: ["engine_library", "audio_metadata"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
         Grant { via: ["engine_library", "audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
         Grant { via: ["engine_library", "audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
-        Grant { via: ["engine_library", "audio_metadata", "chromaprint", "audio"], caps: [.Fs] },
     ]
 }

@@ -4,18 +4,17 @@ Lock {
       name: "audio"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:4f3f7fd646db03107a77a6c377e2aa68e42aea01eae05ee99f66c11599e8baa2"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:29300753598b7b2ed59578eaa5fb46863b027a5ff465fd2a8732e2ff4b8557e7"
       path: "pkg/audio"
-      caps: [.Fs]
     }
     LockedDep {
       name: "audio_metadata"
       url: "https://github.com/alexgorbatchev/audio-metadata-blood.git"
       version: "0.1.0"
-      commit: "498c2796b3be6590ec7f1fde16648a5d554c3db4"
-      hash: "blake3:22a59f53ffe619173baf05ff160b37fa2189b40e629d0edd017dadc1a0de1f4c"
+      commit: "5b65c7532146d2eed39d8742e3f7d3efa84a1529"
+      hash: "blake3:8051b67ee3ebf18d71a8c0be1d746e419fbc931bab83561d5d167c914213a3f5"
       deps: ["chromaprint", "cli_deps", "shazam"]
       caps: [.Clock, .Env, .Fs, .Process, .Random]
     }
@@ -23,24 +22,24 @@ Lock {
       name: "chromaprint"
       url: "https://github.com/alexgorbatchev/chromaprint-blood.git"
       version: "0.1.0"
-      commit: "40bdbac940deaf1af07f2145ca16a75f4bd7d3c6"
-      hash: "blake3:16f922b1d8d3f33e7e54a1c13a97de3ea1e40420190dc2b355955f7925a9adda"
+      commit: "a41130469afb70533914dc4fd8c1ff529aca793c"
+      hash: "blake3:13248c25e77470be5c6c58dbfbf386dc044123b17bbb0097906ea0f9ae223345"
       deps: ["audio"]
     }
     LockedDep {
       name: "cli_command_kit"
       url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git"
       version: "0.1.0"
-      commit: "e6bd0331f4f0a1c2665e136f235e4d0d9de99da3"
-      hash: "blake3:85ee80a5c32481cf40c000c8dbbc25719a5462d46a9cd904aa04b3adf2774e23"
+      commit: "a72e5650d0bec42c43b2b09f677a3fad62390b9b"
+      hash: "blake3:58d7a9e93fc3d5029570e5e6931fdabc7bab288ad08c75ed6e00e9041627ac69"
       caps: [.Env, .Fs, .Process, .Stdio]
     }
     LockedDep {
       name: "cli_deps"
       url: "https://github.com/alexgorbatchev/cli-deps-blood.git"
       version: "0.1.0"
-      commit: "08ecc15e701145c74fd4e90895456f64a3077cc6"
-      hash: "blake3:fc8855bafe21e1ab78185896253970252a72c0fef486491923852fc5158f9327"
+      commit: "6270b8e7bbba5d5b724229c36829f9bff1c90d17"
+      hash: "blake3:3421bbadef4dec8fe3ea0fc9658fde0d74dd0d3ce3e57bee938dc786ffacdf17"
       deps: ["tar", "zip"]
       caps: [.Env, .Fs, .Process]
     }
@@ -48,8 +47,8 @@ Lock {
       name: "djtools"
       url: "https://github.com/alexgorbatchev/djtools-blood.git"
       version: "0.1.0"
-      commit: "2dd555cfecf0f2c8d423e851599a6aac2fae02d6"
-      hash: "blake3:7baf8dabc3b403b3e3be25407d2e17fdd62e6e615fc8c19ec1858f7e6f22f59b"
+      commit: "396bb9eb5dc5d10fd87ff43c7549e8d85e5ab7e9"
+      hash: "blake3:447bb10cffe28505cb2bad0bb6e52853980553075a521913e32ed87dc3045c9f"
       deps: ["audio_metadata", "engine_library", "xml"]
       caps: [.Clock, .Env, .Fs, .Process, .Random]
     }
@@ -57,8 +56,8 @@ Lock {
       name: "engine_library"
       url: "https://github.com/alexgorbatchev/engine-library-blood.git"
       version: "0.1.0"
-      commit: "51627776788ea6cb4724033cde3ef832fdd4870c"
-      hash: "blake3:40cb22bedf3b8bea0ebb5b33df8c0eb71515654bb831cdeecd65acf95bed23ae"
+      commit: "c173b1a45efc0873c2eba075cd6b75853e8dfa7e"
+      hash: "blake3:2ca1b2d98199cf600abd4f2a31890ad4864e8ffc24078cfc38f2051a2cb8e6a9"
       deps: ["audio_metadata"]
       caps: [.Clock, .Env, .Fs, .Process, .Random]
     }
@@ -66,8 +65,8 @@ Lock {
       name: "shazam"
       url: "https://github.com/alexgorbatchev/shazam-blood.git"
       version: "0.1.0"
-      commit: "8bf2f59a3b9c6981b680f2e71d4cf793b6e673f1"
-      hash: "blake3:efb8bf17856cd81eee9ac79174f26b707a82400a250c70ca3a61b37863b5f877"
+      commit: "9c78c53babf7f0082c14560718b06babc37dfe62"
+      hash: "blake3:a26c7913a09dd22c59c3b5f8f0c72e85118af78e76ae03d1ce9a91ece0789333"
       deps: ["audio"]
       caps: [.Clock, .Env, .Fs, .Process, .Random]
     }
@@ -75,17 +74,17 @@ Lock {
       name: "tar"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:0793dff2a856bc2dfbad3e01cb8819d193375964300d2e648b3b76d31800b588"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:a85c818407c944babcf4cbf56340ed6e3ad4ca769e69e616576237f8dc7504dc"
       path: "pkg/tar"
     }
     LockedDep {
       name: "time"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:0669b034e142e746a5bd62b52fd01cabb2d77f615901e92a47a46e2dea2b4a47"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:ddcb619dadeee6e63e60ce4a8eae8ee725b6b300c5e3ba07710d1210033e43bf"
       path: "pkg/time"
       caps: [.Fs]
     }
@@ -93,18 +92,18 @@ Lock {
       name: "xml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:d58d0c2b36e1df8e3498c151b0ec8464c39fba5f8e1ee25e1fbb2860a5a1f815"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:b1a22b60ebab85d81a0691da2313296e69537cde098d7d4342fa91a909dcf27c"
       path: "pkg/xml"
     }
     LockedDep {
       name: "zip"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:951c1133ef0bbb5eb0bc53469f510a1b6b005c0ef0e2cbe7f255a96318cc5caa"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:da21d178ce2e4195d2d4568cb9867641c9646468cedfbefe612eede4fe2fe3e1"
       path: "pkg/zip"
     }
   ]

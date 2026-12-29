@@ -4,7 +4,7 @@ This review build is based on Engine CLI v2.12.2 at `31c6d99d854b71c5579e3e08445
 
 ## Build
 
-Use Blood 0.0.25 and SQLite 3.55.0. Put the compatible `sqlite3` executable first on `PATH` for the native tests. Set `ENGINE_CLI_SQLITE` to an absolute path to select the executable used by the CLI. The macOS system `sqlite3` 3.51.0 lacks an option required by the pinned Engine Library.
+Use Blood 0.0.26 and SQLite 3.55.0. Put the compatible `sqlite3` executable first on `PATH` for the native tests. Set `ENGINE_CLI_SQLITE` to an absolute path to select the executable used by the CLI. The macOS system `sqlite3` 3.51.0 lacks an option required by the pinned Engine Library.
 
 ```sh
 cd blood
@@ -131,7 +131,7 @@ Dry-run reads and checks the proposed inputs and destinations without taking the
 
 Blood records the restore plan before replacement and a separate result afterward in `<lib-dir>/.engine-cli/blood-history`. After an interruption, inspect the `.restore-start` and `.restore-result` files, the safety snapshot and any private `.engine-library-*` directory identified by the result. The result names the completed, failed or uncertain, and pending destinations. An interrupted restore blocks further Blood writes. If the process was killed, a start receipt without a result indicates unknown progress. Restore is file-by-file and cannot guarantee all-or-nothing recovery from a crash or power loss. Preserve the staging evidence and inspect the destination files before repairing or retrying on an isolated copy.
 
-Runtime checks exercised the actual released Go executable and the Blood build on synthetic SQLite data. Guarded native tests cover playlist order and origin resolution, stale reviews, Desktop refusal, atomic membership writes, snapshot copies, conflict-checked undo, restore receipts and DJTools-backed cue reads. Compiled macOS fixtures also exercised committed WAL, both standard Go/Blood snapshot directions, Go restore undo and an interrupted Blood restore with retained preimages. The native Blood 0.0.25 runner provides no statement coverage report. The released Go baseline host collector reported 39.27% aggregate coverage against the existing 90% gate. That result does not certify this preview. Opening modified libraries in Engine DJ Desktop remains unverified.
+Runtime checks exercised the actual released Go executable and the Blood build on synthetic SQLite data. Guarded native tests cover playlist order and origin resolution, stale reviews, Desktop refusal, atomic membership writes, snapshot copies, conflict-checked undo, restore receipts and DJTools-backed cue reads. Compiled macOS fixtures also exercised committed WAL, both standard Go/Blood snapshot directions, Go restore undo and an interrupted Blood restore with retained preimages. The native Blood 0.0.26 runner provides no statement coverage report. The released Go baseline host collector reported 39.27% aggregate coverage against the existing 90% gate. That result does not certify this preview. Opening modified libraries in Engine DJ Desktop remains unverified.
 
 ## Released commands still missing
 
