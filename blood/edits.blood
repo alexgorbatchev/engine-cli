@@ -116,6 +116,12 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
     let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(history, "mutation"))? else {
         fail OperationError { message: "Another Engine CLI write is running for this library" }
     }
+    try { require_restore_clear(history)? } catch {
+        error => {
+            std.sys.Fs.Lock.release(move lock)
+            fail error
+        },
+    }
     move lock
 }
 
@@ -388,6 +394,9 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
         fail OperationError { message: "No recorded Blood edits for this library" }
     }
     validate_history_id(token)?
+    if stat_if_present(std.path.join(history, "$token.restore-start"))? is .Some(_) {
+        fail OperationError { message: "Restore receipts do not support automatic undo. Inspect the restore receipt and its safety backup." }
+    }
     let membership_path = std.path.join(history, "$token.memberships.json")
     if std.sys.Fs.exists(membership_path)? {
         return undo_memberships(db, library, history, read_membership_receipt(membership_path, token)?, dry_run, no_backup, json)?

@@ -48,7 +48,10 @@ priv fn verify_library(db: engine_library.Database, library: str, json: bool) ->
     let orphans = std.json.decode<Vec<Orphan>>(engine_library.query_json(db,
         "SELECT e.id,e.listId,e.trackId FROM PlaylistEntity e
          WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.originTrackId=e.trackId
-             AND t.originDatabaseUuid=e.databaseUuid) ORDER BY e.id;")?)?
+             AND t.originDatabaseUuid=e.databaseUuid)
+         AND NOT EXISTS(SELECT 1 FROM Track t WHERE t.id=e.trackId
+             AND e.databaseUuid=(SELECT NULLIF(uuid,'') FROM Information ORDER BY id LIMIT 1))
+         ORDER BY e.id;")?)?
     let issues = Vec<Issue>.new()
     let missing = 0u64
     let mismatch = 0u64

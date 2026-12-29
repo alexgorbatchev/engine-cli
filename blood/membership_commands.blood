@@ -66,20 +66,24 @@ priv fn membership_track_rows(db: engine_library.Database, selection: str, count
     move tracks
 }
 
-priv fn entity_for_track(members: Vec<engine_library.Membership>, track: SelectedTrack) -> i64 {
+priv fn entity_for_track(members: Vec<engine_library.Membership>, track: SelectedTrack) -> i64
+    fails { OperationError } {
+    let entity = 0i64
     for member in members {
-        if member.origin_track_id == .Some(track.origin_id) && member.origin_database_uuid == .Some(track.origin_uuid.clone()) {
-            return member.id
+        if member.local_track_id != .Some(track.id) { continue }
+        if entity != 0 {
+            fail OperationError { message: "playlist_membership_track: Track ${track.id} has ambiguous memberships." }
         }
+        entity = member.id
     }
-    0
+    entity
 }
 
 priv fn remove_selected(state: MembershipState, tracks: Vec<SelectedTrack>, order: Vec<i64>) -> MembershipState
     fails { OperationError } {
     let removed = Set<i64>.new()
     for track in tracks {
-        let entity = entity_for_track(state.members, track)
+        let entity = entity_for_track(state.members, track)?
         if entity == 0 || removed.contains(entity) {
             fail OperationError { message: "playlist_membership_missing: Track ${track.id} is missing from playlist ${state.id} or was selected twice." }
         }
@@ -100,20 +104,13 @@ priv fn append_selected(state: MembershipState, tracks: Vec<SelectedTrack>, orde
     let result = state.clone()
     let desired = order.clone()
     let next = highest
-    let origins = Set<str>.new()
-    for member in state.members {
-        let origin = member.origin_database_uuid.clone().unwrap_or("")
-        let id = member.origin_track_id.unwrap_or(0)
-        origins.insert("$id\0$origin")
-    }
+    let added = Set<i64>.new()
     for track in tracks {
-        let origin = "${track.origin_id}\0${track.origin_uuid}"
-        if origins.contains(origin) { continue }
+        if entity_for_track(state.members, track)? != 0 || !added.insert(track.id) { continue }
         if next == 9223372036854775807 {
             fail OperationError { message: "playlist_membership_id: SQLite has exhausted membership IDs." }
         }
         next += 1
-        origins.insert(origin)
         result.members.push(engine_library.Membership { id: next, playlist_id: state.id, origin_track_id: .Some(track.origin_id),
             origin_database_uuid: .Some(track.origin_uuid.clone()), local_track_id: .Some(track.id), next_id: .Some(0),
             membership_reference: .Some(0) })

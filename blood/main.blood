@@ -46,6 +46,13 @@ priv fn spec() -> cli.Spec {
     }
     let library = cli.sub(mut tree, cli.ROOT_CMD, "library", "Check and recover collection data")
     let verify = cli.sub(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
+    let backup = cli.sub(mut tree, library, "backup", "Save Engine databases and artwork to a snapshot")
+    operands(mut tree, backup, "path", "PATH", .Maybe)
+    option(mut tree, backup, "out-dir", "o", "Parent directory for backup snapshots")
+    flag(mut tree, backup, "list", "List existing snapshots without creating a backup")
+    let restore = cli.sub(mut tree, library, "restore", "Restore standard Engine database and artwork files")
+    operands(mut tree, restore, "path", "PATH", .One)
+    flag(mut tree, restore, "dry-run", "Check and list the files to restore without replacing them")
     let history = cli.sub(mut tree, library, "history", "List recorded changes")
     let undo = cli.sub(mut tree, library, "undo", "Revert a recorded metadata or playlist change")
     operands(mut tree, undo, "history-id", "HISTORY-ID", .One)
@@ -53,7 +60,7 @@ priv fn spec() -> cli.Spec {
     let system = cli.sub(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
     let check = cli.sub(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
     option(mut tree, check, "checks", "", "Runtime check to run (engine_desktop)")
-    for command in [inspect_playlist, rename, reorder, inspect_track, inspect_cue, update, verify, history, undo, check] {
+    for command in [inspect_playlist, rename, reorder, inspect_track, inspect_cue, update, verify, restore, history, undo, check] {
         flag(mut tree, command, "json", "Print structured results")
     }
     tree
@@ -127,8 +134,7 @@ priv fn open_collection(root: str, writable: bool) -> engine_library.Database
     if std.sys.Fs.lstat(directory)?.kind != .Dir {
         fail OperationError { message: "Expected a Database2 directory inside the selected library" }
     }
-    let sqlite = std.sys.Env.var("ENGINE_CLI_SQLITE") ?? "sqlite3"
-    engine_library.open(std.path.join(directory, "m.db"), writable, sqlite)?
+    engine_library.open(std.path.join(directory, "m.db"), writable, sqlite_program())?
 }
 
 priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
@@ -150,8 +156,20 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         fail OperationError { message: "Choose a command with --help" }
     }
     let library = library_path(matches)?
-    let db = open_collection(library, false)?
     let no_backup = enabled(matches, cli.ROOT_CMD, "no-backup")
+    if domain == "library" && action == "backup" {
+        let path = value(matches, command, "path")
+        let output = if path.is_empty() { value(matches, command, "out-dir") } else { path }
+        return backup_command(library, output, enabled(matches, command, "list"), mode)?
+    }
+    if domain == "library" && action == "restore" {
+        if value(matches, cli.ROOT_CMD, "lib-dir").trim().is_empty() {
+            fail OperationError { message: "Select the existing restore target with --lib-dir." }
+        }
+        return restore_command(library, value(matches, command, "path"),
+            enabled(matches, command, "dry-run"), no_backup, json, mode)?
+    }
+    let db = open_collection(library, false)?
     match (domain, action) {
         ("playlist", "list") => playlist_tree(db, mode)?,
         ("playlist", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, true, json)?,

@@ -253,3 +253,112 @@ test "playlist membership writes are atomic across tracks and undo keeps importe
         assert undo(db, root, removed_token, true, true, true)?.contains("\"can_undo\":false")
     }
 }
+
+test "local membership fallback participates in checked reorder and undo without capturing foreign rows" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-local-origin")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let playlist = engine_library.create_playlist(db, "Mixed", 0)?
+        engine_library.transaction(db, "
+            DROP TRIGGER trigger_after_insert_Track_fix_origin;
+            INSERT INTO Track(id,path) VALUES(9,'local.mp3');
+            INSERT INTO Track(id,path,originTrackId,originDatabaseUuid)
+                VALUES(10,'imported.mp3',9,'foreign-source');
+            INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                VALUES(101,$playlist,9,'unavailable-source',0,0),
+                      (102,$playlist,9,'foreign-source',103,0),
+                      (103,$playlist,9,(SELECT uuid FROM Information),101,0);")?
+        let members = engine_library.memberships(db, playlist)?
+        assert members[0].local_track_id == .Some(10)
+        assert members[1].local_track_id == .Some(9)
+        assert members[2].local_track_id == .None
+        let intent = ReorderIntent { view: [10i64, 9].to_vec(), rows: [0i64].to_vec(), drop: 2, descending: false }
+        let plan = plan_reorder(db, playlist, intent)?
+        let _ = reorder_playlist(db, temp.path(), playlist, intent, false, plan.preview.plan_token, true, true, .Agent)?
+        assert engine_library.memberships(db, playlist)?[0].local_track_id == .Some(9)
+        let history = temp.join(".engine-cli/blood-history")?
+        let token = ""
+        for file in std.sys.Fs.list(history)? {
+            if file.name.ends_with(".memberships.json") { token = file.name[0..36].clone() }
+        }
+        let _ = undo(db, temp.path(), token, false, true, true)?
+        assert engine_library.memberships(db, playlist)?[0].local_track_id == .Some(10)
+        assert engine_library.memberships(db, playlist)?[2].local_track_id == .None
+    }
+}
+
+test "backup and restore guard Desktop and share writer exclusion while preview stays read-only" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-restore")?
+        defer std.r#test.TempDir.close(move temp)?
+        let target = temp.join("Target")?
+        let source = temp.join("Snapshot")?
+        for root in [target.clone(), source.clone()] {
+            std.sys.Fs.make_dir_all(std.path.join(root, "Database2"))?
+            let _ = engine_library.create(std.path.join(root, "Database2/m.db"))?
+        }
+        for operands in [["library", "backup"].to_vec(), ["library", "restore", source.clone()].to_vec()] {
+            let args = operands.clone()
+            args.push("--lib-dir")
+            args.push(target.clone())
+            let app = cli_command_kit.setup(spec(), cli_command_kit.Options { skill: .None })?
+            let response = cli_command_kit.parse(app, args, .Agent, cli_command_kit.HelpOptions { width: 100 })
+            let .Domain { matches } = response else { assert false; return }
+            provide { DesktopProbe.Running } {
+                assert try { run(matches, .Agent)?; false }
+                    catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
+            }
+            provide { DesktopProbe.Unavailable } {
+                assert try { run(matches, .Agent)?; false }
+                    catch { OperationError { message } => message.contains("engine_desktop_unknown"), error => fail error }
+            }
+        }
+        provide { DesktopProbe.Running } {
+            let preview = restore_command(target, source, true, false, false, .Human)?
+            assert preview.contains("Restore preview") && preview.contains("Database2/m.db")
+        }
+        assert !std.sys.Fs.exists(std.path.join(target, ".engine-cli"))?
+        let history = storage(target, "blood-history", true)?.unwrap_or("")
+        let owner = lock_edits(history)?
+        defer std.sys.Fs.Lock.release(move owner)
+        provide { DesktopProbe.Closed } {
+            assert try { restore_command(target, source, false, true, false, .Agent)?; false }
+                catch { OperationError { message } => message.contains("Another Engine CLI write"), error => fail error }
+        }
+        assert std.sys.Fs.list(history)?.len() <= 1
+    }
+}
+
+test "restore persists its safety snapshot and records the affected destinations" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-restore-receipt")?
+        defer std.r#test.TempDir.close(move temp)?
+        let target = temp.join("Collection")?
+        let output = temp.join("Snapshots")?
+        std.sys.Fs.make_dir_all(std.path.join(target, "Database2"))?
+        std.sys.Fs.create_dir_mode(output, 0o700)?
+        let db = engine_library.create(std.path.join(target, "Database2/m.db"))?
+        let id = engine_library.insert_track(db, "fixture.wav", "fixture.wav", .Some("Saved"))?
+        let snapshot = save_collection_snapshot(target, output)?
+        engine_library.transaction(db, "UPDATE Track SET title='Before restore' WHERE id=$id;")?
+        let result = restore_command(target, snapshot, false, false, false, .Agent)?
+        assert result.contains("status: success")
+        assert engine_library.track_json(db, id)?.contains("Saved")
+        let history = storage(target, "blood-history", false)?.unwrap_or("")
+        let starts = std.sys.Fs.list(history)?
+        for entry in starts {
+            if !entry.name.ends_with(".restore-start") { continue }
+            let record = std.json.decode<RestoreStart>(std.sys.Fs.read_text(std.path.join(history, entry.name))?)?
+            let saved = engine_library.open(std.path.join(record.safety_backup.unwrap_or(""), "Database2/m.db"), false)?
+            assert engine_library.track_json(saved, id)?.contains("Before restore")
+            let recorded = std.json.decode<RestoreResult>(std.sys.Fs.read_text(std.path.join(history, "${record.id}.restore-result"))?)?
+            assert recorded.status == "restored" && recorded.completed == record.destinations
+            assert try { undo(db, target, record.id, true, true, false)?; false }
+                catch { OperationError { message } => message.contains("do not support automatic undo"), error => fail error }
+            return
+        }
+        assert false
+    }
+}

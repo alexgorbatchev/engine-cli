@@ -31,11 +31,13 @@ priv fn membership_state_sql(id: i64) -> str {
         'persisted',p.isPersisted,'edited',''||json_quote(p.lastEditTime),'members',json((
         SELECT json_group_array(json(member)) FROM (
             SELECT json_object('id',e.id,'playlist_id',e.listId,'origin_track_id',e.trackId,
-                'origin_database_uuid',e.databaseUuid,'local_track_id',t.id,'next_id',e.nextEntityId,
+                'origin_database_uuid',e.databaseUuid,'local_track_id',COALESCE(origin.id,local.id),'next_id',e.nextEntityId,
                 'membership_reference',e.membershipReference) AS member
-            FROM PlaylistEntity e LEFT JOIN Track t
-                ON t.originTrackId=e.trackId AND t.originDatabaseUuid=e.databaseUuid
-            WHERE e.listId=p.id ORDER BY e.id,t.id
+            FROM PlaylistEntity e
+            LEFT JOIN Track origin ON origin.originTrackId=e.trackId AND origin.originDatabaseUuid=e.databaseUuid
+            LEFT JOIN Track local ON local.id=e.trackId
+                AND e.databaseUuid=(SELECT NULLIF(uuid,'') FROM Information ORDER BY id LIMIT 1)
+            WHERE e.listId=p.id ORDER BY e.id,origin.id
         )))) FROM Playlist p WHERE p.id=$id)"
 }
 
@@ -209,15 +211,17 @@ priv fn membership_undo_guard(edit: MembershipReceipt) -> str {
         for member in state.members { members.push(member.clone()) }
     }
     let rows = engine_library.sql_text(std.json.encode(members))
+    let origin = "t.originTrackId=json_extract(m.value,'$.origin_track_id')
+            AND t.originDatabaseUuid=json_extract(m.value,'$.origin_database_uuid')"
+    let local = "t.id=json_extract(m.value,'$.origin_track_id')
+            AND json_extract(m.value,'$.origin_database_uuid')=(SELECT NULLIF(uuid,'') FROM Information ORDER BY id LIMIT 1)"
+    let resolved = "SELECT t.id FROM Track t WHERE $origin
+        UNION ALL SELECT t.id FROM Track t WHERE $local AND NOT EXISTS(SELECT 1 FROM Track t WHERE $origin)"
     "NOT EXISTS(SELECT 1 FROM json_each($rows) m WHERE
         EXISTS(SELECT 1 FROM PlaylistEntity e WHERE e.id=json_extract(m.value,'$.id')
             AND e.listId IS NOT json_extract(m.value,'$.playlist_id'))
-        OR (SELECT COUNT(*) FROM Track t WHERE t.originTrackId=json_extract(m.value,'$.origin_track_id')
-            AND t.originDatabaseUuid=json_extract(m.value,'$.origin_database_uuid'))
-            <> (json_extract(m.value,'$.local_track_id') IS NOT NULL)
-        OR (SELECT t.id FROM Track t WHERE t.originTrackId=json_extract(m.value,'$.origin_track_id')
-            AND t.originDatabaseUuid=json_extract(m.value,'$.origin_database_uuid'))
-            IS NOT json_extract(m.value,'$.local_track_id'))"
+        OR (SELECT COUNT(*) FROM ($resolved)) <> (json_extract(m.value,'$.local_track_id') IS NOT NULL)
+        OR ($resolved) IS NOT json_extract(m.value,'$.local_track_id'))"
 }
 
 priv fn membership_receipt_state(db: engine_library.Database, history: str, edit: MembershipReceipt) -> str

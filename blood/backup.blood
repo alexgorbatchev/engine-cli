@@ -1,0 +1,371 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SnapshotFile {
+    section: str
+    name: str
+    path: str
+    size: u64
+}
+
+@derive(std.Json, Copy)
+priv struct CompanionPresence {
+    version: i64
+    tags: bool
+    imports: bool
+    colors: bool
+    intake: bool
+    watch: bool
+}
+
+@derive(std.Json)
+priv struct RestoreStart {
+    id: str
+    source: str
+    target: str
+    safety_backup: Option<str>
+    destinations: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RestoreResult {
+    status: str
+    completed: Vec<str>
+    failed: Option<str>
+    pending: Vec<str>
+    recovery_directory: Option<str>
+    message: Option<str>
+}
+
+priv fn sqlite_program() -> str needs { std.sys.Env } {
+    std.sys.Env.var("ENGINE_CLI_SQLITE") ?? "sqlite3"
+}
+
+priv fn stat_if_present(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+}
+
+priv fn section_path(root: str, section: str, snapshot: bool) -> str {
+    if section == "Root" && !snapshot { root.clone() } else { std.path.join(root, section) }
+}
+
+priv fn collection_files(root: str, snapshot: bool) -> Vec<SnapshotFile>
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    let files = Vec<SnapshotFile>.new()
+    for section in ["Database2", "Root", "Artwork"] {
+        let folder = section_path(root, section, snapshot)
+        if !real_directory(folder, false)? { continue }
+        let listing = std.sys.Fs.list_lossless(folder)?
+        if !listing.invalid.is_empty() {
+            fail OperationError { message: "Non-UTF-8 filenames are unsupported in $folder." }
+        }
+        let entries = listing.entries.clone()
+        entries.sort_by(|left, right| left.name.cmp(right.name))
+        let names = Set<str>.new()
+        for entry in entries {
+            if entry.kind == .Dir || (section != "Artwork" && !entry.name.lower().ends_with(".db")) { continue }
+            let path = std.path.join(folder, entry.name)
+            if entry.kind != .File || !names.insert(entry.name.lower()) {
+                fail OperationError { message: "Expected a unique regular file at $path." }
+            }
+            files.push(SnapshotFile { section: section.clone(), name: entry.name.clone(), size: std.sys.Fs.lstat(path)?.len, path: move path })
+        }
+    }
+    move files
+}
+
+priv fn require_standard_collection(root: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    if !real_directory(root, false)? || !real_directory(std.path.join(root, "Database2"), false)?
+        || !(stat_if_present(std.path.join(root, "Database2/m.db"))? is .Some(info) && info.kind == .File) {
+        fail OperationError { message: "Expected a standard Engine collection with Database2/m.db at $root." }
+    }
+}
+
+priv fn reject_live_companions(library: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    let state = std.path.join(library, ".engine-cli")
+    if !real_directory(state, false)? { return }
+    for entry in std.sys.Fs.list(state)? {
+        for name in ["tags.db", "imports.db", "colors.db", "intake.db", "watch.db"] {
+            if entry.name == name || entry.name.starts_with("$name-") {
+                fail OperationError { message: "This library contains Go CLI companion storage. Use the released Go CLI for backup and restore." }
+            }
+        }
+    }
+}
+
+priv fn check_snapshot_layout(source: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    let listing = std.sys.Fs.list_lossless(source)?
+    if !listing.invalid.is_empty() {
+        fail OperationError { message: "Unsupported filenames in snapshot $source." }
+    }
+    for entry in listing.entries {
+        if !["Database2", "Root", "Artwork", "Companion"].to_vec().contains(entry.name) || entry.kind != .Dir {
+            fail OperationError { message: "Unsupported snapshot entry: ${std.path.join(source, entry.name)}." }
+        }
+    }
+    let companion = std.path.join(source, "Companion")
+    if !real_directory(companion, false)? { return }
+    let entries = std.sys.Fs.list_lossless(companion)?
+    if !entries.invalid.is_empty() || entries.entries.len() != 1 || entries.entries[0].name != "presence.json"
+        || entries.entries[0].kind != .File {
+        fail OperationError { message: "This snapshot contains unsupported Go CLI companion data. Use the released Go CLI to restore it." }
+    }
+    let manifest = std.path.join(companion, "presence.json")
+    let presence = std.json.decode<CompanionPresence>(std.sys.Fs.read_text(manifest)?)?
+    if presence.version != 5 || presence.tags || presence.imports || presence.colors || presence.intake || presence.watch {
+        fail OperationError { message: "This snapshot contains unsupported Go CLI companion state. Use the released Go CLI to restore it." }
+    }
+}
+
+priv fn snapshot_summary(files: Vec<SnapshotFile>) -> (u64, u64, u64) {
+    let size = 0u64
+    let databases = 0u64
+    let artwork = 0u64
+    for file in files {
+        size += file.size
+        if file.section == "Artwork" { artwork += 1 } else { databases += 1 }
+    }
+    (size, databases, artwork)
+}
+
+priv fn backup_listing(output: str, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    let paths = Vec<str>.new()
+    if real_directory(output, false)? {
+        for entry in std.sys.Fs.list(output)? {
+            if entry.kind == .Dir && entry.name.starts_with("backup_") { paths.push(entry.name.clone()) }
+        }
+    }
+    paths.sort()
+    let lines = [if mode == .Agent { "count: ${paths.len()}" } else { "Backup snapshots in $output: ${paths.len()}" }].to_vec()
+    for name in paths {
+        let path = std.path.join(output, name)
+        let (size, _, _) = snapshot_summary(collection_files(path, true)?)
+        let manifest = stat_if_present(std.path.join(path, "Companion/presence.json"))?
+        let total = if manifest is .Some(info) && info.kind == .File { size + info.len } else { size }
+        let timestamp = std.time.format_rfc3339(std.sys.Fs.lstat(path)?.modified)
+        lines.push(if mode == .Agent { "backup: $path | timestamp: $timestamp | size_bytes: $total" }
+            else { "  $path ($timestamp, $total bytes)" })
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn save_collection_snapshot(library: str, output: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    require_desktop_closed(DesktopProbe.status())?
+    let path = engine_library.snapshot_library(library, output, sqlite_program())?
+    // Persist the directory entries as well as the standalone library's file syncs.
+    for section in ["Database2", "Root", "Artwork"] {
+        let folder = std.path.join(path, section)
+        if real_directory(folder, false)? { sync_directory(folder)? }
+    }
+    sync_directory(path)?
+    sync_directory(output)?
+    move path
+}
+
+priv fn backup_command(library: str, output_arg: str, listing: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let base = std.path.join(library, ".engine-cli/backups")
+    let output = if output_arg.is_empty() { base.clone() } else { std.sys.Fs.resolve(output_arg)? }
+    if listing { return backup_listing(output, mode)? }
+    require_desktop_closed(DesktopProbe.status())?
+    require_standard_collection(library)?
+    reject_live_companions(library)?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    reject_live_companions(library)?
+    let _ = open_collection(library, false)?
+    if output == base {
+        let _ = storage(library, "backups", true)?
+    } else if !real_directory(output, false)? {
+        std.sys.Fs.make_dir_all(output)?
+    }
+    let path = save_collection_snapshot(library, output)?
+    let (size, databases, artwork) = snapshot_summary(collection_files(path, true)?)
+    if mode == .Agent {
+        return "status: success\npath: $path\nsize_bytes: $size\ndb_files: $databases\nart_files: $artwork"
+    }
+    "Backup created at $path\n  Database files: $databases\n  Artwork files: $artwork\n  Total size: $size bytes"
+}
+
+priv fn check_restore_db(path: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, engine_library.Error, std.json.Bad, OperationError } {
+    if std.sys.Fs.lstat(path)?.len < 100 {
+        fail OperationError { message: "Invalid SQLite database at $path." }
+    }
+    let db = engine_library.open_database(path, false, sqlite_program())?
+    let results = std.json.decode<Vec<Map<str, str>>>(engine_library.query_json(db, "PRAGMA quick_check;")?)?
+    if results.len() != 1 || results[0].get_cloned("quick_check") != .Some("ok") {
+        fail OperationError { message: "SQLite integrity check failed at $path." }
+    }
+}
+
+priv fn check_restore_sidecars(path: str, exists: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    if stat_if_present("$path-journal")? is .Some(_) {
+        fail OperationError { message: "Recover the SQLite rollback journal before restoring $path." }
+    }
+    for suffix in ["-wal", "-shm"] {
+        if stat_if_present("$path$suffix")? is .Some(info) {
+            if !exists || info.kind != .File || info.nlink > 1 {
+                fail OperationError { message: "Unexpected SQLite sidecar at $path$suffix." }
+            }
+        }
+    }
+}
+
+priv fn plan_restore(source: str, library: str, validate_db: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, OperationError } {
+    if source == library || library.starts_with("$source/") {
+        fail OperationError { message: "Choose a restore target outside the snapshot directory." }
+    }
+    require_standard_collection(source)?
+    require_standard_collection(library)?
+    check_snapshot_layout(source)?
+    reject_live_companions(library)?
+    let destinations = Vec<str>.new()
+    for file in collection_files(source, true)? {
+        let directory = section_path(library, file.section, false)
+        let _ = real_directory(directory, false)?
+        let path = std.path.join(directory, file.name)
+        let target = stat_if_present(path)?
+        let source_id = std.sys.Fs.lstat(file.path)?.file_id()
+        if target is .Some(info) && (info.kind != .File || info.nlink > 1 || (source_id.is_some() && source_id == info.file_id())) {
+            fail OperationError { message: "Restore requires a distinct regular destination: $path." }
+        }
+        if file.section != "Artwork" {
+            check_restore_sidecars(file.path, true)?
+            check_restore_sidecars(path, target.is_some())?
+            if validate_db {
+                check_restore_db(file.path)?
+                if target.is_some() { check_restore_db(path)? }
+            }
+        } else if validate_db {
+            let fd = std.sys.Fs.open(file.path, .Read)?
+            std.sys.Fs.close_quiet(move fd)
+        }
+        destinations.push(move path)
+    }
+    if validate_db {
+        let _ = open_collection(source, false)?
+        let _ = open_collection(library, false)?
+    }
+    move destinations
+}
+
+priv fn restore_preview(source: str, library: str, files: Vec<str>, json: bool, mode: cli_command_kit.Mode) -> str {
+    if json {
+        return "{\"dry_run\":true,\"restored_from\":${std.json.encode(source)},\"target_dir\":${std.json.encode(library)},\"destinations\":${std.json.encode(files)}}"
+    }
+    if mode == .Agent {
+        return "dry_run: true\nrestored_from: $source\ntarget_dir: $library\ndestination: ${std.text.join(files, "\ndestination: ")}"
+    }
+    "Restore preview. No files replaced.\n  Snapshot: $source\n  Target: $library\n  Files to restore:\n    ${std.text.join(files, "\n    ")}"
+}
+
+priv fn restore_command(library: str, source_arg: str, dry_run: bool, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let source = std.sys.Fs.resolve(source_arg)?
+    if dry_run {
+        if storage(library, "blood-history", false)? is .Some(history) { require_restore_clear(history)? }
+        return restore_preview(source, library, plan_restore(source, library, true)?, json, mode)
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    // Refuse unsupported state before creating a lock directory or safety copy.
+    let _ = plan_restore(source, library, false)?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let files = plan_restore(source, library, true)?
+    let safety: Option<str> = if no_backup { .None } else {
+        let output = storage(library, "backups", true)?.unwrap_or("")
+        .Some(save_collection_snapshot(library, output)?)
+    }
+    let id = edit_id()?
+    let receipt = std.path.join(history, "$id.restore-start")
+    require_desktop_closed(DesktopProbe.status())?
+    write_history_file(receipt, std.json.encode(RestoreStart {
+        id: id.clone(), source: source.clone(), target: library.clone(), safety_backup: safety.clone(), destinations: files.clone(),
+    }))?
+    sync_directory(std.path.join(library, ".engine-cli"))?
+    sync_directory(library)?
+    let result = try {
+        require_desktop_closed(DesktopProbe.status())?
+        engine_library.restore_library(source, library, sqlite_program())?
+        RestoreResult { status: "restored", completed: files, failed: .None, pending: [], recovery_directory: .None, message: .None }
+    } catch {
+        engine_library.RestoreError.Interrupted { completed, failed, pending, recovery_directory, message } =>
+            RestoreResult { status: "interrupted", completed: move completed, failed: .Some(move failed),
+                pending: move pending, recovery_directory: .Some(move recovery_directory), message: .Some(move message) },
+        engine_library.Error.Cleanup { path, published, operation, cleanup } =>
+            RestoreResult { status: "needs_inspection", completed: if published { files } else { Vec<str>.new() },
+                failed: .None, pending: [], recovery_directory: .Some(path), message: .Some("$operation: $cleanup") },
+        error => {
+            write_history_file(std.path.join(history, "$id.restore-result"), std.json.encode(RestoreResult {
+                status: "refused", completed: [], failed: .None, pending: files, recovery_directory: .None, message: .None,
+            }))?
+            fail error
+        },
+    }
+    let recorded = try {
+        if result.status == "restored" {
+            for section in ["Database2", "Artwork"] {
+                let path = std.path.join(library, section)
+                if real_directory(path, false)? { sync_directory(path)? }
+            }
+            sync_directory(library)?
+        }
+        write_history_file(std.path.join(history, "$id.restore-result"), std.json.encode(result))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !recorded || result.status != "restored" {
+        let recovery = result.recovery_directory.clone().unwrap_or("see restore receipt")
+        let failed = result.failed.clone().unwrap_or("unknown")
+        let reason = result.message.clone().unwrap_or("Could not sync the restored files or record the result")
+        let status = if result.status == "restored" { "needs_inspection" } else { result.status.clone() }
+        let completed = if result.completed.is_empty() { "none" } else { std.text.join(result.completed, ", ") }
+        let pending = if result.pending.is_empty() { "none" } else { std.text.join(result.pending, ", ") }
+        fail OperationError { message: "restore_$status: $reason\nCompleted: $completed\nFailed or uncertain: $failed\nPending: $pending\nRecovery: $recovery\nRestore receipt: $receipt" }
+    }
+    if json {
+        return "{\"status\":\"success\",\"restored_from\":${std.json.encode(source)},\"target_dir\":${std.json.encode(library)},\"operation_id\":\"$id\",\"safety_backup\":${std.json.encode(safety)}}"
+    }
+    let safety_path = safety.unwrap_or("")
+    if mode == .Agent {
+        let backup = if safety_path.is_empty() { "" } else { "\nsafety_backup: $safety_path" }
+        return "status: success\nrestored_from: $source\ntarget_dir: $library\noperation_id: $id$backup"
+    }
+    let backup = if safety_path.is_empty() { "" } else { "\n  Safety backup: $safety_path" }
+    "Restored standard Engine files.\n  Snapshot: $source\n  Target: $library$backup\n  Restore receipt: $receipt"
+}
+
+priv fn require_restore_clear(history: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    for entry in std.sys.Fs.list(history)? {
+        if !entry.name.ends_with(".restore-start") { continue }
+        let receipt = std.path.join(history, entry.name)
+        let result = std.path.join(history, "${entry.name[0..entry.name.len - 6]}-result")
+        if std.sys.Fs.lstat(receipt)?.kind == .File && stat_if_present(result)? is .Some(info) && info.kind == .File {
+            let safe = try {
+                let data = std.json.decode<RestoreResult>(std.sys.Fs.read_text(result)?)?
+                data.status == "restored" || data.status == "refused"
+            } catch { std.Malformed { .. } | std.json.Bad { .. } => false, error => fail error }
+            if safe { continue }
+        }
+        fail OperationError { message: "restore_recovery_required: Inspect the unfinished restore before writing. Receipt: $receipt" }
+    }
+}
