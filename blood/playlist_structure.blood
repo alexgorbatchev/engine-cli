@@ -295,8 +295,11 @@ priv fn structure_revision(receipt: StructureReceipt, expected: StructureState) 
         " AND ${removal_schema(receipt.has_smartlists)} AND NOT ${external_membership_link(ids)}
           AND ${removal_members_reusable(receipt, ids)} AND NOT ${unsupported_removal_values(ids, receipt.has_smartlists)}"
     } else { "" }
+    let import_links = if receipt.operation == "playlist.import" {
+        " AND NOT ${external_membership_link("${receipt.id}")}"
+    } else { "" }
     let revision = same_json(structure_sql(receipt.has_smartlists, receipt.id, member_filter), engine_library.sql_text(std.json.encode(expected)))
-    "$schema$reversible_schema AND EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=$uuid) AND $revision"
+    "$schema$reversible_schema$import_links AND EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=$uuid) AND $revision"
 }
 
 priv fn structure_value(value: Option<i64>) -> str {
@@ -329,8 +332,11 @@ priv fn structure_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fail
             statements.push("UPDATE Playlist SET nextListId=NULL WHERE id=${node.id};")
         }
     }
-    if receipt.operation == "playlist.create" {
+    if receipt.operation == "playlist.create" || receipt.operation == "playlist.import" {
         if reverse {
+            if receipt.operation == "playlist.import" {
+                statements.push("DELETE FROM PlaylistEntity WHERE listId=$id;")
+            }
             statements.push("INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=$id)
                 AND NOT EXISTS(SELECT 1 FROM PlaylistEntity WHERE listId=$id);")
             statements.push("DELETE FROM Playlist WHERE id=$id;")
@@ -382,7 +388,7 @@ priv fn read_structure_receipt(path: str, token: str) -> StructureReceipt
     if std.sys.Fs.lstat(path)?.kind != .File { fail structure_error("Expected a regular history receipt") }
     let receipt = std.json.decode<StructureReceipt>(std.sys.Fs.read_text(path)?)?
     if receipt.version != 1 || receipt.history_id != token || receipt.id <= 0
-        || !["playlist.create", "playlist.move", "playlist.rm"].to_vec().contains(receipt.operation)
+        || !["playlist.create", "playlist.move", "playlist.rm", "playlist.import"].to_vec().contains(receipt.operation)
         || (receipt.operation != "playlist.rm" && receipt.before.smartlists.len() != receipt.after.smartlists.len()) {
         fail structure_error("Invalid playlist structure receipt")
     }
@@ -415,17 +421,18 @@ priv fn undo_structure(db: engine_library.Database, library: str, history: str, 
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let token = receipt.history_id
     let removing = receipt.operation == "playlist.rm"
-    if removing { require_repair_clear(library)? }
+    let retryable = removing || receipt.operation == "playlist.import"
+    if retryable { require_repair_clear(library)? }
     if dry_run {
         let state = structure_receipt_state(db, history, receipt)?
-        return undo_preview(token, state, json, removing && state == "undo_pending")
+        return undo_preview(token, state, json, retryable && state == "undo_pending")
     }
     require_desktop_closed(DesktopProbe.status())?
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
-    if removing { require_repair_clear(library)? }
+    if retryable { require_repair_clear(library)? }
     let state = structure_receipt_state(db, history, receipt)?
-    let retry = removing && state == "undo_pending"
+    let retry = retryable && state == "undo_pending"
     if state != "applied" && !retry {
         fail structure_error("Undo conflict: the playlist structure or memberships have changed, or the edit was already reverted")
     }

@@ -23,6 +23,15 @@ priv fn spec() -> cli.Spec {
     option(mut tree, reorder, "plan-token", "", "Apply the exact reviewed plan")
     flag(mut tree, reorder, "descending", "The displayed view reverses the saved order")
     flag(mut tree, reorder, "dry-run", "Review the resulting order without writing")
+    let intake = cli.sub(mut tree, playlist, "import", "Review and import an M3U playlist using existing collection tracks")
+    operands(mut tree, intake, "path", "PATH", .One)
+    option(mut tree, intake, "name", "", "Name for the new playlist")
+    option(mut tree, intake, "parent", "", "Destination parent playlist ID or reference")
+    option(mut tree, intake, "encoding", "", "utf-8 (default), windows-1252, or iso-8859-1")
+    option(mut tree, intake, "plan-token", "", "Apply the exact reviewed import")
+    flag(mut tree, intake, "skip-missing", "Explicitly omit unresolved entries in the review")
+    flag(mut tree, intake, "dry-run", "Review ordered entries without changing the collection")
+    flag(mut tree, intake, "json", "Print structured results")
     let export = cli.sub(mut tree, playlist, "export", "Review and save direct playlist memberships to a new M3U file")
     operands(mut tree, export, "id", "ID|REF", .One)
     option(mut tree, export, "path", "", "New M3U or M3U8 destination")
@@ -240,6 +249,11 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         ("playlist", "reorder") => reorder_playlist(db, library, playlist_selector(db, library, value(matches, command, "id"))?,
             reorder_intent(matches, command)?, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"),
             no_backup, json, mode)?,
+        ("playlist", "import") => import_m3u(db, library, ImportRequest {
+            path: value(matches, command, "path"), name: value(matches, command, "name"),
+            parent: value(matches, command, "parent"), encoding: value(matches, command, "encoding"),
+            skip_missing: enabled(matches, command, "skip-missing"),
+        }, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"), no_backup, json)?,
         ("playlist", "export") => export_playlist(db, library, value(matches, command, "id"), ExportRequest {
             path: value(matches, command, "path"), encoding: value(matches, command, "encoding"),
             path_mode: value(matches, command, "path-mode"), skip_unavailable: enabled(matches, command, "skip-unavailable"),

@@ -116,7 +116,10 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
     let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(history, "mutation"))? else {
         fail OperationError { message: "Another Engine CLI write is running for this library" }
     }
-    try { require_restore_clear(history)? } catch {
+    try {
+        require_restore_clear(history)?
+        require_import_clear(history)?
+    } catch {
         error => {
             std.sys.Fs.Lock.release(move lock)
             fail error

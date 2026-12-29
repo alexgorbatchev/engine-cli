@@ -26,6 +26,7 @@ just build
 | `playlist rm ID\|REF [--force] [--dry-run]` | Deletes the selected playlist or folder and its memberships. Use `--force` (or `-f`) when it contains child playlists or saved Smartlists. The preview reports how many playlists, Smartlists and memberships would be deleted. |
 | `playlist reorder ID\|REF --rows ROWS --drop GAP` | Preview with `--dry-run` and repeat the same move with `--plan-token` to apply. Rows and gaps are zero-based. Repeat `--rows` and `--view` or pass comma-separated lists. A supplied `--view` lists local track IDs in saved order (or reverse order with `--descending`). Filtered views retain hidden and unresolved native memberships. The preview token is specific to this build and the selected library. |
 | `playlist export ID\|REF --path PATH` | Reviews and creates an M3U or M3U8 using saved direct membership order and native track origins. Use `--dry-run` first, then repeat the options with `--plan-token`. |
+| `playlist import PATH --name NAME` | Reviews local M3U/M3U8 entries against existing tracks. Repeat the options with `--plan-token` to create the playlist. Unresolved entries require a review with `--skip-missing`. Apply returns an undo ID. |
 | `playlist track add ID\|REF TRACK...` | Append tracks in request order. Existing members stay where they are. |
 | `playlist track rm ID\|REF TRACK...` | Remove direct memberships and retain the tracks in the collection. |
 | `playlist track move SOURCE DESTINATION TRACK...` | Remove from the source and append to the destination. If the destination already contains a track, keep its existing position. |
@@ -48,9 +49,25 @@ Except where shown above, native command spelling and help may differ. Use `--js
 
 ## Playlist files
 
+Import accepts UTF-8, Windows-1252 and ISO-8859-1, local paths and local file URIs.
+It preserves first-occurrence order and uses the exact stored track identity. It requires
+an unambiguous destination sibling chain and persisted ancestors, and refuses collections
+with saved Smartlists. An import review also binds the observed playlist structure.
+The native write rechecks reviewed destination rows and exact stored track rows under the
+SQLite lock. Media presence and normalized path aliases are checked immediately before the
+write, outside that lock. Close Desktop before apply or undo.
+
+Import writes a durable start receipt before changing the database and a second receipt
+with committed native row IDs for undo. If apply fails after writing the start receipt,
+Blood fences collection writes until the outcome is inspected. The message names the
+start receipt, which records the reviewed IDs, preimage and default safety snapshot.
+An interrupted import can require manual recovery. Undo checks the recorded playlist
+structure and native membership links before deleting the new playlist and restoring
+its predecessor link. Review tokens and undo receipts are specific to this implementation.
+
 Export accepts a numeric playlist ID or a reference registered by the released Go CLI. Review reports unresolved and unavailable media. To omit those entries, include `--skip-unavailable` in both review and apply. Supply `--path-mode relative` for paths relative to the destination directory. M3U and M3U8 use UTF-8 by default. M3U also accepts `--encoding windows-1252` and `--encoding iso-8859-1`.
 
-Apply checks the Blood preview token against the current source and destination. The destination directory must exist and the destination file must be new. A new file may be visible during the write. Export reads the collection and creates only the requested file. Use the released Go CLI to import a playlist file.
+Apply checks the Blood preview token against the current source and destination. The destination directory must exist and the destination file must be new. A new file may be visible during the write. Export reads the collection and creates only the requested file.
 
 ## Write safety
 
@@ -110,7 +127,6 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `library` | `create`, `delete`, `discover`, `entity list`, `fixture capture`, `media aggregate`, `move`, `preferences list`, `preferences update`, `prune`, `refresh`, `register`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
-| `playlist` | `import` |
 | `session` | `import`, `inspect`, `list` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
 | `tag` | `category create`, `category delete`, `category list`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |

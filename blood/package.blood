@@ -7,11 +7,11 @@ Package {
     deps: [
         Dep { name: "engine_library", source: .Git {
             url: "https://github.com/alexgorbatchev/engine-library-blood.git",
-            rev: "ea75598b33a37bb1b3f4dd621b7cc76b402b40ee",
+            rev: "51627776788ea6cb4724033cde3ef832fdd4870c",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "djtools", source: .Git {
             url: "https://github.com/alexgorbatchev/djtools-blood.git",
-            rev: "2c2e0a0a2f9fccb7cec8bd858b7e1aea36ccdcf6",
+            rev: "2dd555cfecf0f2c8d423e851599a6aac2fae02d6",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "cli_command_kit", source: .Git {
             url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git",

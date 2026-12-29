@@ -944,3 +944,50 @@ test "playlist export exclusively creates the reviewed file and refuses a replac
         assert !std.sys.Fs.exists(path)?
     }
 }
+
+test "reviewed playlist import binds source changes, preserves native order, and supports guarded undo" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-playlist-import")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let _ = engine_library.create_playlist(db, "Existing", 0)?
+        let _ = engine_library.insert_track(db, "One.wav", "One.wav", .Some("One"))?
+        let _ = engine_library.insert_track(db, "Two.wav", "Two.wav", .Some("Two"))?
+        for name in ["One.wav", "Two.wav"] {
+            std.sys.Fs.write_atomic(std.path.join(root, name), std.bytes.of_str("synthetic")[..])?
+        }
+        let source = std.path.join(root, "Set.m3u8")
+        let paths = "#EXTM3U\nTwo.wav\nOne.wav\nTwo.wav\nMissing.wav\n"
+        std.sys.Fs.write_atomic(source, std.bytes.of_str(paths)[..])?
+        let request = ImportRequest { path: source.clone(), name: "New", parent: "", encoding: "", skip_missing: false }
+        let blocked = review_import(db, root, request)?
+        assert !blocked.plan.can_apply
+        assert blocked.plan.unresolved_count == 1
+        assert blocked.plan.duplicate_count == 1
+        request.skip_missing = true
+        let review = review_import(db, root, request)?
+        assert review.plan.track_ids == [2i64, 1].to_vec()
+        let token = review.plan.plan_token
+        std.sys.Fs.write_atomic(source, std.bytes.of_str("$paths#changed")[..])?
+        assert try { import_m3u(db, root, request, false, token, true, true)?; false }
+            catch { OperationError { message } => message.contains("playlist_import_stale"), error => fail error }
+        assert engine_library.playlists(db, 0)?.len() == 1
+        std.sys.Fs.write_atomic(source, std.bytes.of_str(paths)[..])?
+        let applied = std.json.decode<MembershipWriteResult>(import_m3u(db, root, request, false, token, false, true)?)?
+        let members = engine_library.memberships(db, 2)?
+        assert members[0].local_track_id == .Some(2)
+        assert members[0].next_id == .Some(members[1].id)
+        assert members[1].local_track_id == .Some(1)
+        assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-${applied.undo_id}/Database2/m.db")?)?
+        assert undo(db, root, applied.undo_id, true, true, true)?.contains("\"can_undo\":true")
+        let _ = undo(db, root, applied.undo_id, false, true, true)?
+        assert engine_library.playlists(db, 0)?.len() == 1
+        assert engine_library.memberships(db, 2)?.is_empty()
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli/smartlist-repair")?, 0o700)?
+        std.sys.Fs.write_atomic(temp.join(".engine-cli/smartlist-repair/pending.json")?, std.bytes.of_str("{}")[..])?
+        assert try { review_import(db, root, request)?; false }
+            catch { OperationError { message } => message.contains("smartlist_repair_pending"), error => fail error }
+    }
+}
