@@ -1,0 +1,386 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct ExportRequest { path: str, encoding: str, path_mode: str, skip_unavailable: bool }
+
+@derive(std.Json)
+priv struct ExportMember {
+    entity_id: i64, next_id: Option<i64>, origin_id: Option<i64>, origin_uuid: Option<str>,
+    track_id: Option<i64>, path: Option<str>, title: Option<str>, artist: Option<str>,
+    duration: Option<i64>, available: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct ExportSource { uuid: str, title: str, members: Vec<ExportMember> }
+
+@derive(std.Json)
+priv struct ExportRow { data: str }
+
+priv struct ExportEntry { entity_id: i64, track_id: i64, path: str, title: str, duration: i64, status: str }
+
+@derive(std.Json)
+priv struct ExportResult { playlist_id: i64, path: str, encoding: str, path_mode: str, exported_count: i64, skipped_count: i64 }
+
+priv struct ExportReview {
+    title: str, entries: Vec<ExportEntry>, result: ExportResult, skip_unavailable: bool,
+    can_apply: bool, token: str, output: Vec<u8>, parent: std.sys.Stat,
+}
+
+priv fn export_error(code: str, detail: str) -> OperationError {
+    OperationError { message: "playlist_export_$code: $detail" }
+}
+
+priv fn export_control(c: std.text.Char) -> bool {
+    let point: u32 = c
+    point < 32 || (point >= 127 && point <= 159)
+}
+
+priv fn safe_export_path(path: str) -> bool {
+    if path.trim() != path || (std.path.host_flavor() == .Posix && path.contains("\\")) { return false }
+    for c in std.text.chars(path) {
+        if export_control(c) { return false }
+    }
+    true
+}
+
+priv fn inspect_export_destination(path: str) needs { std.sys.Fs } fails { OperationError } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        fail export_error("exists", "Destination already exists; choose a new filename.")
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { fail export_error("target", "Destination cannot be inspected.") }
+        },
+        error => fail error,
+    }
+}
+
+priv fn normalize_export(request: ExportRequest) -> (ExportRequest, std.sys.Stat)
+    needs { std.sys.Fs } fails { OperationError } {
+    if request.path.is_empty() { fail export_error("target", "Choose a destination file.") }
+    if !safe_export_path(request.path) { fail export_error("format", "Destination path cannot be represented safely.") }
+    let requested = std.path.normalize_in(std.path.host_flavor(), request.path)
+    let ext = std.text.ascii_lower_str(try { std.path.extension(requested)? } catch { std.NotFound {} => "(no extension)" })
+    if ext != "m3u" && ext != "m3u8" { fail export_error("format", "Choose an M3U or M3U8 destination.") }
+    let parent = export_parent(requested)
+    let directory = try { std.sys.Fs.resolve(parent)? } catch {
+        _ => fail export_error("target", "Destination parent must already exist and be accessible."),
+    }
+    let info = try { std.sys.Fs.lstat(directory)? } catch {
+        _ => fail export_error("target", "Destination parent must already exist and be accessible."),
+    }
+    if info.kind != .Dir { fail export_error("target", "Destination parent must be a directory.") }
+    let path = std.path.join(directory, try { std.path.file_name(requested)? } catch { std.NotFound {} => fail export_error("target", "Choose a destination file.") })
+    if !safe_export_path(path) { fail export_error("format", "Destination path cannot be represented safely.") }
+    inspect_export_destination(path)?
+    let encoding = if request.encoding.is_empty() { "utf-8" } else { request.encoding.clone() }
+    if encoding != "utf-8" && encoding != "windows-1252" && encoding != "iso-8859-1" {
+        fail export_error("encoding", "Unsupported playlist encoding.")
+    }
+    if ext == "m3u8" && encoding != "utf-8" { fail export_error("encoding", "M3U8 requires UTF-8.") }
+    let path_mode = if request.path_mode.is_empty() { "absolute" } else { request.path_mode.clone() }
+    if path_mode != "absolute" && path_mode != "relative" {
+        fail export_error("format", "Choose absolute or relative paths.")
+    }
+    (ExportRequest { path, encoding, path_mode, skip_unavailable: request.skip_unavailable }, info)
+}
+
+priv fn export_parent(path: str) -> str {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound {} => "." }
+    if parent.is_empty() { "." } else { move parent }
+}
+
+priv fn read_export_source(db: engine_library.Database, playlist: i64) -> ExportSource
+    needs { std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    // The title, UUID and origin matches share a single SQLite read snapshot.
+    // Unlike browse and reorder, the released file export does not fall back to local IDs.
+    let raw = engine_library.query_json(db, "SELECT ''||json_object(
+        'uuid', i.uuid, 'title', p.title, 'members', json((SELECT json_group_array(json(member)) FROM (
+            SELECT json_object('entity_id', e.id, 'next_id', e.nextEntityId, 'origin_id', e.trackId,
+                'origin_uuid', e.databaseUuid, 'track_id', t.id, 'path', t.path, 'title', t.title,
+                'artist', t.artist, 'duration', t.length, 'available', t.isAvailable) AS member
+            FROM PlaylistEntity e LEFT JOIN Track t
+                ON t.originTrackId=e.trackId AND t.originDatabaseUuid=e.databaseUuid
+            WHERE e.listId=p.id ORDER BY e.id,t.id)))) AS data
+        FROM Information i CROSS JOIN Playlist p WHERE i.id=1 AND p.id=$playlist;")?
+    let .Some(row) = std.json.decode<Vec<ExportRow>>(raw)?.get_cloned(0) else {
+        fail export_error("target", "Choose an existing playlist in a valid Engine library.")
+    }
+    std.json.decode<ExportSource>(row.data)?
+}
+
+priv fn export_metadata(value: str) -> str {
+    let output = std.text.Builder.new()
+    let in_word = false
+    let had_word = false
+    for c in std.text.chars(value) {
+        if std.text.is_whitespace(c) {
+            in_word = false
+        } else {
+            if !in_word && had_word { output.push_str(" ") }
+            in_word = true
+            had_word = true
+            if !export_control(c) { output.push_char(c) }
+        }
+    }
+    output.finish()
+}
+
+priv fn export_title(member: ExportMember) -> str {
+    let title = export_metadata(member.title.clone().unwrap_or(""))
+    if title.is_empty() {
+        let path = member.path.clone().unwrap_or("")
+        title = export_metadata(try { std.path.file_name(path)? } catch { std.NotFound {} => "Untitled track" })
+        if title.is_empty() || title == "." { title = "Untitled track" }
+    }
+    let artist = export_metadata(member.artist.clone().unwrap_or(""))
+    if artist.is_empty() { move title } else { "$artist - $title" }
+}
+
+// Go's URL parser treats these relative references as schemes or invalid paths.
+priv fn explicit_export_path(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let first = std.text.splitn(path, "/", 2).get_cloned(0) ?? ""
+    let bad_escape = false
+    let offset = 0u64
+    while offset < bytes.len() {
+        if bytes[offset] == 37 {
+            if offset + 2 >= bytes.len() || !export_hex(bytes[offset + 1]) || !export_hex(bytes[offset + 2]) {
+                bad_escape = true
+                break
+            }
+        }
+        if bytes[offset] == 63 || bytes[offset] == 35 { break }
+        offset += 1
+    }
+    if path.starts_with("#") || path.starts_with(" ") || first.contains(":") || bad_escape { "./$path" } else { path.clone() }
+}
+
+priv fn export_hex(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+
+priv fn export_media_path(library: str, path: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let bytes = std.bytes.of_str(path)
+    let windows_drive = bytes.len() > 1 && bytes[1] == 58
+    if flavor == .Posix && (windows_drive || path.contains("\\")) { return .None }
+    if !std.path.is_abs_in(flavor, path) && !windows_drive && !path.starts_with("./") && !path.starts_with("../") {
+        let first = std.text.splitn(path, "/", 2).get_cloned(0) ?? ""
+        if first.contains(":") {
+            let url = try { std.url.parse(path)? } catch { std.Malformed { .. } => return .None }
+            if std.text.ascii_lower_str(url.scheme) != "file" || !url.path.starts_with("/") ||
+                !url.userinfo.is_empty() || url.port.is_some() || url.query.is_some() || url.fragment.is_some() ||
+                (!url.host.is_empty() && std.text.ascii_lower_str(url.host) != "localhost") { return .None }
+            let decoded = ""
+            try { std.url.decode_segment(url.path, mut decoded)? } catch { std.Malformed { .. } => return .None }
+            for c in std.text.chars(decoded) { if export_control(c) { return .None } }
+            if flavor == .Posix && decoded.contains("\\") { return .None }
+            let decoded_bytes = std.bytes.of_str(decoded)
+            if flavor == .Windows && decoded_bytes.len() > 2 && decoded_bytes[2] == 58 {
+                if std.text.get_view(decoded, 1, decoded.len()) is .Some(tail) { decoded = tail.to_owned() }
+            }
+            return .Some(std.path.normalize_in(flavor, decoded))
+        }
+    }
+    .Some(std.path.normalize_in(flavor, std.path.join_in(flavor, library, path)))
+}
+
+priv fn prepare_export_entry(library: str, request: ExportRequest, member: ExportMember)
+    -> ExportEntry needs { std.sys.Fs } fails { OperationError } {
+    let duration = member.duration.unwrap_or(-1)
+    let entry = ExportEntry { entity_id: member.entity_id, track_id: member.track_id.unwrap_or(0),
+        path: "", title: export_title(member), duration: if duration < 0 { -1 } else { duration },
+        status: "unavailable" }
+    let saved = member.path.clone().unwrap_or("")
+    if member.track_id.is_none() || saved.is_empty() { return move entry }
+    let .Some(path) = export_media_path(library, saved) else { return move entry }
+    if !safe_export_path(path) { fail export_error("format", "Media path cannot be represented safely in M3U.") }
+    entry.path = path.clone()
+    let regular = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .File } catch { std.sys.IoError { .. } => false }
+    if !regular || member.available == .Some(0) { return move entry }
+    let flavor = std.path.host_flavor()
+    let relative = request.path_mode == "relative"
+    if relative {
+        path = std.path.relative_in(flavor, export_parent(request.path), path)
+        if std.path.is_abs_in(flavor, path) {
+            fail export_error("format", "Media cannot be represented relative to this destination volume.")
+        }
+    }
+    if flavor == .Windows { path = std.text.replace(path, "\\", "/") }
+    if !safe_export_path(path) { fail export_error("format", "Media path cannot be represented safely in M3U.") }
+    entry.path = if relative { explicit_export_path(path) } else { move path }
+    entry.status = "ready"
+    move entry
+}
+
+priv fn encode_export(text: str, encoding: str) -> Vec<u8> fails { OperationError } {
+    if encoding == "utf-8" { return std.bytes.of_str(text)[..].to_vec() }
+    let windows = encoding == "windows-1252"
+    let special = Map<u32, u8>.new()
+    if windows {
+        for byte in 128u32..160u32 {
+            let c: u32 = std.text.windows_1252_char(byte.to_u8())
+            if c != 65533 && c > 159 { special.insert(c, byte.to_u8()) }
+        }
+    }
+    let output = Vec<u8>.new()
+    for c in std.text.chars(text) {
+        let point: u32 = c
+        if point < 128 || (point <= 255 && (!windows || point >= 160)) {
+            output.push(point.to_u8())
+        } else if special.get_cloned(point) is .Some(byte) {
+            output.push(byte)
+        } else {
+            fail export_error("encoding", "Playlist contains characters unavailable in the chosen encoding; use UTF-8.")
+        }
+    }
+    move output
+}
+
+priv fn review_export(db: engine_library.Database, library: str, selector: str, request: ExportRequest) -> ExportReview
+    needs { std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let (options, parent) = normalize_export(request)?
+    let playlist = playlist_selector(db, library, selector)?
+    let source = read_export_source(db, playlist)?
+    let by_id = Map<i64, ExportMember>.new()
+    let links = Map<i64, i64>.new()
+    for member in source.members {
+        if links.contains(member.entity_id) { fail export_error("order", "Membership origin resolves ambiguously.") }
+        links.insert(member.entity_id, member.next_id.unwrap_or(0))
+        by_id.insert(member.entity_id, member.clone())
+    }
+    let order = try { order_membership_links(links)? } catch {
+        _ => fail export_error("order", "The saved membership chain is broken."),
+    }
+    let entries = Vec<ExportEntry>.new()
+    let output = std.text.Builder.new()
+    output.push_str("#EXTM3U\n")
+    let exported = 0i64
+    let unavailable = 0i64
+    for id in order {
+        let .Some(member) = by_id.get_cloned(id) else { fail export_error("order", "The saved membership chain is broken.") }
+        let entry = prepare_export_entry(library, options, member)?
+        if entry.status == "ready" {
+            output.push_str("#EXTINF:${entry.duration},${entry.title}\n${entry.path}\n")
+            exported += 1
+        } else {
+            unavailable += 1
+        }
+        entries.push(move entry)
+    }
+    let bytes = encode_export(output.finish(), options.encoding)?
+    let root = std.sys.Fs.resolve(library)?
+    let plan = export_plan_json(playlist, source.title, options, entries, exported, unavailable, "")
+    let fingerprint = "playlist-export-v1\0$root\0${parent.dev}:${parent.inode_hi}:${parent.inode}\0$plan\0${std.json.encode(source)}"
+    let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
+    ExportReview {
+        title: source.title.clone(), entries: move entries, skip_unavailable: options.skip_unavailable,
+        can_apply: unavailable == 0 || options.skip_unavailable, token, output: move bytes, parent,
+        result: ExportResult { playlist_id: playlist, path: options.path.clone(), encoding: options.encoding.clone(),
+            path_mode: options.path_mode.clone(), exported_count: exported, skipped_count: unavailable },
+    }
+}
+
+priv fn export_plan_json(playlist: i64, title: str, options: ExportRequest, entries: Vec<ExportEntry>,
+    exported: i64, unavailable: i64, token: str) -> str {
+    let rows = std.text.Builder.new()
+    for entry in entries {
+        if rows.len() > 0 { rows.push_str(",") }
+        let track = if entry.track_id == 0 { "" } else { "\"track_id\":${entry.track_id}," }
+        rows.push_str("{\"entity_id\":${entry.entity_id},$track\"path\":${std.json.encode(entry.path)},\"title\":${std.json.encode(entry.title)},\"duration\":${entry.duration},\"status\":${std.json.encode(entry.status)}}")
+    }
+    let can_apply = unavailable == 0 || options.skip_unavailable
+    "{\"playlist_id\":$playlist,\"playlist_title\":${std.json.encode(title)},\"path\":${std.json.encode(options.path)},\"encoding\":${std.json.encode(options.encoding)},\"path_mode\":${std.json.encode(options.path_mode)},\"skip_unavailable\":${options.skip_unavailable},\"entries\":[${rows.finish()}],\"exported_count\":$exported,\"unavailable_count\":$unavailable,\"can_apply\":$can_apply,\"plan_token\":${std.json.encode(token)}}"
+}
+
+priv fn same_export_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn remove_partial_export(path: str, owned: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    try {
+        if same_export_file(owned, std.sys.Fs.lstat(path)?) {
+            std.sys.Fs.remove(path)?
+            true
+        } else { false }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn publish_playlist_export(review: ExportReview) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let path = review.result.path.clone()
+    let parent = std.sys.Fs.lstat(export_parent(path))?
+    if !same_export_file(parent, review.parent) { fail export_error("stale", "Review the current export before saving.") }
+    let file = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists { fail export_error("exists", "Destination already exists; choose a new filename.") }
+            fail export_error("write", "Could not create the destination: ${kind.message()}")
+        },
+    }
+    let original = try { std.sys.Fs.stat_fd(file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move file)
+            fail export_error("write", "Could not inspect the new destination: ${kind.message()}")
+        },
+    }
+    let still_reviewed = try { same_export_file(review.parent, std.sys.Fs.lstat(export_parent(path))?) } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !still_reviewed {
+        std.sys.Fs.close_quiet(move file)
+        let _ = remove_partial_export(path, original)
+        fail export_error("stale", "Review the current export before saving.")
+    }
+    try {
+        std.sys.Fs.write_all(file, review.output[..])?
+        std.sys.Fs.sync(file, .Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move file)
+            let _ = remove_partial_export(path, original)
+            fail export_error("write", "Could not save the playlist: ${kind.message()}")
+        },
+    }
+    try { std.sys.Fs.close(move file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = remove_partial_export(path, original)
+            fail export_error("write", "Could not close the new destination: ${kind.message()}")
+        },
+    }
+}
+
+priv fn export_playlist(db: engine_library.Database, library: str, selector: str, request: ExportRequest,
+    dry_run: bool, token: str, as_json: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let review = review_export(db, library, selector, request)?
+    let result = review.result
+    let path = cli_command_kit.display_message(result.path)
+    let exported = result.exported_count
+    let unavailable = result.skipped_count
+    if dry_run {
+        if as_json {
+            return export_plan_json(result.playlist_id, review.title, ExportRequest {
+                path: result.path.clone(), encoding: result.encoding.clone(), path_mode: result.path_mode.clone(),
+                skip_unavailable: review.skip_unavailable,
+            }, review.entries, exported, unavailable, review.token)
+        }
+        let output = std.text.Builder.new()
+        output.push_str("Playlist: ${review.title} [id:${result.playlist_id}]\nDestination: $path\nEncoding: ${result.encoding}\nMedia paths: ${result.path_mode}\nExported memberships: $exported\nUnavailable memberships: $unavailable")
+        let index = 1i64
+        for entry in review.entries {
+            output.push_str("\n  $index: ${entry.status} — ${entry.title} — ${cli_command_kit.display_message(entry.path)}")
+            index += 1
+        }
+        if review.can_apply {
+            output.push_str("\nPlan token: ${review.token}\nExport using the same identifier, destination, encoding, path mode and skip policy with --plan-token.\nCreates a new file only; existing destinations are never replaced. A new file may be visible while writing.")
+        } else {
+            output.push_str("\nNot applicable: resolve unavailable media or explicitly review with --skip-unavailable.")
+        }
+        return output.finish()
+    }
+    if token != review.token { fail export_error("stale", "Review the current export before saving.") }
+    if !review.can_apply { fail export_error("unavailable", "Resolve unavailable media or explicitly review skipping it.") }
+    publish_playlist_export(review)?
+    if as_json { std.json.encode(result) }
+    else { "Exported $exported memberships to $path (${result.encoding}, ${result.path_mode} paths); $unavailable unavailable memberships skipped. Source collection unchanged." }
+}

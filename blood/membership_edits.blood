@@ -58,31 +58,35 @@ priv fn invalid_membership_order() -> OperationError {
 
 priv fn membership_order(state: MembershipState) -> Vec<i64> fails { OperationError } {
     let links = Map<i64, i64>.new()
-    let incoming = Set<i64>.new()
     for member in state.members {
-        let next = member.next_id.unwrap_or(0)
-        if member.id <= 0 || next < 0 || links.contains(member.id) { fail invalid_membership_order() }
-        links.insert(member.id, next)
+        if links.contains(member.id) { fail invalid_membership_order() }
+        links.insert(member.id, member.next_id.unwrap_or(0))
+    }
+    order_membership_links(links)?
+}
+
+priv fn order_membership_links(links: Map<i64, i64>) -> Vec<i64> fails { OperationError } {
+    let incoming = Set<i64>.new()
+    for (id, next) in links.entries() {
+        if id <= 0 || next < 0 { fail invalid_membership_order() }
         if next != 0 {
-            if incoming.contains(next) { fail invalid_membership_order() }
+            if incoming.contains(next) || !links.contains(next) { fail invalid_membership_order() }
             incoming.insert(next)
         }
     }
     let head = 0i64
-    for member in state.members {
-        let next = member.next_id.unwrap_or(0)
-        if next != 0 && !links.contains(next) { fail invalid_membership_order() }
-        if !incoming.contains(member.id) {
+    for (id, _) in links.entries() {
+        if !incoming.contains(id) {
             if head != 0 { fail invalid_membership_order() }
-            head = member.id
+            head = id
         }
     }
     let order = Vec<i64>.new()
-    while head != 0 && order.len() < state.members.len() {
+    while head != 0 && order.len() < links.len() {
         order.push(head)
         head = links.get_cloned(head) ?? 0
     }
-    if head != 0 || order.len() != state.members.len() { fail invalid_membership_order() }
+    if head != 0 || order.len() != links.len() { fail invalid_membership_order() }
     move order
 }
 

@@ -23,6 +23,15 @@ priv fn spec() -> cli.Spec {
     option(mut tree, reorder, "plan-token", "", "Apply the exact reviewed plan")
     flag(mut tree, reorder, "descending", "The displayed view reverses the saved order")
     flag(mut tree, reorder, "dry-run", "Review the resulting order without writing")
+    let export = cli.sub(mut tree, playlist, "export", "Review and save direct playlist memberships to a new M3U file")
+    operands(mut tree, export, "id", "ID|REF", .One)
+    option(mut tree, export, "path", "", "New M3U or M3U8 destination")
+    option(mut tree, export, "encoding", "", "utf-8 (default), windows-1252, or iso-8859-1")
+    option(mut tree, export, "path-mode", "", "absolute (default) or relative media paths")
+    option(mut tree, export, "plan-token", "", "Apply the exact reviewed export")
+    flag(mut tree, export, "skip-unavailable", "Explicitly omit unavailable memberships")
+    flag(mut tree, export, "dry-run", "Review the export without creating a file")
+    flag(mut tree, export, "json", "Print structured results")
     let members = cli.sub(mut tree, playlist, "track", "Manage track memberships inside playlists")
     let add = cli.sub(mut tree, members, "add", "Append tracks to a playlist")
     let rm = cli.sub(mut tree, members, "rm", "Remove tracks from a playlist")
@@ -231,6 +240,10 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         ("playlist", "reorder") => reorder_playlist(db, library, playlist_selector(db, library, value(matches, command, "id"))?,
             reorder_intent(matches, command)?, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"),
             no_backup, json, mode)?,
+        ("playlist", "export") => export_playlist(db, library, value(matches, command, "id"), ExportRequest {
+            path: value(matches, command, "path"), encoding: value(matches, command, "encoding"),
+            path_mode: value(matches, command, "path-mode"), skip_unavailable: enabled(matches, command, "skip-unavailable"),
+        }, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"), json)?,
         ("playlist", "track") => {
             let leaf = cli.chosen(matches, command)
             let membership_action = matches.spec.command_name(leaf)
