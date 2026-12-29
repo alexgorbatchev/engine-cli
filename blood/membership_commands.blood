@@ -1,0 +1,207 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SelectedTrack {
+    id: i64
+    title: str
+    origin_id: i64
+    origin_uuid: str
+}
+
+@derive(std.Json)
+priv struct TrackSelector { id: Option<i64>, path: Option<str> }
+
+@derive(std.Json, Copy)
+priv struct MemberHighwater { highest: i64 }
+
+priv fn membership_track_selectors(db: engine_library.Database, library: str, args: Vec<str>) -> Vec<TrackSelector>
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if args.is_empty() || args.len() > 500 {
+        fail OperationError { message: "Provide between 1 and 500 track IDs or exact stored paths." }
+    }
+    let uses_refs = for raw in args {
+        if raw.trim().starts_with("eng:") { break true }
+    } else { false }
+    let refs = if uses_refs { reference_index(db, library, "track")? } else { Map<str, i64>.new() }
+    let selectors = Vec<TrackSelector>.new()
+    for raw in args {
+        let argument = raw.trim()
+        if argument.is_empty() { fail OperationError { message: "Empty track selector." } }
+        let id = if argument.starts_with("eng:") { reference_id(refs, argument)? }
+            else { try { std.text.parse_i64(argument)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+        if id > 0 {
+            selectors.push(TrackSelector { id: .Some(id), path: .None })
+        } else {
+            selectors.push(TrackSelector { id: .None, path: .Some(argument.clone()) })
+        }
+    }
+    move selectors
+}
+
+priv fn membership_tracks_sql(selectors: Vec<TrackSelector>) -> str {
+    let requested = engine_library.sql_text(std.json.encode(selectors))
+    "SELECT t.id,COALESCE(NULLIF(t.title,''),t.filename,'') AS title,
+        COALESCE(t.originTrackId,0) AS origin_id,COALESCE(t.originDatabaseUuid,'') AS origin_uuid
+        FROM json_each($requested) s JOIN Track t ON t.id=json_extract(s.value,'$.id')
+            OR t.path=json_extract(s.value,'$.path')
+        WHERE (SELECT count(*) FROM Track m WHERE m.id=json_extract(s.value,'$.id')
+            OR m.path=json_extract(s.value,'$.path'))=1
+        AND (SELECT count(*) FROM Track o WHERE o.originTrackId=t.originTrackId
+            AND o.originDatabaseUuid=t.originDatabaseUuid)<=1
+        ORDER BY s.key"
+}
+
+priv fn membership_track_rows(db: engine_library.Database, selection: str, count: u64) -> Vec<SelectedTrack>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let tracks = std.json.decode<Vec<SelectedTrack>>(engine_library.query_json(db, "$selection;")?)?
+    if tracks.len() != count {
+        fail OperationError { message: "playlist_membership_track: A track ID or exact path is missing or ambiguous." }
+    }
+    for track in tracks {
+        if track.origin_id <= 0 || track.origin_uuid.is_empty() {
+            fail OperationError { message: "playlist_membership_track: Track ${track.id} has no origin identity." }
+        }
+    }
+    move tracks
+}
+
+priv fn entity_for_track(members: Vec<engine_library.Membership>, track: SelectedTrack) -> i64 {
+    for member in members {
+        if member.origin_track_id == .Some(track.origin_id) && member.origin_database_uuid == .Some(track.origin_uuid.clone()) {
+            return member.id
+        }
+    }
+    0
+}
+
+priv fn remove_selected(state: MembershipState, tracks: Vec<SelectedTrack>, order: Vec<i64>) -> MembershipState
+    fails { OperationError } {
+    let removed = Set<i64>.new()
+    for track in tracks {
+        let entity = entity_for_track(state.members, track)
+        if entity == 0 || removed.contains(entity) {
+            fail OperationError { message: "playlist_membership_missing: Track ${track.id} is missing from playlist ${state.id} or was selected twice." }
+        }
+        removed.insert(entity)
+    }
+    let desired = Vec<i64>.new()
+    for id in order { if !removed.contains(id) { desired.push(id) } }
+    let members = Vec<engine_library.Membership>.new()
+    for member in state.members { if !removed.contains(member.id) { members.push(member.clone()) } }
+    let result = state.clone()
+    result.members = move members
+    set_membership_links(mut result, desired)
+    move result
+}
+
+priv fn append_selected(state: MembershipState, tracks: Vec<SelectedTrack>, order: Vec<i64>, highest: i64) -> MembershipState
+    fails { OperationError } {
+    let result = state.clone()
+    let desired = order.clone()
+    let next = highest
+    let origins = Set<str>.new()
+    for member in state.members {
+        let origin = member.origin_database_uuid.clone().unwrap_or("")
+        let id = member.origin_track_id.unwrap_or(0)
+        origins.insert("$id\0$origin")
+    }
+    for track in tracks {
+        let origin = "${track.origin_id}\0${track.origin_uuid}"
+        if origins.contains(origin) { continue }
+        if next == 9223372036854775807 {
+            fail OperationError { message: "playlist_membership_id: SQLite has exhausted membership IDs." }
+        }
+        next += 1
+        origins.insert(origin)
+        result.members.push(engine_library.Membership { id: next, playlist_id: state.id, origin_track_id: .Some(track.origin_id),
+            origin_database_uuid: .Some(track.origin_uuid.clone()), local_track_id: .Some(track.id), next_id: .Some(0),
+            membership_reference: .Some(0) })
+        desired.push(next)
+    }
+    set_membership_links(mut result, desired)
+    move result
+}
+
+priv fn report_membership_change(action: str, source: MembershipState, destination: MembershipState,
+        tracks: Vec<SelectedTrack>, token: str, json: bool, mode: cli_command_kit.Mode) -> str {
+    let lines = Vec<str>.new()
+    let ids = Vec<i64>.new()
+    for track in tracks {
+        let id = track.id
+        ids.push(id)
+        let title = std.json.encode(track.title)
+        let from = std.json.encode(source.title.clone().unwrap_or(""))
+        let to = std.json.encode(destination.title.clone().unwrap_or(""))
+        if mode == .Agent {
+            let details = match action {
+                "move" => "src_playlist_id: ${source.id}\ndst_playlist_id: ${destination.id}\ntrack_id: $id",
+                "rm" => "playlist_id: ${source.id}\nremoved_track_id: $id",
+                _ => "playlist_id: ${source.id}\ntrack_id: $id",
+            }
+            lines.push("status: ok\n$details")
+        } else {
+            lines.push(match action {
+                "move" => "[OK] Moved track $title [id:$id] from $from to $to",
+                "rm" => "[OK] Removed track $title [id:$id] from playlist $from [id:${source.id}]",
+                _ => "[OK] Added track $title [id:$id] to playlist $from [id:${source.id}]",
+            })
+        }
+    }
+    let playlists = if action == "move" { "\"src_playlist_id\":${source.id},\"dst_playlist_id\":${destination.id}" }
+        else { "\"playlist_id\":${source.id}" }
+    if json { return "{$playlists,\"track_ids\":${std.json.encode(ids)},\"undo_id\":${std.json.encode(token)}}" }
+    if mode == .Agent && !token.is_empty() { lines.push("operation_id: $token") }
+    if mode != .Agent && !token.is_empty() { lines.push("Undo ID: $token") }
+    std.text.join(lines, "\n")
+}
+
+priv fn edit_playlist_tracks(db: engine_library.Database, library: str, action: str, source_id: i64,
+        destination_id: i64, args: Vec<str>, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    require_desktop_closed(DesktopProbe.status())?
+    let selectors = membership_track_selectors(db, library, args)?
+    let selection = membership_tracks_sql(selectors)
+    let tracks = membership_track_rows(db, selection, selectors.len())?
+    let source_read = read_membership_state(db, source_id, "playlist_membership_target")?
+    let source = std.json.decode<MembershipState>(source_read.state.unwrap_or(""))?
+    let source_order = membership_order(source)?
+    if action == "move" && source_id == destination_id {
+        return report_membership_change(action, source, source, tracks, "", json, mode)
+    }
+    let destination = if action != "move" { source.clone() } else {
+        let row = read_membership_state(db, destination_id, "playlist_membership_target")?
+        if row.uuid != source_read.uuid { fail membership_stale("playlist.track.move") }
+        std.json.decode<MembershipState>(row.state.unwrap_or(""))?
+    }
+    let highwater = "max(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='PlaylistEntity'),0),
+        COALESCE((SELECT max(id) FROM PlaylistEntity),0))"
+    let highest = if action == "rm" { 0 } else {
+        let raw = engine_library.query_json(db, "SELECT $highwater AS highest;")?
+        std.json.decode<Vec<MemberHighwater>>(raw)?[0].highest
+    }
+    let before = [source.clone()].to_vec()
+    let after = Vec<MembershipState>.new()
+    if action == "add" {
+        let appended = append_selected(source, tracks, source_order, highest)?
+        if appended.members.len() == source.members.len() {
+            return report_membership_change(action, source, destination, tracks, "", json, mode)
+        }
+        after.push(appended)
+    } else {
+        after.push(remove_selected(source, tracks, source_order)?)
+        if action == "move" {
+            before.push(destination.clone())
+            after.push(append_selected(destination, tracks, membership_order(destination)?, highest)?)
+        }
+    }
+    let expected_tracks = engine_library.sql_text(std.json.encode(tracks))
+    let current_tracks = "(SELECT json_group_array(json_object('id',id,'title',title,'origin_id',origin_id,
+        'origin_uuid',origin_uuid)) FROM ($selection))"
+    let extra_guard = same_json(current_tracks, expected_tracks)
+    if action != "rm" { extra_guard = "($extra_guard) AND $highwater=$highest" }
+    let token = apply_membership_change(db, library, "playlist.track.$action", source_read.uuid,
+        before, after, extra_guard, no_backup)?
+    report_membership_change(action, source, destination, tracks, token, json, mode)
+}

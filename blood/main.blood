@@ -15,6 +15,24 @@ priv fn spec() -> cli.Spec {
     let rename = cli.sub(mut tree, playlist, "rename", "Rename a playlist or folder")
     operands(mut tree, rename, "id", "ID", .One)
     operands(mut tree, rename, "title", "NAME", .One)
+    let reorder = cli.sub(mut tree, playlist, "reorder", "Review and change the saved track order within a playlist")
+    operands(mut tree, reorder, "id", "ID|REF", .One)
+    reorder_option(mut tree, reorder, "rows", "Selected zero-based row indexes; repeat or separate with commas")
+    reorder_option(mut tree, reorder, "view", "Displayed track IDs in saved order; omit for the full playlist")
+    option(mut tree, reorder, "drop", "", "Zero-based insertion gap before a row, or after the last row")
+    option(mut tree, reorder, "plan-token", "", "Apply the exact reviewed plan")
+    flag(mut tree, reorder, "descending", "The displayed view reverses the saved order")
+    flag(mut tree, reorder, "dry-run", "Review the resulting order without writing")
+    let members = cli.sub(mut tree, playlist, "track", "Manage track memberships inside playlists")
+    let add = cli.sub(mut tree, members, "add", "Append tracks to a playlist")
+    let rm = cli.sub(mut tree, members, "rm", "Remove tracks from a playlist")
+    let move_members = cli.sub(mut tree, members, "move", "Transfer tracks between playlists")
+    for leaf in [add, rm, move_members] {
+        operands(mut tree, leaf, "playlist", "ID|REF", .One)
+        if leaf == move_members { operands(mut tree, leaf, "destination", "DESTINATION-ID|REF", .One) }
+        operands(mut tree, leaf, "tracks", "ID|REF|PATH", .Many)
+        flag(mut tree, leaf, "json", "Print structured results")
+    }
     let track = cli.sub(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
     let inspect_track = cli.sub(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
@@ -35,7 +53,7 @@ priv fn spec() -> cli.Spec {
     let system = cli.sub(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
     let check = cli.sub(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
     option(mut tree, check, "checks", "", "Runtime check to run (engine_desktop)")
-    for command in [inspect_playlist, rename, inspect_track, inspect_cue, update, verify, history, undo, check] {
+    for command in [inspect_playlist, rename, reorder, inspect_track, inspect_cue, update, verify, history, undo, check] {
         flag(mut tree, command, "json", "Print structured results")
     }
     tree
@@ -44,6 +62,13 @@ priv fn spec() -> cli.Spec {
 priv fn option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, short: str, help: str) {
     let _ = cli.arg(mut tree, cmd, name.clone(), .Maybe, cli.Attrs {
         role: .Option { short: short.clone(), long: name.clone(), value_name: "VALUE", last_wins: true },
+        help: help.clone(),
+    })
+}
+
+priv fn reorder_option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str) {
+    let _ = cli.arg(mut tree, cmd, name.clone(), .Many, cli.Attrs {
+        role: .Option { short: "", long: name.clone(), value_name: "VALUE", last_wins: false },
         help: help.clone(),
     })
 }
@@ -133,6 +158,20 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         ("track", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, false, json)?,
         ("playlist", "rename") => rename_playlist(db, library, id_from(value(matches, command, "id"))?,
             value(matches, command, "title"), no_backup, json)?,
+        ("playlist", "reorder") => reorder_playlist(db, library, playlist_selector(db, library, value(matches, command, "id"))?,
+            reorder_intent(matches, command)?, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"),
+            no_backup, json, mode)?,
+        ("playlist", "track") => {
+            let leaf = cli.chosen(matches, command)
+            let membership_action = matches.spec.command_name(leaf)
+            if !["add", "rm", "move"].to_vec().contains(membership_action) {
+                fail OperationError { message: "Choose playlist track add, rm, or move" }
+            }
+            let source = playlist_selector(db, library, value(matches, leaf, "playlist"))?
+            let destination = if membership_action == "move" { playlist_selector(db, library, value(matches, leaf, "destination"))? } else { source }
+            edit_playlist_tracks(db, library, membership_action, source, destination, cli.texts(matches, leaf, "tracks"),
+                no_backup, enabled(matches, leaf, "json"), mode)?
+        },
         ("track", "cue") => {
             let leaf = cli.chosen(matches, command)
             if matches.spec.command_name(leaf) != "inspect" {

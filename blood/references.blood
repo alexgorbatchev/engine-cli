@@ -1,0 +1,69 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct RegisteredLibrary {
+    version: i64
+    id: str
+    engine_uuid: str
+    playlists: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct RefCandidate { id: i64, origin_id: Option<i64>, origin_uuid: Option<str> }
+
+priv fn reference_index(db: engine_library.Database, library: str, kind: str) -> Map<str, i64>
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let base = std.path.join(library, ".engine-cli")
+    let path = std.path.join(base, "identity.json")
+    if !real_directory(base, false)? || !std.sys.Fs.exists(path)? {
+        fail OperationError { message: "This library is not registered. Select a numeric ID or register it with the released CLI." }
+    }
+    if std.sys.Fs.lstat(path)?.kind != .File {
+        fail OperationError { message: "Expected a regular library identity file." }
+    }
+    let registry = std.json.decode<RegisteredLibrary>(std.sys.Fs.read_text(path)?)?
+    if registry.version != 1 || registry.id.is_empty() || registry.engine_uuid != database_identity(db)? {
+        fail OperationError { message: "The library registration is invalid or belongs to another library." }
+    }
+    let projection = if kind == "playlist" { "SELECT id,NULL AS origin_id,NULL AS origin_uuid FROM Playlist" }
+        else { "SELECT id,originTrackId AS origin_id,originDatabaseUuid AS origin_uuid FROM Track" }
+    let result = Map<str, i64>.new()
+    for row in std.json.decode<Vec<RefCandidate>>(engine_library.query_json(db, "$projection;")?)? {
+        let id = row.id
+        let key = if kind == "playlist" {
+            let mapped = registry.playlists.get_cloned("$id") ?? ""
+            if mapped.is_empty() { reference_key("${registry.id}\0playlist", id) } else { mapped }
+        } else {
+            let uuid = row.origin_uuid.clone().unwrap_or("")
+            let native_id = row.origin_id.unwrap_or(0)
+            if uuid.is_empty() || native_id <= 0 { continue }
+            reference_key(uuid, native_id)
+        }
+        let encoded = std.enc.base64_str(std.bytes.of_str(key)[..], .UrlNoPad)
+        let reference = "eng:${registry.id}:$kind:$encoded"
+        let match_id = if result.contains(reference) { 0 } else { id }
+        result.insert(reference, match_id)
+    }
+    move result
+}
+
+priv fn reference_key(uuid: str, id: i64) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$uuid\0$id")[..]))
+}
+
+priv fn reference_id(index: Map<str, i64>, selector: str) -> i64 fails { OperationError } {
+    let .Some(id) = index.get_cloned(selector) else {
+        fail OperationError { message: "The reference is missing or belongs to a different library." }
+    }
+    if id <= 0 { fail OperationError { message: "The reference resolves ambiguously in this library." } }
+    id
+}
+
+priv fn playlist_selector(db: engine_library.Database, library: str, selector: str) -> i64
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let value = selector.trim()
+    if value.starts_with("eng:") { return reference_id(reference_index(db, library, "playlist")?, value)? }
+    id_from(value)?
+}

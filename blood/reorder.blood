@@ -1,0 +1,238 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct ReorderIntent { view: Vec<i64>, rows: Vec<i64>, drop: i64, descending: bool }
+
+@derive(std.Json)
+priv struct ReorderPreview { playlist_id: i64, track_ids: Vec<i64>, can_apply: bool, plan_token: str }
+
+priv struct ReorderPlan {
+    preview: ReorderPreview
+    uuid: str
+    before: MembershipState
+    after: MembershipState
+}
+
+@derive(Copy)
+priv struct RowSpan { first: i64, last: i64 }
+@derive(Copy)
+priv struct MemberLink { previous: i64, next: i64 }
+
+priv fn invalid_reorder_view() -> OperationError {
+    OperationError { message: "playlist_reorder_view: Shown order or selection does not match the saved playlist." }
+}
+
+priv fn reorder_ints(values: Vec<str>) -> Vec<i64> fails { OperationError } {
+    let numbers = Vec<i64>.new()
+    for value in values {
+        for part in value.split(",") {
+            let number = try { std.text.parse_i64(part)? } catch { _ => fail invalid_reorder_view() }
+            numbers.push(number)
+        }
+    }
+    move numbers
+}
+
+priv fn reorder_intent(matches: cli.Matches, command: cli.CmdId) -> ReorderIntent fails { OperationError } {
+    let drop = reorder_ints(cli.texts(matches, command, "drop"))?
+    let rows = reorder_ints(cli.texts(matches, command, "rows"))?
+    if drop.len() != 1 || rows.is_empty() {
+        fail OperationError { message: "Provide --rows and one --drop gap" }
+    }
+    ReorderIntent { view: reorder_ints(cli.texts(matches, command, "view"))?, rows: move rows,
+        drop: drop[0], descending: enabled(matches, command, "descending") }
+}
+
+priv fn row_spans(intent: ReorderIntent, size: i64) -> Vec<RowSpan> fails { OperationError } {
+    let rows = intent.rows.clone()
+    rows.sort()
+    if rows.is_empty() || intent.drop < 0 || intent.drop > size { fail invalid_reorder_view() }
+    let spans = Vec<RowSpan>.new()
+    let first = rows[0]
+    if first < 0 || first >= size { fail invalid_reorder_view() }
+    let last = first - 1
+    for row in rows {
+        if row < 0 || row >= size || row == last { fail invalid_reorder_view() }
+        if row > last + 1 {
+            spans.push(RowSpan { first, last })
+            first = row
+        }
+        last = row
+    }
+    spans.push(RowSpan { first, last })
+    if intent.descending { spans.reverse() }
+    move spans
+}
+
+priv fn mapped_reorder_view(state: MembershipState, chain: Vec<i64>, intent: ReorderIntent) -> Vec<i64>
+    fails { OperationError } {
+    let positions = Map<i64, i64>.new()
+    for i in 0..chain.len() { positions.insert(chain[i], i.to_i64()) }
+    let by_track = Map<i64, i64>.new()
+    let by_entity = Set<i64>.new()
+    for member in state.members {
+        if member.local_track_id is .Some(id) {
+            by_track.insert(id, member.id)
+            by_entity.insert(member.id)
+        }
+    }
+    let view = Vec<i64>.new()
+    if intent.view.is_empty() {
+        for id in chain { if by_entity.contains(id) { view.push(id) } }
+        if intent.descending { view.reverse() }
+        return move view
+    }
+    let previous = if intent.descending { chain.len().to_i64() } else { -1 }
+    for track in intent.view {
+        let .Some(entity) = by_track.get_cloned(track) else { fail invalid_reorder_view() }
+        let position = positions.get_cloned(entity) ?? -1
+        if (intent.descending && position >= previous) || (!intent.descending && position <= previous) {
+            fail invalid_reorder_view()
+        }
+        view.push(entity)
+        previous = position
+    }
+    move view
+}
+
+priv fn before_hidden(chain: Vec<i64>, shown: Set<i64>, pivot: i64) -> i64 {
+    let index = chain.len()
+    if pivot != 0 {
+        for i in 0..chain.len() { if chain[i] == pivot { index = i; break } }
+    }
+    while index > 0 && !shown.contains(chain[index - 1]) { index -= 1 }
+    if index == chain.len() { 0 } else { chain[index] }
+}
+
+priv fn drop_entity(chain: Vec<i64>, view: Vec<i64>, spans: Vec<RowSpan>, intent: ReorderIntent) -> i64 {
+    let dropped = if intent.descending { intent.drop - 1 } else { intent.drop }
+    let target = dropped
+    for span in spans {
+        if span.first <= dropped && dropped <= span.last {
+            target = if intent.descending { span.first - 1 } else { span.last + 1 }
+            break
+        }
+    }
+    let next = if target >= 0 && target < view.len().to_i64() { view[target.to_u64()] } else { 0 }
+    let shown = Set<i64>.new()
+    for id in view { shown.insert(id) }
+    for span in spans {
+        if span.first == dropped {
+            let pivot = if intent.descending { next } else { view[dropped.to_u64()] }
+            let place = before_hidden(chain, shown, pivot)
+            if intent.descending || place != view[dropped.to_u64()] { return place }
+        }
+    }
+    if intent.descending { next } else { before_hidden(chain, shown, next) }
+}
+
+// Splice selected contiguous runs into the native chain. A run carries the
+// unseen memberships between its displayed endpoints, including foreign origins.
+priv fn reorder_chain(chain: Vec<i64>, view: Vec<i64>, intent: ReorderIntent) -> Vec<i64> fails { OperationError } {
+    let spans = row_spans(intent, view.len().to_i64())?
+    let drop = drop_entity(chain, view, spans, intent)
+    let positions = Map<i64, i64>.new()
+    let links = [MemberLink { previous: chain.len().to_i64(), next: 1 }].to_vec()
+    for i in 0..chain.len() {
+        let position = i.to_i64() + 1
+        positions.insert(chain[i], position)
+        let next = if i + 1 == chain.len() { 0 } else { position + 1 }
+        links.push(MemberLink { previous: position - 1, next })
+    }
+    let target = (positions.get_cloned(drop) ?? 0).to_u64()
+    for span in spans {
+        let first = view[span.first.to_u64()]
+        let last = view[span.last.to_u64()]
+        let start = (positions.get_cloned(if intent.descending { last } else { first }) ?? 0).to_u64()
+        let end = (positions.get_cloned(if intent.descending { first } else { last }) ?? 0).to_u64()
+        let after = links[end].next.to_u64()
+        if after == target { continue }
+        if start <= target && target <= end { fail invalid_reorder_view() }
+        let previous = links[start].previous.to_u64()
+        links[previous].next = after.to_i64()
+        links[after].previous = previous.to_i64()
+        let before_target = links[target].previous.to_u64()
+        links[before_target].next = start.to_i64()
+        links[start].previous = before_target.to_i64()
+        links[end].next = target.to_i64()
+        links[target].previous = end.to_i64()
+    }
+    let result = Vec<i64>.new()
+    let cursor = links[0].next.to_u64()
+    while cursor != 0 {
+        result.push(chain[cursor - 1])
+        cursor = links[cursor].next.to_u64()
+    }
+    move result
+}
+
+priv fn set_membership_links(mut state: MembershipState, order: Vec<i64>) {
+    let next = Map<i64, i64>.new()
+    for i in 0..order.len() {
+        next.insert(order[i], if i + 1 < order.len() { order[i + 1] } else { 0 })
+    }
+    for i in 0..state.members.len() {
+        let desired = next.get_cloned(state.members[i].id) ?? 0
+        if state.members[i].next_id.unwrap_or(0) != desired {
+            state.members[i].next_id = .Some(desired)
+        }
+    }
+}
+
+priv fn plan_reorder(db: engine_library.Database, id: i64, intent: ReorderIntent) -> ReorderPlan
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let input = read_membership_state(db, id, "playlist_reorder_target")?
+    let before = std.json.decode<MembershipState>(input.state.clone().unwrap_or(""))?
+    let chain = membership_order(before)?
+    let view = mapped_reorder_view(before, chain, intent)?
+    let order = reorder_chain(chain, view, intent)?
+    let can_apply = chain != order
+    let local = Map<i64, i64>.new()
+    for member in before.members {
+        if member.local_track_id is .Some(track) { local.insert(member.id, track) }
+    }
+    let track_ids = Vec<i64>.new()
+    for entity in order {
+        if local.get_cloned(entity) is .Some(track) { track_ids.push(track) }
+    }
+    let fingerprint = std.json.encode([db.path(), input.uuid.clone(), input.state.unwrap_or(""),
+        std.json.encode(intent), std.json.encode(order)].to_vec())
+    let plan_token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
+    let after = before.clone()
+    set_membership_links(mut after, order)
+    ReorderPlan { before: move before, after: move after, uuid: input.uuid.clone(),
+        preview: ReorderPreview { playlist_id: id, track_ids: move track_ids, can_apply, plan_token } }
+}
+
+priv fn go_id_list(ids: Vec<i64>) -> str {
+    let items = Vec<str>.new()
+    for id in ids { items.push("$id") }
+    "[${std.text.join(items, " ")}]"
+}
+
+priv fn reorder_playlist(db: engine_library.Database, library: str, id: i64, intent: ReorderIntent,
+        dry_run: bool, token: str, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let plan = plan_reorder(db, id, intent)?
+    let preview = plan.preview
+    let order = go_id_list(preview.track_ids)
+    if dry_run {
+        if json { return std.json.encode(preview) }
+        if mode == .Agent {
+            return "playlist_id:$id track_ids:$order can_apply:${preview.can_apply} plan_token:${preview.plan_token}"
+        }
+        return "Playlist: $id\nResulting track order: $order\nCan apply: ${preview.can_apply}\nPlan token: ${preview.plan_token}\nApply with the same playlist, view, rows, gap and direction using --plan-token."
+    }
+    if token != preview.plan_token { fail membership_stale("playlist.reorder") }
+    if !preview.can_apply {
+        fail OperationError { message: "playlist_reorder_unchanged: Choose a different position for the selected tracks." }
+    }
+    let after = plan.after.clone()
+    after.edited = std.json.encode(std.time.format_rfc3339(std.sys.Clock.wall()))
+    let receipt = apply_membership_change(db, library, "playlist.reorder", plan.uuid,
+        [plan.before].to_vec(), [after].to_vec(), "1", no_backup)?
+    if json { return "{\"playlist_id\":$id,\"track_ids\":${std.json.encode(preview.track_ids)},\"undo_id\":\"$receipt\"}" }
+    if mode == .Agent { return "playlist_id:$id track_ids:$order undo_id:$receipt" }
+    "Reordered playlist $id. Saved track order: $order${undo_hint(receipt)}"
+}

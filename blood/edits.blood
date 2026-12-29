@@ -299,14 +299,18 @@ priv fn undo_hint(token: str) -> str {
     if token.is_empty() { "" } else { "\nUndo ID: $token" }
 }
 
-priv fn read_receipt(history: str, token: str) -> Edit
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+priv fn validate_history_id(token: str) fails { OperationError } {
     let parsed = try { std.Uuid.parse(token)? } catch {
         _ => fail OperationError { message: "Provide a history ID from library history" },
     }
     if parsed.text() != token {
         fail OperationError { message: "Provide a history ID from library history" }
     }
+}
+
+priv fn read_receipt(history: str, token: str) -> Edit
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    validate_history_id(token)?
     let file = std.path.join(history, "$token.json")
     if std.sys.Fs.lstat(file)?.kind != .File {
         fail OperationError { message: "Expected a regular history receipt" }
@@ -355,6 +359,17 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
         }
         files.sort()
         for file in files {
+            if file.ends_with(".memberships.json") {
+                let name = file[0..file.len - 17].clone()
+                validate_history_id(name)?
+                let edit = read_membership_receipt(std.path.join(history, file), name)?
+                let state = membership_receipt_state(db, history, edit)?
+                let id = edit.before[0].id
+                let op = edit.operation
+                rows.push("{\"id\":\"$name\",\"operation\":\"$op\",\"entity_id\":$id,\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+                lines.push("$name $op $id $state")
+                continue
+            }
             let name = file[0..file.len - 5].clone()
             let edit = read_receipt(history, name)?
             let state = receipt_state(db, history, edit)?
@@ -372,6 +387,11 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     let .Some(history) = storage(library, "blood-history", false)? else {
         fail OperationError { message: "No recorded Blood edits for this library" }
     }
+    validate_history_id(token)?
+    let membership_path = std.path.join(history, "$token.memberships.json")
+    if std.sys.Fs.exists(membership_path)? {
+        return undo_memberships(db, library, history, read_membership_receipt(membership_path, token)?, dry_run, no_backup, json)?
+    }
     let edit = read_receipt(history, token)?
     if dry_run {
         let state = receipt_state(db, history, edit)?
@@ -379,8 +399,7 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
             // Check the same domain constraint as an apply before advertising an undo.
             let _ = smartlist_guard(db, edit.playlist)?
         }
-        if json { return "{\"id\":\"$token\",\"dry_run\":true,\"can_undo\":${state == "applied"},\"status\":\"$state\"}" }
-        return "Undo $token: $state"
+        return undo_preview(token, state, json)
     }
     require_desktop_closed(DesktopProbe.status())?
     let lock = lock_edits(history)?
@@ -394,6 +413,15 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     require_desktop_closed(DesktopProbe.status())?
     write_history_file(undo_marker(history, token), "undo started\n")?
     guarded_edit(writer, edit, true)?
+    undo_success(token, json)
+}
+
+priv fn undo_preview(token: str, state: str, json: bool) -> str {
+    if json { return "{\"id\":\"$token\",\"dry_run\":true,\"can_undo\":${state == "applied"},\"status\":\"$state\"}" }
+    "Undo $token: $state"
+}
+
+priv fn undo_success(token: str, json: bool) -> str {
     if json { "{\"id\":\"$token\",\"undone\":true}" } else { "Reverted $token." }
 }
 

@@ -4,7 +4,7 @@ This review build is based on Engine CLI v2.12.2 at `31c6d99d854b71c5579e3e08445
 
 ## Build
 
-Use Blood 0.0.25 and a SQLite executable with JSON output and `-safe` mode. Set `ENGINE_CLI_SQLITE` to an absolute path to select a specific SQLite build. The tested SQLite version is 3.55.0 on macOS arm64.
+Use Blood 0.0.25 and SQLite 3.55.0. Put the compatible `sqlite3` executable first on `PATH` for the native tests. Set `ENGINE_CLI_SQLITE` to an absolute path to select the executable used by the CLI. The macOS system `sqlite3` 3.51.0 lacks an option required by the pinned Engine Library.
 
 ```sh
 cd blood
@@ -21,6 +21,10 @@ just build
 | --- | --- |
 | `playlist list` | Lists the saved hierarchy in sibling order. Agent mode gives an indented plain-text list. |
 | `playlist inspect ID...` | Reads up to 500 positive numeric IDs in request order. JSON preserves unresolved membership entries and saved member order. |
+| `playlist reorder ID\|REF --rows ROWS --drop GAP` | Preview with `--dry-run` and repeat the same move with `--plan-token` to apply. Rows and gaps are zero-based. Repeat `--rows` and `--view` or pass comma-separated lists. A supplied `--view` lists local track IDs in saved order (or reverse order with `--descending`). Filtered views retain hidden and unresolved native memberships. The preview token is specific to this build and the selected library. |
+| `playlist track add ID\|REF TRACK...` | Append tracks in request order. Existing members stay where they are. |
+| `playlist track rm ID\|REF TRACK...` | Remove direct memberships and retain the tracks in the collection. |
+| `playlist track move SOURCE DESTINATION TRACK...` | Remove from the source and append to the destination. If the destination already contains a track, keep its existing position. |
 | `playlist rename ID NAME` | Renames a playlist or folder and keeps its links. Refuses any collection with saved Smartlists because their stored paths may need to change. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track update ID` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. |
@@ -31,7 +35,7 @@ just build
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh and Fish. The skill links to this reference for the Blood build. |
 
-Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. The edit result adds an `undo_id`. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. This build emits no progress events. It supports numeric selectors in the chosen library. Opaque library references, path selectors, PowerShell completion, Go's `--progress-json` and global state flags are unavailable.
+Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. Structured reorder previews report `playlist_id`, `track_ids`, `can_apply` and `plan_token`. Applied membership edits return the affected playlist and track IDs plus an `undo_id`. An unchanged add or same-playlist move creates no receipt. Membership batches commit together and accept up to 500 local track IDs, exact stored paths or registered references. Reorder and membership commands accept playlist references registered by the released Go CLI. A track needs a unique native origin to be added, removed or moved. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. This build emits no progress events. Other commands use numeric selectors in the chosen library. PowerShell completion, Go's `--progress-json` and global state flags are unavailable.
 
 ## Write safety
 
@@ -39,7 +43,7 @@ Close Engine DJ Desktop before applying a write. The CLI checks again before sna
 
 Each edit creates a safety snapshot under `.engine-cli/backups/blood-<ID>/`. The snapshot uses SQLite online backups for `Database2/*.db` and root-level `*.db` files. It publishes after all database copies pass checks. The databases are copied individually and artwork is outside the snapshot. `--no-backup` skips the copies and retains Desktop protection and receipts. The CLI writes a durable receipt before committing; history compares it against the database to report the resulting state. An interrupted undo can have an `undo_pending` or `conflict` status and requires inspection before further edits. History and snapshots are preview formats. Restoration, forced undo, and automatic reconciliation with other writers are unavailable.
 
-Runtime checks exercised the actual released Go executable and the Blood build on synthetic SQLite data. Guarded native tests exercise Desktop refusal, snapshot copies and undo, conflicts, and DJTools-backed cue reads. The native Blood 0.0.25 runner provides no statement coverage report. The Go repository's native coverage threshold and Desktop compatibility remain unverified for the port.
+Runtime checks exercised the actual released Go executable and the Blood build on synthetic SQLite data. Guarded native tests cover playlist order and origin resolution, stale reviews, Desktop refusal, atomic membership writes, snapshot copies, conflict-checked undo, and DJTools-backed cue reads. The native Blood 0.0.25 runner provides no statement coverage report. Opening modified libraries in Engine DJ Desktop remains unverified.
 
 ## Released commands still missing
 
@@ -54,7 +58,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `library` | `backup`, `create`, `delete`, `discover`, `entity list`, `fixture capture`, `media aggregate`, `move`, `preferences list`, `preferences update`, `prune`, `refresh`, `register`, `restore`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
-| `playlist` | `create`, `export`, `import`, `move`, `reorder`, `rm`, `track add`, `track move`, `track rm` |
+| `playlist` | `create`, `export`, `import`, `move`, `rm` |
 | `session` | `import`, `inspect`, `list` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
 | `tag` | `category create`, `category delete`, `category list`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |

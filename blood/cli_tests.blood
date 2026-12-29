@@ -132,3 +132,124 @@ test "saved cue inspection reads the native database with the DJTools codec" {
         assert saved.loops[0].slot == 1 && saved.loops[0].end == 1.0
     }
 }
+
+test "reorder preview binds the view, database and hidden native links" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-reorder")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let playlist = engine_library.create_playlist(db, "Later", 0)?
+        let first = engine_library.insert_track(db, "../first.wav", "first.wav", .Some("First"))?
+        let second = engine_library.insert_track(db, "../second.wav", "second.wav", .Some("Second"))?
+        engine_library.add_membership(db, playlist, first)?
+        engine_library.add_membership(db, playlist, second)?
+        engine_library.transaction(db, "
+            INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                VALUES($playlist,90,'missing-origin',2,17);
+            UPDATE PlaylistEntity SET nextEntityId=3 WHERE id=1;")?
+        let intent = ReorderIntent { view: [second, first].to_vec(), rows: [1i64].to_vec(), drop: 0, descending: true }
+        let plan = plan_reorder(db, playlist, intent)?
+        assert plan.preview.can_apply && plan.preview.track_ids == [second, first].to_vec()
+        assert membership_order(plan.after)? == [3i64, 2, 1].to_vec()
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        provide { DesktopProbe.Running } {
+            assert try { reorder_playlist(db, root, playlist, intent, true, "", false, true, .Agent)?; true }
+                catch { OperationError { .. } => false, error => fail error }
+            assert try { reorder_playlist(db, root, playlist, intent, false, plan.preview.plan_token, false, true, .Agent)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
+        }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        engine_library.transaction(db, "UPDATE PlaylistEntity SET membershipReference=18 WHERE id=3;")?
+        assert try { reorder_playlist(db, root, playlist, intent, false, plan.preview.plan_token, false, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("playlist_reorder_stale"), error => fail error }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        let current = plan_reorder(db, playlist, intent)?
+        let _ = reorder_playlist(db, root, playlist, intent, false, current.preview.plan_token, false, true, .Agent)?
+        let history = std.sys.Fs.list(temp.join(".engine-cli/blood-history")?)?
+        let token = ""
+        for file in history {
+            if file.name.ends_with(".memberships.json") { token = file.name[0..36].clone() }
+        }
+        assert !token.is_empty()
+        let saved = engine_library.memberships(db, playlist)?
+        assert saved[0].membership_reference == .Some(18)
+        assert saved[1].local_track_id == .Some(second) && saved[2].local_track_id == .Some(first)
+        let snapshot = engine_library.open(temp.join(".engine-cli/backups/blood-$token/Database2/m.db")?, false)?
+        assert engine_library.memberships(snapshot, playlist)?[0].local_track_id == .Some(first)
+        assert history_list(db, root, true)?.contains("\"status\":\"applied\"")
+        assert undo(db, root, token, true, true, true)?.contains("\"can_undo\":true")
+        let _ = undo(db, root, token, false, true, true)?
+        assert engine_library.memberships(db, playlist)?[0].local_track_id == .Some(first)
+        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
+    }
+}
+
+test "filtered reorder preserves hidden runs and supports multi-range reverse views" {
+    let chain = [10i64, 11, 12, 13, 14, 15].to_vec()
+    let ascending = ReorderIntent { view: [], rows: [3i64].to_vec(), drop: 2, descending: false }
+    assert reorder_chain(chain, [10i64, 11, 14, 15].to_vec(), ascending)? == [10i64, 11, 15, 12, 13, 14].to_vec()
+    let reversed = ReorderIntent { view: [], rows: [3i64, 1].to_vec(), drop: 6, descending: true }
+    assert reorder_chain(chain, [15i64, 14, 13, 12, 11, 10].to_vec(), reversed)? == [12i64, 14, 10, 11, 13, 15].to_vec()
+    let invalid = ReorderIntent { view: [], rows: [0i64, 0].to_vec(), drop: 2, descending: false }
+    assert try { reorder_chain(chain, chain, invalid)?; false } catch { OperationError { .. } => true }
+}
+
+@derive(std.Json)
+priv struct MembershipWriteResult { undo_id: str }
+
+test "playlist membership writes are atomic across tracks and undo keeps imported origins" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-members")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let source = engine_library.create_playlist(db, "Source", 0)?
+        let destination = engine_library.create_playlist(db, "Destination", 0)?
+        let a = engine_library.insert_track(db, "../A.wav", "A.wav", .Some("A"))?
+        let b = engine_library.insert_track(db, "../B.wav", "B.wav", .Some("B"))?
+        let c = engine_library.insert_track(db, "../C.wav", "C.wav", .Some("C"))?
+        engine_library.transaction(db, "UPDATE Track SET originTrackId=80,originDatabaseUuid='foreign' WHERE id=$b;")?
+        engine_library.add_membership(db, source, a)?
+        engine_library.add_membership(db, source, b)?
+        engine_library.add_membership(db, destination, a)?
+        let bad = ["$a", "$c"].to_vec()
+        assert try { edit_playlist_tracks(db, root, "move", source, destination, bad, true, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("playlist_membership_missing"), error => fail error }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        assert local_ids(db, source)? == [a, b].to_vec()
+        engine_library.transaction(db, "CREATE TRIGGER refuse_destination BEFORE INSERT ON PlaylistEntity
+            WHEN NEW.listId=$destination BEGIN SELECT RAISE(ABORT,'fixture write conflict'); END;")?
+        assert try { edit_playlist_tracks(db, root, "move", source, destination, ["$b"].to_vec(),
+                true, true, .Agent)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("fixture write conflict"), error => fail error }
+        assert local_ids(db, source)? == [a, b].to_vec()
+        assert local_ids(db, destination)? == [a].to_vec()
+        assert history_list(db, root, true)?.contains("\"status\":\"unchanged\"")
+        engine_library.transaction(db, "DROP TRIGGER refuse_destination;")?
+        let result = edit_playlist_tracks(db, root, "move", source, destination,
+            ["../B.wav", "$a"].to_vec(), true, true, .Agent)?
+        let token = std.json.decode<MembershipWriteResult>(result)?.undo_id
+        assert local_ids(db, source)?.is_empty()
+        assert local_ids(db, destination)? == [a, b].to_vec()
+        let moved = engine_library.memberships(db, destination)?[1]
+        assert moved.origin_track_id == .Some(80) && moved.origin_database_uuid == .Some("foreign")
+        let later = edit_playlist_tracks(db, root, "add", destination, destination,
+            ["$c", "$c"].to_vec(), true, true, .Agent)?
+        let later_token = std.json.decode<MembershipWriteResult>(later)?.undo_id
+        assert local_ids(db, destination)? == [a, b, c].to_vec()
+        assert undo(db, root, token, true, true, true)?.contains("\"can_undo\":false")
+        let _ = undo(db, root, later_token, false, true, true)?
+        let _ = undo(db, root, token, false, true, true)?
+        assert local_ids(db, source)? == [a, b].to_vec()
+        assert local_ids(db, destination)? == [a].to_vec()
+        let removed = edit_playlist_tracks(db, root, "rm", source, source, ["$b"].to_vec(), true, true, .Agent)?
+        let removed_token = std.json.decode<MembershipWriteResult>(removed)?.undo_id
+        assert local_ids(db, source)? == [a].to_vec()
+        assert engine_library.track_json(db, b)?.contains("B.wav")
+        engine_library.transaction(db, "UPDATE Track SET originTrackId=81 WHERE id=$b;")?
+        assert undo(db, root, removed_token, true, true, true)?.contains("\"can_undo\":false")
+    }
+}
