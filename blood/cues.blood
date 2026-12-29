@@ -11,6 +11,7 @@ priv struct CueStorage {
     cues: Option<str>
     loops: Option<str>
     track: Option<str>
+    other: Option<str>
 }
 
 @derive(std.Json)
@@ -39,7 +40,13 @@ priv struct SavedCues {
     loops: Vec<SavedLoop>
 }
 
-priv fn cue_storage(db: engine_library.Database, id: i64, has_table: bool) -> CueStorage
+priv fn has_performance_table(db: engine_library.Database) -> bool
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    engine_library.query_json(db,
+        "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='PerformanceData';")? != "[]"
+}
+
+priv fn cue_storage(db: engine_library.Database, id: i64, has_table: bool, write_check: bool = false) -> CueStorage
     needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let columns = if has_table {
         "(p.trackId IS NOT NULL) AS has_row,
@@ -49,11 +56,17 @@ priv fn cue_storage(db: engine_library.Database, id: i64, has_table: bool) -> Cu
         CASE WHEN p.trackData IS NOT NULL THEN hex(p.trackData) END AS track"
     } else { "0 AS has_row, NULL AS beat, NULL AS cues, NULL AS loops, NULL AS track" }
     let join = if has_table { "LEFT JOIN PerformanceData p ON p.trackId=t.id" } else { "" }
+    let other = if write_check { cue_other_columns() } else { "NULL" }
+    let valid = if write_check { cue_column_types() } else { "1" }
     let rows = std.json.decode<Vec<CueStorage>>(engine_library.query_json(db, "
         SELECT t.originDatabaseUuid AS origin,t.originTrackId AS origin_id,
-            COALESCE(t.path,'') AS path,COALESCE(t.filename,'') AS filename, $columns
-        FROM Track t $join WHERE t.id=$id;")?)?
-    let .Some(row) = rows.get_cloned(0) else { fail OperationError { message: "No track with ID $id" } }
+            COALESCE(t.path,'') AS path,COALESCE(t.filename,'') AS filename, $columns, $other AS other
+        FROM Track t $join WHERE t.id=$id AND ($valid);")?)?
+    if rows.len() != 1 { fail OperationError { message: "Track $id is missing or its native performance row is ambiguous or unsupported." } }
+    let row = rows[0].clone()
+    if (row.origin ?? "").is_empty() || (row.origin_id ?? 0) <= 0 {
+        fail OperationError { message: "The track has no Engine origin identity" }
+    }
     move row
 }
 
@@ -67,48 +80,60 @@ priv fn revision_field(mut buffer: std.bytes.Bytes, data: [u8], present: bool) {
     buffer.push_bytes(data)
 }
 
+priv fn cue_revision(id: i64, row: CueStorage) -> str fails { std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_be(id.to_u64())
+    data.push_u64_be((row.origin_id ?? 0).to_u64())
+    // This revision is available only for a saved row with an existing beat blob.
+    data.push_byte(1)
+    data.push_byte(1)
+    for value in [row.origin.clone().unwrap_or(""), row.path.clone(), row.filename.clone()] {
+        revision_field(mut data, std.bytes.of_str(value)[..], true)
+    }
+    for field in [row.beat.clone(), row.cues.clone(), row.loops.clone(), row.track.clone()] {
+        let bytes = blob(field)?.unwrap_or([])
+        // The released Go SQLite driver scans a zero-length BLOB into a nil slice.
+        revision_field(mut data, bytes[..], !bytes.is_empty())
+    }
+    revision_field(mut data, [], true)
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+priv fn decode_cues(row: CueStorage) -> djtools.SavedPerformance fails { std.Malformed, djtools.Error } {
+    let beat = blob(row.beat)?.unwrap_or([])
+    let cues = blob(row.cues)?.unwrap_or([])
+    let loops = blob(row.loops)?.unwrap_or([])
+    djtools.decode_saved_performance(beat[..], cues[..], loops[..])?
+}
+
+priv fn cue_letter(slot: i64) -> str { ["A", "B", "C", "D", "E", "F", "G", "H"][(slot - 1).to_u64()].clone() }
+
+priv fn marker_display_name(name: str) -> str {
+    let escaped = std.json.encode(name)
+    escaped[1..escaped.len - 1].clone()
+}
+
 priv fn inspect_cues(db: engine_library.Database, id: i64, json: bool) -> str
     needs { std.sys.Process }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
-    let has_table = engine_library.query_json(db,
-        "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='PerformanceData';")? != "[]"
-    let row = cue_storage(db, id, has_table)?
-    let origin = row.origin ?? ""
-    let origin_id = row.origin_id ?? 0
-    if origin.is_empty() || origin_id <= 0 { fail OperationError { message: "The track has no Engine origin identity" } }
-    let beat = blob(row.beat)?.unwrap_or(Vec<u8>.new())
-    let cues = blob(row.cues)?.unwrap_or(Vec<u8>.new())
-    let loops = blob(row.loops)?.unwrap_or(Vec<u8>.new())
-    let saved = djtools.decode_saved_performance(beat[..], cues[..], loops[..])?
-    let revision: Option<str> = if beat.is_empty() { .None } else {
-        let track = blob(row.track)?.unwrap_or(Vec<u8>.new())
-        let revision_data = std.bytes.Bytes.new()
-        revision_data.push_u64_be(id.to_u64())
-        revision_data.push_u64_be(origin_id.to_u64())
-        revision_data.push_byte(if has_table { 1 } else { 0 })
-        revision_data.push_byte(if row.has_row == 1 { 1 } else { 0 })
-        revision_field(mut revision_data, std.bytes.of_str(origin)[..], true)
-        revision_field(mut revision_data, std.bytes.of_str(row.path)[..], true)
-        revision_field(mut revision_data, std.bytes.of_str(row.filename)[..], true)
-        revision_field(mut revision_data, beat[..], !row.beat.is_none())
-        revision_field(mut revision_data, cues[..], !row.cues.is_none())
-        revision_field(mut revision_data, loops[..], !row.loops.is_none())
-        revision_field(mut revision_data, track[..], !row.track.is_none())
-        revision_field(mut revision_data, [], true)
-        .Some(std.enc.hex_32(std.crypto.sha256(revision_data.view_of())))
-    }
+    let row = cue_storage(db, id, has_performance_table(db)?)?
+    let revision: Option<str> = if (row.beat ?? "").is_empty() { .None } else { .Some(cue_revision(id, row)?) }
+    let saved = decode_cues(row)?
     let hot_cues = Vec<Cue>.new()
     let saved_loops = Vec<SavedLoop>.new()
-    let lines = ["Track $id"].to_vec()
+    let lines = ["Track: $id"].to_vec()
+    if revision is .Some(hash) { lines.push("Revision: $hash") }
+    else { lines.push("Revision unavailable: This track has no saved beat data.") }
+    lines.push("Hot cues: ${saved.hot_cues.len()}")
+    lines.push("Saved loops: ${saved.loops.len()}")
     for marker in saved.hot_cues {
         hot_cues.push(Cue { slot: marker.position, name: marker.name.clone(), color: marker.color.clone(), position: marker.offset })
-        lines.push("Cue ${marker.position}: ${marker.offset}s ${std.json.encode(marker.name)} ${marker.color}")
+        lines.push("  ${cue_letter(marker.position)}: ${marker.offset} seconds — ${marker_display_name(marker.name)} (${marker.color})")
     }
     for marker in saved.loops {
         saved_loops.push(SavedLoop { slot: marker.position, name: marker.name.clone(), color: marker.color.clone(), start: marker.start, end: marker.end })
-        lines.push("Loop ${marker.position}: ${marker.start}s to ${marker.end}s ${std.json.encode(marker.name)}")
+        lines.push("  Loop ${marker.position}: ${marker.start}–${marker.end} seconds — ${marker_display_name(marker.name)} (${marker.color})")
     }
     if json { return std.json.encode(SavedCues { track_id: id, revision, cues: move hot_cues, loops: move saved_loops }) }
-    if lines.len() == 1 { lines.push("No saved cues or loops.") }
     std.text.join(lines, "\n")
 }

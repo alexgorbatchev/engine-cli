@@ -611,3 +611,130 @@ test "playlist removal refuses stale or ambiguous Smartlist paths and pending Go
         assert !std.sys.Fs.exists(temp.join(".engine-cli/backups")?)?
     }
 }
+
+
+priv fn cue_test_track(db: engine_library.Database) -> CueTarget
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, djtools.Error } {
+    let id = engine_library.insert_track(db, "../Audio/test.mp3", "test.mp3", .Some("Original"))?
+    let beat = djtools.encode_unset_beat_data(48000.0, 96000.0)?
+    engine_library.set_performance(db, id, .BeatData, .Some(beat))?
+    CueTarget { id, guard: "1" }
+}
+
+test "cue writes preserve native rows, preview revision, backups and exact undo bytes" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-cue-edit")?
+        defer std.r#test.TempDir.close(move temp)?
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let target = cue_test_track(db)?
+        let id = target.id
+        engine_library.transaction(db, "UPDATE PerformanceData SET quickCues=X'', trackData=X'',
+            overviewWaveFormData=X'AA', thirdPartySourceId=7, activeOnLoadLoops=2 WHERE trackId=$id;")?
+        let before = cue_read_for_write(db, id)?
+        let revision = cue_revision(id, before)?
+        let edit = CueEdit { slot: 8, revision: revision.clone(), cue: .Some(
+            djtools.HotCue { position: 8, offset: 2.0, name: "Outro", color: "#12abef" }) }
+        let preview = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, edit, true, false, true)?)?
+        assert preview.dry_run == .Some(true) && preview.changed && preview.undo_id.is_none()
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        let applied = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, edit, false, false, true)?)?
+        let token = applied.undo_id.unwrap_or("")
+        assert applied.changed && applied.revision == preview.revision
+        let after = cue_read_for_write(db, id)?
+        assert after.beat == before.beat && after.track == before.track && after.loops == before.loops && after.other == before.other
+        let saved = decode_cues(after)?
+        assert saved.hot_cues.len() == 1 && saved.hot_cues[0].offset == 2.0 && saved.hot_cues[0].color == "#12ABEF"
+        let snapshot = engine_library.open(temp.join(".engine-cli/backups/blood-$token/Database2/m.db")?, false)?
+        assert cue_read_for_write(snapshot, id)?.cues == .Some("")
+        let repeat = CueEdit { slot: 8, revision: applied.revision.clone(), cue: edit.cue.clone() }
+        let unchanged = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, repeat, false, false, true)?)?
+        assert !unchanged.changed && unchanged.undo_id.is_none() && unchanged.revision == applied.revision
+        assert undo(db, temp.path(), token, true, false, true)?.contains("\"can_undo\":true")
+        let _ = undo(db, temp.path(), token, false, true, true)?
+        let restored = cue_read_for_write(db, id)?
+        assert restored.cues == .Some("") && cue_revision(id, restored)? == revision
+        assert history_list(db, temp.path(), true)?.contains("\"status\":\"undone\"")
+    }
+}
+
+test "cue guards reject stale changes, a concurrent writer and unexpected trigger effects" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-cue-guard")?
+        defer std.r#test.TempDir.close(move temp)?
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let target = cue_test_track(db)?
+        let other = engine_library.insert_track(db, "other.mp3", "other.mp3", .Some("Unrelated"))?
+        let id = target.id
+        let row = cue_read_for_write(db, id)?
+        let edit = CueEdit { slot: 1, revision: cue_revision(id, row)?, cue: .Some(
+            djtools.HotCue { position: 1, offset: 0.5, name: "Opening", color: "#ABCDEF" }) }
+        engine_library.transaction(db, "UPDATE PerformanceData SET trackData=X'01' WHERE trackId=$id;")?
+        assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
+            catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
+        let uuid = database_identity(db)?
+        assert try { guarded_cue_write(db, uuid, target, row, .Some("02"), false)?; false }
+            catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        engine_library.transaction(db, "UPDATE PerformanceData SET trackData=NULL WHERE trackId=$id;")?
+        let history = storage(temp.path(), "blood-history", true)?.unwrap_or("")
+        {
+            let lock = lock_edits(history)?
+            defer std.sys.Fs.Lock.release(move lock)
+            assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
+                catch { OperationError { message } => message.contains("Another Engine CLI write"), error => fail error }
+        }
+        engine_library.transaction(db, "CREATE TRIGGER fixture_cue_effect AFTER UPDATE OF quickCues ON PerformanceData
+            WHEN NEW.trackId=$id BEGIN UPDATE Track SET title='Unexpected' WHERE id=$other; END;")?
+        assert try { edit_cue(db, temp.path(), target, edit, false, true, true)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("CHECK constraint failed"), error => fail error }
+        assert cue_read_for_write(db, id)?.cues.is_none() && engine_library.track_json(db, other)?.contains("Unrelated")
+        assert history_list(db, temp.path(), true)?.contains("\"status\":\"unchanged\"")
+        engine_library.transaction(db, "DROP TRIGGER fixture_cue_effect;")?
+        let applied = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, edit, false, true, true)?)?
+        let token = applied.undo_id.unwrap_or("")
+        engine_library.transaction(db, "CREATE TRIGGER fixture_undo_failure BEFORE UPDATE OF quickCues ON PerformanceData
+            WHEN NEW.trackId=$id BEGIN SELECT RAISE(ABORT,'fixture undo failed'); END;")?
+        assert try { undo(db, temp.path(), token, false, true, true)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("fixture undo failed"), error => fail error }
+        assert undo(db, temp.path(), token, true, false, true)?.contains("\"can_undo\":true")
+        engine_library.transaction(db, "DROP TRIGGER fixture_undo_failure; UPDATE PerformanceData SET trackData=X'01' WHERE trackId=$id;")?
+        assert undo(db, temp.path(), token, true, false, true)?.contains("\"can_undo\":false")
+        engine_library.transaction(db, "UPDATE PerformanceData SET trackData=NULL WHERE trackId=$id;")?
+        let _ = undo(db, temp.path(), token, false, true, true)?
+        assert cue_read_for_write(db, id)?.cues.is_none()
+    }
+}
+
+test "cue preview works with Desktop running while writes and unsaved timing fail closed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-cue-refusal")?
+        defer std.r#test.TempDir.close(move temp)?
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let target = cue_test_track(db)?
+        let id = target.id
+        let revision = cue_revision(id, cue_read_for_write(db, id)?)?
+        let edit = CueEdit { slot: 1, revision: revision.clone(), cue: .None }
+        provide { DesktopProbe.Running } {
+            let preview = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, edit, true, false, true)?)?
+            assert !preview.changed && preview.revision == revision
+            assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
+        }
+        provide { DesktopProbe.Unavailable } {
+            assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_unknown"), error => fail error }
+        }
+        engine_library.transaction(db, "UPDATE PerformanceData SET beatData=NULL WHERE trackId=$id;")?
+        provide { DesktopProbe.Closed } {
+            assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
+                catch { OperationError { message } => message.contains("saved_beat_data_required"), error => fail error }
+        }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+    }
+}

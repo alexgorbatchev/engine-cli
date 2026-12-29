@@ -36,9 +36,22 @@ priv fn spec() -> cli.Spec {
     let track = cli.sub(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
     let inspect_track = cli.sub(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
-    let cue = cli.sub(mut tree, track, "cue", "Read native saved performance markers")
+    let cue = cli.sub(mut tree, track, "cue", "Inspect and edit native saved hot cues A–H")
     let inspect_cue = cli.sub(mut tree, cue, "inspect", "Read saved hot cues and loops")
-    operands(mut tree, inspect_cue, "id", "ID", .One)
+    let set_cue = cli.sub(mut tree, cue, "set", "Set a hot cue's exact source position, name and color")
+    let clear_cue = cli.sub(mut tree, cue, "clear", "Clear one saved hot cue without changing other markers")
+    for leaf in [inspect_cue, set_cue, clear_cue] {
+        operands(mut tree, leaf, "track", "ID|REF|PATH", .One)
+        flag(mut tree, leaf, "json", "Print structured results")
+    }
+    for leaf in [set_cue, clear_cue] {
+        option(mut tree, leaf, "slot", "", "Native hot-cue slot A through H")
+        option(mut tree, leaf, "revision", "", "Exact saved-performance revision from cue inspect")
+        flag(mut tree, leaf, "dry-run", "Preview the exact cue edit without writing")
+    }
+    option(mut tree, set_cue, "position", "", "Exact source position in seconds, independent of playback speed")
+    option(mut tree, set_cue, "name", "", "Cue name; an empty name is allowed")
+    option(mut tree, set_cue, "color", "", "Cue color as #RRGGBB")
     let update = cli.sub(mut tree, track, "update", "Update collection metadata without writing audio")
     operands(mut tree, update, "id", "ID", .One)
     for field in track_fields() {
@@ -54,7 +67,7 @@ priv fn spec() -> cli.Spec {
     operands(mut tree, restore, "path", "PATH", .One)
     flag(mut tree, restore, "dry-run", "Check and list the files to restore without replacing them")
     let history = cli.sub(mut tree, library, "history", "List recorded changes")
-    let undo = cli.sub(mut tree, library, "undo", "Revert a recorded metadata or playlist change")
+    let undo = cli.sub(mut tree, library, "undo", "Revert a recorded metadata, cue or playlist change")
     operands(mut tree, undo, "history-id", "HISTORY-ID", .One)
     flag(mut tree, undo, "dry-run", "Check whether the change can be reverted")
     let system = cli.sub(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
@@ -72,7 +85,7 @@ priv fn spec() -> cli.Spec {
     operands(mut tree, remove, "id", "ID|REF", .One)
     flag(mut tree, remove, "force", "Recursively delete child playlists and saved Smartlists", "f")
     flag(mut tree, remove, "dry-run", "Preview the deletion without changing the collection")
-    for command in [inspect_playlist, create, relocate, remove, rename, reorder, inspect_track, inspect_cue, update, verify, restore, history, undo, check] {
+    for command in [inspect_playlist, create, relocate, remove, rename, reorder, inspect_track, update, verify, restore, history, undo, check] {
         flag(mut tree, command, "json", "Print structured results")
     }
     tree
@@ -214,10 +227,15 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         },
         ("track", "cue") => {
             let leaf = cli.chosen(matches, command)
-            if matches.spec.command_name(leaf) != "inspect" {
-                fail OperationError { message: "Choose track cue inspect with an ID" }
+            let cue_action = matches.spec.command_name(leaf)
+            if !["inspect", "set", "clear"].to_vec().contains(cue_action) {
+                fail OperationError { message: "Choose track cue inspect, set, or clear" }
             }
-            inspect_cues(db, id_from(value(matches, leaf, "id"))?, enabled(matches, leaf, "json"))?
+            let target = cue_target(db, library, value(matches, leaf, "track"))?
+            let as_json = enabled(matches, leaf, "json")
+            if cue_action == "inspect" { inspect_cues(db, target.id, as_json)? }
+            else { edit_cue(db, library, target, cue_edit_request(matches, leaf, cue_action == "clear")?,
+                enabled(matches, leaf, "dry-run"), no_backup, as_json)? }
         },
         ("track", "update") => update_track(db, library, id_from(value(matches, command, "id"))?,
             track_changes(matches, command)?, no_backup, json)?,
