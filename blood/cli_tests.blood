@@ -98,10 +98,14 @@ test "undo refuses newer metadata and rename refuses populated Smartlists" {
         assert try { undo(db, root, token, false, true, true)?; false }
             catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
         assert engine_library.track_json(db, id)?.contains("Newer")
+        let renamed = [Field { name: "title", encoded: std.json.encode("Renamed") }].to_vec()
+        let rename_token = apply_edit(db, root, true, playlist, renamed, true)?
         engine_library.transaction(db, "CREATE TABLE IF NOT EXISTS Smartlist (listUuid TEXT); INSERT INTO Smartlist(listUuid) VALUES ('fixture');")?
+        assert try { undo(db, root, rename_token, true, true, true)?; false }
+            catch { OperationError { message } => message.contains("Smartlists"), error => fail error }
         assert try { rename_playlist(db, root, playlist, "Different", true, false)?; false }
             catch { OperationError { message } => message.contains("Smartlists"), error => fail error }
-        assert playlist_title(db, playlist)?.get()?.title == .Some("Playlist")
+        assert playlist_title(db, playlist)?.get()?.title == .Some("Renamed")
     }
 }
 

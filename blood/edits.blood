@@ -375,6 +375,10 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     let edit = read_receipt(history, token)?
     if dry_run {
         let state = receipt_state(db, history, edit)?
+        if state == "applied" {
+            // Check the same domain constraint as an apply before advertising an undo.
+            let _ = smartlist_guard(db, edit.playlist)?
+        }
         if json { return "{\"id\":\"$token\",\"dry_run\":true,\"can_undo\":${state == "applied"},\"status\":\"$state\"}" }
         return "Undo $token: $state"
     }
