@@ -23,6 +23,7 @@ Load the owning guide before modifying or designing the affected subsystem:
 - **Architecture diagrams** (`docs/internal/architecture/`): read [diagram index](docs/internal/architecture/index.md).
 - **Maintainer macOS Desktop repair handoff**: read [native repair handoff procedure](docs/internal/references/desktop-repair-handoff.md).
 - **Maintained CLI skill** (any change to public commands, aliases, args, flags, defaults, env vars, output, or recovery): read and update [Engine CLI skill](skills/engine-cli/SKILL.md) and its linked command references.
+- **Blood port and Blood version upgrades**: read [Blood guide](blood/AGENTS.md).
 
 ## Commands
 
