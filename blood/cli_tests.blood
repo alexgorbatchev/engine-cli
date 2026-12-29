@@ -465,3 +465,149 @@ test "playlist structure rolls back an interrupted relink and guards against a n
         }
     }
 }
+@derive(std.Json)
+priv struct RemovalOutput { deleted_id: i64, undo_id: str }
+
+priv fn removal_fixture(path: str) -> engine_library.Database
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let db = engine_library.create(path)?
+    let _ = engine_library.create_playlist(db, "Opening", 0)?
+    let _ = engine_library.create_playlist(db, "Folder", 0)?
+    let _ = engine_library.create_playlist(db, "Closing", 0)?
+    let _ = engine_library.create_playlist(db, "Child", 2)?
+    let origin = engine_library.insert_track(db, "../Audio/Synthetic.mp3", "Synthetic.mp3", .Some("Synthetic"))?
+    engine_library.add_membership(db, 4, origin)?
+    engine_library.transaction(db, "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+        VALUES (17,4,42,'foreign-origin',0,17);
+        INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules,lastEditTime)
+        VALUES ('before','Before','','','before-tail','{}',0),
+               ('before-tail','Before tail','','Folder;','','{}','2024-01-01T00:00:00'),
+               ('after','After','','','after-tail','{}',1),
+               ('after-tail','After tail','','Closing;','','{}',2),
+               ('inside','Inside','Folder;Child;','','',X'00FE01',NULL);")?
+    move db
+}
+
+priv fn removal_rows(db: engine_library.Database) -> str
+    needs { std.sys.Process }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    engine_library.query_json(db, "SELECT ${structure_sql(true, 2, "listId IN (2,4)")} AS state;")?
+}
+
+test "playlist removal previews and restores the subtree, ordered native members and saved Smartlists" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-playlist-removal")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = removal_fixture(temp.join("Database2/m.db")?)?
+        let preimage = removal_rows(db)?
+        let ordered = std.json.encode(engine_library.memberships(db, 4)?)
+        assert ordered.contains("foreign-origin")
+        assert try { remove_playlist(db, root, "2", false, false, false, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("playlist_not_empty"), error => fail error }
+        provide { DesktopProbe.Running } {
+            let preview = remove_playlist(db, root, "2", false, true, false, true, .Agent)?
+            assert preview.contains("\"playlists\":2")
+            assert preview.contains("\"smartlists\":1")
+            assert preview.contains("\"memberships\":2")
+            assert preview.contains("\"requires_force\":true")
+            assert try { remove_playlist(db, root, "2", true, false, false, true, .Agent)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
+        }
+        provide { DesktopProbe.Unavailable } {
+            assert try { remove_playlist(db, root, "2", true, false, false, true, .Agent)?; false }
+                catch { OperationError { message } => message.contains("desktop"), error => fail error }
+        }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        assert removal_rows(db)? == preimage
+        let removed = std.json.decode<RemovalOutput>(remove_playlist(db, root, "2", true, false, false, true, .Agent)?)?
+        assert removed.deleted_id == 2
+        assert engine_library.playlists(db, 0)?[0].id == 1
+        assert engine_library.playlists(db, 0)?[1].id == 3
+        assert engine_library.memberships(db, 4)?.is_empty()
+        assert engine_library.query_json(db, "SELECT * FROM Smartlist WHERE listUuid='inside';")? == "[]"
+        assert engine_library.query_json(db, "SELECT nextPlaylistPath,nextListUuid FROM Smartlist WHERE listUuid='before-tail';")?
+            == "[{\"nextPlaylistPath\":\"\",\"nextListUuid\":\"after\"}]"
+        let snapshot = engine_library.open(temp.join(".engine-cli/backups/blood-${removed.undo_id}/Database2/m.db")?, false)?
+        assert removal_rows(snapshot)? == preimage
+        assert history_list(db, root, true)?.contains("\"operation\":\"playlist.rm\"")
+        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":true")
+        engine_library.transaction(db, "UPDATE Smartlist SET title='Changed' WHERE listUuid='after';")?
+        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":false")
+        assert try { undo(db, root, removed.undo_id, false, false, true)?; false }
+            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
+        engine_library.transaction(db, "UPDATE Smartlist SET title='After' WHERE listUuid='after';
+            INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference) VALUES (1,49,'survivor',0,49);")?
+        assert undo(db, root, removed.undo_id, false, true, true)?.contains("\"undone\":true")
+        assert removal_rows(db)? == preimage
+        assert std.json.encode(engine_library.memberships(db, 4)?) == ordered
+        assert engine_library.memberships(db, 1)?.len() == 1
+        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
+    }
+}
+
+test "playlist removal rolls back unrecorded effects and retries only an unchanged interrupted undo" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-removal-rollback")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = removal_fixture(temp.join("Database2/m.db")?)?
+        let preimage = removal_rows(db)?
+        let tracks = engine_library.query_json(db, "SELECT id,title FROM Track ORDER BY id;")?
+        engine_library.transaction(db, "CREATE TRIGGER fixture_unexpected_effect AFTER DELETE ON Playlist WHEN OLD.id=2
+            BEGIN UPDATE Track SET title='unexpected'; END;")?
+        assert try { remove_playlist(db, root, "2", true, false, true, true, .Agent)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("unexpected_trigger_or_cascade"), error => fail error }
+        assert removal_rows(db)? == preimage
+        assert engine_library.query_json(db, "SELECT id,title FROM Track ORDER BY id;")? == tracks
+        assert !history_list(db, root, true)?.contains("playlist.rm")
+        engine_library.transaction(db, "DROP TRIGGER fixture_unexpected_effect;")?
+        let removed = std.json.decode<RemovalOutput>(remove_playlist(db, root, "2", true, false, true, true, .Agent)?)?
+        let applied = removal_rows(db)?
+        engine_library.transaction(db, "CREATE TRIGGER fixture_fail_undo BEFORE INSERT ON PlaylistEntity WHEN NEW.listId=4
+            BEGIN SELECT RAISE(ABORT,'fixture interrupted undo'); END;")?
+        assert try { undo(db, root, removed.undo_id, false, true, true)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("fixture interrupted undo"), error => fail error }
+        assert removal_rows(db)? == applied
+        assert history_list(db, root, true)?.contains("\"status\":\"undo_pending\"")
+        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":true")
+        engine_library.transaction(db, "DROP TRIGGER fixture_fail_undo; UPDATE Playlist SET title='Edited' WHERE id=3;")?
+        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":false")
+        assert try { undo(db, root, removed.undo_id, false, true, true)?; false }
+            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
+        engine_library.transaction(db, "UPDATE Playlist SET title='Closing' WHERE id=3;")?
+        assert undo(db, root, removed.undo_id, false, true, true)?.contains("\"undone\":true")
+        assert removal_rows(db)? == preimage
+    }
+}
+
+test "playlist removal refuses stale or ambiguous Smartlist paths and pending Go recovery before writing" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-removal-preflight")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = removal_fixture(temp.join("Database2/m.db")?)?
+        engine_library.transaction(db, "UPDATE Smartlist SET nextPlaylistPath='Stale;' WHERE listUuid='before-tail';")?
+        let stale = removal_rows(db)?
+        assert try { remove_playlist(db, root, "2", true, false, false, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("smartlist_repair_required"), error => fail error }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        assert removal_rows(db)? == stale
+        engine_library.transaction(db, "UPDATE Smartlist SET nextPlaylistPath='Folder;' WHERE listUuid='before-tail';
+            UPDATE Playlist SET title='Ambiguous;Title' WHERE id=3;")?
+        assert try { remove_playlist(db, root, "2", true, true, false, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("paths are ambiguous"), error => fail error }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli")?, 0o700)?
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli/smartlist-repair")?, 0o700)?
+        write_history_file(temp.join(".engine-cli/smartlist-repair/pending.json")?, "{}")?
+        assert try { remove_playlist(db, root, "2", true, false, false, true, .Agent)?; false }
+            catch { OperationError { message } => message.contains("smartlist_repair_pending"), error => fail error }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli/blood-history")?)?
+        assert !std.sys.Fs.exists(temp.join(".engine-cli/backups")?)?
+    }
+}

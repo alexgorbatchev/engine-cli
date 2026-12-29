@@ -68,7 +68,11 @@ priv fn spec() -> cli.Spec {
     operands(mut tree, relocate, "id", "ID|REF", .One)
     option(mut tree, relocate, "to", "", "Destination parent ID or reference, or 0 for the library root")
     option(mut tree, relocate, "before", "", "Destination sibling ID or reference; omitted appends")
-    for command in [inspect_playlist, create, relocate, rename, reorder, inspect_track, inspect_cue, update, verify, restore, history, undo, check] {
+    let remove = cli.sub(mut tree, playlist, "rm", "Delete a playlist or folder and its membership references")
+    operands(mut tree, remove, "id", "ID|REF", .One)
+    flag(mut tree, remove, "force", "Recursively delete child playlists and saved Smartlists", "f")
+    flag(mut tree, remove, "dry-run", "Preview the deletion without changing the collection")
+    for command in [inspect_playlist, create, relocate, remove, rename, reorder, inspect_track, inspect_cue, update, verify, restore, history, undo, check] {
         flag(mut tree, command, "json", "Print structured results")
     }
     tree
@@ -88,9 +92,9 @@ priv fn reorder_option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str)
     })
 }
 
-priv fn flag(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str) {
+priv fn flag(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str, short: str = "") {
     let _ = cli.arg(mut tree, cmd, name.clone(), .Toggle, cli.Attrs {
-        role: .Flag { long: name.clone() },
+        role: .Flag { short: short.clone(), long: name.clone() },
         help: help.clone(),
     })
 }
@@ -190,6 +194,8 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
             creating: false, subject: value(matches, command, "id"), parent: value(matches, command, "to"),
             before: value(matches, command, "before"), folder: false,
         }, no_backup, json, mode)?,
+        ("playlist", "rm") => remove_playlist(db, library, value(matches, command, "id"),
+            enabled(matches, command, "force"), enabled(matches, command, "dry-run"), no_backup, json, mode)?,
         ("playlist", "rename") => rename_playlist(db, library, id_from(value(matches, command, "id"))?,
             value(matches, command, "title"), no_backup, json)?,
         ("playlist", "reorder") => reorder_playlist(db, library, playlist_selector(db, library, value(matches, command, "id"))?,

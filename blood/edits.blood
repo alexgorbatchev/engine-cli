@@ -437,8 +437,9 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     undo_success(token, json)
 }
 
-priv fn undo_preview(token: str, state: str, json: bool) -> str {
-    if json { return "{\"id\":\"$token\",\"dry_run\":true,\"can_undo\":${state == "applied"},\"status\":\"$state\"}" }
+priv fn undo_preview(token: str, state: str, json: bool, retry: bool = false) -> str {
+    if json { return "{\"id\":\"$token\",\"dry_run\":true,\"can_undo\":${state == "applied" || retry},\"status\":\"$state\"}" }
+    if retry { return "Undo $token: $state (safe to retry at the current revision)" }
     "Undo $token: $state"
 }
 

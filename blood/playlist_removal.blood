@@ -1,0 +1,394 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct RemovalRead {
+    uuid: str
+    state: str
+    cross_membership_link: i64
+    unsupported_values: i64
+    removed_members: i64
+}
+
+priv struct RemovalPlan {
+    before: StructureState
+    after: StructureState
+    target: PlaylistNode
+    library_uuid: str
+    has_smartlists: bool
+    removed_members: i64
+}
+
+priv fn removal_schema(has_smartlists: bool) -> str {
+    let playlist = "id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported"
+    let membership = "id,listId,trackId,databaseUuid,nextEntityId,membershipReference"
+    let saved = "listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules,lastEditTime"
+    let smart = if has_smartlists {
+        " AND (SELECT group_concat(name,',' ORDER BY cid) FROM pragma_table_xinfo('Smartlist'))='$saved'"
+    } else { "" }
+    "(SELECT group_concat(name,',' ORDER BY cid) FROM pragma_table_xinfo('Playlist'))='$playlist'
+     AND (SELECT group_concat(name,',' ORDER BY cid) FROM pragma_table_xinfo('PlaylistEntity'))='$membership'$smart"
+}
+
+priv fn external_membership_link(ids: str) -> str {
+    "EXISTS(SELECT 1 FROM PlaylistEntity r JOIN PlaylistEntity p ON p.nextEntityId=r.id
+        WHERE (r.listId IN ($ids) OR p.listId IN ($ids)) AND p.listId IS NOT r.listId)"
+}
+
+priv fn removal_members_reusable(receipt: StructureReceipt, ids: str) -> str {
+    let members = engine_library.sql_text(receipt.before.members)
+    "NOT EXISTS(SELECT 1 FROM json_each($members) saved JOIN PlaylistEntity live
+        ON live.id=saved.value->>0 OR live.nextEntityId=saved.value->>0
+        WHERE live.listId IS NULL OR live.listId NOT IN ($ids))"
+}
+
+priv fn unsupported_removal_values(ids: str, has_smartlists: bool) -> str {
+    let saved = if has_smartlists {
+        " OR EXISTS(SELECT 1 FROM Smartlist WHERE typeof(rules) NOT IN ('null','text','blob')
+            OR typeof(lastEditTime) NOT IN ('null','text','integer'))"
+    } else { "" }
+    "(EXISTS(SELECT 1 FROM Playlist WHERE id IN ($ids) AND (
+        typeof(title)!='text' OR typeof(lastEditTime) NOT IN ('null','text','integer') OR
+        typeof(isPersisted) NOT IN ('null','integer') OR typeof(isExplicitlyExported) NOT IN ('null','integer')))
+    OR EXISTS(SELECT 1 FROM PlaylistEntity WHERE listId IN ($ids) AND (
+        typeof(trackId) NOT IN ('null','integer') OR typeof(databaseUuid) NOT IN ('null','text') OR
+        typeof(nextEntityId) NOT IN ('null','integer') OR typeof(membershipReference) NOT IN ('null','integer')))$saved)"
+}
+
+priv fn require_repair_clear(library: str) needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    let base = std.path.join(library, ".engine-cli")
+    if !real_directory(base, false)? { return }
+    let repair = std.path.join(base, "smartlist-repair")
+    if stat_if_present(repair)? is .Some(info) {
+        if info.kind != .Dir || stat_if_present(std.path.join(repair, "pending.json"))?.is_some() {
+            fail structure_error("smartlist_repair_pending: Use the released CLI to recover the interrupted Smartlist repair.")
+        }
+    }
+}
+
+priv fn smartlist_repair_needed(reason: str) -> OperationError {
+    structure_error("smartlist_repair_required: $reason Use the released CLI to preview Smartlist repair.")
+}
+
+// Only a healthy native graph can be reversed from the ordinary edit receipt.
+// Stale links may require Go's cross-revision repair and a separate undo.
+priv fn checked_smartlist_paths(nodes: Vec<PlaylistNode>, links: Vec<SmartlistLink>) -> Map<i64, str>
+    fails { OperationError } {
+    let paths = structure_paths(nodes)?
+    if links.is_empty() { return move paths }
+    let by_path = Map<str, i64>.new()
+    by_path.insert("", 0)
+    for node in nodes {
+        let path = paths.get_cloned(node.id) ?? ""
+        if node.title.contains(";") || by_path.contains(path) {
+            fail smartlist_repair_needed("Playlist paths are ambiguous.")
+        }
+        by_path.insert(path, node.id)
+    }
+    let by_uuid = Map<str, SmartlistLink>.new()
+    for row in links {
+        if row.id.is_empty() || by_uuid.contains(row.id) {
+            fail smartlist_repair_needed("A saved Smartlist identity is ambiguous.")
+        }
+        by_uuid.insert(row.id.clone(), row.clone())
+    }
+    let index = node_index(nodes)
+    let anchors = Set<str>.new()
+    let incoming = Set<str>.new()
+    for row in links {
+        let parent_path = row.parent.clone().unwrap_or("")
+        let next_path = row.next.clone().unwrap_or("")
+        let next_uuid = row.next_uuid.clone().unwrap_or("")
+        let .Some(parent) = by_path.get_cloned(parent_path) else {
+            fail smartlist_repair_needed("A saved Smartlist references a missing parent path.")
+        }
+        if !anchors.insert(std.json.encode([parent_path.clone(), next_path.clone(), next_uuid.clone()].to_vec())) {
+            fail smartlist_repair_needed("Saved Smartlists compete for a sibling link.")
+        }
+        if !next_uuid.is_empty() {
+            let .Some(next) = by_uuid.get_cloned(next_uuid) else {
+                fail smartlist_repair_needed("A saved Smartlist references a missing sibling UUID.")
+            }
+            if !next_path.is_empty() || next.parent.unwrap_or("") != parent_path {
+                fail smartlist_repair_needed("A saved Smartlist has an invalid sibling UUID link.")
+            }
+            incoming.insert(next_uuid)
+        } else if !next_path.is_empty() {
+            let .Some(next) = by_path.get_cloned(next_path) else {
+                fail smartlist_repair_needed("A saved Smartlist references a missing sibling path.")
+            }
+            if require_node(index, next)?.parent.unwrap_or(0) != parent {
+                fail smartlist_repair_needed("A saved Smartlist sibling path crosses folders.")
+            }
+        }
+    }
+    let seen = Set<str>.new()
+    for row in links {
+        if incoming.contains(row.id) { continue }
+        let id = row.id.clone()
+        while by_uuid.get_cloned(id) is .Some(next) && seen.insert(id.clone()) {
+            id = next.next_uuid.unwrap_or("")
+        }
+    }
+    if seen.len() != links.len() { fail smartlist_repair_needed("Saved Smartlists contain a sibling cycle.") }
+    move paths
+}
+
+priv fn removed_structure(state: StructureState, target: PlaylistNode) -> StructureState
+    fails { OperationError } {
+    let index = node_index(state.playlists)
+    let paths = checked_smartlist_paths(state.playlists, state.smartlists)?
+    let path = paths.get_cloned(target.id) ?? ""
+    let parent = target.parent.unwrap_or(0)
+    let next_id = target.next.unwrap_or(0)
+    let next_path = paths.get_cloned(next_id) ?? ""
+    let parent_path = paths.get_cloned(parent) ?? ""
+    let departing = Set<i64>.new()
+    for node in state.playlists {
+        if ancestry(index, node.id, 0)?.contains(target.id) { departing.insert(node.id) }
+    }
+    let nodes = Vec<PlaylistNode>.new()
+    let predecessor = false
+    for node in state.playlists {
+        if departing.contains(node.id) { continue }
+        let kept = node.clone()
+        if departing.contains(node.next.unwrap_or(0)) {
+            if node.next != .Some(target.id) || predecessor || node.parent != target.parent {
+                fail structure_error("playlist_order_invalid: The removed hierarchy has ambiguous predecessors.")
+            }
+            predecessor = true
+            kept.next = target.next
+        }
+        nodes.push(move kept)
+    }
+    let _ = sibling_ids(state.playlists, parent)?
+    if next_id != 0 && require_node(node_index(nodes), next_id)?.parent.unwrap_or(0) != parent {
+        fail structure_error("playlist_order_invalid: The playlist points outside its sibling order.")
+    }
+    let saved = Vec<SmartlistLink>.new()
+    let head = saved_chain_head(state.smartlists, parent_path, next_path)?
+    for row in state.smartlists {
+        if row.parent.clone().unwrap_or("").starts_with(path) { continue }
+        let link = row.clone()
+        if link.next == .Some(path.clone()) && link.next_uuid == .Some("") {
+            link.next = .Some(if head.is_empty() { next_path.clone() } else { "" })
+            link.next_uuid = .Some(head.clone())
+        }
+        saved.push(move link)
+    }
+    let _ = checked_smartlist_paths(nodes, saved)?
+    StructureState { playlists: move nodes, smartlists: move saved, members: "[]" }
+}
+
+priv fn plan_removal(db: engine_library.Database, library: str, subject: str) -> RemovalPlan
+    needs { std.sys.Process, std.sys.Fs }
+    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    require_repair_clear(library)?
+    let id = playlist_selector(db, library, subject)?
+    let has_smartlists = smartlist_schema(db)?
+    if engine_library.query_json(db, "SELECT 1 AS supported WHERE ${removal_schema(has_smartlists)};")? == "[]" {
+        fail structure_error("Playlist removal cannot restore every column in this database schema. Use the released CLI.")
+    }
+    let removed = "SELECT id FROM removed"
+    let state = structure_sql(has_smartlists, id, "listId IN ($removed)")
+    let invalid_links = external_membership_link(removed)
+    let invalid_values = unsupported_removal_values(removed, has_smartlists)
+    let read = engine_library.query_json(db, "WITH RECURSIVE removed(id) AS (
+        SELECT $id UNION SELECT p.id FROM Playlist p JOIN removed r ON p.parentListId=r.id
+    )
+    SELECT uuid,$state AS state,$invalid_links AS cross_membership_link,$invalid_values AS unsupported_values,
+        (SELECT count(*) FROM PlaylistEntity WHERE listId IN ($removed)) AS removed_members
+    FROM Information WHERE id=1;")?
+    let .Some(row) = std.json.decode<Vec<RemovalRead>>(read)?.get_cloned(0) else {
+        fail structure_error("The collection has no Engine database UUID")
+    }
+    if row.uuid.is_empty() { fail structure_error("The collection has no Engine database UUID") }
+    if row.cross_membership_link != 0 {
+        fail structure_error("A membership link crosses the selected hierarchy or its playlists. Repair its links before removing it.")
+    }
+    if row.unsupported_values != 0 {
+        fail structure_error("Removal cannot restore the stored value types in this library. Use the released CLI.")
+    }
+    let before = std.json.decode<StructureState>(row.state)?
+    let target = require_node(node_index(before.playlists), id)?
+    let after = removed_structure(before, target)?
+    RemovalPlan { before: move before, after: move after, target: move target,
+        library_uuid: row.uuid, has_smartlists, removed_members: row.removed_members }
+}
+
+priv fn smartlist_index(rows: Vec<SmartlistLink>) -> Map<str, SmartlistLink> {
+    let index = Map<str, SmartlistLink>.new()
+    for row in rows { index.insert(row.id.clone(), row.clone()) }
+    move index
+}
+
+priv fn removed_playlist_ids(before: StructureState, after: StructureState) -> str {
+    let survivors = node_index(after.playlists)
+    let ids = Vec<str>.new()
+    for node in before.playlists {
+        if !survivors.contains(node.id) { ids.push("${node.id}") }
+    }
+    std.text.join(ids, ",")
+}
+
+priv fn removal_statement(mut statements: Vec<str>, statement: str) {
+    statements.push(statement.clone())
+    // Refuse unrecorded cascades or trigger writes inside the same transaction.
+    statements.push("INSERT INTO blood_removal_effects SELECT total_changes()=
+        (SELECT n FROM blood_removal_changes)+changes();
+        UPDATE blood_removal_changes SET n=total_changes()+1;")
+}
+
+priv fn removal_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fails { OperationError } {
+    let before = if reverse { receipt.after } else { receipt.before }
+    let after = if reverse { receipt.before } else { receipt.after }
+    let old_nodes = node_index(before.playlists)
+    let new_nodes = node_index(after.playlists)
+    let old_smartlists = smartlist_index(before.smartlists)
+    let new_smartlists = smartlist_index(after.smartlists)
+    let statements = ["CREATE TEMP TABLE blood_structure_check(ok INT NOT NULL CHECK(ok=1));",
+        "INSERT INTO blood_structure_check SELECT (${structure_revision(receipt, before)});",
+        "CREATE TEMP TABLE blood_removal_effects(ok INT NOT NULL CONSTRAINT unexpected_trigger_or_cascade CHECK(ok=1));",
+        "CREATE TEMP TABLE blood_removal_changes(n INT);",
+        "INSERT INTO blood_removal_changes VALUES(total_changes()+1);"].to_vec()
+
+    for node in before.playlists {
+        let next = new_nodes.get_cloned(node.id)
+        if next.is_none() || (next is .Some(updated) && updated.next != node.next) {
+            removal_statement(mut statements, "UPDATE Playlist SET nextListId=NULL WHERE id=${node.id};")
+        }
+    }
+    for row in before.smartlists {
+        let id = engine_library.sql_text(row.id)
+        match new_smartlists.get_cloned(row.id) {
+            .None => removal_statement(mut statements, "DELETE FROM Smartlist WHERE listUuid=$id;"),
+            .Some(updated) if row.parent != updated.parent || row.next != updated.next || row.next_uuid != updated.next_uuid =>
+                removal_statement(mut statements, "UPDATE Smartlist SET parentPlaylistPath=NULL,
+                    nextPlaylistPath=NULL,nextListUuid=NULL WHERE listUuid=$id;"),
+            _ => (),
+        }
+    }
+    let ids = removed_playlist_ids(receipt.before, receipt.after)
+    if ids.is_empty() { fail structure_error("Invalid playlist removal receipt") }
+    if reverse {
+        // NULL leaves trigger-managed persistence and sibling links dormant.
+        for node in after.playlists {
+            if old_nodes.contains(node.id) { continue }
+            removal_statement(mut statements, "INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+                VALUES(${node.id},${engine_library.sql_text(node.title)},${structure_value(node.parent)},NULL,NULL,
+                    ${structure_timestamp(node.edited)},${structure_value(node.exported)});")
+        }
+        let members = engine_library.sql_text(after.members)
+        removal_statement(mut statements, "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+            SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5
+            FROM json_each($members) WHERE value->>1 IN ($ids);")
+    } else {
+        removal_statement(mut statements, "UPDATE PlaylistEntity SET nextEntityId=NULL WHERE listId IN ($ids);")
+        removal_statement(mut statements, "DELETE FROM PlaylistEntity WHERE listId IN ($ids);")
+        // Delete leaves first so the native recursive trigger has no work left.
+        let depth = Map<i64, i64>.new()
+        let furthest = 0
+        for node in before.playlists {
+            if new_nodes.contains(node.id) { continue }
+            let distance = ancestry(old_nodes, node.id, 0)?.len().to_i64()
+            depth.insert(node.id, distance)
+            if distance > furthest { furthest = distance }
+        }
+        while furthest > 0 {
+            for node in before.playlists {
+                if depth.get_cloned(node.id) == .Some(furthest) {
+                    removal_statement(mut statements, "DELETE FROM Playlist WHERE id=${node.id};")
+                }
+            }
+            furthest = furthest - 1
+        }
+    }
+    for node in after.playlists {
+        let previous = old_nodes.get_cloned(node.id)
+        if previous.is_none() || (previous is .Some(old) && old.next != node.next) {
+            removal_statement(mut statements, "UPDATE Playlist SET nextListId=${structure_value(node.next)} WHERE id=${node.id};")
+        }
+        if previous.is_none() && node.persisted.is_some() {
+            removal_statement(mut statements, "UPDATE Playlist SET isPersisted=${structure_value(node.persisted)} WHERE id=${node.id};")
+        }
+    }
+    for row in after.smartlists {
+        let id = engine_library.sql_text(row.id)
+        let parent = structure_path_value(row.parent)
+        let next = structure_path_value(row.next)
+        let uuid = structure_path_value(row.next_uuid)
+        match old_smartlists.get_cloned(row.id) {
+            .None => {
+                let content = engine_library.sql_text(row.content)
+                removal_statement(mut statements, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,
+                    nextListUuid,rules,lastEditTime) VALUES($id,$content->>0,$parent,$next,$uuid,
+                    CASE $content->>1 WHEN 'blob' THEN unhex($content->>2) WHEN 'text' THEN CAST(unhex($content->>2) AS TEXT) END,
+                    $content->>3);")
+            },
+            .Some(old) if old.parent != row.parent || old.next != row.next || old.next_uuid != row.next_uuid =>
+                removal_statement(mut statements, "UPDATE Smartlist SET parentPlaylistPath=$parent,nextPlaylistPath=$next,
+                    nextListUuid=$uuid WHERE listUuid=$id;"),
+            _ => (),
+        }
+    }
+    statements.push("INSERT INTO blood_structure_check SELECT (${structure_revision(receipt, after)});")
+    std.text.join(statements, "\n")
+}
+
+priv fn remove_playlist(db: engine_library.Database, library: str, subject: str, force: bool, dry_run: bool,
+    no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    if !dry_run { require_desktop_closed(DesktopProbe.status())? }
+    let plan = plan_removal(db, library, subject)?
+    let id = plan.target.id
+    let title = std.json.encode(plan.target.title)
+    let playlists = plan.before.playlists.len() - plan.after.playlists.len()
+    let smartlists = plan.before.smartlists.len() - plan.after.smartlists.len()
+    let requires_force = playlists > 1 || smartlists > 0
+    if dry_run {
+        if json {
+            return "{\"dry_run\":true,\"deleted_id\":$id,\"deleted_title\":$title,\"playlists\":$playlists,
+                \"smartlists\":$smartlists,\"memberships\":${plan.removed_members},\"requires_force\":$requires_force}"
+        }
+        if mode == .Agent {
+            return "status: preview\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(plan.target.title)}\nplaylists: $playlists\nsmartlists: $smartlists\nmemberships: ${plan.removed_members}\nrequires_force: $requires_force"
+        }
+        let confirmation = if requires_force { "\nUse --force to confirm recursive deletion." } else { "" }
+        return "Would delete $title [id:$id]\nPlaylists: $playlists\nSaved Smartlists: $smartlists\nMemberships: ${plan.removed_members}$confirmation"
+    }
+    if requires_force && !force {
+        fail structure_error("playlist_not_empty: Playlist ID $id has child playlists or saved Smartlists. Use --force to delete them.")
+    }
+    let token = edit_id()?
+    let receipt = StructureReceipt { version: 1, history_id: token.clone(), library_uuid: plan.library_uuid,
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), operation: "playlist.rm", id,
+        has_smartlists: plan.has_smartlists, before: plan.before, after: plan.after }
+    let sql = structure_edit_sql(receipt, false)?
+    require_desktop_closed(DesktopProbe.status())?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    require_repair_clear(library)?
+    if playlist_selector(db, library, subject)? != id || structure_receipt_state(db, history, receipt)? != "unchanged" {
+        fail structure_error("The playlist removal plan changed. Preview the current collection and try again.")
+    }
+    if !no_backup { snapshot_edit(db, library, token)? }
+    let writer = open_collection(library, true)?
+    require_desktop_closed(DesktopProbe.status())?
+    let path = structure_receipt_path(history, token)
+    write_history_file(path, std.json.encode(receipt))?
+    try { engine_library.transaction(writer, sql)? } catch {
+        error => {
+            if structure_receipt_state(db, history, receipt)? == "unchanged" {
+                std.sys.Fs.remove(path)?
+            }
+            fail error
+        },
+    }
+    if json { return "{\"deleted_id\":$id,\"deleted_title\":$title,\"undo_id\":\"$token\"}" }
+    if mode == .Agent {
+        let backup = if no_backup { "" } else { "backup_snapshot: ${cli_command_kit.display_message(std.path.join(library, ".engine-cli/backups/blood-$token"))}\n" }
+        return "${backup}status: ok\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(plan.target.title)}\nundo_id: $token"
+    }
+    "[OK] Deleted playlist $title [id:$id]${undo_hint(token)}"
+}
