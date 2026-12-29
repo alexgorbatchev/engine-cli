@@ -1,0 +1,263 @@
+namespace engine_cli
+
+priv fn batch_receipt_path(history: str, token: str) -> str { std.path.join(history, "$token.batch.json") }
+priv fn batch_done_path(history: str, token: str) -> str { std.path.join(history, "$token.batch-done") }
+
+priv fn read_batch_status(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(info) = stat_if_present(path)? else { return "" }
+    if info.kind != .File { return "pending" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => "pending",
+        error => fail error,
+    }
+}
+
+priv fn batch_apply_status(history: str, token: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let status = read_batch_status(batch_done_path(history, token))?
+    if status == "applied\n" || status == "rolled back\n" { status } else { "pending" }
+}
+
+priv fn batch_undo_path(history: str, token: str) -> str { std.path.join(history, "$token.batch-undo") }
+
+priv fn batch_undo_status(history: str, token: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let status = read_batch_status(batch_undo_path(history, token))?
+    if status.is_empty() || status == "undone\n" || status == "rolled back\n" { status } else { "pending" }
+}
+
+priv fn require_batch_clear(history: str) needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    for file in std.sys.Fs.list(history)? {
+        if !file.name.ends_with(".batch.json") { continue }
+        let token = file.name[0..file.name.len - 11].clone()
+        if file.kind == .File && batch_apply_status(history, token)? != "pending" && batch_undo_status(history, token)? != "pending" { continue }
+        fail batch_recovery_error(token)
+    }
+}
+
+priv fn batch_read_receipt(path: str, token: str) -> BatchReceipt
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
+    validate_history_id(token)?
+    if std.sys.Fs.lstat(path)?.kind != .File {
+        fail OperationError { message: "Expected a regular metadata batch receipt." }
+    }
+    let edit = std.json.decode<BatchReceipt>(std.sys.Fs.read_text(path)?)?
+    if edit.version != 1 || edit.history_id != token || !["track.batch.update", "track.batch.find-replace", "track.batch.capitalize"].to_vec().contains(edit.operation)
+        || edit.library_uuid.is_empty() || edit.tracks.is_empty() || edit.tracks.len() > 500 {
+        fail OperationError { message: "Invalid metadata batch receipt." }
+    }
+    let fields = track_fields()
+    let ids = Set<i64>.new()
+    for row in edit.tracks {
+        let seen = Set<str>.new()
+        if row.id <= 0 || row.origin_id <= 0 || !ids.insert(row.id) || row.changes.is_empty() {
+            fail OperationError { message: "Invalid track in metadata batch receipt." }
+        }
+        for change in row.changes {
+            if !fields.contains(change.field) || !seen.insert(change.field.clone()) || change.before == change.after || change.invalid_title {
+                fail OperationError { message: "Invalid field in metadata batch receipt." }
+            }
+        }
+    }
+    move edit
+}
+
+priv fn batch_track_identity(row: BatchTrack) -> str {
+    "id=${row.id} AND originTrackId=${row.origin_id}
+        AND ${batch_column_guard("originDatabaseUuid", row.origin)}
+        AND ${batch_column_guard("path", row.path)}
+        AND ${batch_column_guard("filename", row.filename)}"
+}
+
+priv fn batch_track_state(row: BatchTrack, after_stamp: str, after: bool) -> str {
+    let stamp = if after { after_stamp.clone() } else { row.before_stamp.clone() }
+    let clauses = [batch_track_identity(row), batch_column_guard("lastEditTime", stamp)].to_vec()
+    for change in row.changes {
+        let stored = if after { change.after.clone() } else { change.before.clone() }
+        clauses.push(batch_column_guard(change.field, stored))
+    }
+    "EXISTS(SELECT 1 FROM Track WHERE ${std.text.join(clauses, " AND ")})"
+}
+
+priv fn batch_receipt_guard(edit: BatchReceipt, after: bool) -> str {
+    let uuid = engine_library.sql_text(edit.library_uuid)
+    let clauses = ["(SELECT uuid FROM Information WHERE id=1) IS $uuid"].to_vec()
+    for row in edit.tracks { clauses.push(batch_track_state(row, edit.after_stamp, after)) }
+    "(${std.text.join(clauses, " AND ")})"
+}
+
+priv fn batch_write(db: engine_library.Database, edit: BatchReceipt, layout: i64, before: str, reversing: bool)
+    needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, OperationError, std.Malformed } {
+    let sql = std.text.Builder.new()
+    sql.push_str("CREATE TEMP TABLE blood_batch_check (ok INTEGER NOT NULL CHECK(ok=1));
+        INSERT INTO blood_batch_check VALUES (($before) AND ${batch_layout()}=$layout);
+        CREATE TEMP TABLE blood_batch_count AS SELECT 0 AS previous;")
+    let applied_stamp = batch_cell_sql(edit.after_stamp)?
+    for row in edit.tracks {
+        let assignments = Vec<str>.new()
+        for change in row.changes {
+            let value = if reversing { change.before.clone() } else { change.after.clone() }
+            let name = change.field
+            assignments.push("$name=${batch_cell_sql(value)?}")
+        }
+        let restored_stamp = if reversing { batch_cell_sql(row.before_stamp)? } else { "" }
+        let stamp = if reversing { restored_stamp[..] } else { applied_stamp[..] }
+        if layout == 0 { assignments.push("lastEditTime=$stamp") }
+        let id = row.id
+        sql.push_str("UPDATE blood_batch_count SET previous=total_changes()+1;
+            UPDATE Track SET ${std.text.join(assignments, ",")} WHERE id=$id;
+            INSERT INTO blood_batch_check SELECT changes()=1 AND
+                total_changes()-(SELECT previous FROM blood_batch_count)=${1+layout};")
+        if layout == 1 {
+            // Restore the exact reviewed receipt timestamp after Engine's native stamp.
+            sql.push_str("UPDATE blood_batch_count SET previous=total_changes()+1;
+                UPDATE Track SET lastEditTime=$stamp WHERE id=$id;
+                INSERT INTO blood_batch_check SELECT changes()=1 AND
+                    total_changes()-(SELECT previous FROM blood_batch_count)=1;")
+        }
+    }
+    let after = batch_receipt_guard(edit, !reversing)
+    sql.push_str("INSERT INTO blood_batch_check VALUES ($after);")
+    require_desktop_closed(DesktopProbe.status())?
+    engine_library.transaction(db, sql.finish())?
+}
+
+priv fn batch_result(ids: Vec<i64>, count: u64, id: str, json: bool, mode: cli_command_kit.Mode) -> str {
+    let selected = std.json.encode(ids)
+    if json {
+        let receipt = if id.is_empty() { "" } else { ",\"undo_id\":\"$id\"" }
+        return "{\"track_ids\":$selected,\"changed_fields\":$count$receipt}"
+    }
+    if mode == .Agent {
+        let receipt = if id.is_empty() { "" } else { "\nundo_id: $id" }
+        return "status: ok\ntrack_ids: $selected\nchanged_fields: $count$receipt"
+    }
+    if id.is_empty() { return "No metadata values changed." }
+    "Updated $count fields across ${ids.len()} tracks. One undo restores the complete edit.${undo_hint(id)}"
+}
+
+priv fn edit_batch(db: engine_library.Database, library: str, args: Vec<str>, intent: BatchIntent,
+        dry_run: bool, token: str, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let first = batch_review(db, library, args, intent)?
+    if dry_run { return batch_preview(first, json, mode)? }
+    if token != first.token { fail batch_stale() }
+    let changed = for row in first.tracks {
+        if !row.changes.is_empty() { break true }
+    } else { false }
+    if !changed && intent.transform is .Update { return batch_result(Vec<i64>.new(), 0, "", json, mode) }
+    if !changed { fail OperationError { message: "metadata_transform_unavailable: The reviewed transform has no matching changes." } }
+    for row in first.tracks {
+        for change in row.changes {
+            if change.invalid_title {
+                fail OperationError { message: "metadata_transform_unavailable: Resolve invalid titles before applying the reviewed transform." }
+            }
+        }
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let review = batch_review(db, library, args, intent)?
+    if token != review.token { fail batch_stale() }
+    let guard = batch_selection_guard(review)
+    if !cue_matches(db, guard)? { fail batch_stale() }
+    let id = edit_id()?
+    if !no_backup { snapshot_edit(db, library, id)? }
+    // Recheck Go's external reference registry after snapshot work. The native
+    // selection and its exact preimage are checked again under SQLite's writer lock.
+    let review = batch_review(db, library, args, intent)?
+    if token != review.token { fail batch_stale() }
+    let tracks = Vec<BatchTrack>.new()
+    let ids = Vec<i64>.new()
+    let count = 0u64
+    for row in review.tracks {
+        if row.changes.is_empty() { continue }
+        tracks.push(row.clone())
+        ids.push(row.id)
+        count += row.changes.len()
+    }
+    let writer = open_collection(library, true)?
+    require_desktop_closed(DesktopProbe.status())?
+    let edit = BatchReceipt { version: 1, history_id: id.clone(), library_uuid: review.read.uuid.clone(),
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), operation: batch_operation(intent.transform),
+        after_stamp: review.read.stamp.clone(), tracks: move tracks }
+    write_history_file(batch_receipt_path(history, id), std.json.encode(edit))?
+    try { batch_write(writer, edit, review.read.layout, guard, false)? } catch {
+        engine_library.Error.Sqlite { message } => {
+            // A confirmed rollback leaves a usable history entry marked unchanged.
+            // Process failures or unclassifiable state keep the durable fence active.
+            if cue_matches(db, batch_receipt_guard(edit, false))? {
+                write_history_file(batch_done_path(history, id), "rolled back\n")?
+                if !cue_matches(db, guard)? { fail batch_stale() }
+                fail engine_library.Error.Sqlite { message }
+            }
+            fail batch_recovery_error(id)
+        },
+        _ => fail batch_recovery_error(id),
+    }
+    try { write_history_file(batch_done_path(history, id), "applied\n")? } catch {
+        std.sys.IoError => fail batch_recovery_error(id),
+    }
+    batch_result(ids, count, id, json, mode)
+}
+
+priv fn batch_recovery_error(id: str) -> OperationError {
+    OperationError { message: "batch_recovery_required: Inspect metadata batch $id with library undo $id --dry-run." }
+}
+
+priv fn batch_receipt_state(db: engine_library.Database, history: str, edit: BatchReceipt) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let apply_status = batch_apply_status(history, edit.history_id)?
+    if apply_status == "rolled back\n" { return "unchanged" }
+    let after = batch_receipt_guard(edit, true)
+    let before = batch_receipt_guard(edit, false)
+    let rows = std.json.decode<Vec<DataRow>>(engine_library.query_json(db,
+        "SELECT CASE WHEN $after THEN 'after' WHEN $before THEN 'before' ELSE 'conflict' END AS data;")?)?
+    let state = rows[0].data
+    let undo_status = batch_undo_status(history, edit.history_id)?
+    // The tracking file distinguishes an interrupted parent from a reaped
+    // SQLite writer. Either image may be visible before an orphan can run.
+    if apply_status == "pending" { return "apply_pending_$state" }
+    if undo_status == "pending" { return "undo_pending_$state" }
+    if state == "after" && undo_status != "undone\n" { return "applied" }
+    if state == "before" { return if undo_status == "undone\n" { "undone" } else { "unchanged" } }
+    "conflict"
+}
+
+priv fn undo_batch(db: engine_library.Database, library: str, history: str, edit: BatchReceipt,
+        dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let id = edit.history_id
+    let rows = std.json.decode<Vec<DataRow>>(engine_library.query_json(db, "SELECT CAST(${batch_layout()} AS TEXT) AS data;")?)?
+    let layout: i64 = if rows[0].data == "1" { 1 } else if rows[0].data == "0" { 0 } else { -1 }
+    if dry_run {
+        let state = batch_receipt_state(db, history, edit)?
+        return undo_preview(id, if layout < 0 { "conflict" } else { state }, json)
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if layout < 0 || batch_receipt_state(db, history, edit)? != "applied" {
+        fail OperationError { message: "undo_conflict: The edited tracks or metadata changed, or the edit was already reversed." }
+    }
+    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
+    let writer = open_collection(library, true)?
+    require_desktop_closed(DesktopProbe.status())?
+    let status = batch_undo_path(history, id)
+    write_edit_status(status, "pending\n")?
+    try { batch_write(writer, edit, layout, batch_receipt_guard(edit, true), true)? } catch {
+        engine_library.Error.Sqlite { message } => {
+            if cue_matches(db, batch_receipt_guard(edit, true))? {
+                write_edit_status(status, "rolled back\n")?
+                fail engine_library.Error.Sqlite { message }
+            }
+            fail batch_recovery_error(id)
+        },
+        _ => fail batch_recovery_error(id),
+    }
+    try { write_edit_status(status, "undone\n")? } catch {
+        std.sys.IoError => fail batch_recovery_error(id),
+    }
+    undo_success(id, json)
+}

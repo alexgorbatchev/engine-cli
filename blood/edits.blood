@@ -27,13 +27,58 @@ priv fn track_fields() -> Vec<str> {
     ["title", "artist", "album", "genre", "comment", "label", "composer", "remixer", "year", "rating", "key"].to_vec()
 }
 
+// Go trims Unicode White_Space when validating titles and resolving selectors.
+priv fn trim_metadata_space(source: str) -> str {
+    let begin = source.len()
+    let end = 0u64
+    for (offset, _) in std.text.char_indices(source) {
+        let ch = std.text.scalar_at(source, offset)
+        if (ch >= 9 && ch <= 13) || ch == 32 || ch == 133 || ch == 160 || ch == 5760
+            || (ch >= 8192 && ch <= 8202) || ch == 8232 || ch == 8233 || ch == 8239
+            || ch == 8287 || ch == 12288 { continue }
+        if begin == source.len() { begin = offset }
+        end = offset + std.text.decode_char(source, offset).len
+    }
+    if end == 0 { "" } else { source[begin..end].clone() }
+}
+
+// Go's integer flags use base zero, including prefixed bases and digit separators.
+priv fn metadata_number(value: str) -> i64 fails { std.Malformed, std.Overflow } {
+    let negative = value.starts_with("-")
+    let digits = if negative || value.starts_with("+") { value[1..].clone() } else { value.clone() }
+    let (base, offset): (u8, u64) = if digits.len() < 2 || digits.byte(0) != 48 { (10, 0) } else {
+        match std.text.ascii_lower(digits.byte(1)) {
+            98 => (2, 2),
+            111 => (8, 2),
+            120 => (16, 2),
+            _ => (8, 1),
+        }
+    }
+    let cleaned = std.text.Builder.new()
+    if negative { cleaned.push_byte(45) }
+    let allow_separator = offset > 0
+    for index in offset..digits.len() {
+        let byte = digits.byte(index)
+        if byte == 95 {
+            if !allow_separator { fail std.Malformed { at: index } }
+            allow_separator = false
+        } else {
+            if !(if base == 16 { std.text.is_ascii_hexdigit(byte) } else { std.text.is_ascii_digit(byte) }) { fail std.Malformed { at: index } }
+            cleaned.push_byte(byte)
+            allow_separator = true
+        }
+    }
+    if !allow_separator { fail std.Malformed { at: digits.len() } }
+    std.num.parse_i64_radix(cleaned.finish(), base)?
+}
+
 priv fn track_changes(matches: cli.Matches, cmd: cli.CmdId) -> Vec<Field> fails { OperationError } {
     let fields = Vec<Field>.new()
     for name in track_fields() {
         let .Some(text) = cli.texts(matches, cmd, name).get_cloned(0) else { continue }
         let encoded = if name == "year" || name == "rating" {
             let maximum = if name == "rating" { 5 } else { 9999 }
-            let number = try { std.text.parse_i64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1 }
+            let number = try { metadata_number(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1 }
             if number < 0 || number > maximum {
                 fail OperationError { message: "Set $name to a whole number from 0 to $maximum" }
             }
@@ -44,7 +89,7 @@ priv fn track_changes(matches: cli.Matches, cmd: cli.CmdId) -> Vec<Field> fails 
             }
             if key == djtools.KEY_NONE { "null" } else { std.json.encode(key) }
         } else {
-            if name == "title" && text.trim().is_empty() {
+            if name == "title" && trim_metadata_space(text).is_empty() {
                 fail OperationError { message: "Track title must not be empty" }
             }
             std.json.encode(text)
@@ -119,6 +164,7 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
     try {
         require_restore_clear(history)?
         require_import_clear(history)?
+        require_batch_clear(history)?
     } catch {
         error => {
             std.sys.Fs.Lock.release(move lock)
@@ -130,6 +176,10 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
 
 priv fn write_history_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    write_edit_status(path, content)?
+}
+
+priv fn write_edit_status(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.AtomicFile.create(path, 0o600)?
     try { std.sys.AtomicFile.write_all(file, std.bytes.of_str(content)[..])? } catch {
         error => {
@@ -403,6 +453,18 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
                 lines.push("$name $op $id $state")
                 continue
             }
+            if file.ends_with(".batch.json") {
+                let name = file[0..file.len - 11].clone()
+                if batch_apply_status(history, name)? == "rolled back\n" { continue }
+                let edit = batch_read_receipt(std.path.join(history, file), name)?
+                let state = batch_receipt_state(db, history, edit)?
+                let ids = Vec<i64>.new()
+                for row in edit.tracks { ids.push(row.id) }
+                let operation = edit.operation
+                rows.push("{\"id\":\"$name\",\"operation\":\"$operation\",\"track_ids\":${std.json.encode(ids)},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+                lines.push("$name $operation ${std.json.encode(ids)} $state")
+                continue
+            }
             let name = file[0..file.len - 5].clone()
             let edit = read_receipt(history, name)?
             let state = receipt_state(db, history, edit)?
@@ -439,6 +501,10 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     let membership_path = std.path.join(history, "$token.memberships.json")
     if std.sys.Fs.exists(membership_path)? {
         return undo_memberships(db, library, history, read_membership_receipt(membership_path, token)?, dry_run, no_backup, json)?
+    }
+    let batch = batch_receipt_path(history, token)
+    if std.sys.Fs.exists(batch)? {
+        return undo_batch(db, library, history, batch_read_receipt(batch, token)?, dry_run, no_backup, json)?
     }
     let edit = read_receipt(history, token)?
     if dry_run {

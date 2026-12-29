@@ -1,0 +1,301 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct BatchRow {
+    id: i64
+    origin_id: i64
+    origin: str
+    path: str
+    filename: str
+    stamp: str
+    values: Vec<str>
+}
+
+@derive(std.Json)
+priv struct BatchRead {
+    uuid: str
+    layout: i64
+    stamp: str
+    rows: str
+}
+
+@derive(std.Json)
+priv struct BatchChange {
+    field: str
+    before: str
+    after: str
+    invalid_title: bool
+}
+
+@derive(std.Json)
+priv struct BatchTrack {
+    id: i64
+    origin_id: i64
+    origin: str
+    path: str
+    filename: str
+    before_stamp: str
+    title: Option<str>
+    changes: Vec<BatchChange>
+}
+
+@derive(std.Json)
+priv struct BatchReceipt {
+    version: i64
+    history_id: str
+    library_uuid: str
+    created_at: str
+    operation: str
+    after_stamp: str
+    tracks: Vec<BatchTrack>
+}
+
+priv struct BatchReview {
+    read: BatchRead
+    selection: str
+    token: str
+    tracks: Vec<BatchTrack>
+}
+
+priv fn batch_stale() -> OperationError {
+    OperationError { message: "metadata_transform_stale: The options or selected tracks changed. Review the current metadata with --dry-run." }
+}
+
+// Preserve NULL, the storage class, and every byte of a SQLite TEXT cell.
+priv fn batch_cell(column: str) -> str {
+    "CASE typeof($column) WHEN 'null' THEN 'n'
+        WHEN 'integer' THEN 'i'||CAST($column AS TEXT)
+        WHEN 'text' THEN 't'||hex(CAST($column AS BLOB)) ELSE '!' END"
+}
+
+priv fn batch_text(value: str) -> str {
+    "t${std.text.ascii_upper_str(std.enc.hex_str(std.bytes.of_str(value)[..]))}"
+}
+
+priv fn batch_decode(value: str) -> str fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(value[1..].clone())?
+    std.text.from_utf8_slice(bytes[..])?
+}
+
+priv fn batch_cell_sql(value: str) -> str fails { OperationError, std.Malformed } {
+    if value == "n" { return "NULL" }
+    if value.starts_with("t") {
+        let bytes = std.enc.hex_decode_vec(value[1..].clone())?
+        return "CAST(${engine_library.sql_blob(bytes[..])} AS TEXT)"
+    }
+    if value.starts_with("i") {
+        let number = try { std.text.parse_i64(value[1..].clone())? } catch {
+            _ => fail OperationError { message: "Unsupported stored metadata integer." },
+        }
+        return "$number"
+    }
+    fail OperationError { message: "Unsupported SQLite storage for selected metadata." }
+}
+
+priv fn batch_column_guard(column: str, value: str) -> str {
+    "${batch_cell(column)} IS ${engine_library.sql_text(value)}"
+}
+
+priv fn batch_layout() -> str {
+    // Check the event and body before allowing the native trigger's extra write.
+    let native = "createtriggertrigger_after_update_only_track_timestampafterupdateoflength,bpm,year,filename,bitrate,bpmanalyzed,albumartid,title,artist,album,genre,comment,label,composer,remixer,key,rating,albumart,filetype,isanalyzed,isbeatgridlocked,explicitlyricsontrackforeachrowbeginupdatetracksetlastedittime=strftime('%s')whererowid=new.rowid;end"
+    "(SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_schema
+        WHERE type='table' AND name='Track')
+        OR NOT EXISTS(SELECT 1 FROM pragma_table_xinfo('Track') WHERE name='id' AND pk=1) THEN -1
+        WHEN NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+            AND lower(name)='trigger_after_update_only_track_timestamp') THEN 0
+        WHEN EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='Track'
+            AND name='trigger_after_update_only_Track_timestamp'
+            AND replace(replace(replace(replace(lower(rtrim(sql,';')),char(9),''),char(10),''),char(13),''),' ','')
+                IS ${engine_library.sql_text(native)}) THEN 1 ELSE -1 END)"
+}
+
+priv fn batch_select(selectors: Vec<TrackSelector>, columns: Vec<str>, ref_positions: Vec<u64>) -> str {
+    let references = engine_library.sql_text(std.json.encode(ref_positions))
+    let requested = engine_library.sql_text(std.json.encode(selectors))
+    let fields = Vec<str>.new()
+    let sizes = Vec<str>.new()
+    for column in columns {
+        fields.push(batch_cell("t.$column"))
+        sizes.push("COALESCE(length(CAST(t.$column AS BLOB)),0)")
+    }
+    for column in ["originDatabaseUuid", "path", "filename", "lastEditTime"] {
+        sizes.push("COALESCE(length(CAST(t.$column AS BLOB)),0)")
+    }
+    let largest = std.text.join(sizes, ",")
+    let total = std.text.join(sizes, "+")
+    // Size checks run before hex encoding or returning any rows to the CLI.
+    "WITH selected AS MATERIALIZED (
+        SELECT t.id, s.key AS ordinal, max($largest) AS largest, sum($total) OVER() AS bytes
+        FROM json_each($requested) s JOIN Track t ON t.id=json_extract(s.value,'$.id')
+            OR t.path COLLATE BINARY=json_extract(s.value,'$.path')
+        WHERE (SELECT count(*) FROM Track other WHERE other.id=json_extract(s.value,'$.id')
+            OR other.path COLLATE BINARY=json_extract(s.value,'$.path'))=1
+            AND typeof(t.originTrackId)='integer' AND t.originTrackId>0
+            AND typeof(t.originDatabaseUuid)='text' AND length(t.originDatabaseUuid)>0
+            AND (s.key NOT IN (SELECT value FROM json_each($references))
+              OR (SELECT count(*) FROM Track peer WHERE peer.originTrackId=t.originTrackId
+                  AND peer.originDatabaseUuid COLLATE BINARY=t.originDatabaseUuid)=1)
+    )
+    SELECT coalesce(json_group_array(json_object('id',id,'origin_id',origin_id,'origin',origin,
+        'path',path,'filename',filename,'stamp',stamp,'values',json(cells)) ORDER BY ordinal),'[]')
+    FROM (SELECT t.id, s.ordinal, t.originTrackId AS origin_id,
+        ${batch_cell("t.originDatabaseUuid")} AS origin, ${batch_cell("t.path")} AS path,
+        ${batch_cell("t.filename")} AS filename, ${batch_cell("t.lastEditTime")} AS stamp,
+        json_array(${std.text.join(fields, ",")}) AS cells
+        FROM selected s JOIN Track t ON t.id=s.id WHERE s.largest<=65536 AND s.bytes<=4194304)"
+}
+
+priv fn batch_requested(field: Field) -> str fails { std.json.Bad } {
+    if field.encoded == "null" { return "n" }
+    if field.name == "year" || field.name == "rating" || field.name == "key" { return "i${field.encoded}" }
+    batch_text(std.json.decode<str>(field.encoded)?)
+}
+
+priv fn batch_review(db: engine_library.Database, library: str, args: Vec<str>, intent: BatchIntent) -> BatchReview
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let update = intent.transform is .Update
+    let columns = if update { Vec<str>.new() } else { batch_text_fields() }
+    let desired = Vec<str>.new()
+    if update {
+        for field in intent.fields {
+            columns.push(field.name.clone())
+            let next = batch_requested(field)?
+            if next.len() > 131073 { fail batch_size_error() }
+            desired.push(move next)
+        }
+    }
+    let ref_positions = Vec<u64>.new()
+    let normalized = Vec<str>.new()
+    let selector_bytes = 0u64
+    for index in 0..args.len() {
+        let selector = args[index]
+        selector_bytes += selector.len()
+        if selector.len() > 65536 || selector_bytes > 4194304 { fail batch_size_error() }
+        let stripped = trim_metadata_space(selector)
+        if stripped.starts_with("eng:") { ref_positions.push(index) }
+        normalized.push(move stripped)
+    }
+    let selectors = membership_track_selectors(db, library, normalized)?
+    let selection = batch_select(selectors, columns, ref_positions)
+    let layout = batch_layout()
+    let results = std.json.decode<Vec<BatchRead>>(engine_library.query_json(db, "
+        SELECT uuid, $layout AS layout, CASE $layout WHEN 1 THEN 'i'||strftime('%s')
+          ELSE 't'||hex(strftime('%Y-%m-%dT%H:%M:%fZ')) END AS stamp,
+          ($selection) AS rows FROM Information WHERE id=1;")?)?
+    if results.len() != 1 || results[0].uuid.is_empty() || results[0].layout < 0 {
+        fail OperationError { message: "A supported native Track table, edit timestamp trigger, and collection UUID are required." }
+    }
+    let read = results[0].clone()
+    let rows = std.json.decode<Vec<BatchRow>>(read.rows)?
+    if rows.len() != args.len() {
+        fail OperationError { message: "A selected track is missing, ambiguous, lacks a saved origin, or exceeds the metadata size limits." }
+    }
+    let seen = Set<i64>.new()
+    let tracks = Vec<BatchTrack>.new()
+    let output_bytes = 0u64
+    for index in 0..rows.len() {
+        let row = rows[index].clone()
+        let selector = normalized[index]
+        if selector.starts_with("eng:") {
+            let key = reference_key(batch_decode(row.origin)?, row.origin_id)
+            let encoded = std.enc.base64_str(std.bytes.of_str(key)[..], .UrlNoPad)
+            if !selector.ends_with(":track:$encoded") { fail batch_stale() }
+        }
+        if !seen.insert(row.id) { continue }
+        if [row.path.clone(), row.filename.clone(), row.stamp.clone()].to_vec().contains("!") {
+            fail OperationError { message: "A selected track has unsupported identity or timestamp storage." }
+        }
+        let changes = Vec<BatchChange>.new()
+        for field_index in 0..intent.fields.len() {
+            let field = intent.fields[field_index].name.clone()
+            let column_index = if update { field_index } else {
+                for candidate in 0..columns.len() {
+                    if columns[candidate] == field { break candidate }
+                } else { fail OperationError { message: "Unknown metadata field." } }
+            }
+            let before = row.values[column_index].clone()
+            let text_field = field != "year" && field != "rating" && field != "key"
+            if before != "n" && !before.starts_with(if text_field { "t" } else { "i" }) {
+                fail OperationError { message: "Track ${row.id} has unsupported storage for $field." }
+            }
+            if !update && before == "n" { continue }
+            let after = if update { desired[field_index].clone() }
+                else { batch_text(batch_transform_text(batch_decode(before)?, intent.transform)?) }
+            output_bytes += after.len()
+            if output_bytes > 8388608 { fail batch_size_error() }
+            if before != after {
+                let invalid_title = !update && field == "title" && trim_metadata_space(batch_decode(after)?).is_empty()
+                changes.push(BatchChange { field, before, after, invalid_title })
+            }
+        }
+        let title: Option<str> = if update { .None } else if row.values[0].starts_with("t") { .Some(batch_decode(row.values[0])?) }
+            else { .Some("") }
+        tracks.push(BatchTrack { id: row.id, origin_id: row.origin_id, origin: row.origin.clone(),
+            path: row.path.clone(), filename: row.filename.clone(), before_stamp: row.stamp.clone(), title, changes: move changes })
+    }
+    let identity = std.json.encode(["track.batch.v1", library.clone(), read.uuid.clone(),
+        std.json.encode(read.layout), std.json.encode(args), std.json.encode(intent), read.rows.clone()].to_vec())
+    let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(identity)[..]))
+    BatchReview { read: move read, selection: move selection, token, tracks: move tracks }
+}
+
+priv fn batch_preview_cell(value: str) -> str fails { std.Malformed } {
+    if value == "n" { return "null" }
+    if value.starts_with("t") { return std.json.encode(batch_decode(value)?) }
+    value[1..].clone()
+}
+
+priv fn batch_preview(review: BatchReview, json: bool, mode: cli_command_kit.Mode) -> str fails { std.Malformed } {
+    let rows = Vec<str>.new()
+    let details = Vec<str>.new()
+    let changed_tracks = 0u64
+    let changed_fields = 0u64
+    let valid = true
+    for row in review.tracks {
+        let changes = Vec<str>.new()
+        if !row.changes.is_empty() { changed_tracks += 1 }
+        for change in row.changes {
+            let field = change.field
+            let before = batch_preview_cell(change.before)?
+            let after = batch_preview_cell(change.after)?
+            let error = if change.invalid_title { ",\"error_code\":\"metadata_title_required\"" } else { "" }
+            changes.push("{\"field\":\"$field\",\"before\":$before,\"after\":$after$error}")
+            details.push(if mode == .Agent { "track_id: ${row.id}\nfield: $field\nbefore: $before\nafter: $after" }
+                else { "Track ${row.id}, $field: $before -> $after" })
+            if change.invalid_title {
+                valid = false
+                details.push(if mode == .Agent { "error_code: metadata_title_required" } else { "  Blocked: track titles must contain text." })
+            }
+            changed_fields += 1
+        }
+        let title = if row.title is .Some(value) { ",\"title\":${std.json.encode(value)}" } else { "" }
+        rows.push("{\"track_id\":${row.id}$title,\"changes\":[${std.text.join(changes, ",")}]}")
+    }
+    let selected = review.tracks.len()
+    let token = review.token
+    let can_apply = valid && changed_fields > 0
+    if json {
+        return "{\"tracks\":[${std.text.join(rows, ",")}],\"selected_tracks\":$selected,\"changed_tracks\":$changed_tracks,\"changed_fields\":$changed_fields,\"can_apply\":$can_apply,\"plan_token\":\"$token\"}"
+    }
+    let lines = if mode == .Agent {
+        ["selected_tracks: $selected", "changed_tracks: $changed_tracks", "changed_fields: $changed_fields"].to_vec()
+    } else { ["Selected tracks: $selected", "Changed tracks: $changed_tracks", "Changed fields: $changed_fields"].to_vec() }
+    for detail in details { lines.push(detail.clone()) }
+    if can_apply {
+        lines.push(if mode == .Agent { "plan_token: $token" } else { "Plan token: $token" })
+        if mode != .Agent { lines.push("Apply identical options with --plan-token and without --dry-run.") }
+    } else if mode != .Agent {
+        lines.push(if valid { "No metadata values would change." } else { "Cannot apply: resolve invalid titles." })
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn batch_selection_guard(review: BatchReview) -> str {
+    let uuid = engine_library.sql_text(review.read.uuid)
+    let rows = engine_library.sql_text(review.read.rows)
+    let actual = "(${review.selection})"
+    "((SELECT uuid FROM Information WHERE id=1) IS $uuid
+        AND ${batch_layout()}=${review.read.layout} AND ${same_json(actual, rows)})"
+}
