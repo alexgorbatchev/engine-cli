@@ -34,10 +34,11 @@ just build
 | `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. Returns the Go-compatible revision when stored beat data exists. |
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
+| `track grid update ID\|REF\|PATH` | Edits native saved beat timing and updates the track BPM. Use `--dry-run --json` to preview the edited grid. |
 | `library verify` | Read-only checks for missing files, size mismatches, missing album art records, unresolved origins and empty playlists. |
 | `library backup [PATH]` | Save the standard Engine databases and flat artwork cache. Choose a parent directory with the optional path or `-o, --out-dir PATH`. Lists available snapshots with `--list` without writing. |
 | `library restore SNAPSHOT` | Supply an existing collection with `--lib-dir PATH`. Replaces the standard files present in the snapshot. Use `--dry-run` to read and validate the proposed destinations and `--json` for structured results. |
-| `library history` | Lists durable Blood metadata, cue and playlist edit receipts. Restore receipts are stored separately. Go edits and history formats are outside this command. |
+| `library history` | Lists durable Blood metadata, cue, grid and playlist edit receipts. Restore receipts are stored separately. Go edits and history formats are outside this command. |
 | `library undo HISTORY-ID` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to check the receipt without making changes. An explicit ID is required. |
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh and Fish. The skill links to this reference for the Blood build. |
@@ -55,6 +56,27 @@ Each edit creates a safety snapshot under `.engine-cli/backups/blood-<ID>/`. The
 Inspect a track by positive local ID, a unique reference registered by Go, or its exact stored path. Supply the inspected `--revision` to confirm the saved state for either edit. Slots are case-insensitive A–H. Set accepts finite nonnegative seconds through the track's stored extent, a `#RRGGBB` color and an optional name of at most 255 UTF-8 bytes. Both edits accept `--dry-run` for read-only validation and return the predicted revision. A changed apply reports an undo ID. Repeating an edit that leaves the decoded cue payload identical creates no snapshot or receipt.
 
 Cue edits require an existing readable performance row and beat blob. Use the released CLI for tracks whose timing must be initialized from the track header or source media. The transaction updates only `quickCues`. Engine's standard trigger updates the track edit timestamp. The main cue, other slots, loops, beat data and other performance columns are preserved. The Go and Blood compressors can produce different bytes for the same markers. The revision reported by either CLI describes the bytes saved in the selected collection. Cue undo requires the applied revision and restores the original cue bytes, including whether an absent cue blob was NULL or empty. An interrupted undo can be retried while that revision is still current.
+
+## Saved beat grids
+
+Select one edit per command. Times use the source timeline in seconds and markers are zero-based.
+
+| Edit | Options |
+| --- | --- |
+| Shift every anchor | `--shift SECONDS` |
+| Move every downbeat by one to three beats | `--bar-shift BEATS` |
+| Set the downbeat nearest a source position | `--downbeat SECONDS` |
+| Double or halve the tempo | `--double` or `--half` |
+| Change one segment's tempo | `--tempo BPM [--marker INDEX]` (starts with segment 0 by default) |
+| Insert a tempo marker on the nearest beat | `--marker-add SECONDS` |
+| Move an interior tempo marker | `--marker-move SECONDS --marker INDEX` |
+| Remove an interior tempo marker | `--marker-remove INDEX` |
+| Fit tempo and phase from increasing tap times | `--tap TIME,TIME,TIME,TIME` (repeat `--tap` to append taps) |
+| Restore the default grid | `--reset` |
+
+The command requires an existing editable grid. It uses the native sample rate and extent, leaves source audio and other performance data alone, preserves a valid default grid, and records rounded and precise BPM in the track. Engine's standard triggers update the track's edit timestamp. A preview returns the sample rate, computed BPM and anchors, including for a locked track. Apply requires an unlocked grid and Desktop to be closed.
+
+A changed apply creates a safety snapshot by default and returns a Blood undo ID. An unchanged edit skips the write. Undo checks the applied beat data, BPM and performance state before restoring the saved beat blob and both original BPM values. Blood and Go can compress the same grid to different bytes.
 
 ## Library backup and restore
 
@@ -87,4 +109,4 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `tag` | `category create`, `category delete`, `category list`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |
 | `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update`, `inspect` |
-| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `batch capitalize`, `batch find-replace`, `batch update`, `candidates`, `color inspect`, `color list`, `color reconcile`, `color update`, `custom-tags batch-inspect`, `custom-tags batch-update`, `custom-tags inspect`, `custom-tags list`, `custom-tags update`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `grid update`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |
+| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `batch capitalize`, `batch find-replace`, `batch update`, `candidates`, `color inspect`, `color list`, `color reconcile`, `color update`, `custom-tags batch-inspect`, `custom-tags batch-update`, `custom-tags inspect`, `custom-tags list`, `custom-tags update`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |

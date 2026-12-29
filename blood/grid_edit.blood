@@ -1,0 +1,320 @@
+namespace engine_cli
+
+priv enum GridEdit {
+    Shift(f64)
+    BarShift(i64)
+    Downbeat(f64)
+    Scale(bool)
+    Tempo { marker: i64, bpm: f64 }
+    AddMarker(f64)
+    MoveMarker { marker: i64, seconds: f64 }
+    RemoveMarker(i64)
+    Tap(Vec<f64>)
+    Reset
+}
+
+@derive(Copy, std.Json)
+priv struct GridAnchor {
+    sample: f64
+    beat: i64
+    beatsUntilNext: u32
+}
+
+@derive(std.Json)
+priv struct GridPreview {
+    sampleRate: f64
+    bpm: f64
+    anchors: Vec<GridAnchor>
+}
+
+@derive(std.Json)
+priv struct GridPreviewResult { grid: GridPreview }
+
+priv fn grid_invalid(message: str) -> OperationError {
+    OperationError { message: "beatgrid_edit_invalid: $message" }
+}
+
+priv fn grid_number(text: str) -> f64 fails { OperationError } {
+    let number = try { std.num.parse_f64(text.trim())? } catch {
+        _ => fail grid_invalid("Use a finite number for seconds or BPM."),
+    }
+    if !number.is_finite() { fail grid_invalid("Use a finite number for seconds or BPM.") }
+    number
+}
+
+priv fn grid_index(text: str) -> i64 fails { OperationError } {
+    try { std.text.parse_i64(text)? } catch {
+        _ => fail grid_invalid("Use a whole number for a marker or bar shift."),
+    }
+}
+
+priv fn grid_request(matches: cli.Matches, leaf: cli.CmdId) -> GridEdit fails { OperationError } {
+    let chosen = Vec<str>.new()
+    for name in ["shift", "bar-shift", "downbeat", "double", "half", "tempo",
+        "marker-add", "marker-move", "marker-remove", "tap", "reset"] {
+        if !cli.texts(matches, leaf, name).is_empty() { chosen.push(name.clone()) }
+    }
+    if chosen.len() != 1 { fail grid_invalid("Choose exactly one grid edit.") }
+    let name = chosen[0].clone()
+    let marker_text = cli.texts(matches, leaf, "marker").get_cloned(0)
+    let marker = if marker_text is .Some(raw) { grid_index(raw)? } else { 0 }
+    let raw = value(matches, leaf, name)
+    match name {
+        "shift" => .Shift(grid_number(raw)?),
+        "bar-shift" => .BarShift(grid_index(raw)?),
+        "downbeat" => .Downbeat(grid_number(raw)?),
+        "double" => .Scale(true),
+        "half" => .Scale(false),
+        "tempo" => .Tempo { marker, bpm: grid_number(raw)? },
+        "marker-add" => .AddMarker(grid_number(raw)?),
+        "marker-move" => .MoveMarker { marker, seconds: grid_number(raw)? },
+        "marker-remove" => .RemoveMarker(grid_index(raw)?),
+        "reset" => .Reset,
+        _ => {
+            let taps = Vec<f64>.new()
+            for group in cli.texts(matches, leaf, "tap") {
+                for tap in group.split(",") {
+                    if taps.len() == 64 { fail grid_invalid("Tap between 4 and 64 beats.") }
+                    taps.push(grid_number(tap)?)
+                }
+            }
+            .Tap(move taps)
+        },
+    }
+}
+
+priv fn normalize_grid_end(mut anchors: Vec<djtools.BeatAnchor>) {
+    if !anchors.is_empty() { anchors[anchors.len() - 1].beats_until_next = 0 }
+}
+
+priv fn validate_edit_grid(rate: f64, anchors: [djtools.BeatAnchor])
+    fails { OperationError, djtools.Error } {
+    djtools.validate_beat_anchors(anchors)?
+    for i in 0..(anchors.len - 1) {
+        let bpm = anchors[i].beats_until_next.to_f64() / (anchors[i + 1].sample - anchors[i].sample) * rate * 60.0
+        if !bpm.is_finite() || bpm < 30.0 || bpm > 250.0 {
+            fail OperationError { message: "beatgrid_tempo_range: Keep every segment between 30 and 250 BPM." }
+        }
+    }
+}
+
+// Go on arm64 contracts multiply-adds in the editor. Use the same rounding for
+// saved sample positions, including cancellation close to sample zero.
+priv fn grid_mul_add(a: f64, b: f64, c: f64, fused: bool) -> f64 {
+    if !fused { return a * b + c }
+    let result = std.simd.f64x2.fma(std.simd.f64x2.splat(a), std.simd.f64x2.splat(b), std.simd.f64x2.splat(c))
+    std.simd.f64x2.lane(result, 0)
+}
+
+priv fn grid_period(anchors: [djtools.BeatAnchor], i: u64) -> f64 {
+    (anchors[i + 1].sample - anchors[i].sample) / anchors[i].beats_until_next.to_f64()
+}
+
+priv fn grid_segment(anchors: [djtools.BeatAnchor], sample: f64) -> u64 {
+    let low: u64 = 0
+    let high = anchors.len - 1
+    while high - low > 1 {
+        let mid = low + (high - low) / 2
+        if anchors[mid].sample > sample { high = mid } else { low = mid }
+    }
+    low
+}
+
+@derive(Copy)
+priv struct GridBeat { beat: i64, sample: f64 }
+
+priv fn grid_nearest(anchors: [djtools.BeatAnchor], sample: f64, fused: bool) -> GridBeat
+    fails { OperationError } {
+    let i = grid_segment(anchors, sample)
+    let anchor = anchors[i]
+    let period = grid_period(anchors, i)
+    let offset = ((sample - anchor.sample) / period).round()
+    if !offset.is_finite() || offset.abs() >= 18014398509481984.0 {
+        fail grid_invalid("The position is outside the editable grid range.")
+    }
+    GridBeat { beat: anchor.beat + offset.to_i64(), sample: grid_mul_add(offset, period, anchor.sample, fused) }
+}
+
+priv fn grid_relink(mut anchors: Vec<djtools.BeatAnchor>) fails { OperationError } {
+    for i in 0..(anchors.len() - 1) {
+        let count = anchors[i + 1].beat - anchors[i].beat
+        if count < 1 || count > 4294967295 { fail grid_invalid("The edited segment beat count is out of range.") }
+        anchors[i].beats_until_next = count.to_u32()
+    }
+    normalize_grid_end(mut anchors)
+}
+
+priv fn grid_extend(mut anchors: Vec<djtools.BeatAnchor>, limit: f64, fused: bool) fails { OperationError } {
+    let i = anchors.len() - 2
+    let last = anchors[i]
+    let period = grid_period(anchors[..], i)
+    let exact = ((limit - last.sample) / period).ceil()
+    if !exact.is_finite() || !period.is_finite() || period <= 0.0 || exact > 4294967295.0 {
+        fail grid_invalid("The final grid segment cannot cover the stored sample extent.")
+    }
+    let count = if exact < 1.0 { 1.0 } else { exact }
+    anchors[i].beats_until_next = count.to_u32()
+    anchors[i + 1] = djtools.BeatAnchor {
+        sample: grid_mul_add(count, period, last.sample, fused),
+        beat: last.beat + count.to_i64(),
+        beats_until_next: 0,
+    }
+}
+
+priv fn grid_bar_shift(mut anchors: Vec<djtools.BeatAnchor>, beats: i64) fails { OperationError } {
+    if beats == 0 || beats < -3 || beats > 3 { fail grid_invalid("Move downbeats by one to three beats.") }
+    for anchor in mut anchors { anchor.beat -= beats }
+}
+
+priv fn grid_scale(mut anchors: Vec<djtools.BeatAnchor>, double: bool) fails { OperationError } {
+    if double {
+        for anchor in mut anchors { anchor.beat *= 2 }
+    } else {
+        let n = anchors.len()
+        for anchor in anchors[..n - 1] {
+            if anchor.beat % 2 != 0 {
+                fail OperationError { message: "beatgrid_half_unaligned: Move or remove the marker that falls between halved beats." }
+            }
+        }
+        let count = anchors[n - 2].beats_until_next
+        if count == 1 {
+            if n == 2 { fail grid_invalid("Halving this one-beat grid leaves no segment.") }
+            anchors.truncate(n - 1)
+        } else if count % 2 != 0 {
+            let period = grid_period(anchors[..], n - 2)
+            anchors[n - 1].sample -= period
+            anchors[n - 1].beat -= 1
+        }
+        for anchor in mut anchors { anchor.beat /= 2 }
+    }
+    grid_relink(mut anchors)?
+}
+
+priv fn grid_retime(mut anchors: Vec<djtools.BeatAnchor>, i: u64, start: f64, period: f64, fused: bool) {
+    let end = grid_mul_add(anchors[i].beats_until_next.to_f64(), period, start, fused)
+    let delta = end - anchors[i + 1].sample
+    anchors[i].sample = start
+    for j in (i + 1)..anchors.len() { anchors[j].sample += delta }
+}
+
+priv fn grid_inner_marker(anchors: [djtools.BeatAnchor], marker: i64) -> u64 fails { OperationError } {
+    if marker <= 0 || marker.to_u64() >= anchors.len - 1 {
+        fail grid_invalid("Choose a tempo marker between the start and end of the grid.")
+    }
+    marker.to_u64()
+}
+
+priv fn grid_tap(mut anchors: Vec<djtools.BeatAnchor>, rate: f64, taps: [f64], fused: bool) fails { OperationError } {
+    if taps.len < 4 || taps.len > 64 { fail grid_invalid("Tap between 4 and 64 beats.") }
+    let start: u64 = 0
+    for i in 1..taps.len {
+        if taps[i] <= taps[i - 1] { fail grid_invalid("Tap times must increase.") }
+        if taps[i] - taps[i - 1] > 2.0 { start = i }
+    }
+    if taps.len - start < 4 { fail grid_invalid("Tap at least 4 beats without pausing.") }
+    let intervals = Vec<f64>.new()
+    for i in (start + 1)..taps.len { intervals.push(taps[i] - taps[i - 1]) }
+    intervals.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let median = intervals[intervals.len() / 2]
+    let beats = [0.0f64].to_vec()
+    let times = [taps[start]].to_vec()
+    for tap in taps[start + 1..] {
+        let distance = tap - times[times.len() - 1]
+        let count = (distance / median).round()
+        if count < 1.0 || (distance / count - median).abs() > 0.3 * median { continue }
+        beats.push(beats[beats.len() - 1] + count)
+        times.push(tap)
+    }
+    if times.len() < 4 { fail grid_invalid("Tap more steadily.") }
+    let mean_beat: f64 = 0.0
+    let mean_time: f64 = 0.0
+    for i in 0..beats.len() {
+        mean_beat += beats[i]
+        mean_time += times[i]
+    }
+    mean_beat /= beats.len().to_f64()
+    mean_time /= times.len().to_f64()
+    let covariance: f64 = 0.0
+    let variance: f64 = 0.0
+    for i in 0..beats.len() {
+        let offset = beats[i] - mean_beat
+        covariance = grid_mul_add(offset, times[i] - mean_time, covariance, fused)
+        variance = grid_mul_add(offset, offset, variance, fused)
+    }
+    let period = covariance / variance
+    let bpm = 60.0 / period
+    if !bpm.is_finite() || bpm < 30.0 || bpm > 250.0 {
+        fail OperationError { message: "beatgrid_tempo_range: Tap between 30 and 250 BPM." }
+    }
+    let sample = grid_mul_add(-period, mean_beat, mean_time, fused) * rate
+    let i = grid_segment(anchors[..], sample)
+    let closest = grid_nearest(anchors[..], sample, fused)?
+    let sample_period = rate * period
+    let moved = grid_mul_add(-(closest.beat - anchors[i].beat).to_f64(), sample_period, sample, fused)
+    if i > 0 && moved <= anchors[i - 1].sample {
+        fail grid_invalid("The tapped tempo would move this segment past the previous marker.")
+    }
+    grid_retime(mut anchors, i, moved, sample_period, fused)
+}
+
+priv fn compute_grid(data: djtools.BeatData, edit: GridEdit, fused: bool) -> Vec<djtools.BeatAnchor>
+    fails { OperationError, djtools.Error } {
+    let anchors = if edit is .Reset { data.default_grid.clone() } else { data.adjusted_grid.clone() }
+    normalize_grid_end(mut anchors)
+    let rate = data.sample_rate
+    validate_edit_grid(rate, anchors[..])?
+    let limit = std.num.max(data.sample_limit, anchors[anchors.len() - 1].sample)
+    match edit {
+        .Reset => {},
+        .Shift(seconds) => {
+            if !seconds.is_finite() || seconds == 0.0 || seconds.abs() > 60.0 {
+                fail grid_invalid("Shift the grid by up to 60 seconds.")
+            }
+            for anchor in mut anchors { anchor.sample = grid_mul_add(seconds, rate, anchor.sample, fused) }
+        },
+        .BarShift(beats) => grid_bar_shift(mut anchors, beats)?,
+        .Downbeat(seconds) => {
+            let nearest = grid_nearest(anchors[..], seconds * rate, fused)?
+            let beats = (nearest.beat % 4 + 4) % 4
+            if beats != 0 { grid_bar_shift(mut anchors, beats)? }
+        },
+        .Scale(double) => grid_scale(mut anchors, double)?,
+        .Tempo { marker, bpm } => {
+            if marker < 0 || marker.to_u64() >= anchors.len() - 1 { fail grid_invalid("Choose a tempo segment.") }
+            if !bpm.is_finite() || bpm < 30.0 || bpm > 250.0 {
+                fail OperationError { message: "beatgrid_tempo_range: Choose a tempo between 30 and 250 BPM." }
+            }
+            let i = marker.to_u64()
+            let start = anchors[i].sample
+            grid_retime(mut anchors, i, start, rate * 60.0 / bpm, fused)
+        },
+        .AddMarker(seconds) => {
+            let nearest = grid_nearest(anchors[..], seconds * rate, fused)?
+            let i = grid_segment(anchors[..], nearest.sample)
+            if nearest.beat <= anchors[i].beat || nearest.beat >= anchors[i + 1].beat {
+                fail OperationError { message: "beatgrid_marker_exists: Choose a beat between existing tempo markers." }
+            }
+            try {
+                anchors.insert(i + 1, djtools.BeatAnchor { sample: nearest.sample, beat: nearest.beat, beats_until_next: 0 })?
+            } catch { _ => fail grid_invalid("The tempo marker could not be inserted.") }
+            grid_relink(mut anchors)?
+        },
+        .MoveMarker { marker, seconds } => {
+            let i = grid_inner_marker(anchors[..], marker)?
+            let sample = seconds * rate
+            if !sample.is_finite() || sample <= anchors[i - 1].sample || sample >= anchors[i + 1].sample {
+                fail grid_invalid("Keep the marker between its neighbouring markers.")
+            }
+            anchors[i].sample = sample
+        },
+        .RemoveMarker(marker) => {
+            let i = grid_inner_marker(anchors[..], marker)?
+            let _ = try { anchors.remove(i)? } catch { _ => fail grid_invalid("The tempo marker could not be removed.") }
+            grid_relink(mut anchors)?
+        },
+        .Tap(taps) => grid_tap(mut anchors, rate, taps[..], fused)?,
+    }
+    grid_extend(mut anchors, limit, fused)?
+    validate_edit_grid(rate, anchors[..])?
+    move anchors
+}

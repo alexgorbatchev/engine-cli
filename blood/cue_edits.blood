@@ -117,7 +117,7 @@ priv fn cue_blob_sql(value: Option<str>) -> str fails { std.Malformed } {
     if blob(value)? is .Some(bytes) { engine_library.sql_blob(bytes[..]) } else { "NULL" }
 }
 
-priv fn cue_guard(uuid: str, target: CueTarget, row: CueStorage, cues: str) -> str fails { std.Malformed } {
+priv fn performance_guard(uuid: str, target: CueTarget, row: CueStorage, cues: str) -> str fails { std.Malformed } {
     let library = engine_library.sql_text(uuid)
     let origin = engine_library.sql_text(row.origin ?? "")
     let path = engine_library.sql_text(row.path)
@@ -143,13 +143,26 @@ priv fn cue_matches(db: engine_library.Database, guard: str) -> bool
     engine_library.query_json(db, "SELECT 1 AS matches WHERE $guard;")? != "[]"
 }
 
+priv fn track_timestamp_trigger(table: str, name: str, where: str) -> str {
+    // Count only the native timestamp write. A trigger with a familiar name
+    // and a different body must not be able to spend that allowance.
+    "EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='$table' AND name='$name'
+        AND replace(replace(replace(replace(lower(substr(sql,instr(lower(sql),'begin'))),
+            char(9),''),char(10),''),char(13),''),' ','')=
+            'beginupdatetracksetlastedittime=strftime(''%s'')where$where;end')"
+}
+
+priv fn performance_timestamp_trigger() -> str {
+    track_timestamp_trigger("PerformanceData", "trigger_PerformanceData_after_update_Track_timestamp", "id=new.trackid")
+}
+
 priv fn guarded_cue_write(db: engine_library.Database, uuid: str, target: CueTarget, row: CueStorage,
         desired: Option<str>, reverse: bool)
     needs { std.sys.Process, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let before = cue_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
+    let before = performance_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
     let next_cues = cue_blob_sql(desired)?
-    let after = cue_guard(uuid, target, row, next_cues)?
+    let after = performance_guard(uuid, target, row, next_cues)?
     require_desktop_closed(DesktopProbe.status())?
     try {
         engine_library.transaction(db, "
@@ -159,9 +172,7 @@ priv fn guarded_cue_write(db: engine_library.Database, uuid: str, target: CueTar
             UPDATE PerformanceData SET quickCues=$next_cues WHERE trackId=${target.id};
             -- The standard Engine trigger also updates the selected track's lastEditTime.
             INSERT INTO blood_cue_check SELECT ($after) AND changes()=1
-                AND total_changes()-(SELECT before_write FROM blood_cue_changes)=1+EXISTS(
-                    SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='PerformanceData'
-                    AND name='trigger_PerformanceData_after_update_Track_timestamp');")?
+                AND total_changes()-(SELECT before_write FROM blood_cue_changes)=1+${performance_timestamp_trigger()};")?
     } catch {
         error => {
             if !cue_matches(db, before)? { fail cue_conflict(reverse) }
@@ -214,7 +225,7 @@ priv fn edit_cue(db: engine_library.Database, library: str, target: CueTarget, e
     let resulting_revision = if changed { cue_revision(target.id, desired)? } else { revision.clone() }
     let operation = if edit.cue.is_some() { "track.cue.set" } else { "track.cue.clear" }
     let uuid = database_identity(db)?
-    let guard = cue_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
+    let guard = performance_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
     if !cue_matches(db, guard)? { fail cue_conflict(false) }
     let result = CueResult { track_id: target.id, slot: edit.slot, revision: resulting_revision.clone(), changed,
         undo_id: .None, dry_run: .None, previous_revision: .None, operation: .None, cue: .None }

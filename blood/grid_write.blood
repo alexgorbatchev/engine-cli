@@ -1,0 +1,301 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct GridBpm {
+    bpm: str
+    analyzed: str
+}
+
+@derive(std.Json)
+priv struct GridTrack {
+    bpm: str
+    analyzed: str
+    locked: Option<i64>
+}
+
+@derive(std.Json)
+priv struct GridStorage {
+    performance: CueStorage
+    bpm: GridBpm
+}
+
+priv struct GridState {
+    saved: GridStorage
+    locked: Option<i64>
+}
+
+@derive(std.Json)
+priv struct GridReceipt {
+    version: i64
+    history_id: str
+    library_uuid: str
+    created_at: str
+    track_id: i64
+    before_revision: str
+    after_revision: str
+    before_beat: str
+    before_bpm: GridBpm
+}
+
+@derive(std.Json)
+priv struct GridResult {
+    track_id: i64
+    @std.Json(omit_empty)
+    undo_id: Option<str>
+}
+
+priv fn grid_bpm_value(column: str) -> str {
+    // SQLite's JSON emitter can round a REAL. Carry its IEEE bits across the
+    // process boundary so an undo can restore the precise stored BPM.
+    "CASE typeof($column)
+        WHEN 'null' THEN 'n'
+        WHEN 'integer' THEN 'i' || CAST($column AS TEXT)
+        WHEN 'real' THEN 'r' || hex(ieee754_to_blob($column))
+        ELSE ''
+    END"
+}
+
+priv fn grid_real_value(bpm: f64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(bpm.to_bits())
+    "r${std.text.upper(std.enc.hex_str(bytes.view_of()))}"
+}
+
+priv fn grid_bpm_sql(text: str) -> str fails { OperationError, std.Malformed } {
+    if text == "n" { return "NULL" }
+    if text.starts_with("i") {
+        let int = grid_index(text[1..].clone())?
+        return "$int"
+    }
+    if text.starts_with("r") && text.len == 17 {
+        let bytes = std.enc.hex_decode_vec(text[1..].clone())?
+        let real = std.f64.from_bits(std.bytes.load_u64_be(bytes[..], 0))
+        if real.is_finite() { return "ieee754_from_blob(${engine_library.sql_blob(bytes[..])})" }
+    }
+    fail grid_invalid("The track's stored BPM value cannot be restored exactly.")
+}
+
+priv fn read_grid_state(db: engine_library.Database, id: i64) -> GridState
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if !has_performance_table(db)? || engine_library.query_json(db, "SELECT 1 AS ok WHERE ${cue_schema()};")? == "[]" {
+        fail OperationError { message: "saved_performance_storage_unavailable: A supported native PerformanceData table is required." }
+    }
+    let performance = cue_storage(db, id, true, true)?
+    if performance.has_row != 1 || (performance.beat ?? "").is_empty() {
+        fail OperationError { message: "beatgrid_missing: Analyze the track's beat grid before editing it." }
+    }
+    let rows = std.json.decode<Vec<GridTrack>>(engine_library.query_json(db, "
+        SELECT ${grid_bpm_value("bpm")} AS bpm, ${grid_bpm_value("bpmAnalyzed")} AS analyzed, isBeatGridLocked AS locked
+        FROM Track WHERE id=$id AND (isBeatGridLocked IS NULL OR
+            (typeof(isBeatGridLocked)='integer' AND isBeatGridLocked IN (0,1)));")?)?
+    if rows.len() != 1 { fail grid_invalid("The track's beat-grid lock is missing or unsupported.") }
+    let row = rows[0].clone()
+    let _ = grid_bpm_sql(row.bpm)?
+    let _ = grid_bpm_sql(row.analyzed)?
+    GridState { saved: GridStorage { performance: move performance, bpm: GridBpm { bpm: row.bpm.clone(),
+        analyzed: row.analyzed.clone() } }, locked: row.locked }
+}
+
+priv fn grid_revision(saved: GridStorage) -> str {
+    let encoded = std.bytes.of_str(std.json.encode(saved))
+    std.enc.hex_32(std.crypto.sha256(encoded[..]))
+}
+
+priv fn grid_locked(locked: Option<i64>) -> bool { locked == .Some(1) }
+
+priv fn require_grid_unlocked(locked: Option<i64>) fails { OperationError } {
+    if grid_locked(locked) {
+        fail OperationError { message: "beatgrid_locked: Unlock the beat grid in Engine DJ before editing it." }
+    }
+}
+
+priv fn grid_guard(uuid: str, target: CueTarget, saved: GridStorage, locked: Option<i64>) -> str
+    fails { std.Malformed } {
+    let performance = performance_guard(uuid, target, saved.performance, cue_blob_sql(saved.performance.cues)?)?
+    let lock = if locked is .Some(value) { "$value" } else { "NULL" }
+    let bpm = engine_library.sql_text(saved.bpm.bpm)
+    let analyzed = engine_library.sql_text(saved.bpm.analyzed)
+    "$performance AND EXISTS(SELECT 1 FROM Track WHERE id=${target.id}
+        AND ${grid_bpm_value("bpm")} IS $bpm AND ${grid_bpm_value("bpmAnalyzed")} IS $analyzed
+        AND isBeatGridLocked IS $lock)"
+}
+
+priv fn grid_conflict(reverse: bool) -> OperationError {
+    OperationError { message: if reverse { "undo_conflict: The saved beat grid, track BPM or performance changed." }
+        else { "beatgrid_conflict: The saved beat grid, track BPM or performance changed. Review the edit again." } }
+}
+
+priv fn grid_guarded_write(db: engine_library.Database, uuid: str, target: CueTarget, current: GridState,
+        desired: GridStorage, reverse: bool)
+    needs { std.sys.Process, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    require_grid_unlocked(current.locked)?
+    let before = grid_guard(uuid, target, current.saved, current.locked)?
+    let after = grid_guard(uuid, target, desired, current.locked)?
+    let beat = cue_blob_sql(desired.performance.beat)?
+    let bpm = grid_bpm_sql(desired.bpm.bpm)?
+    let analyzed = grid_bpm_sql(desired.bpm.analyzed)?
+    require_desktop_closed(DesktopProbe.status())?
+    try {
+        engine_library.transaction(db, "
+            CREATE TEMP TABLE blood_grid_check (ok INTEGER NOT NULL CHECK(ok=1));
+            INSERT INTO blood_grid_check VALUES (($before));
+            CREATE TEMP TABLE blood_grid_changes AS SELECT total_changes() AS preimage;
+            UPDATE PerformanceData SET beatData=$beat WHERE trackId=${target.id};
+            INSERT INTO blood_grid_check SELECT changes()=1 AND
+                total_changes()-(SELECT preimage FROM blood_grid_changes)=1+${performance_timestamp_trigger()};
+            UPDATE blood_grid_changes SET preimage=total_changes()+1;
+            UPDATE Track SET bpm=$bpm, bpmAnalyzed=$analyzed WHERE id=${target.id};
+            INSERT INTO blood_grid_check SELECT ($after) AND changes()=1 AND
+                total_changes()-(SELECT preimage FROM blood_grid_changes)=1+${track_timestamp_trigger(
+                    "Track", "trigger_after_update_only_Track_timestamp", "rowid=new.rowid")};")?
+    } catch {
+        error => {
+            if !cue_matches(db, before)? { fail grid_conflict(reverse) }
+            fail error
+        },
+    }
+}
+
+priv fn grid_preview(rate: f64, bpm: f64, anchors: [djtools.BeatAnchor], json: bool) -> str {
+    let items = Vec<GridAnchor>.new()
+    for anchor in anchors {
+        items.push(GridAnchor { sample: anchor.sample, beat: anchor.beat, beatsUntilNext: anchor.beats_until_next })
+    }
+    let result = GridPreviewResult { grid: GridPreview { sampleRate: rate, bpm, anchors: move items } }
+    if json { std.json.encode(result) } else { std.json.encode_pretty(result) }
+}
+
+priv fn edit_grid(db: engine_library.Database, library: str, target: CueTarget, edit: GridEdit,
+        dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
+    let current = read_grid_state(db, target.id)?
+    let uuid = database_identity(db)?
+    let guard = grid_guard(uuid, target, current.saved, current.locked)?
+    if !cue_matches(db, guard)? { fail grid_conflict(false) }
+    let saved_blob = blob(current.saved.performance.beat)?.unwrap_or([])
+    let data = djtools.decode_beat_data(saved_blob[..])?
+    if !data.sample_limit.is_finite() || data.sample_limit < 0.0 || !data.reference_sample.is_finite() {
+        fail grid_invalid("The saved grid contains an invalid sample extent or reference.")
+    }
+    let fused = std.os.host_arch() == .Some(std.os.CpuArch.Aarch64)
+    let edited = compute_grid(data, edit, fused)?
+    let bpm = djtools.beat_grid_bpm(data.sample_rate, edited[..])
+    if !bpm.is_finite() || bpm <= 0.0 {
+        fail grid_invalid("The edited grid does not have a finite positive tempo.")
+    }
+    if dry_run { return grid_preview(data.sample_rate, bpm, edited[..], json) }
+    if edited[edited.len() - 1].sample < data.sample_limit {
+        fail grid_invalid("The grid must extend to the end of the track.")
+    }
+    require_grid_unlocked(current.locked)?
+    require_desktop_closed(DesktopProbe.status())?
+    normalize_grid_end(mut data.default_grid)
+    let default_valid = try { djtools.validate_beat_anchors(data.default_grid[..])?; true } catch { djtools.Error.Invalid { .. } => false }
+    if !default_valid { data.default_grid = edited.clone() }
+    data.adjusted_grid = move edited
+    data.is_set = true
+    let encoded = djtools.encode_beat_data(data)?
+    let desired = current.saved.clone()
+    let same_payload = try {
+        djtools.q_uncompress(saved_blob[..])? == djtools.q_uncompress(encoded[..])?
+    } catch { djtools.Error.Invalid { .. } => false }
+    if !same_payload { desired.performance.beat = .Some(std.text.upper(std.enc.hex_str(encoded[..]))) }
+    desired.bpm = GridBpm { bpm: "i${bpm.round().to_i64()}", analyzed: grid_real_value(bpm) }
+
+    let before_revision = grid_revision(current.saved)
+    let after_revision = grid_revision(desired)
+    if before_revision == after_revision {
+        return if json { std.json.encode(GridResult { track_id: target.id, undo_id: .None }) }
+            else { "Beat grid for track ${target.id} is unchanged." }
+    }
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if !cue_matches(db, guard)? { fail grid_conflict(false) }
+    let token = edit_id()?
+    require_desktop_closed(DesktopProbe.status())?
+    if !no_backup { snapshot_edit(db, library, token)? }
+    let receipt = GridReceipt { version: 1, history_id: token.clone(), library_uuid: uuid.clone(),
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), track_id: target.id,
+        before_revision: move before_revision, after_revision: move after_revision,
+        before_beat: current.saved.performance.beat.clone().unwrap_or(""), before_bpm: current.saved.bpm.clone() }
+    require_desktop_closed(DesktopProbe.status())?
+    write_history_file(std.path.join(history, "$token.grid.json"), std.json.encode(receipt))?
+    grid_guarded_write(open_collection(library, true)?, uuid, target, current, desired, false)?
+    if json { std.json.encode(GridResult { track_id: target.id, undo_id: .Some(token) }) }
+    else { "Updated beat grid for track ${target.id}.${undo_hint(token)}" }
+}
+
+priv fn read_grid_receipt(path: str, token: str) -> GridReceipt
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    validate_history_id(token)?
+    if std.sys.Fs.lstat(path)?.kind != .File { fail OperationError { message: "Expected a regular history receipt" } }
+    let receipt = std.json.decode<GridReceipt>(std.sys.Fs.read_text(path)?)?
+    if receipt.version != 1 || receipt.history_id != token || receipt.library_uuid.is_empty()
+        || receipt.track_id <= 0 || receipt.before_beat.is_empty()
+        || receipt.before_revision.len != 64 || receipt.after_revision.len != 64
+        || receipt.before_revision == receipt.after_revision {
+        fail OperationError { message: "Invalid beat-grid history receipt" }
+    }
+    move receipt
+}
+
+priv fn original_grid(saved: GridStorage, receipt: GridReceipt) -> GridStorage {
+    let original = saved.clone()
+    original.performance.beat = .Some(receipt.before_beat.clone())
+    original.bpm = receipt.before_bpm.clone()
+    move original
+}
+
+priv fn grid_receipt_state(db: engine_library.Database, history: str, receipt: GridReceipt) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if database_identity(db)? != receipt.library_uuid { return "conflict" }
+    let row = try { read_grid_state(db, receipt.track_id)? } catch {
+        OperationError { .. } => return "conflict",
+        error => fail error,
+    }
+    let revision = grid_revision(row.saved)
+    let reversing = std.sys.Fs.exists(undo_marker(history, receipt.history_id))?
+    if revision == receipt.after_revision {
+        if grid_locked(row.locked) || grid_revision(original_grid(row.saved, receipt)) != receipt.before_revision {
+            return "conflict"
+        }
+        return if reversing { "undo_pending" } else { "applied" }
+    }
+    if revision == receipt.before_revision { return if reversing { "undone" } else { "unchanged" } }
+    "conflict"
+}
+
+priv fn undo_grid(db: engine_library.Database, library: str, history: str, receipt: GridReceipt,
+        dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let token = receipt.history_id.clone()
+    if dry_run {
+        let state = grid_receipt_state(db, history, receipt)?
+        return undo_preview(token, state, json, state == "undo_pending")
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = grid_receipt_state(db, history, receipt)?
+    if state != "applied" && state != "undo_pending" { fail grid_conflict(true) }
+    let current = read_grid_state(db, receipt.track_id)?
+    require_grid_unlocked(current.locked)?
+    let original = original_grid(current.saved, receipt)
+    if grid_revision(current.saved) != receipt.after_revision || grid_revision(original) != receipt.before_revision {
+        fail grid_conflict(true)
+    }
+    let target = CueTarget { id: receipt.track_id, guard: "1" }
+    let guard = grid_guard(receipt.library_uuid, target, current.saved, current.locked)?
+    if !cue_matches(db, guard)? { fail grid_conflict(true) }
+    require_desktop_closed(DesktopProbe.status())?
+    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
+    require_desktop_closed(DesktopProbe.status())?
+    if state == "applied" { write_history_file(undo_marker(history, token), "undo started\n")? }
+    grid_guarded_write(open_collection(library, true)?, receipt.library_uuid, target, current, original, true)?
+    undo_success(token, json)
+}

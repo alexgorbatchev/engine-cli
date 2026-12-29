@@ -373,6 +373,14 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
                 lines.push("$name ${edit.operation} ${edit.track_id} $state")
                 continue
             }
+            if file.ends_with(".grid.json") {
+                let name = file[0..file.len - 10].clone()
+                let edit = read_grid_receipt(std.path.join(history, file), name)?
+                let state = grid_receipt_state(db, history, edit)?
+                rows.push("{\"id\":\"$name\",\"operation\":\"track.grid.update\",\"entity_id\":${edit.track_id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+                lines.push("$name track.grid.update ${edit.track_id} $state")
+                continue
+            }
             if file.ends_with(".structure.json") {
                 let name = file[0..file.len - 15].clone()
                 let edit = read_structure_receipt(std.path.join(history, file), name)?
@@ -416,6 +424,10 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     let cue_path = std.path.join(history, "$token.cue.json")
     if std.sys.Fs.exists(cue_path)? {
         return undo_cue(db, library, history, read_cue_receipt(cue_path, token)?, dry_run, no_backup, json)?
+    }
+    let grid_path = std.path.join(history, "$token.grid.json")
+    if std.sys.Fs.exists(grid_path)? {
+        return undo_grid(db, library, history, read_grid_receipt(grid_path, token)?, dry_run, no_backup, json)?
     }
     let structure_path = structure_receipt_path(history, token)
     if std.sys.Fs.exists(structure_path)? {

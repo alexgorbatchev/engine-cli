@@ -17,8 +17,8 @@ priv fn spec() -> cli.Spec {
     operands(mut tree, rename, "title", "NAME", .One)
     let reorder = cli.sub(mut tree, playlist, "reorder", "Review and change the saved track order within a playlist")
     operands(mut tree, reorder, "id", "ID|REF", .One)
-    reorder_option(mut tree, reorder, "rows", "Selected zero-based row indexes; repeat or separate with commas")
-    reorder_option(mut tree, reorder, "view", "Displayed track IDs in saved order; omit for the full playlist")
+    repeat_option(mut tree, reorder, "rows", "Selected zero-based row indexes; repeat or separate with commas")
+    repeat_option(mut tree, reorder, "view", "Displayed track IDs in saved order; omit for the full playlist")
     option(mut tree, reorder, "drop", "", "Zero-based insertion gap before a row, or after the last row")
     option(mut tree, reorder, "plan-token", "", "Apply the exact reviewed plan")
     flag(mut tree, reorder, "descending", "The displayed view reverses the saved order")
@@ -52,6 +52,23 @@ priv fn spec() -> cli.Spec {
     option(mut tree, set_cue, "position", "", "Exact source position in seconds, independent of playback speed")
     option(mut tree, set_cue, "name", "", "Cue name; an empty name is allowed")
     option(mut tree, set_cue, "color", "", "Cue color as #RRGGBB")
+    let grid = cli.sub(mut tree, track, "grid", "Edit the native saved beat grid")
+    let update_grid = cli.sub(mut tree, grid, "update", "Change the saved beat grid without writing audio")
+    operands(mut tree, update_grid, "track", "ID|REF|PATH", .One)
+    flag(mut tree, update_grid, "json", "Print structured results")
+    flag(mut tree, update_grid, "dry-run", "Preview the edited grid without writing")
+    option(mut tree, update_grid, "shift", "", "Shift every anchor by signed source seconds")
+    option(mut tree, update_grid, "bar-shift", "", "Move each downbeat earlier or later by one to three beats")
+    option(mut tree, update_grid, "downbeat", "", "Set the nearest beat to this source position as downbeat")
+    flag(mut tree, update_grid, "double", "Double the beat count")
+    flag(mut tree, update_grid, "half", "Halve the beat count")
+    option(mut tree, update_grid, "tempo", "", "Set a segment's tempo in BPM")
+    option(mut tree, update_grid, "marker", "", "Zero-based anchor index for tempo or marker move")
+    option(mut tree, update_grid, "marker-add", "", "Add a marker at this source position in seconds")
+    option(mut tree, update_grid, "marker-move", "", "Move a marker to this source position in seconds")
+    option(mut tree, update_grid, "marker-remove", "", "Remove the marker at a zero-based anchor index")
+    repeat_option(mut tree, update_grid, "tap", "Tap timestamps in source seconds; repeat or separate with commas")
+    flag(mut tree, update_grid, "reset", "Restore the default saved beat grid")
     let update = cli.sub(mut tree, track, "update", "Update collection metadata without writing audio")
     operands(mut tree, update, "id", "ID", .One)
     for field in track_fields() {
@@ -67,7 +84,7 @@ priv fn spec() -> cli.Spec {
     operands(mut tree, restore, "path", "PATH", .One)
     flag(mut tree, restore, "dry-run", "Check and list the files to restore without replacing them")
     let history = cli.sub(mut tree, library, "history", "List recorded changes")
-    let undo = cli.sub(mut tree, library, "undo", "Revert a recorded metadata, cue or playlist change")
+    let undo = cli.sub(mut tree, library, "undo", "Revert a recorded metadata, cue, grid or playlist change")
     operands(mut tree, undo, "history-id", "HISTORY-ID", .One)
     flag(mut tree, undo, "dry-run", "Check whether the change can be reverted")
     let system = cli.sub(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
@@ -98,7 +115,7 @@ priv fn option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, short: str, help: 
     })
 }
 
-priv fn reorder_option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str) {
+priv fn repeat_option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str) {
     let _ = cli.arg(mut tree, cmd, name.clone(), .Many, cli.Attrs {
         role: .Option { short: "", long: name.clone(), value_name: "VALUE", last_wins: false },
         help: help.clone(),
@@ -236,6 +253,15 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
             if cue_action == "inspect" { inspect_cues(db, target.id, as_json)? }
             else { edit_cue(db, library, target, cue_edit_request(matches, leaf, cue_action == "clear")?,
                 enabled(matches, leaf, "dry-run"), no_backup, as_json)? }
+        },
+        ("track", "grid") => {
+            let leaf = cli.chosen(matches, command)
+            if matches.spec.command_name(leaf) != "update" {
+                fail OperationError { message: "Choose track grid update" }
+            }
+            let request = grid_request(matches, leaf)?
+            let target = cue_target(db, library, value(matches, leaf, "track"))?
+            edit_grid(db, library, target, request, enabled(matches, leaf, "dry-run"), no_backup, enabled(matches, leaf, "json"))?
         },
         ("track", "update") => update_track(db, library, id_from(value(matches, command, "id"))?,
             track_changes(matches, command)?, no_backup, json)?,
