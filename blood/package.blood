@@ -17,6 +17,7 @@ Package {
             url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git",
             rev: "e6bd0331f4f0a1c2665e136f235e4d0d9de99da3",
         }, caps: [.Env, .Fs, .Process, .Stdio] },
+        Dep { name: "time", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/time" }, caps: [.Fs] },
     ]
     grants: [
         Grant { via: ["engine_library", "audio_metadata"], caps: [.Process, .Fs, .Env, .Clock, .Random] },

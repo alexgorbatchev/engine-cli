@@ -1071,3 +1071,71 @@ test "metadata number flags retain Go base-zero values" {
     assert try { let _ = metadata_number("0x+2")?; false } catch { std.Malformed => true, error => fail error }
     assert try { let _ = metadata_number("0__1")?; false } catch { std.Malformed => true, error => fail error }
 }
+
+test "played sessions preserve native ordering, repeated plays and path-before-origin resolution" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-sessions")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let main = temp.join("Database2/m.db")?
+        let path = temp.join("Database2/hm.db")?
+        let db = engine_library.create(main)?
+        let first = engine_library.insert_track(db, "first.wav", "first.wav", .Some("Saved"))?
+        let second = engine_library.insert_track(db, "next.wav", "next.wav", .Some("Relocated"))?
+        engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='foreign',originTrackId=88 WHERE id=$second;")?
+        assert session_read(root, 0, true)? == "{\"available\":false,\"sessions\":[]}"
+        assert !std.sys.Fs.exists(path)?
+
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("")[..])?
+        let history = engine_library.open_database(path, true, sqlite_program())?
+        engine_library.transaction(history, "
+            CREATE TABLE Historylist (id INTEGER PRIMARY KEY,title TEXT,startTime INTEGER,timezone TEXT,originDriveName TEXT,isDeleted INTEGER);
+            CREATE TABLE HistorylistEntity (id INTEGER PRIMARY KEY,listId INTEGER,trackId INTEGER,startTime INTEGER);
+            CREATE TABLE Track (id INTEGER PRIMARY KEY,path TEXT,title TEXT,artist TEXT,length INTEGER,originTrackId INTEGER,originDatabaseUuid TEXT);
+        ")?
+        assert session_read(root, 0, false)? == "No played sessions."
+        engine_library.transaction(history, "
+            INSERT INTO Historylist VALUES(1,NULL,1719828000,'UTC','USB',0),(2,'Newest',1719828000,NULL,NULL,0),
+                (3,'Deleted',1719829000,'UTC',NULL,1),(4,'No start',NULL,'UTC',NULL,0);
+            INSERT INTO Track VALUES(7,'first.wav','Played','Artist',120,88,'foreign'),(8,'old.wav','Origin',NULL,NULL,88,'foreign');
+            INSERT INTO HistorylistEntity VALUES(11,1,7,1719828050),(10,1,8,1719828050),
+                (9,1,7,1719828100),(12,1,99,NULL),(13,2,7,1719828000);
+        ")?
+        let before = std.sys.Fs.read(path)?
+        let before_main = std.sys.Fs.read(main)?
+        let list = std.json.decode<SessionList>(session_read(root, 0, true)?)?
+        assert list.available
+        assert list.sessions.len() == 2
+        assert list.sessions[0].id == 2
+        assert list.sessions[1].title == "01/07/2024 10:00 (UTC)"
+        let details = std.json.decode<SessionDetails>(session_read(root, 1, true)?)?
+        assert details.track_count == 4
+        assert details.entries.len() == 4
+        assert details.entries[0].track_id == .None
+        assert details.entries[0].status == "missing"
+        assert details.entries[1].track_id == .Some(second)
+        assert details.entries[2].track_id == .Some(first)
+        assert details.entries[3].track_id == .Some(first)
+        assert details.entries[1].played_at == .Some(1719828050)
+        assert details.entries[2].length == .Some(120)
+        let untimed = std.json.decode<SessionDetails>(session_read(root, 2, true)?)?
+        assert untimed.entries[0].played_at == .None
+        assert std.sys.Fs.read(path)? == before
+        assert std.sys.Fs.read(main)? == before_main
+        for file in ["hm.db-wal", "hm.db-shm", "m.db-wal", "m.db-shm"] {
+            assert !std.sys.Fs.exists(std.path.join(directory, file))?
+        }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+    }
+}
+
+test "played session operands and out-of-range times fail before rendering" {
+    assert session_id("+01")? == 1
+    for input in ["0", "-1", " 1", "1_0", "9223372036854775808"] {
+        assert try { let _ = session_id(input)?; false } catch { OperationError { .. } => true }
+    }
+    assert try { let _ = session_date(std.i64.MAX, time.TimeZone.utc(), false)?; false }
+        catch { OperationError { .. } => true }
+}

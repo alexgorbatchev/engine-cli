@@ -51,6 +51,14 @@ priv fn spec() -> cli.Spec {
         operands(mut tree, leaf, "tracks", "ID|REF|PATH", .Many)
         flag(mut tree, leaf, "json", "Print structured results")
     }
+    let session = cli.sub(mut tree, cli.ROOT_CMD, "session", "Review played sessions")
+    let _ = cli.default_sub(mut tree, session, "")
+    let list_sessions = cli.sub(mut tree, session, "list", "List played sessions, newest first")
+    let inspect_session = cli.sub(mut tree, session, "inspect", "Show a played session's tracks in play order")
+    operands(mut tree, inspect_session, "id", "id", .One)
+    for leaf in [list_sessions, inspect_session] {
+        flag(mut tree, leaf, "json", "Print compact structured results")
+    }
     let track = cli.sub(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
     let inspect_track = cli.sub(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
@@ -251,6 +259,13 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         return restore_command(library, value(matches, command, "path"),
             enabled(matches, command, "dry-run"), no_backup, json, mode)?
     }
+    if domain == "session" {
+        let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
+        require_repair_clear(library)?
+        let result = session_read(library, id, json)?
+        require_repair_clear(library)?
+        return move result
+    }
     let db = open_collection(library, false)?
     match (domain, action) {
         ("playlist", "list") => playlist_tree(db, mode)?,
@@ -342,6 +357,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
         let routed = match move action {
             .Domain { matches } if matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD)).is_empty() =>
                 cli_command_kit.parse(app, ["--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                matches.spec.command_name(group) == "session" &&
+                    matches.spec.command_name(cli.chosen(matches, group)).is_empty()
+            } => cli_command_kit.parse(app, ["session", "--help"].to_vec(), mode, help),
             other => move other,
         }
         match move routed {

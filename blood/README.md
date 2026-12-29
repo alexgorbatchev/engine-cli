@@ -31,6 +31,8 @@ just build
 | `playlist track rm ID\|REF TRACK...` | Remove direct memberships and retain the tracks in the collection. |
 | `playlist track move SOURCE DESTINATION TRACK...` | Remove from the source and append to the destination. If the destination already contains a track, keep its existing position. |
 | `playlist rename ID NAME` | Renames a playlist or folder and keeps its links. Refuses any collection with saved Smartlists because their stored paths may need to change. |
+| `session list` | Lists played sessions newest first. With `--json`, `available:false` indicates missing history or missing native history tables. |
+| `session inspect ID` | Reads every play in order, including repeats and plays with no corresponding collection track. Use `--json` for raw Unix timestamps and track IDs. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track update ID` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. |
 | `track batch update ID\|REF\|PATH...` | Reviews the exact collection metadata changes and applies them together. Supports the scalar fields from `track update`. |
@@ -49,6 +51,10 @@ just build
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh and Fish. The skill links to this reference for the Blood build. |
 
 Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. Structured reorder previews report `playlist_id`, `track_ids`, `can_apply` and `plan_token`. Applied membership edits return the affected playlist and track IDs plus an `undo_id`. An unchanged add or same-playlist move creates no receipt. Membership batches commit together and accept up to 500 local track IDs, exact stored paths or registered references. Create, move, removal, reorder and membership commands accept playlist references registered by the released Go CLI. Create and move return the playlist ID, title, parent ID and undo ID in JSON. An unchanged move returns an empty undo ID and creates no backup or receipt. Playlist reads and checked reorder resolve native origins first, then use the local track ID for memberships with the collection UUID. Individual add, remove and move still require a unique native origin for each selected track. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. This build emits no progress events. Other commands use numeric selectors in the chosen library. PowerShell completion, Go's `--progress-json` and global state flags are unavailable.
+
+## Played sessions
+
+Sessions read `Database2/hm.db` and inspect resolves saved track copies against `Database2/m.db` by exact path, then exact origin ID and database UUID. The history reader does not create or modify either database. SQLite may use sidecars to read committed WAL data. Displayed times and generated titles use the host's installed IANA time zone data. An empty or unknown zone uses local time. Inspect does not display a play time when the recorded zone is NULL.
 
 ## Playlist files
 
@@ -140,7 +146,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `library` | `create`, `delete`, `discover`, `entity list`, `fixture capture`, `media aggregate`, `move`, `preferences list`, `preferences update`, `prune`, `refresh`, `register`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
-| `session` | `import`, `inspect`, `list` |
+| `session` | `import` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
 | `tag` | `category create`, `category delete`, `category list`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |
 | `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |

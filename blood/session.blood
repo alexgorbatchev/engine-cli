@@ -1,0 +1,318 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SessionRow {
+    id: i64
+    title: str
+    start: str
+    timezone: str
+    drive: str
+    track_count: i64
+}
+
+@derive(std.Json)
+priv struct SessionSummary {
+    id: i64
+    title: str
+    is_titled: bool
+    start_time: Option<i64>
+    timezone: str
+    drive: str
+    track_count: i64
+}
+
+@derive(std.Json)
+priv struct SessionList { available: bool, sessions: Vec<SessionSummary> }
+
+@derive(std.Json)
+priv struct SessionTrack {
+    path: str
+    origin_id: Option<str>
+    origin_uuid: str
+}
+
+@derive(std.Json)
+priv struct SessionLibraryTrack { id: i64, identity: str }
+
+@derive(std.Json)
+priv struct SessionPlayRow {
+    played: str
+    untimed: i64
+    identity: str
+    title: str
+    artist: str
+    length: Option<str>
+}
+
+@derive(std.Json)
+priv struct SessionPlay {
+    position: u64
+    title: str
+    artist: str
+    length: Option<i64>
+    played_at: Option<i64>
+    @std.Json(omit_empty)
+    track_id: Option<i64>
+    status: str
+}
+
+@derive(std.Json)
+priv struct SessionDetails {
+    id: i64
+    title: str
+    is_titled: bool
+    start_time: Option<i64>
+    timezone: str
+    drive: str
+    track_count: i64
+    entries: Vec<SessionPlay>
+}
+
+priv fn session_id(text: str) -> i64 fails { OperationError } {
+    let id = try { std.text.parse_i64(text)? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    if id <= 0 {
+        fail OperationError { message: "session must be a positive history session ID" }
+    }
+    id
+}
+
+priv fn history_int(text: str) -> i64 fails { OperationError } {
+    try { std.text.parse_i64(text)? } catch {
+        _ => fail OperationError { message: "invalid integer in play history: ${std.json.encode(text)}" },
+    }
+}
+
+priv fn history_optional_int(text: Option<str>) -> Option<i64> fails { OperationError } {
+    if text is .Some(value) { .Some(history_int(value)?) } else { .None }
+}
+
+priv fn history_time(seconds: i64) -> Option<i64> {
+    if seconds > 0 { .Some(seconds) } else { .None }
+}
+
+priv fn history_zone(name: str) -> Option<time.TimeZone> needs { std.sys.Env, std.sys.Fs } {
+    if name == "UTC" { return .Some(time.TimeZone.utc()) }
+    try {
+        if std.sys.Env.var("ZONEINFO") is .Some(directory) {
+            if !directory.is_empty() {
+                let custom: Option<time.TimeZone> = try { .Some(time.load_from_dir(directory, name)?) } catch {
+                    time.TzError { .. } => .None,
+                    std.sys.IoError { .. } => .None,
+                }
+                if custom is .Some(zone) { return .Some(zone) }
+            }
+        }
+        .Some(time.load_system(name)?)
+    } catch {
+        time.TzError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn history_local_zone() -> time.TimeZone needs { std.sys.Env, std.sys.Fs } {
+    let zone = std.sys.Env.var("TZ") ?? "/etc/localtime"
+    if zone.is_empty() { return time.TimeZone.utc() }
+    let requested = std.text.strip_prefix(zone, ":") ?? zone
+    if requested.starts_with("/") {
+        return try {
+            let data = std.sys.Fs.read_regular_bounded(requested, time.MAX_TZIF_BYTES)?
+            time.TimeZone.parse(data.view_of())?
+        } catch {
+            time.TzError { .. } => time.TimeZone.utc(),
+            std.sys.IoError { .. } => time.TimeZone.utc(),
+        }
+    }
+    history_zone(requested) ?? time.TimeZone.utc()
+}
+
+priv fn session_date(seconds: i64, zone: time.TimeZone, title: bool) -> str fails { OperationError } {
+    // Use Unix seconds for the transition lookup and civil conversion. Engine's
+    // integer timestamps can exceed the signed nanosecond range.
+    let within_day = seconds % 86400 + time.TimeZone.offset_at(zone, seconds).offset_secs.to_i64()
+    let day_shift = if within_day < 0 { -1 } else { within_day / 86400 }
+    let day = seconds / 86400 + day_shift
+    if day > std.time.CIVIL_MAX_DAY || day < std.time.CIVIL_MIN_DAY {
+        fail OperationError { message: "play history timestamp is outside the supported calendar range" }
+    }
+    let clock = std.time.utc(std.time.Timestamp { ns: (within_day - day_shift * 86400) * 1000000000 }).time
+    let civil = std.time.DateTime { date: std.time.civil_from_days(day), time: clock }
+    std.time.format_civil(civil, if title { "%d/%m/%Y %H:%M" } else { "%Y-%m-%d %H:%M" })
+}
+
+priv fn session_time(value: Option<i64>, zone: time.TimeZone) -> str fails { OperationError } {
+    if value is .Some(seconds) { session_date(seconds, zone, false)? } else { "-" }
+}
+
+priv fn session_zone(name: str, local: time.TimeZone) -> (time.TimeZone, str)
+    needs { std.sys.Env, std.sys.Fs } {
+    if name == "Local" { return (local.clone(), "Local") }
+    if history_zone(name) is .Some(zone) {
+        let parts = std.text.split(name, "/")
+        return (move zone, parts.get_cloned(parts.len() - 1) ?? "")
+    }
+    (local.clone(), "")
+}
+
+priv fn session_summary(row: SessionRow, zone: time.TimeZone, city: str) -> SessionSummary
+    fails { OperationError } {
+    let start_time = history_time(history_int(row.start)?)
+    let is_titled = !row.title.is_empty()
+    let title = if !is_titled && start_time is .Some(seconds) {
+        let date = session_date(seconds, zone, true)?
+        if city.is_empty() { date } else { "$date ($city)" }
+    } else { row.title.clone() }
+    SessionSummary { id: row.id, title, is_titled, start_time, timezone: row.timezone.clone(),
+        drive: row.drive.clone(), track_count: row.track_count }
+}
+
+priv fn history_database(root: str) -> Option<engine_library.Database>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let path = std.sys.Fs.resolve(std.path.join(root, "Database2/hm.db"))?
+    if stat_if_present(path)? is .None { return .None }
+    let db = engine_library.open_database(path, false, sqlite_program())?
+    let tables = engine_library.query_json(db, "SELECT name FROM sqlite_schema
+        WHERE type='table' AND name IN ('Historylist','HistorylistEntity','Track');")?
+    if std.json.decode<Vec<std.json.Value>>(tables)?.len() == 3 { .Some(move db) } else { .None }
+}
+
+priv fn session_rows(history: engine_library.Database, id: i64) -> Vec<SessionRow>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = engine_library.query_json(history, "SELECT l.id, CAST(COALESCE(l.title,'') AS TEXT) AS title,
+        CAST(l.startTime AS TEXT) AS start, CAST(COALESCE(l.timezone,'') AS TEXT) AS timezone,
+        CAST(COALESCE(l.originDriveName,'') AS TEXT) AS drive,
+        (SELECT COUNT(*) FROM HistorylistEntity e WHERE e.listId=l.id) AS track_count
+        FROM Historylist l WHERE l.isDeleted=0 AND l.startTime IS NOT NULL AND ($id=0 OR l.id=$id)
+        ORDER BY l.startTime DESC,l.id DESC;")?
+    std.json.decode<Vec<SessionRow>>(rows)?
+}
+
+priv fn history_identity(alias: str) -> str {
+    "json_object('path',CAST(COALESCE($alias.path,'') AS TEXT),
+        'origin_id',CAST($alias.originTrackId AS TEXT),
+        'origin_uuid',CAST(COALESCE($alias.originDatabaseUuid,'') AS TEXT))"
+}
+
+priv fn history_origin(track: SessionTrack) -> str fails { OperationError } {
+    let origin = history_optional_int(track.origin_id)?
+    if origin is .Some(id) && id > 0 && !track.origin_uuid.is_empty() { "$id:${track.origin_uuid}" } else { "" }
+}
+
+priv fn session_plays(history: engine_library.Database, db: engine_library.Database, id: i64) -> Vec<SessionPlay>
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let identity = history_identity("t")
+    let tracks = engine_library.query_json(db, "SELECT t.id,$identity AS identity FROM Track t ORDER BY t.id;")?
+    let by_path = Map<str, i64>.new()
+    let by_origin = Map<str, i64>.new()
+    for track in std.json.decode<Vec<SessionLibraryTrack>>(tracks)? {
+        let identity = std.json.decode<SessionTrack>(track.identity)?
+        let origin = history_origin(identity)?
+        if !identity.path.is_empty() { by_path.insert(identity.path.clone(), track.id) }
+        if !origin.is_empty() { by_origin.insert(move origin, track.id) }
+    }
+    let rows = engine_library.query_json(history, "SELECT CAST(COALESCE(e.startTime,0) AS TEXT) AS played,
+        l.timezone IS NULL AS untimed,$identity AS identity,CAST(COALESCE(t.title,'') AS TEXT) AS title,
+        CAST(COALESCE(t.artist,'') AS TEXT) AS artist,CAST(t.length AS TEXT) AS length
+        FROM HistorylistEntity e JOIN Historylist l ON l.id=e.listId LEFT JOIN Track t ON t.id=e.trackId
+        WHERE e.listId=$id ORDER BY e.startTime,e.id;")?
+    let plays = Vec<SessionPlay>.new()
+    for row in std.json.decode<Vec<SessionPlayRow>>(rows)? {
+        let seconds = history_int(row.played)?
+        let identity = std.json.decode<SessionTrack>(row.identity)?
+        let origin = history_origin(identity)?
+        let resolved: Option<i64> = if by_path.get_cloned(identity.path) is .Some(track_id) {
+            .Some(track_id)
+        } else { by_origin.get_cloned(origin) }
+        let played_at: Option<i64> = if row.untimed == 1 { .None } else { history_time(seconds) }
+        let position = plays.len() + 1
+        plays.push(SessionPlay { position, title: row.title.clone(), artist: row.artist.clone(),
+            length: history_optional_int(row.length)?, played_at, track_id: if resolved is .Some(track_id) && track_id != 0 { .Some(track_id) } else { .None },
+            status: if resolved is .Some(_) { "available" } else { "missing" } })
+    }
+    move plays
+}
+
+priv fn session_cell_width(cell: str) -> u64 {
+    let width = 0u64
+    for _ in std.text.chars(cell) { width += 1 }
+    width
+}
+
+priv fn session_table(rows: Vec<[str; 5]>) -> str {
+    let widths = [0u64; 4]
+    for row in rows {
+        for col in 0..4 {
+            let width = session_cell_width(row[col])
+            if width > widths[col] { widths[col] = width }
+        }
+    }
+    let lines = Vec<str>.new()
+    for row in rows {
+        let line = ""
+        for col in 0..4 {
+            line.push(row[col])
+            line.push(std.text.repeat(" ", widths[col] + 2 - session_cell_width(row[col])))
+        }
+        line.push(row[4])
+        lines.push(move line)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn session_read(root: str, id: i64, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if std.sys.Fs.lstat(root)?.kind != .Dir {
+        fail OperationError { message: "library is not a directory: $root" }
+    }
+    let db: Option<engine_library.Database> = if id > 0 {
+        .Some(engine_library.open_database(std.path.join(root, "Database2/m.db"), false, sqlite_program())?)
+    } else { Option<engine_library.Database>.None }
+    let .Some(history) = history_database(root)? else {
+        if id > 0 { fail OperationError { message: "this library has no play history yet" } }
+        return if json { std.json.encode(SessionList { available: false, sessions: [] }) }
+            else { "This library has no play history yet." }
+    }
+    let rows = session_rows(history, id)?
+    let local = history_local_zone()
+    if id == 0 {
+        let sessions = Vec<SessionSummary>.new()
+        let table = [["ID", "SESSION", "STARTED", "TRACKS", "DRIVE"]].to_vec()
+        for row in rows {
+            let (zone, city) = session_zone(row.timezone, local)
+            let summary = session_summary(row, zone, city)?
+            if !json {
+                table.push(["${summary.id}", summary.title.clone(), session_time(summary.start_time, zone)?,
+                    "${summary.track_count}", summary.drive.clone()])
+            }
+            sessions.push(move summary)
+        }
+        return if json { std.json.encode(SessionList { available: true, sessions: move sessions }) }
+            else if sessions.is_empty() { "No played sessions." } else { session_table(table) }
+    }
+    let .Some(row) = rows.get_cloned(0) else {
+        fail OperationError { message: "this played session is no longer in the history" }
+    }
+    let (zone, city) = session_zone(row.timezone, local)
+    let summary = session_summary(row, zone, city)?
+    let .Some(collection) = db else {
+        fail OperationError { message: "this played session is no longer in the history" }
+    }
+    let entries = session_plays(history, collection, id)?
+    if json {
+        return std.json.encode(SessionDetails {
+            id: summary.id, title: summary.title.clone(), is_titled: summary.is_titled,
+            start_time: summary.start_time, timezone: summary.timezone.clone(), drive: summary.drive.clone(),
+            track_count: summary.track_count, entries: move entries,
+        })
+    }
+    let table = [["#", "PLAYED", "TRACK", "ARTIST", "LIBRARY"]].to_vec()
+    for play in entries {
+        let track = if play.track_id is .Some(track_id) && track_id > 0 { "$track_id" } else { "missing" }
+        table.push(["${play.position}", session_time(play.played_at, zone)?, play.title.clone(), play.artist.clone(), track])
+    }
+    "${summary.title} (${summary.track_count} tracks)\n${session_table(table)}"
+}
