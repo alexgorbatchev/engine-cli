@@ -1,0 +1,101 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct CheckError { code: str, message: str }
+
+@derive(std.Json)
+priv struct DesktopStatus {
+    status: str
+    running: Option<bool>
+    pids: Vec<i64>
+    @std.Json(omit_empty)
+    error: Option<CheckError>
+}
+
+priv fn unknown_desktop() -> DesktopStatus {
+    DesktopStatus { status: "error", running: .None, pids: [], error: .Some(CheckError {
+        code: "process_query_failed", message: "Could not check Engine DJ Desktop. Retry before changing a library.",
+    }) }
+}
+
+priv fn parse_desktop_processes(text: str) -> DesktopStatus {
+    let pids = Vec<i64>.new()
+    let rows = 0u64
+    for row in text.split("\n") {
+        let line = row.trim()
+        if line.is_empty() { continue }
+        let parts = try { line.split_once(" ")? } catch { std.NotFound => return unknown_desktop() }
+        let pid = try { std.text.parse_i64(parts.before)? } catch { std.Malformed { .. } | std.Overflow { .. } => return unknown_desktop() }
+        let name = std.text.ascii_lower_str(parts.after.trim())
+        if pid <= 0 || name.is_empty() { return unknown_desktop() }
+        if name == "engine dj" || name == "engine dj.exe" { pids.push(pid) }
+        rows += 1
+    }
+    if rows == 0 { return unknown_desktop() }
+    pids.sort()
+    DesktopStatus { status: "ok", running: .Some(!pids.is_empty()), pids: move pids, error: .None }
+}
+
+priv fn host_desktop_status() -> DesktopStatus needs { std.sys.Process } {
+    match std.os.target() {
+        .Linux => DesktopStatus { status: "ok", running: .Some(false), pids: [], error: .None },
+        .MacOs => {
+            let cmd = std.sys.command("/bin/ps")
+            cmd.args = ["-axww", "-o", "pid=", "-o", "ucomm="].to_vec()
+            cmd.timeout_ns = 5000000000
+            try {
+                let response = std.sys.run_bytes(cmd, 1048576)?
+                if !(response.status is .Code { code: 0 }) { return unknown_desktop() }
+                parse_desktop_processes(std.text.from_utf8_lossy(response.stdout[..]))
+            } catch { std.sys.IoError { .. } => unknown_desktop() }
+        },
+        _ => unknown_desktop(),
+    }
+}
+
+priv fn require_desktop_closed(status: DesktopStatus) fails { OperationError } {
+    match status.running {
+        .Some(false) => (),
+        .Some(true) => fail OperationError {
+            message: "engine_desktop_running: Close Engine DJ Desktop before changing the library.",
+        },
+        .None => fail OperationError {
+            message: "engine_desktop_unknown: Cannot confirm Engine DJ Desktop is closed. Run system check and retry.",
+        },
+    }
+}
+
+priv fn system_check(json: bool) -> str needs { DesktopProbe, std.sys.Clock } {
+    let status = DesktopProbe.status()
+    if !json { return "engine_desktop: ${desktop_label(status)}" }
+    let platform = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    let time = std.json.encode(std.time.format_rfc3339(std.sys.Clock.wall()))
+    "{\"checked_at\":$time,\"platform\":\"$platform\",\"checks\":{\"engine_desktop\":${std.json.encode(status)}}}"
+}
+
+priv fn desktop_label(status: DesktopStatus) -> str {
+    match status.running {
+        .Some(true) => "running",
+        .Some(false) => "closed",
+        .None => "unknown",
+    }
+}
+
+priv service DesktopProbe default DesktopProbe.Live {
+    fn status() -> DesktopStatus
+}
+
+priv layer DesktopProbe.Live: DesktopProbe needs { std.sys.Process } {
+    fn status() -> DesktopStatus { host_desktop_status() }
+}
+
+priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    provide { DesktopProbe.Live } { run(matches, mode)? }
+}

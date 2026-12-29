@@ -8,7 +8,9 @@ metadata:
   status: current
 ---
 
-Prefer `--json` where a command offers it. `AGENT=1 engine-cli <command...> --help` prints each command's full description, arguments and flags; the references below list command paths, flag types and defaults, and the contracts help leaves out. Paths always refer to the machine running the CLI or API, not a remote browser's filesystem.
+Prefer `--json` where a command offers it. `AGENT=1 engine-cli <command...> --help` prints each command's full description, arguments and flags; the references below list command paths, flag types and defaults, and the contracts help leaves out. Paths always refer to the machine running the CLI or API, not a remote browser's filesystem. The command references below describe the Go release. For a Blood build (`engine-cli --version` includes `-blood`), use the [Blood command reference](https://github.com/alexgorbatchev/engine-cli/blob/port/9830-blood-engine-cli/blood/README.md) and the executable's own help.
+
+## Select the operation
 
 | Goal | Reference |
 | --- | --- |

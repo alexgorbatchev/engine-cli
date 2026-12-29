@@ -1,0 +1,16 @@
+# Resolve the pinned dependencies using the checked-in lock.
+setup:
+    blood --frozen check
+
+check:
+    blood --frozen check
+    blood --frozen lint
+
+test:
+    blood --frozen test --engine native --guard
+
+build output="engine-cli":
+    blood --frozen build -o "{{output}}"
+
+run *args:
+    blood --frozen run -- {{args}}

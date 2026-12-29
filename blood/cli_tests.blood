@@ -1,0 +1,130 @@
+namespace engine_cli
+
+priv layer DesktopProbe.Closed: DesktopProbe {
+    fn status() -> DesktopStatus {
+        DesktopStatus { status: "ok", running: .Some(false), pids: [], error: .None }
+    }
+}
+
+priv layer DesktopProbe.Running: DesktopProbe {
+    fn status() -> DesktopStatus {
+        DesktopStatus { status: "ok", running: .Some(true), pids: [123], error: .None }
+    }
+}
+
+priv layer DesktopProbe.Unavailable: DesktopProbe {
+    fn status() -> DesktopStatus { unknown_desktop() }
+}
+
+test "desktop process parser recognizes macOS name and fails closed on missing or malformed output" {
+    let state = parse_desktop_processes("    7 Engine DJ\n    2 Engine DJ\n  1 launchd\n")
+    assert state.running == .Some(true)
+    assert state.pids == [2i64, 7].to_vec()
+    assert parse_desktop_processes(" 1 launchd\n 27 Engine DJ Helper\n").running == .Some(false)
+    assert parse_desktop_processes("").running == .None
+    assert parse_desktop_processes("not-a-pid Engine DJ\n").running == .None
+}
+
+test "desktop guard refuses both running and unknown status before creating mutation state" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-guard")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(std.path.join(directory, "m.db"))?
+        let id = engine_library.insert_track(db, "../Audio/test.mp3", "test.mp3", .Some("Original"))?
+        let requested = [Field { name: "title", encoded: std.json.encode("Replacement") }].to_vec()
+        provide { DesktopProbe.Running } {
+            assert try { apply_edit(db, root, false, id, requested, false)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
+        }
+        provide { DesktopProbe.Unavailable } {
+            assert try { apply_edit(db, root, false, id, requested, false)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_unknown"), error => fail error }
+        }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        assert engine_library.track_json(db, id)?.contains("Original")
+    }
+}
+
+test "edit snapshots root and Database2 databases before writing and supports read-only undo preview" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-edit")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(std.path.join(directory, "m.db"))?
+        let _ = engine_library.create(std.path.join(directory, "p.db"))?
+        let _ = engine_library.create(temp.join("hm.db")?)?
+        let id = engine_library.insert_track(db, "../Audio/test.mp3", "test.mp3", .Some("Original"))?
+        let requested = [Field { name: "title", encoded: std.json.encode("O'Brien") }].to_vec()
+        let token = apply_edit(db, root, false, id, requested, false)?
+        assert !token.is_empty()
+        assert engine_library.track_json(db, id)?.contains("O'Brien")
+        let backup = temp.join(".engine-cli/backups/blood-$token")?
+        let archived = engine_library.open(std.path.join(backup, "Database2/m.db"), false)?
+        assert engine_library.track_json(archived, id)?.contains("Original")
+        assert std.sys.Fs.exists(std.path.join(backup, "Database2/p.db"))?
+        assert std.sys.Fs.exists(std.path.join(backup, "hm.db"))?
+        let receipt = temp.join(".engine-cli/blood-history/$token.undo")?
+        let preview = undo(db, root, token, true, false, true)?
+        assert preview.contains("\"can_undo\":true")
+        assert !std.sys.Fs.exists(receipt)?
+        assert std.sys.Fs.list(temp.join(".engine-cli/backups")?)?.len() == 1
+        assert undo(db, root, token, false, true, true)?.contains("\"undone\":true")
+        assert engine_library.track_json(db, id)?.contains("Original")
+        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
+        assert undo(db, root, token, true, false, true)?.contains("\"can_undo\":false")
+    }
+}
+
+test "undo refuses newer metadata and rename refuses populated Smartlists" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-conflict")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(std.path.join(directory, "m.db"))?
+        let id = engine_library.insert_track(db, "../Audio/test.mp3", "test.mp3", .Some("Original"))?
+        let playlist = engine_library.create_playlist(db, "Playlist", 0)?
+        let requested = [Field { name: "title", encoded: std.json.encode("Changed") }].to_vec()
+        let token = apply_edit(db, root, false, id, requested, true)?
+        assert !std.sys.Fs.exists(temp.join(".engine-cli/backups")?)?
+        engine_library.transaction(db, "UPDATE Track SET title='Newer' WHERE id=$id;")?
+        assert undo(db, root, token, true, true, true)?.contains("\"can_undo\":false")
+        assert try { undo(db, root, token, false, true, true)?; false }
+            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
+        assert engine_library.track_json(db, id)?.contains("Newer")
+        engine_library.transaction(db, "CREATE TABLE IF NOT EXISTS Smartlist (listUuid TEXT); INSERT INTO Smartlist(listUuid) VALUES ('fixture');")?
+        assert try { rename_playlist(db, root, playlist, "Different", true, false)?; false }
+            catch { OperationError { message } => message.contains("Smartlists"), error => fail error }
+        assert playlist_title(db, playlist)?.get()?.title == .Some("Playlist")
+    }
+}
+
+test "saved cue inspection reads the native database with the DJTools codec" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-cues")?
+        defer std.r#test.TempDir.close(move temp)?
+        let db = engine_library.create(temp.join("m.db")?)?
+        let id = engine_library.insert_track(db, "../Audio/test.mp3", "test.mp3", .Some("Original"))?
+        let beat = djtools.encode_unset_beat_data(48000.0, 96000.0)?
+        let markers = djtools.encode_saved_markers(djtools.SavedMarkers {
+            sample_rate: 48000.0, sample_limit: 96000.0, main_cue: .None,
+            hot_cues: [djtools.HotCue { position: 2, offset: 0.5, name: "Cue B", color: "#112233" }].to_vec(),
+            loops: [djtools.Loop { position: 1, start: 0.5, end: 1.0, name: "Loop", color: "#223344", locked: false }].to_vec(),
+        })?
+        let empty = std.json.decode<SavedCues>(inspect_cues(db, id, true)?)?
+        assert empty.revision.is_none() && empty.cues.is_empty()
+        engine_library.set_performance(db, id, .BeatData, .Some(beat))?
+        engine_library.set_performance(db, id, .QuickCues, .Some(markers.quick_cues))?
+        engine_library.set_performance(db, id, .Loops, .Some(markers.loops))?
+        let saved = std.json.decode<SavedCues>(inspect_cues(db, id, true)?)?
+        assert saved.revision.unwrap_or("").len == 64
+        assert saved.cues[0].slot == 2 && saved.cues[0].position == 0.5
+        assert saved.loops[0].slot == 1 && saved.loops[0].end == 1.0
+    }
+}

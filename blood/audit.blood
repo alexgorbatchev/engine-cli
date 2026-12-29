@@ -1,0 +1,115 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct AuditTrack {
+    id: i64
+    path: Option<str>
+    fileBytes: Option<i64>
+    missing_art: Option<i64>
+}
+
+@derive(std.Json, Copy)
+priv struct Orphan { id: i64, listId: i64, trackId: i64 }
+
+@derive(std.Json)
+priv struct Issue {
+    r#type: str
+    @std.Json(omit_empty)
+    trackId: Option<i64> = .None
+    @std.Json(omit_empty)
+    playlistId: Option<i64> = .None
+    @std.Json(omit_empty)
+    path: Option<str> = .None
+    description: str
+}
+
+@derive(std.Json)
+priv struct Audit {
+    totalTracks: u64
+    totalPlaylists: u64
+    missingOnDiskCount: u64
+    bytesMismatchCount: u64
+    missingArtCount: u64
+    orphanedCount: u64
+    emptyPlaylistCount: u64
+    issues: Option<Vec<Issue>>
+    isHealthy: bool
+}
+
+priv fn verify_library(db: engine_library.Database, library: str, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let tracks = std.json.decode<Vec<AuditTrack>>(engine_library.query_json(db,
+        "SELECT t.id,t.path,t.fileBytes,
+            CASE WHEN t.albumArtId>0 AND a.id IS NULL THEN t.albumArtId END AS missing_art
+         FROM Track t LEFT JOIN AlbumArt a ON a.id=t.albumArtId ORDER BY t.id;")?)?
+    let playlists = std.json.decode<Vec<PlaylistTitle>>(engine_library.query_json(db,
+        "SELECT id,title,COALESCE(parentListId,0) AS parentId FROM Playlist ORDER BY id;")?)?
+    let orphans = std.json.decode<Vec<Orphan>>(engine_library.query_json(db,
+        "SELECT e.id,e.listId,e.trackId FROM PlaylistEntity e
+         WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.originTrackId=e.trackId
+             AND t.originDatabaseUuid=e.databaseUuid) ORDER BY e.id;")?)?
+    let issues = Vec<Issue>.new()
+    let missing = 0u64
+    let mismatch = 0u64
+    let artwork = 0u64
+    let empty = 0u64
+    for track in tracks {
+        let path = track.path.clone().unwrap_or("")
+        let absolute = std.path.normalize(std.path.join(library, path))
+        let size: Option<u64> = try {
+            let real = std.sys.Fs.resolve(absolute)?
+            .Some(std.sys.Fs.lstat(real)?.len)
+        } catch { std.sys.IoError { .. } => .None }
+        let id = track.id
+        let display = cli_command_kit.display_message(absolute)
+        let expected = track.fileBytes.unwrap_or(0)
+        let expected_bytes = if expected > 0 { expected.to_u64() } else { 0 }
+        match size {
+            .None => {
+                missing += 1
+                issues.push(Issue { r#type: "missing_on_disk", trackId: .Some(id), path: if path == "" { .None } else { .Some(path.clone()) },
+                    description: "Track ID $id not found on disk at $display" })
+            },
+            .Some(bytes) if expected_bytes > 0 && bytes != expected_bytes => {
+                mismatch += 1
+                issues.push(Issue { r#type: "file_bytes_mismatch", trackId: .Some(id), path: if path == "" { .None } else { .Some(path.clone()) },
+                    description: "Track ID $id fileBytes mismatch (DB: $expected, Disk: $bytes bytes)" })
+            },
+            _ => (),
+        }
+        if track.missing_art is .Some(art) {
+            artwork += 1
+            issues.push(Issue { r#type: "missing_album_art", trackId: .Some(id),
+                description: "Track ID $id references missing AlbumArt ID $art" })
+        }
+    }
+    for orphan in orphans {
+        let id = orphan.id
+        let list = orphan.listId
+        let origin = orphan.trackId
+        issues.push(Issue { r#type: "orphaned_entity", trackId: .Some(origin), playlistId: .Some(list),
+            description: "PlaylistEntity $id in playlist $list references an unresolved track origin (ID $origin)" })
+    }
+    for playlist in playlists {
+        if local_ids(db, playlist.id)?.is_empty() {
+            empty += 1
+            let title = std.json.encode(playlist.title.clone().unwrap_or(""))
+            let id = playlist.id
+            issues.push(Issue { r#type: "empty_playlist", playlistId: .Some(id),
+                description: "Playlist $title (ID $id) contains 0 tracks" })
+        }
+    }
+    let healthy = issues.is_empty()
+    if json {
+        return std.json.encode(Audit { totalTracks: tracks.len(), totalPlaylists: playlists.len(),
+            missingOnDiskCount: missing, bytesMismatchCount: mismatch, missingArtCount: artwork,
+            orphanedCount: orphans.len(), emptyPlaylistCount: empty,
+            issues: if healthy { .None } else { .Some(move issues) }, isHealthy: healthy })
+    }
+    let lines = ["Tracks: ${tracks.len()}  Playlists: ${playlists.len()}", "Missing audio: $missing",
+        "File size mismatches: $mismatch", "Missing artwork: $artwork",
+        "Unresolved memberships: ${orphans.len()}", "Empty playlists: $empty"].to_vec()
+    for issue in issues { lines.push(issue.description.clone()) }
+    std.text.join(lines, "\n")
+}

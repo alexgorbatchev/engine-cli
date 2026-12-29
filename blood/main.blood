@@ -1,0 +1,193 @@
+namespace engine_cli
+
+@derive(Show)
+priv struct OperationError { message: str }
+
+priv fn spec() -> cli.Spec {
+    let tree = cli.with_version(cli.root("engine-cli", "Inspect and maintain an Engine DJ collection"), "0.1.0-blood")
+    let _ = cli.default_sub(mut tree, cli.ROOT_CMD, "")
+    option(mut tree, cli.ROOT_CMD, "lib-dir", "l", "Engine Library directory")
+    flag(mut tree, cli.ROOT_CMD, "no-backup", "Skip the automatic snapshot before an edit")
+    let playlist = cli.sub(mut tree, cli.ROOT_CMD, "playlist", "Browse and edit playlists")
+    let _ = cli.sub(mut tree, playlist, "list", "Show the saved playlist hierarchy and track counts")
+    let inspect_playlist = cli.sub(mut tree, playlist, "inspect", "Read playlists and tracks in saved order")
+    operands(mut tree, inspect_playlist, "id", "ID", .Many)
+    let rename = cli.sub(mut tree, playlist, "rename", "Rename a playlist or folder")
+    operands(mut tree, rename, "id", "ID", .One)
+    operands(mut tree, rename, "title", "NAME", .One)
+    let track = cli.sub(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
+    let inspect_track = cli.sub(mut tree, track, "inspect", "Read details for one or more track IDs")
+    operands(mut tree, inspect_track, "id", "ID", .Many)
+    let cue = cli.sub(mut tree, track, "cue", "Read native saved performance markers")
+    let inspect_cue = cli.sub(mut tree, cue, "inspect", "Read saved hot cues and loops")
+    operands(mut tree, inspect_cue, "id", "ID", .One)
+    let update = cli.sub(mut tree, track, "update", "Update collection metadata without writing audio")
+    operands(mut tree, update, "id", "ID", .One)
+    for field in track_fields() {
+        option(mut tree, update, field, "", "Set $field")
+    }
+    let library = cli.sub(mut tree, cli.ROOT_CMD, "library", "Check and recover collection data")
+    let verify = cli.sub(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
+    let history = cli.sub(mut tree, library, "history", "List recorded changes")
+    let undo = cli.sub(mut tree, library, "undo", "Revert a recorded metadata or playlist change")
+    operands(mut tree, undo, "history-id", "HISTORY-ID", .One)
+    flag(mut tree, undo, "dry-run", "Check whether the change can be reverted")
+    let system = cli.sub(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
+    let check = cli.sub(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
+    option(mut tree, check, "checks", "", "Runtime check to run (engine_desktop)")
+    for command in [inspect_playlist, rename, inspect_track, inspect_cue, update, verify, history, undo, check] {
+        flag(mut tree, command, "json", "Print structured results")
+    }
+    tree
+}
+
+priv fn option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, short: str, help: str) {
+    let _ = cli.arg(mut tree, cmd, name.clone(), .Maybe, cli.Attrs {
+        role: .Option { short: short.clone(), long: name.clone(), value_name: "VALUE", last_wins: true },
+        help: help.clone(),
+    })
+}
+
+priv fn flag(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str) {
+    let _ = cli.arg(mut tree, cmd, name.clone(), .Toggle, cli.Attrs {
+        role: .Flag { long: name.clone() },
+        help: help.clone(),
+    })
+}
+
+priv fn operands(mut tree: cli.Spec, cmd: cli.CmdId, name: str, label: str, count: cli.Kind) {
+    let _ = cli.arg(mut tree, cmd, name.clone(), count, cli.Attrs {
+        role: .Positional { value_name: label.clone() },
+    })
+}
+
+priv fn value(matches: cli.Matches, cmd: cli.CmdId, name: str) -> str {
+    cli.texts(matches, cmd, name).get_cloned(0) ?? ""
+}
+
+priv fn enabled(matches: cli.Matches, cmd: cli.CmdId, name: str) -> bool {
+    value(matches, cmd, name) == "true"
+}
+
+priv fn id_from(text: str) -> i64 fails { OperationError } {
+    let id = try { std.text.parse_i64(text)? } catch {
+        _ => fail OperationError { message: "Use positive numeric IDs: ${std.json.encode(text)}" },
+    }
+    if id <= 0 { fail OperationError { message: "IDs must be positive integers" } }
+    id
+}
+
+priv fn ids_from(args: Vec<str>) -> Vec<i64> fails { OperationError } {
+    if args.is_empty() || args.len() > 500 {
+        fail OperationError { message: "Provide between 1 and 500 IDs" }
+    }
+    let ids = Vec<i64>.new()
+    for arg in args { ids.push(id_from(arg)?) }
+    move ids
+}
+
+priv fn library_path(matches: cli.Matches) -> str needs { std.sys.Env, std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let explicit = value(matches, cli.ROOT_CMD, "lib-dir")
+    if !explicit.is_empty() { return std.sys.Fs.resolve(explicit)? }
+    let .Some(home) = std.sys.home_dir() else {
+        fail OperationError { message: "Select an Engine library with --lib-dir" }
+    }
+    std.sys.Fs.resolve(std.path.join(home, "Music/Engine Library"))?
+}
+
+priv fn open_collection(root: str, writable: bool) -> engine_library.Database
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let directory = std.path.join(root, "Database2")
+    if std.sys.Fs.lstat(directory)?.kind != .Dir {
+        fail OperationError { message: "Expected a Database2 directory inside the selected library" }
+    }
+    let sqlite = std.sys.Env.var("ENGINE_CLI_SQLITE") ?? "sqlite3"
+    engine_library.open(std.path.join(directory, "m.db"), writable, sqlite)?
+}
+
+priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    let group = cli.chosen(matches, cli.ROOT_CMD)
+    let command = cli.chosen(matches, group)
+    let domain = matches.spec.command_name(group)
+    let action = matches.spec.command_name(command)
+    let json = enabled(matches, command, "json")
+    if domain == "system" && action == "check" {
+        let checks = value(matches, command, "checks")
+        if !checks.is_empty() && checks != "engine_desktop" {
+            fail OperationError { message: "Supported runtime check: engine_desktop" }
+        }
+        return system_check(json)
+    }
+    if action == "" || action == domain {
+        fail OperationError { message: "Choose a command with --help" }
+    }
+    let library = library_path(matches)?
+    let db = open_collection(library, false)?
+    let no_backup = enabled(matches, cli.ROOT_CMD, "no-backup")
+    match (domain, action) {
+        ("playlist", "list") => playlist_tree(db, mode)?,
+        ("playlist", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, true, json)?,
+        ("track", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, false, json)?,
+        ("playlist", "rename") => rename_playlist(db, library, id_from(value(matches, command, "id"))?,
+            value(matches, command, "title"), no_backup, json)?,
+        ("track", "cue") => {
+            let leaf = cli.chosen(matches, command)
+            if matches.spec.command_name(leaf) != "inspect" {
+                fail OperationError { message: "Choose track cue inspect with an ID" }
+            }
+            inspect_cues(db, id_from(value(matches, leaf, "id"))?, enabled(matches, leaf, "json"))?
+        },
+        ("track", "update") => update_track(db, library, id_from(value(matches, command, "id"))?,
+            track_changes(matches, command)?, no_backup, json)?,
+        ("library", "verify") => verify_library(db, library, json)?,
+        ("library", "history") => history_list(db, library, json)?,
+        ("library", "undo") => undo(db, library, value(matches, command, "history-id"),
+            enabled(matches, command, "dry-run"), no_backup, json)?,
+        _ => fail OperationError { message: "Choose a command with --help" },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let mode = cli_command_kit.mode_from_env()
+    let help = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
+    let response = try {
+        let app = cli_command_kit.setup(spec(), cli_command_kit.Options {
+            skill: .Some(cli_command_kit.SkillSource { repository: "alexgorbatchev/engine-cli", branch: "port/9830-blood-engine-cli" }),
+        })?
+        let action = cli_command_kit.parse_env(app, mode, help)
+        let routed = match move action {
+            .Domain { matches } if matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD)).is_empty() =>
+                cli_command_kit.parse(app, ["--help"].to_vec(), mode, help),
+            other => move other,
+        }
+        match move routed {
+            .Print { response } => response,
+            .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
+            .Domain { matches } => {
+                let result = run_live(matches, mode)?
+                cli_command_kit.success("$result\n")
+            },
+        }
+    } catch {
+        OperationError { message } => cli_command_kit.failure(mode, message),
+        cli_command_kit.SetupError { message } => cli_command_kit.failure(mode, message),
+        std.sys.IoError { kind, path } => cli_command_kit.failure(mode, cli_command_kit.display_message("$path: ${kind.message()}")),
+        engine_library.Error.Invalid { message } => cli_command_kit.failure(mode, message),
+        engine_library.Error.Sqlite { message } => cli_command_kit.failure(mode, cli_command_kit.display_message(message)),
+        engine_library.Error.Collision { path } => cli_command_kit.failure(mode, cli_command_kit.display_message("Already exists: $path")),
+        engine_library.Error.Cleanup { path, published, operation, cleanup } =>
+            cli_command_kit.failure(mode, cli_command_kit.display_message("$operation: cleanup failed (published: $published) at $path: $cleanup")),
+        djtools.Error.Invalid { message } => cli_command_kit.failure(mode, message),
+        std.json.Bad { at, .. } => cli_command_kit.failure(mode, "Invalid collection JSON at byte $at"),
+        std.Malformed { at } => cli_command_kit.failure(mode, "Invalid data at byte $at"),
+    }
+    try { cli_command_kit.write(response)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(cli_command_kit.display_message("$path: ${kind.message()}"))
+            1
+        },
+    }
+}

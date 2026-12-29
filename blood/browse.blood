@@ -1,0 +1,134 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct DataRow { data: str }
+
+@derive(std.Json)
+priv struct TrackSummary { id: i64, title: Option<str>, artist: Option<str>, length: Option<i64> }
+
+@derive(std.Json)
+priv struct PlaylistTitle { id: i64, title: Option<str>, parentId: i64 }
+
+priv fn playlist_title(db: engine_library.Database, id: i64) -> Option<PlaylistTitle>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = engine_library.query_json(db, "SELECT id,title,COALESCE(parentListId,0) AS parentId FROM Playlist WHERE id=$id;")?
+    std.json.decode<Vec<PlaylistTitle>>(rows)?.get_cloned(0)
+}
+
+// Shape the native fields for the CLI's public JSON contract. Keep ORDER BY on the
+// membership projection separate from native playlist playback order.
+priv fn track_projection(path_expression: str) -> str {
+    "json_object(
+        'id',t.id,'title',t.title,'artist',t.artist,'album',t.album,'genre',t.genre,
+        'comment',t.comment,'label',t.label,'composer',t.composer,'remixer',t.remixer,
+        'path',$path_expression,'filename',t.filename,'fileType',t.fileType,'fileBytes',t.fileBytes,
+        'bitrate',t.bitrate,'length',t.length,'playOrder',t.playOrder,'year',t.year,
+        'bpm',t.bpm,'bpmAnalyzed',t.bpmAnalyzed,'key',t.key,'rating',t.rating,
+        'ratingStars',min(5,max(0,COALESCE(t.rating,0)/20)),
+        'albumArt',t.albumArt,'albumArtId',t.albumArtId,'albumArtSourceHash',t.albumArtSourceHash,
+        'hasArtwork',json(iif(COALESCE(t.albumArtId,0)>0 AND EXISTS(
+            SELECT 1 FROM AlbumArt a WHERE a.id=t.albumArtId AND length(a.albumArt)>0),'true','false')),
+        'isAnalyzed',json(CASE WHEN t.isAnalyzed IS NULL THEN 'null' WHEN t.isAnalyzed THEN 'true' ELSE 'false' END),
+        'isAvailable',json(CASE WHEN t.isAvailable IS NULL THEN 'null' WHEN t.isAvailable THEN 'true' ELSE 'false' END),
+        'lastEditTime',CAST(t.lastEditTime AS TEXT),'lastPlayed',NULL,'playCount',NULL,
+        'playlistIds',json((SELECT json_group_array(p.listId) FROM (
+            SELECT DISTINCT e.listId FROM PlaylistEntity e JOIN Playlist l ON l.id=e.listId
+            WHERE e.trackId=t.originTrackId AND e.databaseUuid=t.originDatabaseUuid ORDER BY e.listId) p)))"
+}
+
+priv fn projected_tracks(db: engine_library.Database, ids: Vec<i64>) -> Map<i64, str>
+    needs { std.sys.Process, std.sys.Env } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let tracks = Map<i64, str>.new()
+    if ids.is_empty() { return move tracks }
+    let path = if std.sys.home_dir() is .Some(home) {
+        let literal = engine_library.sql_text(home)
+        "CASE WHEN t.path=$literal THEN '~' WHEN substr(t.path,1,length($literal)+1)=$literal||'/'
+            THEN '~'||substr(t.path,length($literal)+1) ELSE t.path END"
+    } else { "t.path" }
+    let ids_json = engine_library.sql_text(std.json.encode(ids))
+    let rows = engine_library.query_json(db,
+        "SELECT ${track_projection(path)} AS data FROM Track t WHERE t.id IN (SELECT value FROM json_each($ids_json));")?
+    for row in std.json.decode<Vec<DataRow>>(rows)? {
+        let summary = std.json.decode<TrackSummary>(row.data)?
+        tracks.insert(summary.id, row.data.clone())
+    }
+    move tracks
+}
+
+priv fn local_ids(db: engine_library.Database, playlist: i64) -> Vec<i64>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let ids = Vec<i64>.new()
+    for member in engine_library.memberships(db, playlist)? {
+        if member.local_track_id is .Some(track) { ids.push(track) }
+    }
+    move ids
+}
+
+priv fn playlist_tree(db: engine_library.Database, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let lines = ["Collection"].to_vec()
+    tree_children(db, 0, mode, "", 0, mut lines)?
+    std.text.join(lines, "\n")
+}
+
+priv fn tree_children(db: engine_library.Database, parent: i64, mode: cli_command_kit.Mode,
+        prefix: str, depth: u64, mut lines: Vec<str>)
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    if depth > 128 { fail OperationError { message: "Playlist hierarchy exceeds 128 levels" } }
+    let rows = engine_library.playlists(db, parent)?
+    for index in 0..rows.len() {
+        let entry = rows[index]
+        let last = index + 1 == rows.len()
+        let count = local_ids(db, entry.id)?.len()
+        let title = entry.title.clone().unwrap_or("")
+        let arm = if mode == .Agent { "- " } else if last { "└── " } else { "├── " }
+        lines.push("$prefix$arm$title [id:${entry.id} tracks:$count]")
+        let continuation = if mode == .Agent { "  " } else if last { "    " } else { "│   " }
+        tree_children(db, entry.id, mode, "$prefix$continuation", depth + 1, mut lines)?
+    }
+}
+
+priv fn inspect(db: engine_library.Database, ids: Vec<i64>, playlist: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Env } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let items = Vec<str>.new()
+    let text = Vec<str>.new()
+    let kind = if playlist { "playlist" } else { "track" }
+    let tracks = if playlist { Map<i64, str>.new() } else { projected_tracks(db, ids)? }
+    for id in ids {
+        let record = if playlist { details_playlist(db, id, mut text)? } else {
+            let item = tracks.get_cloned(id) ?? ""
+            if !item.is_empty() {
+                let track = std.json.decode<TrackSummary>(item)?
+                text.push("track: $id title: ${track.title.unwrap_or("<nil>")}")
+            }
+            item
+        }
+        if record.is_empty() {
+            items.push("{\"id\":$id,\"data\":null,\"error\":{\"code\":\"not_found\",\"message\":\"$kind $id is not in this library\"}}")
+            text.push("$kind: $id error: not_found")
+        } else {
+            items.push("{\"id\":$id,\"data\":$record}")
+        }
+    }
+    if json { "{\"items\":[${std.text.join(items, ",")}]}" } else { std.text.join(text, "\n") }
+}
+
+priv fn details_playlist(db: engine_library.Database, id: i64, mut text: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Env } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let .Some(playlist) = playlist_title(db, id)? else { return "" }
+    let title = playlist.title.unwrap_or("")
+    text.push("playlist: $id title: $title")
+    let ids = local_ids(db, id)?
+    let tracks = projected_tracks(db, ids)?
+    let ordered = Vec<str>.new()
+    let duration = 0i64
+    for track_id in ids {
+        let item = tracks.get_cloned(track_id) ?? ""
+        if item.is_empty() { continue }
+        ordered.push(item.clone())
+        let track = std.json.decode<TrackSummary>(item)?
+        duration += track.length.unwrap_or(0)
+        text.push("  track: $track_id artist: ${track.artist.unwrap_or("<nil>")} title: ${track.title.unwrap_or("<nil>")}")
+    }
+    "{\"id\":$id,\"parentId\":${playlist.parentId},\"title\":${std.json.encode(title)},\"trackCount\":${ordered.len()},\"totalDurationSeconds\":$duration,\"tracks\":[${std.text.join(ordered, ",")}]}"
+}

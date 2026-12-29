@@ -1,0 +1,114 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct CueStorage {
+    origin: Option<str>
+    origin_id: Option<i64>
+    path: str
+    filename: str
+    has_row: i64
+    beat: Option<str>
+    cues: Option<str>
+    loops: Option<str>
+    track: Option<str>
+}
+
+@derive(std.Json)
+priv struct Cue {
+    slot: i64
+    name: str
+    color: str
+    position: f64
+}
+
+@derive(std.Json)
+priv struct SavedLoop {
+    slot: i64
+    name: str
+    color: str
+    start: f64
+    end: f64
+}
+
+@derive(std.Json)
+priv struct SavedCues {
+    track_id: i64
+    @std.Json(omit_empty)
+    revision: Option<str>
+    cues: Vec<Cue>
+    loops: Vec<SavedLoop>
+}
+
+priv fn cue_storage(db: engine_library.Database, id: i64, has_table: bool) -> CueStorage
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let columns = if has_table {
+        "(p.trackId IS NOT NULL) AS has_row,
+        CASE WHEN p.beatData IS NOT NULL THEN hex(p.beatData) END AS beat,
+        CASE WHEN p.quickCues IS NOT NULL THEN hex(p.quickCues) END AS cues,
+        CASE WHEN p.loops IS NOT NULL THEN hex(p.loops) END AS loops,
+        CASE WHEN p.trackData IS NOT NULL THEN hex(p.trackData) END AS track"
+    } else { "0 AS has_row, NULL AS beat, NULL AS cues, NULL AS loops, NULL AS track" }
+    let join = if has_table { "LEFT JOIN PerformanceData p ON p.trackId=t.id" } else { "" }
+    let rows = std.json.decode<Vec<CueStorage>>(engine_library.query_json(db, "
+        SELECT t.originDatabaseUuid AS origin,t.originTrackId AS origin_id,
+            COALESCE(t.path,'') AS path,COALESCE(t.filename,'') AS filename, $columns
+        FROM Track t $join WHERE t.id=$id;")?)?
+    let .Some(row) = rows.get_cloned(0) else { fail OperationError { message: "No track with ID $id" } }
+    move row
+}
+
+priv fn blob(hex: Option<str>) -> Option<Vec<u8>> fails { std.Malformed } {
+    if hex is .Some(value) { .Some(std.enc.hex_decode_vec(value)?) } else { .None }
+}
+
+priv fn revision_field(mut buffer: std.bytes.Bytes, data: [u8], present: bool) {
+    buffer.push_byte(if present { 1 } else { 0 })
+    buffer.push_u64_be(data.len)
+    buffer.push_bytes(data)
+}
+
+priv fn inspect_cues(db: engine_library.Database, id: i64, json: bool) -> str
+    needs { std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
+    let has_table = engine_library.query_json(db,
+        "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='PerformanceData';")? != "[]"
+    let row = cue_storage(db, id, has_table)?
+    let origin = row.origin ?? ""
+    let origin_id = row.origin_id ?? 0
+    if origin.is_empty() || origin_id <= 0 { fail OperationError { message: "The track has no Engine origin identity" } }
+    let beat = blob(row.beat)?.unwrap_or(Vec<u8>.new())
+    let cues = blob(row.cues)?.unwrap_or(Vec<u8>.new())
+    let loops = blob(row.loops)?.unwrap_or(Vec<u8>.new())
+    let saved = djtools.decode_saved_performance(beat[..], cues[..], loops[..])?
+    let revision: Option<str> = if beat.is_empty() { .None } else {
+        let track = blob(row.track)?.unwrap_or(Vec<u8>.new())
+        let revision_data = std.bytes.Bytes.new()
+        revision_data.push_u64_be(id.to_u64())
+        revision_data.push_u64_be(origin_id.to_u64())
+        revision_data.push_byte(if has_table { 1 } else { 0 })
+        revision_data.push_byte(if row.has_row == 1 { 1 } else { 0 })
+        revision_field(mut revision_data, std.bytes.of_str(origin)[..], true)
+        revision_field(mut revision_data, std.bytes.of_str(row.path)[..], true)
+        revision_field(mut revision_data, std.bytes.of_str(row.filename)[..], true)
+        revision_field(mut revision_data, beat[..], !row.beat.is_none())
+        revision_field(mut revision_data, cues[..], !row.cues.is_none())
+        revision_field(mut revision_data, loops[..], !row.loops.is_none())
+        revision_field(mut revision_data, track[..], !row.track.is_none())
+        revision_field(mut revision_data, [], true)
+        .Some(std.enc.hex_32(std.crypto.sha256(revision_data.view_of())))
+    }
+    let hot_cues = Vec<Cue>.new()
+    let saved_loops = Vec<SavedLoop>.new()
+    let lines = ["Track $id"].to_vec()
+    for marker in saved.hot_cues {
+        hot_cues.push(Cue { slot: marker.position, name: marker.name.clone(), color: marker.color.clone(), position: marker.offset })
+        lines.push("Cue ${marker.position}: ${marker.offset}s ${std.json.encode(marker.name)} ${marker.color}")
+    }
+    for marker in saved.loops {
+        saved_loops.push(SavedLoop { slot: marker.position, name: marker.name.clone(), color: marker.color.clone(), start: marker.start, end: marker.end })
+        lines.push("Loop ${marker.position}: ${marker.start}s to ${marker.end}s ${std.json.encode(marker.name)}")
+    }
+    if json { return std.json.encode(SavedCues { track_id: id, revision, cues: move hot_cues, loops: move saved_loops }) }
+    if lines.len() == 1 { lines.push("No saved cues or loops.") }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,63 @@
+# Engine CLI in Blood
+
+This review build is based on Engine CLI v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`. It runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
+
+## Build
+
+Use Blood 0.0.25 and a SQLite executable with JSON output and `-safe` mode. Set `ENGINE_CLI_SQLITE` to an absolute path to select a specific SQLite build. The tested SQLite version is 3.55.0 on macOS arm64.
+
+```sh
+cd blood
+just setup
+just check
+just test
+just build
+./engine-cli --help
+```
+
+## Commands
+
+| Command | Supported behavior and differences from v2.12.2 |
+| --- | --- |
+| `playlist list` | Lists the saved hierarchy in sibling order. Agent mode gives an indented plain-text list. |
+| `playlist inspect ID...` | Reads up to 500 positive numeric IDs in request order. JSON preserves unresolved membership entries and saved member order. |
+| `playlist rename ID NAME` | Renames a playlist or folder and keeps its links. Refuses any collection with saved Smartlists because their stored paths may need to change. |
+| `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
+| `track update ID` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. |
+| `track cue inspect ID` | Reads native hot cues and loops through DJTools. Returns the Go-compatible revision when stored beat data exists. The media-derived revision fallback and cue writes are unavailable. |
+| `library verify` | Read-only checks for missing files, size mismatches, missing album art records, unresolved origins and empty playlists. |
+| `library history` | Lists Blood's own durable receipts. Go edits and Go history formats are outside this command. |
+| `library undo HISTORY-ID` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to check the receipt without making changes. An explicit ID is required. |
+| `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
+| `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh and Fish. The skill links to this reference for the Blood build. |
+
+Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. The edit result adds an `undo_id`. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. This build emits no progress events. It supports numeric selectors in the chosen library. Opaque library references, path selectors, PowerShell completion, Go's `--progress-json` and global state flags are unavailable.
+
+## Write safety
+
+Close Engine DJ Desktop before applying a write. The CLI checks again before snapshotting and committing. An unknown status blocks writes. Apply obtains a per-library Blood edit lock and uses SQLite to compare the database identity, entity identity and recorded values in the write transaction. Desktop and other tools do not share this advisory lock. While evaluating the build, keep other writers closed.
+
+Each edit creates a safety snapshot under `.engine-cli/backups/blood-<ID>/`. The snapshot uses SQLite online backups for `Database2/*.db` and root-level `*.db` files. It publishes after all database copies pass checks. The databases are copied individually and artwork is outside the snapshot. `--no-backup` skips the copies and retains Desktop protection and receipts. The CLI writes a durable receipt before committing; history compares it against the database to report the resulting state. An interrupted undo can have an `undo_pending` or `conflict` status and requires inspection before further edits. History and snapshots are preview formats. Restoration, forced undo, and automatic reconciliation with other writers are unavailable.
+
+Runtime checks exercised the actual released Go executable and the Blood build on synthetic SQLite data. Guarded native tests exercise Desktop refusal, snapshot copies and undo, conflicts, and DJTools-backed cue reads. The native Blood 0.0.25 runner provides no statement coverage report. The Go repository's native coverage threshold and Desktop compatibility remain unverified for the port.
+
+## Released commands still missing
+
+The following are v2.12.2 command paths outside the Blood command tree. They require additional standalone library operations or application workflows.
+
+| Area | Command paths relative to the area |
+| --- | --- |
+| `ai` | `inspect`, `list` |
+| `api` | `serve` |
+| `completion` | `powershell` |
+| `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
+| `library` | `backup`, `create`, `delete`, `discover`, `entity list`, `fixture capture`, `media aggregate`, `move`, `preferences list`, `preferences update`, `prune`, `refresh`, `register`, `restore`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
+| `migrate` | `export`, `import` |
+| `mix` | `candidates`, `fetch`, `inspect` |
+| `playlist` | `create`, `export`, `import`, `move`, `reorder`, `rm`, `track add`, `track move`, `track rm` |
+| `session` | `import`, `inspect`, `list` |
+| `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
+| `tag` | `category create`, `category delete`, `category list`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |
+| `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |
+| `tools` | `dependencies install`, `dependencies update`, `inspect` |
+| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `batch capitalize`, `batch find-replace`, `batch update`, `candidates`, `color inspect`, `color list`, `color reconcile`, `color update`, `cue clear`, `cue set`, `custom-tags batch-inspect`, `custom-tags batch-update`, `custom-tags inspect`, `custom-tags list`, `custom-tags update`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `grid update`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |

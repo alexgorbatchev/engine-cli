@@ -1,0 +1,398 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct Field {
+    name: str
+    // SQLite JSON scalar, encoded again as a SQL text literal before binding.
+    encoded: str
+}
+
+@derive(std.Json)
+priv struct Edit {
+    version: i64
+    history_id: str
+    library_uuid: str
+    created_at: str
+    playlist: bool
+    id: i64
+    identity: str
+    before: Vec<Field>
+    after: Vec<Field>
+}
+
+@derive(std.Json)
+priv struct LibraryIdentity { uuid: str }
+
+priv fn track_fields() -> Vec<str> {
+    ["title", "artist", "album", "genre", "comment", "label", "composer", "remixer", "year", "rating", "key"].to_vec()
+}
+
+priv fn track_changes(matches: cli.Matches, cmd: cli.CmdId) -> Vec<Field> fails { OperationError } {
+    let fields = Vec<Field>.new()
+    for name in track_fields() {
+        let .Some(text) = cli.texts(matches, cmd, name).get_cloned(0) else { continue }
+        let encoded = if name == "year" || name == "rating" {
+            let maximum = if name == "rating" { 5 } else { 9999 }
+            let number = try { std.text.parse_i64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1 }
+            if number < 0 || number > maximum {
+                fail OperationError { message: "Set $name to a whole number from 0 to $maximum" }
+            }
+            std.json.encode(if name == "rating" { number * 20 } else { number })
+        } else if name == "key" {
+            let .Some(key) = djtools.parse_key(text) else {
+                fail OperationError { message: "Use a musical key such as Am, 8A, or none" }
+            }
+            if key == djtools.KEY_NONE { "null" } else { std.json.encode(key) }
+        } else {
+            if name == "title" && text.trim().is_empty() {
+                fail OperationError { message: "Track title must not be empty" }
+            }
+            std.json.encode(text)
+        }
+        fields.push(Field { name: name.clone(), encoded })
+    }
+    if fields.is_empty() { fail OperationError { message: "Choose at least one field to update" } }
+    move fields
+}
+
+priv fn table_name(playlist: bool) -> str { if playlist { "Playlist" } else { "Track" } }
+
+priv fn identity_expression(playlist: bool) -> str {
+    if playlist { "json_array(parentListId,isPersisted)" } else { "json_array(originTrackId,originDatabaseUuid)" }
+}
+
+priv fn database_identity(db: engine_library.Database) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let rows = std.json.decode<Vec<LibraryIdentity>>(engine_library.query_json(db, "SELECT uuid FROM Information WHERE id=1;")?)?
+    if rows.is_empty() || rows[0].uuid.is_empty() {
+        fail OperationError { message: "The collection has no Engine database UUID" }
+    }
+    rows[0].uuid.clone()
+}
+
+priv fn read_field(db: engine_library.Database, playlist: bool, id: i64, expression: str) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let rows = std.json.decode<Vec<DataRow>>(engine_library.query_json(db,
+        "SELECT $expression AS data FROM ${table_name(playlist)} WHERE id=$id;")?)?
+    if rows.is_empty() { fail OperationError { message: "No ${std.text.ascii_lower_str(table_name(playlist))} with ID $id" } }
+    rows[0].data.clone()
+}
+
+priv fn real_directory(path: str, create: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, path: error_path } => {
+            if kind != .NotFound { fail std.sys.io(kind, error_path) }
+            if !create { return false }
+            try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+                std.sys.IoError { kind: creation, path: failed } => {
+                    if creation != .Exists { fail std.sys.io(creation, failed) }
+                },
+            }
+            std.sys.Fs.lstat(path)?
+        },
+    }
+    if info.kind != .Dir { fail std.sys.io(.NotDir, path) }
+    true
+}
+
+priv fn storage(library: str, leaf: str, create: bool) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.path.join(library, ".engine-cli")
+    if !real_directory(base, create)? { return .None }
+    let child = std.path.join(base, leaf)
+    if !real_directory(child, create)? { return .None }
+    .Some(child)
+}
+
+priv fn edit_id() -> str needs { std.sys.Random } fails { OperationError } {
+    let uuid = try { std.Uuid.v4()? } catch {
+        _ => fail OperationError { message: "Could not allocate a history ID" },
+    }
+    uuid.text()
+}
+
+priv fn lock_edits(history: str) -> std.sys.Fs.Lock
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(history, "mutation"))? else {
+        fail OperationError { message: "Another Engine CLI write is running for this library" }
+    }
+    move lock
+}
+
+priv fn write_history_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    try { std.sys.AtomicFile.write_all(file, std.bytes.of_str(content)[..])? } catch {
+        error => {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+priv fn snapshot_edit(db: engine_library.Database, library: str, token: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    require_desktop_closed(DesktopProbe.status())?
+    let backup = storage(library, "backups", true)?.unwrap_or("")
+    let stage = std.path.join(backup, ".blood-$token")
+    let destination = std.path.join(backup, "blood-$token")
+    if std.sys.Fs.exists(destination)? { fail std.sys.io(.Exists, destination) }
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    try {
+        let collection = std.path.join(library, "Database2")
+        let staged_collection = std.path.join(stage, "Database2")
+        std.sys.Fs.create_dir_mode(staged_collection, 0o700)?
+        engine_library.snapshot(db, std.path.join(staged_collection, "m.db"))?
+        snapshot_side_databases(collection, staged_collection, true)?
+        snapshot_side_databases(library, stage, false)?
+        require_desktop_closed(DesktopProbe.status())?
+        std.sys.Fs.rename(stage, destination)?
+        sync_directory(backup)?
+    } catch {
+        error => {
+            if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+            fail error
+        },
+    }
+}
+
+priv fn snapshot_side_databases(source: str, destination: str, skip_main: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let sqlite = std.sys.Env.var("ENGINE_CLI_SQLITE") ?? "sqlite3"
+    for child in std.sys.Fs.list(source)? {
+        if !child.name.ends_with(".db") || (skip_main && child.name == "m.db") { continue }
+        if child.kind == .Dir { continue }
+        require_desktop_closed(DesktopProbe.status())?
+        let path = std.path.join(source, child.name)
+        let db = engine_library.open_database(path, false, sqlite)?
+        engine_library.snapshot(db, std.path.join(destination, child.name))?
+    }
+    sync_directory(destination)?
+}
+
+priv fn sync_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move directory)
+    std.sys.Fs.sync(directory, .Stable)?
+}
+
+priv fn scalar_value(field: Field) -> str {
+    let encoded = engine_library.sql_text(field.encoded)
+    "json_extract($encoded,'$')"
+}
+
+priv fn condition(edit: Edit, fields: Vec<Field>) -> str {
+    let identity = engine_library.sql_text(edit.identity)
+    let parts = ["id=${edit.id}", "${identity_expression(edit.playlist)}=$identity"].to_vec()
+    for field in fields { parts.push("${field.name} IS ${scalar_value(field)}") }
+    std.text.join(parts, " AND ")
+}
+
+priv fn guarded_edit(db: engine_library.Database, edit: Edit, reverse: bool)
+    needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let expected = if reverse { edit.after } else { edit.before }
+    let desired = if reverse { edit.before } else { edit.after }
+    let where_clause = condition(edit, expected)
+    let set = Vec<str>.new()
+    let timestamp = ""
+    for field in desired {
+        if field.name == "lastEditTime" {
+            timestamp = scalar_value(field)
+        } else {
+            set.push("${field.name}=${scalar_value(field)}")
+        }
+    }
+    // Native Track triggers assign their own timestamp after writing metadata.
+    // Apply the journaled timestamp in a separate statement in the same transaction.
+    let finalize = if timestamp.is_empty() { "" } else {
+        "UPDATE ${table_name(edit.playlist)} SET lastEditTime=$timestamp WHERE id=${edit.id};"
+    }
+    let table = table_name(edit.playlist)
+    let uuid = engine_library.sql_text(edit.library_uuid)
+    let guard = smartlist_guard(db, edit.playlist)?
+    require_desktop_closed(DesktopProbe.status())?
+    engine_library.transaction(db, "
+        CREATE TEMP TABLE blood_edit_check (ok INTEGER CHECK(ok=1) NOT NULL);
+        INSERT INTO blood_edit_check SELECT ($guard)
+            AND EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=$uuid)
+            AND EXISTS(SELECT 1 FROM $table WHERE $where_clause);
+        UPDATE $table SET ${std.text.join(set, ",")} WHERE $where_clause; $finalize")?
+}
+
+// Renames also rewrite Smartlist paths in the released CLI. Until that operation
+// is available, refuse a database with Smartlists even if none appear affected.
+priv fn smartlist_guard(db: engine_library.Database, playlist: bool) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    if !playlist { return "1" }
+    let absent = "NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='smartlist')"
+    if engine_library.query_json(db, "SELECT 1 AS present WHERE $absent;")? != "[]" { return absent }
+    let empty = "NOT EXISTS(SELECT 1 FROM Smartlist)"
+    if engine_library.query_json(db, "SELECT 1 AS empty WHERE $empty;")? == "[]" {
+        fail OperationError { message: "This library has Smartlists. Use the released CLI to rename this playlist safely." }
+    }
+    empty
+}
+
+priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id: i64, requested: Vec<Field>, no_backup: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    require_desktop_closed(DesktopProbe.status())?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let _ = smartlist_guard(db, playlist)?
+    let before = Vec<Field>.new()
+    let after = Vec<Field>.new()
+    for field in requested {
+        let old = read_field(db, playlist, id, "json_quote(${field.name})")?
+        if old != field.encoded {
+            before.push(Field { name: field.name.clone(), encoded: move old })
+            after.push(field.clone())
+        }
+    }
+    if before.is_empty() { return "" }
+    let token = edit_id()?
+    // Keep the native edit timestamp in the same compare-and-swap as the fields.
+    let timestamp_expression = if playlist {
+        "json_quote(strftime('%Y-%m-%d %H:%M:%f','now'))"
+    } else {
+        "json_quote(CAST(strftime('%s','now') AS INTEGER))"
+    }
+    let timestamp = read_field(db, playlist, id, timestamp_expression)?
+    before.push(Field { name: "lastEditTime", encoded: read_field(db, playlist, id, "json_quote(lastEditTime)")? })
+    after.push(Field { name: "lastEditTime", encoded: move timestamp })
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    let edit = Edit { version: 1, history_id: token.clone(), library_uuid: database_identity(db)?,
+        created_at: time, playlist, id, identity: read_field(db, playlist, id, identity_expression(playlist))?,
+        before: move before, after: move after }
+    if !no_backup { snapshot_edit(db, library, token)? }
+    require_desktop_closed(DesktopProbe.status())?
+    write_history_file(std.path.join(history, "$token.json"), std.json.encode(edit))?
+    let writer = open_collection(library, true)?
+    guarded_edit(writer, edit, false)?
+    token
+}
+
+priv fn rename_playlist(db: engine_library.Database, library: str, id: i64, raw_title: str, no_backup: bool, json: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let title = raw_title.trim()
+    if title.is_empty() { fail OperationError { message: "Playlist title must not be empty" } }
+    let .Some(playlist) = playlist_title(db, id)? else { fail OperationError { message: "No playlist with ID $id" } }
+    let token = apply_edit(db, library, true, id, [Field { name: "title", encoded: std.json.encode(title) }], no_backup)?
+    if json { return "{\"id\":$id,\"title\":${std.json.encode(title)},\"parentListId\":${playlist.parentId},\"undo_id\":${std.json.encode(token)}}" }
+    "Renamed playlist to ${std.json.encode(title)}.${undo_hint(token)}"
+}
+
+priv fn update_track(db: engine_library.Database, library: str, id: i64, fields: Vec<Field>, no_backup: bool, json: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let token = apply_edit(db, library, false, id, fields, no_backup)?
+    if json { return "{\"track_id\":$id,\"undo_id\":${std.json.encode(token)}}" }
+    "Updated track $id.${undo_hint(token)}"
+}
+
+priv fn undo_hint(token: str) -> str {
+    if token.is_empty() { "" } else { "\nUndo ID: $token" }
+}
+
+priv fn read_receipt(history: str, token: str) -> Edit
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    let parsed = try { std.Uuid.parse(token)? } catch {
+        _ => fail OperationError { message: "Provide a history ID from library history" },
+    }
+    if parsed.text() != token {
+        fail OperationError { message: "Provide a history ID from library history" }
+    }
+    let file = std.path.join(history, "$token.json")
+    if std.sys.Fs.lstat(file)?.kind != .File {
+        fail OperationError { message: "Expected a regular history receipt" }
+    }
+    let edit = std.json.decode<Edit>(std.sys.Fs.read_text(file)?)?
+    if edit.history_id != token || edit.version != 1 || edit.before.is_empty() || edit.before.len() != edit.after.len() {
+        fail OperationError { message: "Invalid history receipt" }
+    }
+    let allowed = if edit.playlist { ["title"].to_vec() } else { track_fields() }
+    let seen = Set<str>.new()
+    for index in 0..edit.before.len() {
+        let name = edit.before[index].name
+        if name != edit.after[index].name || (name != "lastEditTime" && !allowed.contains(name)) || seen.contains(name) {
+            fail OperationError { message: "Invalid history field" }
+        }
+        seen.insert(name.clone())
+    }
+    move edit
+}
+
+priv fn receipt_state(db: engine_library.Database, history: str, edit: Edit) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    if edit.library_uuid != database_identity(db)? { return "conflict" }
+    let table = table_name(edit.playlist)
+    let after = condition(edit, edit.after)
+    let before = condition(edit, edit.before)
+    let reversing = std.sys.Fs.exists(undo_marker(history, edit.history_id))?
+    if engine_library.query_json(db, "SELECT 1 AS present FROM $table WHERE $after;")? != "[]" {
+        return if reversing { "undo_pending" } else { "applied" }
+    }
+    if engine_library.query_json(db, "SELECT 1 AS present FROM $table WHERE $before;")? != "[]" {
+        return if reversing { "undone" } else { "unchanged" }
+    }
+    "conflict"
+}
+
+priv fn history_list(db: engine_library.Database, library: str, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    let rows = Vec<str>.new()
+    let lines = Vec<str>.new()
+    if storage(library, "blood-history", false)? is .Some(history) {
+        let files = Vec<str>.new()
+        for file in std.sys.Fs.list(history)? {
+            if file.kind == .File && file.name.ends_with(".json") { files.push(file.name.clone()) }
+        }
+        files.sort()
+        for file in files {
+            let name = file[0..file.len - 5].clone()
+            let edit = read_receipt(history, name)?
+            let state = receipt_state(db, history, edit)?
+            let op = if edit.playlist { "playlist.rename" } else { "track.update" }
+            rows.push("{\"id\":\"$name\",\"operation\":\"$op\",\"entity_id\":${edit.id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+            lines.push("$name $op ${edit.id} $state")
+        }
+    }
+    if json { "[${std.text.join(rows, ",")}]" } else if lines.is_empty() { "No recorded Blood edits." } else { std.text.join(lines, "\n") }
+}
+
+priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    let .Some(history) = storage(library, "blood-history", false)? else {
+        fail OperationError { message: "No recorded Blood edits for this library" }
+    }
+    let edit = read_receipt(history, token)?
+    if dry_run {
+        let state = receipt_state(db, history, edit)?
+        if json { return "{\"id\":\"$token\",\"dry_run\":true,\"can_undo\":${state == "applied"},\"status\":\"$state\"}" }
+        return "Undo $token: $state"
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if receipt_state(db, history, edit)? != "applied" {
+        fail OperationError { message: "Undo conflict: the edited values have changed or the edit was already reverted" }
+    }
+    let _ = smartlist_guard(db, edit.playlist)?
+    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
+    let writer = open_collection(library, true)?
+    require_desktop_closed(DesktopProbe.status())?
+    write_history_file(undo_marker(history, token), "undo started\n")?
+    guarded_edit(writer, edit, true)?
+    if json { "{\"id\":\"$token\",\"undone\":true}" } else { "Reverted $token." }
+}
+
+priv fn undo_marker(history: str, token: str) -> str {
+    std.path.join(history, "$token.undo")
+}
