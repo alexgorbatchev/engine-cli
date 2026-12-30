@@ -830,7 +830,8 @@ Switching a category to `single` while any track holds two of its values reports
 `tag_mode_conflict`; another mode reports `tag_mode_invalid`.
 
 `tag.value.merge` folds the value `id` into `into`, another value of the same
-category: every track holding `id` holds `into`, and `id` is deleted. A dry run
+category: every track holding `id` holds `into`, every tag playlist query
+naming `id` names `into`, and `id` is deleted. A dry run
 counts the present tracks holding `id` (`affected_tracks`) and those of them that
 do not already hold `into` (`moved_assignments`), and returns a plan token bound
 to the values, the revision and those tracks; applying requires it

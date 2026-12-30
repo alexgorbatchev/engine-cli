@@ -73,3 +73,64 @@ func scaleAt(t *testing.T, library, rev, name string, values ...string) (string,
 	}
 	return c.ID, ids, latest
 }
+
+func TestMergingAValueRetargetsTagPlaylists(t *testing.T) {
+	ctx := t.Context()
+	library, engine := tagLibrary(t)
+	_, values, rev := scale(t, library, "Vibe", "Hypnotic", "Hypnotc", "Dark")
+	hypnotic, typo, dark := values[0], values[1], values[2]
+	assigned, err := Assign(ctx, engine, library, AssignmentEdit{Track: "1", Values: []string{typo}, Revision: rev})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev = assigned.Revision
+	for name, query := range map[string]TagPlaylistQuery{
+		"Any":  {TagsAny: []string{typo, hypnotic, dark}},
+		"All":  {TagsAll: []string{typo}},
+		"None": {TagsNone: []string{typo}},
+	} {
+		created, err := CreatePlaylist(ctx, engine, library, CreateTagPlaylistOptions{Name: name, Query: query, Revision: rev})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev = created.Revision
+	}
+	options := MergeOptions{ID: typo, Into: hypnotic, Revision: rev, DryRun: true}
+	plan, err := MergeValue(ctx, library, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.DryRun, options.PlanToken = false, plan.PlanToken
+	if _, err := MergeValue(ctx, library, options); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := ListPlaylists(ctx, engine, library)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]TagPlaylistQuery{
+		"Any":  {TagsAny: []string{hypnotic, dark}},
+		"All":  {TagsAll: []string{hypnotic}},
+		"None": {TagsNone: []string{hypnotic}},
+	}
+	if len(listed.Playlists) != len(want) {
+		t.Fatalf("playlists = %+v", listed.Playlists)
+	}
+	for _, p := range listed.Playlists {
+		q := want[p.Name]
+		if !slices.Equal(p.Query.TagsAny, q.TagsAny) || !slices.Equal(p.Query.TagsAll, q.TagsAll) || !slices.Equal(p.Query.TagsNone, q.TagsNone) {
+			t.Fatalf("%s query = %+v, want %+v", p.Name, p.Query, q)
+		}
+	}
+	reconciled, err := ReconcilePlaylists(ctx, engine, library, "")
+	if err != nil || reconciled.Updated != 0 {
+		t.Fatalf("reconciled = %+v, %v", reconciled, err)
+	}
+	for _, p := range reconciled.Playlists {
+		// One synthetic track holds the merged value and the other holds nothing.
+		tracks := 1
+		if p.TrackCount != tracks {
+			t.Fatalf("%s holds %d tracks, want %d", p.Name, p.TrackCount, tracks)
+		}
+	}
+}

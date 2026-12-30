@@ -3,16 +3,18 @@ package tags
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/alexgorbatchev/engine-cli/internal/companion"
 	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // MergeOptions folds one value into another of the same category, such as a
-// misspelled duplicate into the value it was meant to be: every track holding ID
-// holds Into instead, and ID is deleted.
+// misspelled duplicate into the value it was meant to be: every track and tag
+// playlist query holding ID holds Into instead, and ID is deleted.
 type MergeOptions struct {
 	ID        string `json:"id"`
 	Into      string `json:"into"`
@@ -130,6 +132,9 @@ func MergeValue(ctx context.Context, library string, options MergeOptions) (*Mer
 		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO Assignment SELECT originUUID,originTrackId,? FROM Assignment WHERE valueId=?", options.Into, options.ID); err != nil {
 			return "", false, err
 		}
+		if err := retargetTagPlaylists(ctx, tx, options.ID, options.Into); err != nil {
+			return "", false, err
+		}
 		_, err = tx.ExecContext(ctx, "DELETE FROM Value WHERE id=?", options.ID)
 		return options.Into, true, err
 	})
@@ -139,4 +144,33 @@ func MergeValue(ctx context.Context, library string, options MergeOptions) (*Mer
 	result.Applied = true
 	result.Revision = mutation.Revision
 	return result, nil
+}
+
+// retargetTagPlaylists moves saved queries from a merged value to the one that
+// replaces it, so their playlists keep following the same tracks.
+func retargetTagPlaylists(ctx context.Context, tx *sql.Tx, from, into string) error {
+	list, err := readTagPlaylistsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, p := range list {
+		changed := false
+		for _, values := range []*[]string{&p.Query.TagsAny, &p.Query.TagsAll, &p.Query.TagsNone} {
+			if i := slices.Index(*values, from); i >= 0 {
+				(*values)[i] = into
+				*values, changed = uniqueStrings(*values), true
+			}
+		}
+		if !changed {
+			continue
+		}
+		raw, err := json.Marshal(p.Query)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE TagPlaylist SET queryJson=? WHERE id=?", string(raw), p.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
