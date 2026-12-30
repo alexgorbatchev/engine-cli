@@ -271,8 +271,8 @@ priv fn open_collection(root: str, writable: bool) -> engine_library.Database
 }
 
 priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
     let domain = matches.spec.command_name(group)
@@ -402,7 +402,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let mode = cli_command_kit.mode_from_env()
     let help = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
     let response = try {
@@ -458,6 +458,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
             },
         }
     } catch {
+        PublicationWaitCancelled {} => cli_command_kit.Response {
+            text: if mode == .Agent { "ERR: context canceled\n" } else { "[ERROR] context canceled\n" },
+            code: 1,
+        },
         OperationError { message } => cli_command_kit.failure(mode, message),
         cli_command_kit.SetupError { message } => cli_command_kit.failure(mode, message),
         std.sys.IoError { kind, path } => cli_command_kit.failure(mode, cli_command_kit.display_message("$path: ${kind.message()}")),

@@ -1442,7 +1442,11 @@ test "history reads wait for SQLite publication and keep clean libraries unenrol
         let reply = std.bytes.Bytes.new()
         let _ = publisher.read_stdout_within(mut reply, 2_000_000_000)?
         assert std.bytes.Bytes.into_str_lossy(move reply).trim() == "held"
-        assert read_under_publication_lock(lock_path, root, request, true)?.is_none()
+        {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            assert read_under_publication_lock(lock_path, root, request, true, signals)?.is_none()
+        }
 
         publisher.close_stdin()
         assert publisher.wait_within(2_000_000_000)? is .Some(.Code { code: 0 })

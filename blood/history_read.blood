@@ -6,6 +6,14 @@ priv enum HistoryRead {
     Color { track: str },
 }
 
+@derive(Copy)
+priv struct PublicationWaitCancelled {}
+
+priv fn check_publication_signal(signals: std.sys.SignalWatcher)
+    needs { std.sys.Signals } fails { PublicationWaitCancelled, std.sys.IoError } {
+    if std.sys.Signals.try_recv(signals)?.is_some() { fail PublicationWaitCancelled {} }
+}
+
 priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
@@ -25,8 +33,8 @@ priv fn enrolled_history(library: str) -> Option<str>
 }
 
 priv fn read_with_history(library: str, request: HistoryRead, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let directory = enrolled_history(library)?
     if directory.is_none() {
         // The first publisher creates history before changing any targets.
@@ -50,16 +58,22 @@ priv fn read_with_history(library: str, request: HistoryRead, json: bool) -> str
     if stat_if_present(path)? is .Some(info) && info.kind != .File {
         fail OperationError { message: "Expected a regular Engine publication lock." }
     }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
     loop {
-        if read_under_publication_lock(path, library, request, json)? is .Some(output) {
+        check_publication_signal(signals)?
+        let observed = read_under_publication_lock(path, library, request, json, signals)?
+        check_publication_signal(signals)?
+        if observed is .Some(output) {
             return output
         }
     }
 }
 
-priv fn read_under_publication_lock(path: str, library: str, request: HistoryRead, json: bool) -> Option<str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+priv fn read_under_publication_lock(path: str, library: str, request: HistoryRead, json: bool,
+    signals: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let sql = std.sys.command(sqlite_program())
     sql.args = ["-noinit", "-batch", "-bail", "-nofollow", "-cmd", ".timeout 250", "--", path.clone()]
     let options = std.sys.SpawnOptions.piped()
@@ -74,9 +88,16 @@ priv fn read_under_publication_lock(path: str, library: str, request: HistoryRea
     let ready = std.bytes.Bytes.new()
     let deadline = std.perf.now_ns().saturating_add(2_000_000_000)
     while ready.len() < 6 {
+        check_publication_signal(signals)?
         let remaining = deadline.saturating_sub(std.perf.now_ns())
-        if remaining == 0 || child.read_stdout_within(mut ready, remaining)? == 0 { break }
+        if remaining == 0 { break }
+        let eof = try { child.read_stdout_within(mut ready, std.num.min(remaining, 25_000_000u64))? == 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => false,
+            error => fail error,
+        }
+        if eof { break }
     }
+    check_publication_signal(signals)?
     if std.bytes.Bytes.into_str_lossy(move ready).trim() != "ready" {
         // Retry busy locks like the released CLI. A short SQLite timeout also
         // bounds the life of an acquisition attempt if the caller exits.

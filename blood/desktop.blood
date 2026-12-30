@@ -95,8 +95,8 @@ priv layer DesktopProbe.Live: DesktopProbe needs { std.sys.Process } {
 }
 
 priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, NativeDiscovery }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, NativeDiscovery }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
     if matches.spec.command_name(group) == "library" {
