@@ -1,0 +1,43 @@
+namespace engine_cli
+
+test "analysis exclusions name a track or one of its analyses" {
+    assert analysis_exclusions(["2#key", " 1 ", "2#key", "10"].to_vec()) is .Ok(entries) && entries == ["1", "10", "2#key"].to_vec()
+    for entry in ["", "x", "0", "-1", "1#", "1#tempo", "1#bpm#key", "#bpm"] { assert analysis_exclusions([entry.clone()].to_vec()) is .Err(_) }
+    let chosen = ["1", "2#key"].to_vec()
+    assert analysis_excludes(chosen, 1, "grid") && analysis_excludes(chosen, 2, "key") && !analysis_excludes(chosen, 2, "bpm")
+}
+
+test "a kept review answers only for its own file, tempo range and until newer ones replace it" {
+    provide { std.sys.Host } {
+        provide { KeptAnalysisReviews } {
+            let found = Map<i64, AnalyzedAudio>.new()
+            found.insert(1, AnalyzedAudio { file: "a|1|2", duration: 40.0 })
+            let review = AnalysisReviews.store("", 88.0, found)
+            assert AnalysisReviews.known(review, 88.0) && !AnalysisReviews.known(review, 58.0) && !AnalysisReviews.known("other", 88.0)
+            assert AnalysisReviews.lookup(review, 88.0, 1, "a|1|2").is_some()
+            assert AnalysisReviews.lookup(review, 88.0, 1, "a|1|3").is_none() && AnalysisReviews.lookup(review, 88.0, 2, "a|1|2").is_none()
+            assert AnalysisReviews.store(review, 88.0, Map<i64, AnalyzedAudio>.new()) == review
+            for _ in 0..16 { let _ = AnalysisReviews.store("", 88.0, Map<i64, AnalyzedAudio>.new()) }
+            assert !AnalysisReviews.known(review, 88.0)
+        }
+    }
+}
+
+priv fn test_step(percent: f64, result: str) -> ProgressStep {
+    ProgressStep { kind: if result.is_empty() { "phase_start" } else { "result" }, phase: "analyze", percent,
+        processed: if result.is_empty() { .None } else { .Some(1) }, total: 2, result: result.clone() }
+}
+
+test "a job's events carry item results and their share never falls" {
+    let board = empty_board()
+    let _ = test_submit(mut board, "a", "/one", "collection")?
+    assert test_take(mut board) == "a"
+    board_progress(mut board, "a", "now", test_step(40.0, "{\"track_id\":5}"))
+    board_progress(mut board, "a", "now", test_step(20.0, ""))
+    let running = board_job(board, "/one", "a") ?? ""
+    assert running.contains("\"result\":{\"tracks\":[{\"track_id\":5}]}") && running.contains("\"percent\":40")
+    let _ = board_cancel(mut board, "a", "now")
+    let _ = board_finish(mut board, "a", "now", cancelled_execution())
+    let ended = board_job(board, "/one", "a") ?? ""
+    assert ended.contains("\"state\":\"cancelled\"") && ended.contains("{\"track_id\":5}")
+}

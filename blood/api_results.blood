@@ -300,6 +300,14 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if bound.preview && reviewed { .Some("review without a plan token, then apply with it") } else { .None }
         },
         "track.batch.find-replace" => transform_problem(bound),
+        "track.analyze" => {
+            if bound.preview && reviewed { return .Some("review without a plan token, then apply with it") }
+            if flag_parameter(bound, "compute") && !bound.preview { return .Some("compute requires dry_run") }
+            if batch_selection_problem(text_parameters(bound, "identifiers")) is .Some(problem) { return .Some(problem) }
+            if analysis_exclusions(text_parameters(bound, "exclude")) is .Err(problem) { return .Some(problem.clone()) }
+            if !flag_parameter(bound, "bpm") && !flag_parameter(bound, "key") && !flag_parameter(bound, "grid") { return .Some("choose BPM, key, or beat-grid analysis") }
+            if analysis_minimum(text_parameter(bound, "bpm_range")).is_none() { .Some(ANALYSIS_RANGES) } else { .None }
+        },
         "library.undo" => {
             if !text_parameter(bound, "id").is_empty() && !text_parameters(bound, "ids").is_empty() { return .Some("provide id or ids, not both") }
             if bound.preview && reviewed { return .Some("plan_token applies a reviewed undo; a dry run returns a new one") }

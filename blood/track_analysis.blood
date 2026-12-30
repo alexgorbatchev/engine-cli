@@ -22,16 +22,35 @@ priv struct TrackAnalysisOutcome {
     error: Option<AnalysisIssue>
 }
 
+/// A track's saved analysis values, null where it has none. `grid_bpm` is the
+/// tempo of the whole saved grid.
+@derive(std.Json, Copy)
+priv struct TrackAnalysisBefore {
+    bpm: Option<f64>
+    key: Option<i64>
+    grid_bpm: Option<f64>
+}
+
 @derive(std.Json)
 priv struct TrackAnalysisReport {
     track_id: i64
     title: str
+    before: TrackAnalysisBefore
     @std.Json(omit_empty)
     bpm: Option<TrackAnalysisOutcome>
     @std.Json(omit_empty)
     key: Option<TrackAnalysisOutcome>
     @std.Json(omit_empty)
     grid: Option<TrackAnalysisOutcome>
+    /// A review's grid would set the tempo of a track that has an analyzed BPM.
+    @std.Json(omit_empty)
+    replaces_bpm: Option<bool>
+    /// The saved BPM is outside the chosen range or about half or double the new one.
+    @std.Json(omit_empty)
+    tempo_folded: Option<bool>
+    /// A review measured these values from the audio.
+    @std.Json(omit_empty)
+    computed: Option<bool>
 }
 
 @derive(std.Json)
@@ -58,6 +77,43 @@ priv struct TrackAnalysisSaved {
 priv struct TrackAnalysisPlan {
     report: TrackAnalysisReport
     desired: TrackAnalysisValues
+    /// The new grid's anchors, or none when no grid is written.
+    anchors: Vec<djtools.BeatAnchor>
+}
+
+/// What analysis needs to know about a track before it reads the audio.
+priv struct TrackAnalysisFacts {
+    id: i64
+    /// Absolute audio path, or an empty string.
+    path: str
+    title: str
+    /// Zero without an analyzed BPM.
+    bpm: f64
+    key: Option<i64>
+    locked: bool
+    grid: Option<djtools.BeatData>
+    grid_usable: bool
+    track_data: Option<Vec<u8>>
+    /// The sample rate saved positions use, or zero.
+    rate: f64
+}
+
+/// What one reading of a track's audio found. `has_tempo` and `has_key` say
+/// what was looked for.
+priv struct AnalyzedAudio {
+    /// Path, size and time of the file when it was read.
+    file: str
+    has_tempo: bool = false
+    tempo: Option<AnalyzedTempo> = .None
+    tempo_error: Option<AnalysisIssue> = .None
+    duration: f64 = 0.0
+    /// The file's own sample rate, looked up only when nothing saved has one.
+    rate: f64 = 0.0
+    rate_error: str = ""
+    has_key: bool = false
+    key: Option<AnalyzedKey> = .None
+    key_error: Option<AnalysisIssue> = .None
+    audio_error: str = ""
 }
 
 priv fn track_analysis_selection(matches: cli.Matches, command: cli.CmdId) -> TrackAnalysisSelection
@@ -66,16 +122,23 @@ priv fn track_analysis_selection(matches: cli.Matches, command: cli.CmdId) -> Tr
     let key = enabled(matches, command, "key")
     let grid = enabled(matches, command, "grid")
     let all = !bpm && !key && !grid
-    let minimum = match value(matches, command, "bpm-range") {
-        "58-115" => 58.0,
-        "68-135" => 68.0,
-        "78-155" => 78.0,
-        "" | "88-175" => 88.0,
-        "98-195" => 98.0,
-        _ => fail OperationError { message: "choose a BPM range: 58-115, 68-135, 78-155, 88-175, or 98-195" },
-    }
+    let .Some(minimum) = analysis_minimum(value(matches, command, "bpm-range")) else { fail OperationError { message: ANALYSIS_RANGES } }
     TrackAnalysisSelection { bpm: bpm || all, key: key || all, grid: grid || all,
         missing_only: enabled(matches, command, "missing-only"), minimum }
+}
+
+priv const ANALYSIS_RANGES: str = "choose a BPM range: 58-115, 68-135, 78-155, 88-175, or 98-195"
+
+/// The lowest tempo of a named range, which reaches just below its double.
+priv fn analysis_minimum(range: str) -> Option<f64> {
+    match range {
+        "58-115" => .Some(58.0),
+        "68-135" => .Some(68.0),
+        "78-155" => .Some(78.0),
+        "" | "88-175" => .Some(88.0),
+        "98-195" => .Some(98.0),
+        _ => .None,
+    }
 }
 
 priv fn track_analysis_outcome(status: str) -> TrackAnalysisOutcome {
@@ -136,7 +199,7 @@ priv fn track_analysis_key_data(raw: [u8], key: i64) -> str fails { djtools.Erro
     std.text.upper(std.enc.hex_str(compressed[..]))
 }
 
-priv fn track_analysis_grid(tempo: AnalyzedTempo, duration: f64, rate: f64) -> Vec<u8>
+priv fn track_analysis_grid(tempo: AnalyzedTempo, duration: f64, rate: f64) -> djtools.BeatData
     fails { OperationError, djtools.Error } {
     let anchors = Vec<djtools.BeatAnchor>.new()
     for i in 0..tempo.anchors.len() {
@@ -153,15 +216,14 @@ priv fn track_analysis_grid(tempo: AnalyzedTempo, duration: f64, rate: f64) -> V
             fail OperationError { message: "segment ${i + 1} would be ${std.text.fmt_f64_fixed(bpm, 2)} BPM; keep tempos between 30 and 250 BPM" }
         }
     }
-    djtools.encode_beat_data(data)?
+    move data
 }
 
-priv fn plan_track_analysis(id: i64, saved: TrackAnalysisSaved, selection: TrackAnalysisSelection, library: str,
-        cancel: std.tasks.CancelSource) -> TrackAnalysisPlan
-    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock }
-    fails { OperationError, MediaCancelled, std.sys.IoError, std.Malformed, djtools.Error } {
+priv fn track_analysis_facts(id: i64, saved: TrackAnalysisSaved, library: str) -> TrackAnalysisFacts
+    fails { OperationError, std.Malformed } {
     let track_data = track_analysis_track_data(saved.values.track_data)?
     let beat_blob = blob(saved.values.beat)?.unwrap_or([])
+    // An unreadable saved grid counts as missing; analysis replaces it.
     let grid = try {
         let decoded = djtools.decode_beat_data(beat_blob[..])?
         normalize_grid_end(mut decoded.adjusted_grid)
@@ -169,57 +231,147 @@ priv fn plan_track_analysis(id: i64, saved: TrackAnalysisSaved, selection: Track
     } catch {
         djtools.Error.Invalid { .. } => Option<djtools.BeatData>.None,
     }
-    let valid_grid = if grid is .Some(data) {
+    let grid_usable = if grid is .Some(data) {
         try { djtools.validate_beat_anchors(data.adjusted_grid[..])?; true } catch { djtools.Error.Invalid { .. } => false }
     } else { false }
-    let locked = grid_locked(saved.locked)
-    let want_bpm = selection.bpm && !(selection.missing_only && track_analysis_saved_bpm(saved.values.analyzed)? > 0.0)
-    let want_key = selection.key && !(selection.missing_only && (saved.values.key ?? -1) >= 0)
-    let want_grid = selection.grid && !locked && !(selection.missing_only && valid_grid)
     let title = if !saved.title.trim().is_empty() { saved.title.clone() } else {
         try {
             let parts = saved.filename.rsplit_once(".")?
             if parts.after.contains("/") { saved.filename.clone() } else { parts.before.clone() }
         } catch { std.NotFound {} => saved.filename.clone() }
     }
-    let result = TrackAnalysisPlan { report: TrackAnalysisReport { track_id: id, title: move title,
+    // Saved cues and loops are positioned with the saved grid's sample rate, so
+    // a new grid keeps it. Otherwise the rate Engine recorded applies.
+    let rate = if grid is .Some(data) { data.sample_rate } else if track_data is .Some(raw) {
+        std.f64.from_bits(std.bytes.load_u64_be(raw[..], 0))
+    } else { 0.0 }
+    let path = if saved.path.is_empty() || saved.path.starts_with("/") { saved.path.clone() } else { std.path.normalize(std.path.join(library, saved.path)) }
+    let bpm = track_analysis_saved_bpm(saved.values.analyzed)?
+    let key: Option<i64> = if (saved.values.key ?? -1) >= 0 { saved.values.key } else { .None }
+    TrackAnalysisFacts { id, path: move path, title: move title, bpm: if bpm > 0.0 { bpm } else { 0.0 }, key,
+        locked: grid_locked(saved.locked), grid: move grid, grid_usable, track_data: move track_data,
+        rate: if rate.is_finite() && rate > 0.0 { rate } else { 0.0 } }
+}
+
+/// The outcomes known without reading audio. An empty status is still to do.
+priv fn saved_analysis_outcomes(facts: TrackAnalysisFacts, selection: TrackAnalysisSelection) -> TrackAnalysisReport {
+    let want_bpm = selection.bpm && !(selection.missing_only && facts.bpm > 0.0)
+    let want_key = selection.key && !(selection.missing_only && facts.key.is_some())
+    let want_grid = selection.grid && !facts.locked && !(selection.missing_only && facts.grid_usable)
+    let grid_bpm: Option<f64> = if facts.grid is .Some(data) && facts.grid_usable {
+        .Some(djtools.beat_grid_bpm(data.sample_rate, data.adjusted_grid[..]))
+    } else { .None }
+    TrackAnalysisReport { track_id: facts.id, title: facts.title.clone(),
+        before: TrackAnalysisBefore { bpm: if facts.bpm > 0.0 { .Some(facts.bpm) } else { .None }, key: facts.key, grid_bpm },
         bpm: track_analysis_pending(selection.bpm, want_bpm), key: track_analysis_pending(selection.key, want_key),
-        grid: if selection.grid && locked { .Some(track_analysis_outcome("locked")) } else {
-            track_analysis_pending(selection.grid, want_grid)
-        } }, desired: saved.values.clone() }
-    if !want_bpm && !want_key && !want_grid { return move result }
-    let path = if saved.path.starts_with("/") { saved.path.clone() } else { std.path.join(library, saved.path) }
-    let media = try {
-        if saved.path.is_empty() { fail AnalysisAudioError { message: "The track has no audio file." } }
-        decode_analysis_media(path, want_bpm || want_grid, want_key, selection.minimum, cancel)?
-    } catch {
-        AnalysisAudioError { message } => {
-            let issue = track_analysis_audio_issue(message)
-            if want_bpm { result.report.bpm = .Some(track_analysis_failure(issue)) }
-            if want_key { result.report.key = .Some(track_analysis_failure(issue)) }
-            if want_grid { result.report.grid = .Some(track_analysis_failure(issue)) }
-            return move result
-        },
-        error => fail error,
+        grid: if selection.grid && facts.locked { .Some(track_analysis_outcome("locked")) } else { track_analysis_pending(selection.grid, want_grid) },
+        replaces_bpm: .None, tempo_folded: .None, computed: .None }
+}
+
+priv fn analysis_pending(outcome: Option<TrackAnalysisOutcome>) -> bool {
+    if outcome is .Some(found) { found.status.is_empty() } else { false }
+}
+
+priv fn waits_for_audio(report: TrackAnalysisReport) -> bool {
+    analysis_pending(report.bpm) || analysis_pending(report.key) || analysis_pending(report.grid)
+}
+
+/// The path, size and time that tell whether a file is still the one read.
+priv fn analysis_file_key(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    try {
+        let info = std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)?
+        "$path|${info.len}|${info.modified.ns}"
+    } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// Whether earlier findings answer everything this report still waits for.
+priv fn audio_covers(report: TrackAnalysisReport, audio: AnalyzedAudio) -> bool {
+    if !audio.audio_error.is_empty() { return true }
+    let tempo = analysis_pending(report.bpm) || analysis_pending(report.grid)
+    let key = analysis_pending(report.key)
+    (tempo || key) && (!tempo || audio.has_tempo) && (!key || audio.has_key)
+}
+
+/// Reads what the report still waits for from the audio, keeping what an
+/// earlier reading of the same file already found.
+priv fn measure_audio(facts: TrackAnalysisFacts, report: TrackAnalysisReport, minimum: f64, earlier: Option<AnalyzedAudio>,
+        cancel: std.tasks.CancelSource) -> AnalyzedAudio
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+    fails { MediaCancelled, std.sys.IoError } {
+    let audio = AnalyzedAudio { file: analysis_file_key(facts.path) }
+    if facts.path.is_empty() {
+        audio.audio_error = "The track has no audio file."
+        return move audio
+    }
+    if earlier is .Some(known) && known.audio_error.is_empty() && known.file == audio.file { audio = known.clone() }
+    let grid = analysis_pending(report.grid)
+    let tempo = (analysis_pending(report.bpm) || grid) && !audio.has_tempo
+    let key = analysis_pending(report.key) && !audio.has_key
+    if tempo || key {
+        let media = try { decode_analysis_media(facts.path, tempo, key, minimum, cancel)? } catch {
+            AnalysisAudioError { message } => {
+                audio.audio_error = public_message(message)
+                return move audio
+            },
+            error => fail error,
+        }
+        if tempo {
+            audio.has_tempo = true
+            audio.tempo = media.tempo.clone()
+            audio.tempo_error = media.tempo_error.clone()
+            audio.duration = media.duration
+        }
+        if key {
+            audio.has_key = true
+            audio.key = media.key.clone()
+            audio.key_error = media.key_error.clone()
+        }
+    }
+    if grid && facts.rate <= 0.0 && audio.tempo.is_some() && audio.rate <= 0.0 && audio.rate_error.is_empty() {
+        audio.rate = try { analysis_native_rate(facts.path, cancel)? } catch {
+            AnalysisAudioError { message } => {
+                audio.rate_error = public_message(message)
+                0.0
+            },
+            error => fail error,
+        }
+    }
+    move audio
+}
+
+/// Turns findings into the values to store and the outcome of each analysis.
+priv fn apply_track_analysis(facts: TrackAnalysisFacts, saved: TrackAnalysisValues, report: TrackAnalysisReport, audio: AnalyzedAudio) -> TrackAnalysisPlan
+    fails { std.Malformed, djtools.Error } {
+    let result = TrackAnalysisPlan { report: report.clone(), desired: saved.clone(), anchors: [] }
+    let want_bpm = analysis_pending(report.bpm)
+    let want_key = analysis_pending(report.key)
+    let want_grid = analysis_pending(report.grid)
+    if !audio.audio_error.is_empty() {
+        let issue = track_analysis_audio_issue(audio.audio_error)
+        if want_bpm { result.report.bpm = .Some(track_analysis_failure(issue)) }
+        if want_key { result.report.key = .Some(track_analysis_failure(issue)) }
+        if want_grid { result.report.grid = .Some(track_analysis_failure(issue)) }
+        return move result
     }
     if want_key {
-        if media.key is .Some(key) {
+        if audio.key is .Some(key) {
             let outcome = track_analysis_outcome("written")
             outcome.key = .Some(key.index)
             result.report.key = .Some(move outcome)
             result.desired.key = .Some(key.index)
-            if track_data is .Some(raw) {
+            if facts.track_data is .Some(raw) {
                 if std.bytes.load_u32_be(raw[..], 16) != key.index.to_u32() {
                     result.desired.track_data = .Some(track_analysis_key_data(raw[..], key.index)?)
                 }
             }
         } else {
-            result.report.key = .Some(track_analysis_failure(media.key_error ?? generic_analysis_issue()))
+            result.report.key = .Some(track_analysis_failure(audio.key_error ?? generic_analysis_issue()))
         }
     }
     if !(want_bpm || want_grid) { return move result }
-    let .Some(tempo) = media.tempo else {
-        let outcome = track_analysis_failure(media.tempo_error ?? generic_analysis_issue())
+    let .Some(tempo) = audio.tempo else {
+        let outcome = track_analysis_failure(audio.tempo_error ?? generic_analysis_issue())
         if want_bpm { result.report.bpm = .Some(outcome.clone()) }
         if want_grid { result.report.grid = .Some(move outcome) }
         return move result
@@ -228,34 +380,30 @@ priv fn plan_track_analysis(id: i64, saved: TrackAnalysisSaved, selection: Track
         result.report.bpm = .Some(track_analysis_bpm(tempo.bpm))
         set_track_analysis_bpm(mut result.desired, tempo.bpm)
     }
-    if want_grid {
-        let rate = if grid is .Some(data) { data.sample_rate } else if track_data is .Some(raw) {
-            std.f64.from_bits(std.bytes.load_u64_be(raw[..], 0))
-        } else { 0.0 }
-        if !rate.is_finite() || rate <= 0.0 {
-            rate = try { analysis_native_rate(path, cancel)? } catch {
-                AnalysisAudioError { message } => {
-                    result.report.grid = .Some(track_analysis_failure(track_analysis_audio_issue(message)))
-                    return move result
-                },
-                error => fail error,
-            }
-        }
-        let encoded = try { track_analysis_grid(tempo, media.duration, rate)? } catch {
-            OperationError { message } | djtools.Error.Invalid { message } => {
-                result.report.grid = .Some(track_analysis_failure(AnalysisIssue { code: "analysis_failed", message: move message }))
-                return move result
-            },
-        }
-        let same = try {
-            djtools.q_uncompress(beat_blob[..])? == djtools.q_uncompress(encoded[..])?
-        } catch { djtools.Error.Invalid { .. } => false }
-        if !same { result.desired.beat = .Some(std.text.upper(std.enc.hex_str(encoded[..]))) }
-        result.desired.performance_row = true
-        result.report.grid = .Some(track_analysis_bpm(tempo.bpm, tempo.anchors.len() - 2))
-        set_track_analysis_bpm(mut result.desired, tempo.bpm)
-        if selection.bpm { result.report.bpm = .Some(track_analysis_bpm(tempo.bpm)) }
+    if !want_grid { return move result }
+    let rate = if facts.rate > 0.0 { facts.rate } else { audio.rate }
+    if rate <= 0.0 {
+        result.report.grid = .Some(track_analysis_failure(track_analysis_audio_issue(audio.rate_error)))
+        return move result
     }
+    let grid = try { track_analysis_grid(tempo, audio.duration, rate)? } catch {
+        OperationError { message } | djtools.Error.Invalid { message } => {
+            result.report.grid = .Some(track_analysis_failure(AnalysisIssue { code: "analysis_failed", message: move message }))
+            return move result
+        },
+    }
+    let encoded = djtools.encode_beat_data(grid)?
+    let beat_blob = blob(saved.beat)?.unwrap_or([])
+    let same = try {
+        djtools.q_uncompress(beat_blob[..])? == djtools.q_uncompress(encoded[..])?
+    } catch { djtools.Error.Invalid { .. } => false }
+    if !same { result.desired.beat = .Some(std.text.upper(std.enc.hex_str(encoded[..]))) }
+    result.desired.performance_row = true
+    result.anchors = grid.adjusted_grid.clone()
+    result.report.grid = .Some(track_analysis_bpm(tempo.bpm, tempo.anchors.len() - 2))
+    // A written grid defines the track's tempo, also where a BPM would be kept.
+    set_track_analysis_bpm(mut result.desired, tempo.bpm)
+    if result.report.bpm.is_some() { result.report.bpm = .Some(track_analysis_bpm(tempo.bpm)) }
     move result
 }
 

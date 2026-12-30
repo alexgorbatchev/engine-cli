@@ -112,10 +112,36 @@ priv fn undo_request(bound: BoundOperation) -> UndoRequest {
         force: flag_parameter(bound, "force"), plan_token: text_parameter(bound, "plan_token") }
 }
 
+priv fn analysis_request(bound: BoundOperation) -> TrackAnalysisRequest {
+    TrackAnalysisRequest { identifiers: text_parameters(bound, "identifiers"),
+        selection: TrackAnalysisSelection { bpm: flag_parameter(bound, "bpm"), key: flag_parameter(bound, "key"), grid: flag_parameter(bound, "grid"),
+            missing_only: flag_parameter(bound, "missing_only"), minimum: analysis_minimum(text_parameter(bound, "bpm_range")) ?? 88.0 },
+        exclude: match analysis_exclusions(text_parameters(bound, "exclude")) { .Ok(entries) => move entries, .Err(_) => [] },
+        plan_token: text_parameter(bound, "plan_token"), review_id: text_parameter(bound, "review_id"), compute: flag_parameter(bound, "compute") }
+}
+
+/// Reviews or applies an analysis. A job that stops halfway keeps the tracks it
+/// already reported.
+priv fn analysis_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, AnalysisReviews, Progress, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    let request = analysis_request(bound)
+    let targets = resolve_analysis_tracks(db, library, request.identifiers)?
+    try {
+        if bound.preview { return analysis_review_json(review_track_analysis(library, db, targets, request, request.compute)?) }
+        let reports = Vec<TrackAnalysisReport>.new()
+        analyze_tracks(library, db, targets, request, mut reports, no_backup)?
+        escape_go_json(std.json.encode(TrackAnalysisBatch { tracks: move reports }))
+    } catch {
+        MediaCancelled {} => fail PublicationWaitCancelled {},
+        error => fail error,
+    }
+}
+
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let token = text_parameter(bound, "plan_token")
     let dry = bound.preview
@@ -215,6 +241,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             if raw_parameter(bound, "rating_stars") != "null" { let _ = reconcile_tag_playlists(library, "")? }
             move result
         },
+        "track.analyze" => analysis_operation(db, library, bound, no_backup)?,
+        "library.verify" => escape_go_json(std.json.encode(verify_library(db, library)?)),
         "track.batch.update" => {
             let result = batch_update_operation(db, library, bound, no_backup)?
             if !dry && raw_parameter(bound, "rating_stars") != "null" { let _ = reconcile_tag_playlists(library, "")? }
@@ -287,7 +315,7 @@ priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
 /// Runs one operation. A write that can change the collection runs inside a
 /// history entry, whose ID belongs on the job.
 priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) -> ApiExecution
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
     let restoring = !bound.preview && bound.name == "library.restore"
     let recorded = restoring || (!bound.preview && records_collection(bound.name))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
@@ -324,13 +352,13 @@ priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin
 
 /// Only the checks an operation makes before a backup or a history entry is made.
 priv fn checked_operation(library: str, config: ApiConfig, bound: BoundOperation) -> Result<str, ApiFailure>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
     attempt_operation(library, config, bound, true, true)
 }
 
 /// Runs an operation, or only the checks it makes before anything is written.
 priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation, no_backup: bool, checking: bool = false) -> Result<str, ApiFailure>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
     let answer: Result<str, ApiFailure> = try {
         if checking {
             check_tag_operation(library, bound)?

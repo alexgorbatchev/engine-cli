@@ -29,7 +29,7 @@ priv fn tag_library(root: str, version: i64) -> Database
 }
 
 priv fn tag_state_now(root: str) -> (str, str)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let taxonomy = test_run(root, "tag.category.list", "{}")?.0
     let revision = json_text(json_member(taxonomy, "revision")) ?? ""
@@ -37,7 +37,7 @@ priv fn tag_state_now(root: str) -> (str, str)
 }
 
 test "a write to an older custom-tag store keeps its order and upgrades it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-older")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -64,7 +64,7 @@ test "a write to an older custom-tag store keeps its order and upgrades it" {
 }
 
 test "custom-tag names, order and choice mode refuse stale, repeated and conflicting edits" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-names")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -113,7 +113,7 @@ test "custom-tag names, order and choice mode refuse stale, repeated and conflic
 }
 
 test "tag deletion, merging and batches apply only what was reviewed and one undo restores it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-reviewed")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -163,7 +163,7 @@ test "a tag write that lost a race to another one is refused inside its transact
 }
 
 test "a tag playlist follows tags, ratings and colors, and undo restores both databases" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-playlists")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -197,7 +197,7 @@ test "a tag playlist follows tags, ratings and colors, and undo restores both da
 }
 
 test "removing a tag playlist from the command line forgets its query, and a preview keeps it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-removal")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?

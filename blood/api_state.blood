@@ -33,6 +33,7 @@ priv shareable service ApiState {
     fn events(id: str, after: u64, mut out: std.bytes.Bytes) -> (u64, bool)
     /// Waits for work; `Stop` once the server is closing and none is left.
     fn take() -> ApiTask
+    fn progress(id: str, now: str, step: ProgressStep)
     fn finish(id: str, now: str, move execution: ApiExecution)
     /// Waits for a reader token; false once the server is closing.
     fn begin_read() -> bool
@@ -116,6 +117,11 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
         std.sync.Semaphore.acquire(runnable, 1)
         let now = api_now()
         std.sync.Mutex.with(board, { mut b => board_take(mut b, now) })
+    }
+
+    fn progress(id: str, now: str, step: ProgressStep) {
+        std.sync.Mutex.with(board, { mut b => board_progress(mut b, id, now, step) })
+        server.wake()
     }
 
     fn finish(id: str, now: str, move execution: ApiExecution) {

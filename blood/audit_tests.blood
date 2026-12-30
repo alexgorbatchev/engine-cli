@@ -1,0 +1,49 @@
+namespace engine_cli
+
+test "attached volumes are told apart from ordinary folders" {
+    for (target, path, user, root) in [
+        (std.os.Os.MacOs, "/Volumes/USB/Music/song.mp3", false, "/Volumes/USB"), (.MacOs, "/Volumes/song.mp3", false, ""),
+        (.MacOs, "/Users/dj/Volumes/USB/song.mp3", false, ""), (.Linux, "/run/media/dj/USB/song.mp3", false, "/run/media/dj/USB"),
+        (.Linux, "/run/media/dj/song.mp3", false, ""), (.Linux, "/media/dj/USB/song.mp3", true, "/media/dj/USB"),
+        (.Linux, "/media/dj/song.mp3", true, ""), (.Linux, "/media/usb0/Music/song.mp3", false, "/media/usb0"),
+        (.Linux, "/mnt/usb/song.mp3", false, ""), (.Windows, "/Music/song.mp3", false, ""),
+    ] {
+        assert (volume_root(target, path, user) ?? "") == root
+    }
+}
+
+test "a picture's shape comes from its header" {
+    for (header, shape) in [
+        ("89504e470d0a1a0a0000000d494844520000000300000003", "Square"), ("89504e470d0a1a0a0000000d494844520000038400000003", "Oblong"), ("89504e470d0a1a0a0000000d494844520000000000000003", "Unknown"),
+        ("89504e470d0a1a0a", "Truncated"), ("ffd8ffe000044a46ffc000110800200040", "Oblong"), ("ffd8ffc2001108002000200301", "Square"),
+        ("ffd8ffe1ea62", "Truncated"), ("ffd8ffd9000000000000000000", "Unknown"), ("706c61696e", "Unknown"), ("", "Unknown"),
+    ] {
+        let bytes = std.enc.hex_decode_vec(header)?
+        assert "${picture_shape(bytes[..])}" == "PictureShape.$shape"
+    }
+}
+
+test "the health check names each problem and refuses a damaged playlist" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-health")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        std.sys.Fs.create_dir_mode(temp.join("Music")?, 0o700)?
+        let db = created(temp.join("Database2/m.db")?)?
+        for name in ["whole", "short"] { std.sys.write_text(temp.join("Music/$name.wav")?, "12345")? }
+        transaction(db, "INSERT INTO Track (id,path,title,fileBytes,originTrackId,originDatabaseUuid) VALUES
+            (2,'Music/whole.wav','Whole',5,2,'x'),(3,'Music/short.wav','Short',9,3,'x'),(4,'Music/gone.wav','Gone',5,4,'x'),
+            (5,'Music','Folder',5,5,'x'),(6,NULL,'Streamed',NULL,6,'x');
+            INSERT INTO Playlist (id,title,parentListId,nextListId) VALUES (1,'Folder',0,2),(2,'Set',0,0),(3,'Empty',1,0);
+            INSERT INTO PlaylistEntity (id,listId,trackId,databaseUuid,nextEntityId,membershipReference) VALUES (1,2,2,'x',2,0),(2,2,99,'x',0,0);")?
+        let (report, _) = test_run(root, "library.verify", "{}")?
+        let found = Vec<str>.new()
+        for issue in json_items(json_member(report, "issues")) ?? [] { found.push(json_text(json_member(issue, "type")) ?? "") }
+        assert found == ["file_bytes_mismatch", "missing_on_disk", "audio_unreadable", "orphaned_entity", "empty_playlist"].to_vec()
+        assert report.contains("\"playlistTitle\":\"Empty\",\"playlistParent\":\"Folder\"") && report.contains("\"expectedBytes\":9,\"actualBytes\":5")
+        assert report.contains("\"isHealthy\":false") && report.contains("\"totalTracks\":5,")
+        transaction(db, "UPDATE PlaylistEntity SET nextEntityId=1 WHERE id=2;")?
+        assert test_run(root, "library.verify", "{}")?.0 == "library_verify_incomplete"
+    }
+}

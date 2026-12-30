@@ -82,7 +82,7 @@ just build
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
 | `track grid update ID\|REF\|PATH` | Edits native saved beat timing and updates the track BPM. Use `--dry-run --json` to preview the edited grid. |
-| `library verify` | Read-only checks for missing files, size mismatches, missing album art records, unresolved origins and empty playlists. |
+| `library verify` | Read-only check of the whole collection. Names tracks whose audio is missing, on a volume that is not mounted, unreadable or of another size, missing album art records, unresolved playlist members and empty playlists. `--json` adds counts of external audio, unused artwork, artwork that is not square, fingerprinted tracks and damaged Smartlists. If a table or a playlist cannot be read, the command fails without a report. |
 | `library discover [PATH...]` | Finds libraries at the supplied roots and their `Engine Library` and `Music/Engine Library` paths. With no roots, checks Music and the attached local drives on macOS and Windows. Elsewhere, pass paths to check attached drives. Reads database headers and registration metadata. Remembers found paths in the local state database, selectable with `--state-db`. Supports `--json`. |
 | `library preferences list` | Lists known paths, sidebar names, visibility, retirement, and registration status. Supports `--json` and `--state-db`. |
 | `library preferences update <path>` | Changes the local sidebar name or visibility. Use `--name NAME`, `--hidden`, or `--hidden=false`. Supports `--json` and `--state-db`. |
@@ -183,14 +183,16 @@ Operations take the parameter names that the target revision documents. Review o
 
 | Area | Operations |
 | --- | --- |
-| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `system.check` |
+| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
-| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
+| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
 | Custom tags | `tag.category.list`, `tag.category.create`, `tag.category.update`, `tag.category.move`, `tag.category.mode`, `tag.category.delete`, `tag.value.create`, `tag.value.update`, `tag.value.move`, `tag.value.merge`, `tag.value.delete`, `tag.reconcile`, `tag.playlist.list`, `tag.playlist.create`, `tag.playlist.reconcile`, `tag.playlist.delete`, `track.custom-tags.list`, `track.custom-tags.inspect`, `track.custom-tags.batch-inspect`, `track.custom-tags.update`, `track.custom-tags.batch-update` |
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
 
 `track.update` accepts the `revision` of an earlier read as `expected_revision`, and `track.batch.update` accepts `expected_revisions`, a map from track ID to revision. Each revision is compared before the edit and again inside the transaction that saves it. When a track has changed or is missing, the edit saves nothing and fails with `track_changed_since_view`.
+
+`track.analyze` finds the BPM, key and beat grid of up to 500 tracks from their audio and needs FFmpeg and FFprobe on PATH. `dry_run` shows what it would write. `dry_run` with `compute` also reads the audio and shows the new values. The server keeps those findings for 30 minutes under `review_id`, so a later review or the final write does not read the same audio again. `exclude` leaves out a track (`5`) or one of its analyses (`5#key`). Each track is saved as soon as it is ready and appears in a `result` event. A cancelled job keeps the tracks it saved, and one undo reverses them.
 
 `track.analysis.status` and `playlist.analysis.status` tell for each track whether a BPM, a key and a usable beat grid are saved, and whether the grid is locked. An unreadable grid counts as missing. A playlist lists its tracks in playlist order and leaves out members that name no track of the library.
 
@@ -200,7 +202,7 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` omits `track_upload` because track uploads are unavailable.
-- Some commands have no operation yet. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.verify`, `track.duplicate.inspect` and the acquisition, analysis and tag inspection commands are not offered yet.
+- Some commands have no operation yet. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `track.duplicate.inspect` and the acquisition and tag inspection commands are not offered yet.
 - These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
@@ -209,8 +211,8 @@ Differences from the target revision:
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
 - The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved.
-- A failed job has no `result`.
-- Jobs report `queued`, `phase_start` and their final event. They send no intermediate phases or percentages.
+- A failed job has no `result`, except `track.analyze`, which lists the tracks it wrote before it failed or was cancelled.
+- `track.analyze` and `library.verify` report the progress of each track or playlist. Other jobs report only `queued`, `phase_start` and their final event. No job reports the steps of its safety copy.
 - At most 16 jobs run at the same time. Others wait in the queue.
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
 - `quality` in track records is always null because this build has no quality cache.

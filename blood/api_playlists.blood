@@ -137,6 +137,14 @@ priv fn forest_nodes(forest: PlaylistForest, parent: i64, depth: u64) -> (Vec<st
     (move nodes, move combined)
 }
 
+priv fn saved_smartlists(db: Database) -> Vec<TreeSmartlist>
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if !smartlist_schema(db)? { return Vec<TreeSmartlist>.new() }
+    std.json.decode<Vec<TreeSmartlist>>(query_json(db,
+        "SELECT listUuid AS id,COALESCE(title,'') AS title,COALESCE(parentPlaylistPath,'') AS parent,COALESCE(nextPlaylistPath,'') AS next,
+            COALESCE(nextListUuid,'') AS next_id,COALESCE(rules,'') AS rules FROM Smartlist ORDER BY listUuid;")?)?
+}
+
 /// The playlist hierarchy. The mixed form also holds saved Smartlists and marks
 /// playlists kept by tags; the plain form counts only tracks in the collection.
 priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
@@ -166,12 +174,7 @@ priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
         let (nodes, _) = forest_nodes(forest, 0, 0)?
         return if nodes.is_empty() { "null" } else { "[${std.text.join(nodes, ",")}]" }
     }
-    let saved = if smartlist_schema(db)? {
-        std.json.decode<Vec<TreeSmartlist>>(query_json(db,
-            "SELECT listUuid AS id,COALESCE(title,'') AS title,COALESCE(parentPlaylistPath,'') AS parent,COALESCE(nextPlaylistPath,'') AS next,
-                COALESCE(nextListUuid,'') AS next_id,COALESCE(rules,'') AS rules FROM Smartlist ORDER BY listUuid;")?)?
-    } else { Vec<TreeSmartlist>.new() }
-    let (smartlists, issues) = place_smartlists(playlists, saved)?
+    let (smartlists, issues) = place_smartlists(playlists, saved_smartlists(db)?)?
     let forest = PlaylistForest { index: node_index(playlists), playlists: move playlists, counts: move counts, tracks: move tracks,
         managed: managed_playlists(library)?, smartlists: move smartlists, mixed }
     let (nodes, _) = forest_nodes(forest, 0, 0)?

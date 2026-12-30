@@ -1,8 +1,7 @@
 namespace engine_cli
 
 /// Operations of the pinned server that this build can run, with the parameters it supports.
-priv const API_CATALOG: str = r#"[
-{"name":"library.backup","mutates":false,"effect":"read","parameters":{"label":"string","out_dir":"string","reason":"string"},"required":null},
+priv const API_CATALOG: str = r#"[{"name":"library.backup","mutates":false,"effect":"read","parameters":{"label":"string","out_dir":"string","reason":"string"},"required":null},
 {"name":"library.backups","mutates":false,"effect":"read","parameters":{"out_dir":"string"},"required":null},
 {"name":"library.discover","mutates":false,"effect":"read","parameters":{"paths":"[]string"},"required":null},
 {"name":"library.entity.list","mutates":false,"effect":"read","parameters":{},"required":null},
@@ -13,6 +12,7 @@ priv const API_CATALOG: str = r#"[
 {"name":"library.restore","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","path":"string","plan_token":"string"},"required":["path"],"history_parameters":["group_id","history_source"]},
 {"name":"library.undo","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","exclude":"[]string","force":"bool","id":"string","ids":"[]string","keep_later":"bool","library":"string","plan_token":"string"},"required":null,"history_parameters":["group_id","history_source"]},
 {"name":"library.undo.status","mutates":false,"effect":"read","parameters":{"library":"string","plan_token":"string"},"required":["plan_token"]},
+{"name":"library.verify","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"playlist.analysis.status","mutates":false,"effect":"read","parameters":{"playlist_id":"int64"},"required":["playlist_id"]},
 {"name":"playlist.create","mutates":true,"effect":"collection","parameters":{"folder":"bool","name":"string","parent":"string","tracks":"[]string"},"required":["name"],"limits":{"tracks":500},"history_parameters":["group_id","history_source"]},
 {"name":"playlist.export","mutates":false,"effect":"read","parameters":{"dry_run":"bool","encoding":"string","identifier":"string","path":"string","path_mode":"string","plan_token":"string","skip_unavailable":"bool"},"required":["identifier","path"]},
@@ -52,6 +52,7 @@ priv const API_CATALOG: str = r#"[
 {"name":"tag.value.move","mutates":true,"effect":"collection","parameters":{"before":"string","id":"string","revision":"string"},"required":["id","revision"],"history_parameters":["group_id","history_source"]},
 {"name":"tag.value.update","mutates":true,"effect":"collection","parameters":{"id":"string","name":"string","revision":"string"},"required":["id","name","revision"],"history_parameters":["group_id","history_source"]},
 {"name":"track.analysis.status","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"track.analyze","mutates":true,"effect":"collection","parameters":{"bpm":"bool","bpm_range":"string","compute":"bool","dry_run":"bool","exclude":"[]string","grid":"bool","identifiers":"[]string","key":"bool","missing_only":"bool","plan_token":"string","review_id":"string"},"required":["identifiers"],"limits":{"identifiers":500},"history_parameters":["group_id","history_source"]},
 {"name":"track.batch.find-replace","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","fields":"[]string","find":"string","identifiers":"[]string","match_case":"bool","mode":"string","plan_token":"string","replacement":"*string"},"required":["identifiers","fields","find"],"limits":{"identifiers":500},"history_parameters":["group_id","history_source"]},
 {"name":"track.batch.update","mutates":true,"effect":"collection","parameters":{"album":"*string","artist":"*string","comment":"*string","composer":"*string","dry_run":"bool","expected_revisions":"map[int64]string","genre":"*string","identifiers":"[]string","key":"*int64","label":"*string","plan_token":"string","rating_stars":"*int64","remixer":"*string","title":"*string","year":"*int64"},"required":["identifiers"],"limits":{"identifiers":500},"history_parameters":["group_id","history_source"]},
 {"name":"track.color.inspect","mutates":false,"effect":"read","parameters":{"track":"string"},"required":["track"]},

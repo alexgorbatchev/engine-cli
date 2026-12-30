@@ -48,7 +48,10 @@ priv struct ApiJob {
     state: ApiJobState
     cancelled: bool
     sequence: u64
+    /// Overall completion, which never goes back.
+    percent: f64
     events: Vec<ApiEvent>
+    /// While a job runs, the outcomes of its finished items.
     result: str
     history_id: str
     failure: Option<ApiFailure>
@@ -167,7 +170,7 @@ priv fn board_submit(mut board: ApiBoard, move request: ApiSubmission) -> ApiAcc
         // The observation ID cannot be used to fetch or cancel the job.
         activity_id: if observed { sha256_hex(id) } else { "" },
         created_at: created_at.clone(), started_at: "", finished_at: "",
-        operation: move operation, state: .Queued, cancelled: false, sequence: 0,
+        operation: move operation, state: .Queued, cancelled: false, sequence: 0, percent: 0.0,
         events: [], result: "", history_id: "", failure: .None,
     }
     job_event(mut job, id, created_at, "queued", .None)
@@ -179,12 +182,19 @@ priv fn board_submit(mut board: ApiBoard, move request: ApiSubmission) -> ApiAcc
     ApiAccepted { view: move view, wake: board_advance(mut board) }
 }
 
-/// Appends one public progress event. These operations report their start and
-/// end; `percent` is therefore 0 until completion.
-priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option<ApiFailure>) {
+/// Appends one public progress event. Only completion reports 100 percent.
+priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option<ApiFailure>, step: Option<ProgressStep> = .None) {
     job.sequence += 1
-    let percent = if kind == "complete" { "100" } else { "0" }
-    let json = "{\"job_id\":${api_string(id)},\"sequence\":${job.sequence},\"timestamp\":${api_string(now)},\"type\":\"$kind\",\"phase\":${api_string(job.operation.name)},\"percent\":$percent"
+    let phase = job.operation.name.clone()
+    let details = ""
+    if step is .Some(done) {
+        phase = done.phase.clone()
+        job.percent = std.num.max(job.percent, std.num.min(99.0, done.percent))
+        if done.processed is .Some(processed) { details = ",\"processed\":$processed,\"total\":${done.total}" }
+        if !done.result.is_empty() { details.push(",\"result\":${done.result}") }
+    }
+    if kind == "complete" { job.percent = 100.0 }
+    let json = "{\"job_id\":${api_string(id)},\"sequence\":${job.sequence},\"timestamp\":${api_string(now)},\"type\":\"$kind\",\"phase\":${api_string(phase)},\"percent\":${std.json.encode(job.percent)}$details"
     if failure is .Some(reason) {
         json.push(",\"error\":${api_string(reason.message)},\"error_code\":${api_string(reason.code)}")
     }
@@ -193,9 +203,23 @@ priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option
     job.events.push(ApiEvent { sequence: job.sequence, json: move json })
 }
 
+/// Publishes one step of a running job. Outcomes of finished items also gather
+/// in the job's result, so a job that stops halfway still names them.
+priv fn board_progress(mut board: ApiBoard, id: str, now: str, step: ProgressStep) {
+    let .Some(job) = board.jobs.remove(id) else { return }
+    if !job.state.is_terminal() {
+        if !step.result.is_empty() {
+            let gathered = if job.result.ends_with("]}") { "${job.result[..job.result.len() - 2]}," } else { "{\"tracks\":[" }
+            job.result = "$gathered${step.result}]}"
+        }
+        job_event(mut job, id, now, step.kind, .None, .Some(step.clone()))
+    }
+    board.jobs.insert(id.clone(), move job)
+}
+
 priv fn job_end(mut job: ApiJob, id: str, now: str, move execution: ApiExecution) {
     job.finished_at = now.clone()
-    job.result = execution.result.clone()
+    if !execution.result.is_empty() || execution.failure.is_none() { job.result = execution.result.clone() }
     job.history_id = execution.history_id.clone()
     if execution.failure.clone() is .Some(reason) {
         job.state = if job.cancelled { .Cancelled } else { .Failed }

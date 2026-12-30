@@ -1,23 +1,19 @@
 namespace engine_cli
 
+/// The distinct tracks of a request in its order.
 priv fn resolve_analysis_tracks(db: Database, library: str, identifiers: Vec<str>) -> Vec<CueTarget>
     needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
-    if identifiers.is_empty() || identifiers.len() > 500 {
-        fail OperationError { message: "choose between 1 and 500 tracks" }
-    }
+    if batch_selection_problem(identifiers) is .Some(problem) { fail OperationError { message: move problem } }
+    let requested = membership_track_selectors(db, library, identifiers)?
     let tracks = Vec<CueTarget>.new()
     let seen = Set<i64>.new()
-    for identifier in identifiers {
-        if identifier.trim().is_empty() { fail OperationError { message: "choose a track for every identifier" } }
-        let target = cue_target(db, library, identifier)?
-        if !seen.contains(target.id) {
-            if !cue_matches(db, "EXISTS(SELECT 1 FROM Track WHERE id=${target.id})")? {
-                fail OperationError { message: "finding track to analyze: track ${target.id} was not found" }
-            }
-            seen.insert(target.id)
-            tracks.push(move target)
-        }
+    for index in 0..identifiers.len() {
+        let path = engine_library.sql_text(requested[index].path ?? "")
+        let known = if requested[index].id is .Some(id) { "id=$id" } else { "path=$path" }
+        let rows = std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT id AS highest FROM Track WHERE $known LIMIT 1;")?)?
+        if rows.is_empty() { fail OperationError { message: "not_found: track ${std.json.encode(identifiers[index])}: sql: no rows in result set" } }
+        if seen.insert(rows[0].highest) { tracks.push(cue_target(db, library, identifiers[index])?) }
     }
     move tracks
 }
@@ -64,48 +60,140 @@ priv struct TrackAnalysisBatch {
     tracks: Vec<TrackAnalysisReport>
 }
 
-priv fn analysis_progress(mode: cli_command_kit.Mode, completed: u64, total: u64, phase: str, event: str)
-    needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let percent = if completed == 0 { "0.0" }
-        else { std.text.fmt_f64_fixed(10.0 + 85.0 * completed.to_f64() / total.to_f64(), 1) }
-    std.sys.Stdio.write_err_bytes_no_sigpipe(if mode == .Agent {
-        "progress: $percent phase: $phase type: $event\n"
-    } else { "$percent% $phase\n" })?
+/// The tracks of one analysis, and what the workers need to prepare them.
+priv struct AnalysisBatch {
+    library: str
+    db: Database
+    targets: Vec<CueTarget>
+    request: TrackAnalysisRequest
+    has_performance: bool
+    /// Where saved tracks record their old values.
+    history: str
+    no_backup: bool
+    /// Only a review that reads audio fills these; it writes nothing.
+    facts: Vec<TrackAnalysisFacts>
+    pending: Vec<TrackAnalysisReport>
 }
 
-priv struct AnalysisCompletion {
-    index: u64
-    result: Result<(TrackAnalysisSaved, TrackAnalysisPlan), str>
+/// What the calling thread gathers from the workers.
+priv struct AnalysisRun {
+    receipt: TrackAnalysisReceipt
+    finished: Map<u64, TrackAnalysisReport>
+    found: Map<i64, AnalyzedAudio>
 }
 
-priv fn prepare_analysis_jobs(db: Database, library: str, selection: TrackAnalysisSelection,
-        has_performance: bool, jobs: std.sync.Channel<(u64, i64)>,
-        results: std.sync.Channel<AnalysisCompletion>, cancel: std.tasks.CancelSource)
-    needs { Store, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
-    while !cancel.is_cancelled() {
-        let job = match jobs.try_recv() {
-            .Ok(job) => move job,
-            .Err(_) => return,
+priv enum PreparedAnalysis {
+    Audio { audio: Option<AnalyzedAudio> }
+    Plan { saved: TrackAnalysisSaved, plan: TrackAnalysisPlan }
+    Cancelled
+    Failed { message: str }
+}
+
+priv struct AnalysisCompletion { index: u64, prepared: PreparedAnalysis }
+
+/// One worker's turn. A failure travels as a value to the calling thread.
+priv fn prepare_analysis(batch: AnalysisBatch, index: u64, cancel: std.tasks.CancelSource) -> PreparedAnalysis
+    needs { Store, AnalysisReviews, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    try {
+        if index < batch.pending.len() {
+            let report = batch.pending[index]
+            if !waits_for_audio(report) { return .Audio { audio: .None } }
+            let facts = batch.facts[index]
+            let minimum = batch.request.selection.minimum
+            let earlier = AnalysisReviews.lookup(batch.request.review_id, minimum, facts.id, analysis_file_key(facts.path))
+            return .Audio { audio: .Some(measure_audio(facts, report, minimum, earlier, cancel)?) }
         }
-        let (index, id) = move job
-        let result = try {
-            let saved = read_analysis_track(db, id, has_performance)?
-            let plan = plan_track_analysis(id, saved, selection, library, cancel)?
-            Result<(TrackAnalysisSaved, TrackAnalysisPlan), str>.Ok((move saved, move plan))
-        } catch {
-            MediaCancelled {} => return,
-            OperationError { message } | djtools.Error.Invalid { message } | engine_library.Error.Invalid { message } =>
-                .Err(move message),
-            engine_library.Error.Sqlite { message } => .Err(move message),
-            engine_library.Error.Collision { path } => .Err("Already exists: $path"),
-            engine_library.Error.Cleanup { path, published, operation, cleanup } =>
-                .Err("$operation: cleanup failed (published: $published) at $path: $cleanup"),
-            std.sys.IoError { kind, path } => .Err("$path: ${kind.message()}"),
-            std.json.Bad { at, .. } => .Err("Invalid collection JSON at byte $at"),
-            std.Malformed { at } => .Err("Invalid data at byte $at"),
-        }
-        if results.send(AnalysisCompletion { index, result: move result }) is .Err(_) { return }
+        let (saved, plan) = prepare_track_analysis(batch.db, batch.library, batch.targets[index].id, batch.request, batch.has_performance, cancel)?
+        .Plan { saved: move saved, plan: move plan }
+    } catch {
+        MediaCancelled {} => .Cancelled,
+        OperationError { message } | djtools.Error.Invalid { message } | engine_library.Error.Invalid { message }
+        | engine_library.Error.Sqlite { message } => .Failed { message: move message },
+        engine_library.Error.Collision { path } => .Failed { message: "Already exists: $path" },
+        engine_library.Error.Cleanup { path, published, operation, cleanup } =>
+            .Failed { message: "$operation: cleanup failed (published: $published) at $path: $cleanup" },
+        std.sys.IoError { kind, path } => .Failed { message: "$path: ${kind.message()}" },
+        std.json.Bad { at, .. } => .Failed { message: "Invalid collection JSON at byte $at" },
+        std.Malformed { at } => .Failed { message: "Invalid data at byte $at" },
     }
+}
+
+/// Takes one prepared track on the calling thread, which alone writes.
+priv fn finish_analysis(batch: AnalysisBatch, mut run: AnalysisRun, index: u64, prepared: PreparedAnalysis)
+    needs { Store, Progress, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, MediaCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let target = batch.targets[index]
+    let total = batch.targets.len()
+    match prepared {
+        .Cancelled => fail MediaCancelled {},
+        .Failed { message } => fail OperationError { message: message.clone() },
+        .Audio { audio } => {
+            if audio is .Some(entry) { run.found.insert(target.id, entry.clone()) }
+        },
+        .Plan { saved, plan } => {
+            if analysis_has_changes(saved.values, plan.desired) {
+                if run.receipt.tracks.is_empty() && !batch.no_backup { snapshot_edit(batch.db, batch.library, run.receipt.history_id)? }
+                let change = TrackAnalysisChange { id: target.id, before: saved.values.clone(), after: plan.desired.clone(),
+                    identity: saved.identity.clone(), locked: saved.locked, other_performance: saved.other_performance.clone() }
+                apply_analysis_change(batch.db, open_collection(batch.library, true)?, batch.history, mut run.receipt, target, change)?
+            }
+            run.finished.insert(index, plan.report.clone())
+            progress_item("analyze", run.finished.len(), total, escape_go_json(std.json.encode(plan.report)))
+        },
+    }
+}
+
+/// Prepares up to four tracks at once and finishes each on the calling thread as
+/// soon as it is ready. Cancellation or the first failure stops the rest.
+priv fn run_analysis(batch: AnalysisBatch, mut run: AnalysisRun)
+    needs { Store, AnalysisReviews, Progress, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, MediaCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let total = batch.targets.len()
+    let workers = [0u64, 1, 2, 3]
+    let worker_count = std.num.min(total, workers.len())
+    let jobs = std.sync.Channel.new<u64>(total)
+    defer std.sync.Channel.release(move jobs)
+    for index in 0..total { let _ = jobs.send(index) }
+    let results = std.sync.Channel.new<AnalysisCompletion>(worker_count)
+    defer std.sync.Channel.release(move results)
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    scope {
+        let work = fork {
+            std.tasks.par_for(workers[..worker_count], |_| {
+                while !cancel.is_cancelled() {
+                    let index = match jobs.try_recv() { .Ok(job) => job, .Err(_) => return }
+                    if results.send(AnalysisCompletion { index, prepared: prepare_analysis(batch, index, cancel) }) is .Err(_) { return }
+                }
+            })
+            results.close()
+        }
+        defer {
+            cancel.cancel()
+            results.close()
+            std.tasks.Task.join_ok(move work)
+        }
+        let done = 0u64
+        while done < total {
+            stop_analysis(signals)?
+            let ready = match results.recv_timeout(25_000_000) {
+                .Ok(item) => item.clone(),
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => fail OperationError { message: "Track analysis workers stopped before completing the batch." },
+            }
+            stop_analysis(signals)?
+            finish_analysis(batch, mut run, ready.index, ready.prepared)?
+            done += 1
+            if !batch.pending.is_empty() { progress_item("analyze", done, total) }
+        }
+    }
+}
+
+priv fn stop_analysis(signals: std.sys.SignalWatcher) needs { Progress, std.sys.Signals } fails { std.sys.IoError, MediaCancelled } {
+    analysis_signal(signals)?
+    if Progress.cancelled() { fail MediaCancelled {} }
 }
 
 priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode)
@@ -113,134 +201,114 @@ priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: c
     needs { Store, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
         std.sys.Random, std.sys.Stdio, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let selection = track_analysis_selection(matches, command)?
+    let request = TrackAnalysisRequest { identifiers: cli.texts(matches, command, "tracks"), selection: track_analysis_selection(matches, command)?,
+        exclude: [], plan_token: "", review_id: "", compute: false }
     let library = library_path(matches)?
     let db = open_collection(library, false)?
-    let targets = resolve_analysis_tracks(db, library, cli.texts(matches, command, "tracks"))?
+    let targets = resolve_analysis_tracks(db, library, request.identifiers)?
     let json = enabled(matches, command, "json")
-    let reports = Vec<Option<TrackAnalysisReport>>.new()
-    let refusal = ""
-    let cancelled = false
-    let write = record_write(library, WriteOrigin { operation: "track.analyze", no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
-        let message = try {
-            cancelled = analyze_tracks(library, db, targets, selection, mut reports, true, mode)?
-            return if cancelled { .Err(ApiFailure { code: "cancelled", message: "context canceled" }) } else { .Ok("") }
-        } catch {
-            OperationError { message } => message.clone(),
-            std.sys.IoError { kind, path } => cli_command_kit.display_message("$path: ${kind.message()}"),
-            engine_library.Error.Invalid { message } => message.clone(),
-            engine_library.Error.Sqlite { message } => cli_command_kit.display_message(message),
-            engine_library.Error.Collision { path } => cli_command_kit.display_message("Already exists: $path"),
-            engine_library.Error.Cleanup { path, published, operation, cleanup } =>
-                cli_command_kit.display_message("$operation: cleanup failed (published: $published) at $path: $cleanup"),
-            std.json.Bad { at, .. } => "Invalid collection JSON at byte $at",
-            std.Malformed { at } => "Invalid data at byte $at",
+    provide { TextProgress(mode), NoAnalysisReviews } {
+        progress_stage("track.analyze", 0.0)
+        let reports = Vec<TrackAnalysisReport>.new()
+        let refusal = ""
+        let cancelled = false
+        let write = record_write(library, WriteOrigin { operation: "track.analyze", no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
+            let message = try {
+                analyze_tracks(library, db, targets, request, mut reports, true)?
+                return .Ok("")
+            } catch {
+                MediaCancelled {} => {
+                    cancelled = true
+                    return .Err(ApiFailure { code: "cancelled", message: "context canceled" })
+                },
+                OperationError { message } => message.clone(),
+                std.sys.IoError { kind, path } => cli_command_kit.display_message("$path: ${kind.message()}"),
+                engine_library.Error.Invalid { message } | djtools.Error.Invalid { message } => message.clone(),
+                engine_library.Error.Sqlite { message } => cli_command_kit.display_message(message),
+                engine_library.Error.Collision { path } => cli_command_kit.display_message("Already exists: $path"),
+                engine_library.Error.Cleanup { path, published, operation, cleanup } =>
+                    cli_command_kit.display_message("$operation: cleanup failed (published: $published) at $path: $cleanup"),
+                std.json.Bad { at, .. } => "Invalid collection JSON at byte $at",
+                std.Malformed { at } => "Invalid data at byte $at",
+            }
+            refusal = message.clone()
+            .Err(command_failure(message))
         }
-        refusal = message.clone()
-        .Err(command_failure(message))
+        let share = if targets.is_empty() { 0.0 } else { reports.len().to_f64() / targets.len().to_f64() }
+        Progress.emit(ProgressStep { kind: if cancelled { "cancelled" } else if write.outcome is .Err(_) { "error" } else { "complete" },
+            phase: "track.analyze", percent: if write.outcome is .Ok(_) { 100.0 } else if reports.is_empty() { 0.0 } else { 10.0 + 85.0 * share },
+            processed: .None, total: 0, result: "" })
+        if !reports.is_empty() { publish_analysis_report(reports, json, write.history_id)? }
+        if cancelled { return tool_failure(mode, "context canceled") }
+        if write.outcome is .Err(reason) { fail OperationError { message: if refusal.is_empty() { reason.message.clone() } else { move refusal } } }
+        cli_command_kit.success("")
     }
-    if !reports.is_empty() { publish_analysis_report(reports, json, write.history_id)? }
-    if cancelled { return tool_failure(mode, "context canceled") }
-    if write.outcome is .Err(reason) { fail OperationError { message: if refusal.is_empty() { reason.message.clone() } else { move refusal } } }
-    cli_command_kit.success("")
 }
 
-/// Analyzes and saves each track, leaving a report for every finished one.
-/// Answers whether it was told to stop.
-priv fn analyze_tracks(library: str, db: Database, targets: Vec<CueTarget>, selection: TrackAnalysisSelection,
-        mut reports: Vec<Option<TrackAnalysisReport>>, no_backup: bool, mode: cli_command_kit.Mode) -> bool
-    needs { Store, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
-        std.sys.Random, std.sys.Stdio, DesktopProbe, std.tasks.Tasks }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+/// Analyzes tracks and saves each one as soon as it is ready. `reports` gets
+/// every finished track in request order, also when the rest fails or stops.
+priv fn analyze_tracks(library: str, db: Database, targets: Vec<CueTarget>, request: TrackAnalysisRequest,
+        mut reports: Vec<TrackAnalysisReport>, no_backup: bool)
+    needs { Store, AnalysisReviews, Progress, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, MediaCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     require_desktop_closed(DesktopProbe.status())?
+    if !request.plan_token.is_empty() && review_track_analysis(library, db, targets, request, false)?.plan_token != request.plan_token {
+        fail OperationError { message: "track_analyze_plan_stale: analysis inputs changed after review" }
+    }
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer std.sys.Signals.close(move signals)?
     let has_performance = has_performance_table(db)?
     if has_performance && !cue_matches(db, cue_schema())? {
         fail OperationError { message: "A supported native PerformanceData table is required." }
     }
-    let token = edit_id()?
-    let receipt = TrackAnalysisReceipt { history_id: token.clone(), library_uuid: database_identity(db)?,
+    let run = AnalysisRun { receipt: TrackAnalysisReceipt { history_id: edit_id()?, library_uuid: database_identity(db)?,
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()), performance_table: has_performance,
-        tracks: Vec<TrackAnalysisChange>.new() }
-    let total = targets.len()
-    media_phase(mode, "track.analyze", "phase_start")?
-    let workers = [0u64, 1, 2, 3]
-    let worker_count = std.num.min(total, workers.len())
-    let jobs = std.sync.Channel.new<(u64, i64)>(total)
-    defer std.sync.Channel.release(move jobs)
-    for index in 0..total {
-        let _ = jobs.send((index, targets[index].id))
-        reports.push(.None)
-    }
-    let results = std.sync.Channel.new<AnalysisCompletion>(worker_count)
-    defer std.sync.Channel.release(move results)
-    let cancel = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move cancel)
-    let cancelled = false
-    let completed = 0u64
-    try {
-        scope {
-            let work = fork {
-                std.tasks.par_for(workers[..worker_count], |_| {
-                    prepare_analysis_jobs(db, library, selection, has_performance, jobs, results, cancel)
-                })
-                results.close()
-            }
-            defer {
-                cancel.cancel()
-                results.close()
-                std.tasks.Task.join_ok(move work)
-            }
-            while completed < total {
-                analysis_signal(signals)?
-                let ready = match results.recv_timeout(25_000_000) {
-                    .Ok(item) => item.clone(),
-                    .Err(.Timeout) => continue,
-                    .Err(.Closed) => fail OperationError { message: "Track analysis workers stopped before completing the batch." },
-                }
-                analysis_signal(signals)?
-                let target = targets[ready.index]
-                let (saved, plan) = match ready.result {
-                    .Ok(prepared) => prepared.clone(),
-                    .Err(message) => fail OperationError { message: cli_command_kit.display_message(message) },
-                }
-                if analysis_has_changes(saved.values, plan.desired) {
-                    if receipt.tracks.is_empty() && !no_backup { snapshot_edit(db, library, token)? }
-                    let writer = open_collection(library, true)?
-                    analysis_signal(signals)?
-                    let change = TrackAnalysisChange { id: target.id, before: saved.values.clone(), after: plan.desired.clone(),
-                        identity: saved.identity.clone(), locked: saved.locked, other_performance: saved.other_performance.clone() }
-                    apply_analysis_change(db, writer, history, mut receipt, target, change)?
-                }
-                reports[ready.index] = .Some(plan.report.clone())
-                completed += 1
-                analysis_progress(mode, completed, total, "analyze", "progress")?
-            }
-        }
-    } catch {
-        MediaCancelled {} => { cancelled = true },
+        tracks: Vec<TrackAnalysisChange>.new() }, finished: Map<u64, TrackAnalysisReport>.new(), found: Map<i64, AnalyzedAudio>.new() }
+    let batch = AnalysisBatch { library: library.clone(), db: db.clone(), targets: targets.clone(), request: request.clone(), has_performance,
+        history: move history, no_backup, facts: [], pending: [] }
+    try { run_analysis(batch, mut run)? } catch {
         error => {
-            analysis_progress(mode, completed, total, "track.analyze", "error")?
+            gather_analysis_reports(run.finished, targets.len(), mut reports)
             fail error
         },
     }
-    if cancelled { analysis_progress(mode, completed, total, "track.analyze", "cancelled")? }
-    else { media_phase(mode, "track.analyze", "complete")? }
-    cancelled
+    gather_analysis_reports(run.finished, targets.len(), mut reports)
 }
 
-priv fn publish_analysis_report(reports: Vec<Option<TrackAnalysisReport>>, json: bool, token: str)
+priv fn gather_analysis_reports(finished: Map<u64, TrackAnalysisReport>, total: u64, mut reports: Vec<TrackAnalysisReport>) {
+    for index in 0..total { if finished.get_cloned(index) is .Some(report) { reports.push(move report) } }
+}
+
+/// Reads one track, and its audio unless a review already did.
+priv fn prepare_track_analysis(db: Database, library: str, id: i64, request: TrackAnalysisRequest, has_performance: bool,
+        cancel: std.tasks.CancelSource) -> (TrackAnalysisSaved, TrackAnalysisPlan)
+    needs { Store, AnalysisReviews, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+    fails { OperationError, MediaCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
+    let saved = read_analysis_track(db, id, has_performance)?
+    let facts = track_analysis_facts(id, saved, library)?
+    let report = saved_analysis_outcomes(facts, request.selection)
+    check_analysis_exclusion(report, request.exclude)?
+    if analysis_pending(report.bpm) && analysis_excludes(request.exclude, id, "bpm") { report.bpm = with_status(report.bpm, "kept") }
+    if analysis_pending(report.key) && analysis_excludes(request.exclude, id, "key") { report.key = with_status(report.key, "kept") }
+    if analysis_pending(report.grid) && analysis_excludes(request.exclude, id, "grid") { report.grid = with_status(report.grid, "kept") }
+    if !waits_for_audio(report) {
+        let unchanged = TrackAnalysisPlan { report: move report, desired: saved.values.clone(), anchors: [] }
+        return (move saved, move unchanged)
+    }
+    let earlier = AnalysisReviews.lookup(request.review_id, request.selection.minimum, id, analysis_file_key(facts.path))
+    let audio = if earlier is .Some(known) && audio_covers(report, known) { known.clone() }
+        else { measure_audio(facts, report, request.selection.minimum, .None, cancel)? }
+    // A review that did not need a grid may lack the file's sample rate.
+    if analysis_pending(report.grid) && audio.audio_error.is_empty() { audio = measure_audio(facts, report, request.selection.minimum, .Some(audio), cancel)? }
+    let plan = apply_track_analysis(facts, saved.values, report, audio)?
+    (move saved, move plan)
+}
+
+priv fn publish_analysis_report(reports: Vec<TrackAnalysisReport>, json: bool, token: str)
     needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !token.is_empty() { std.sys.Stdio.eprintln("operation_id: $token") }
-    let ordered = Vec<TrackAnalysisReport>.new()
-    for report in reports {
-        if report is .Some(item) { ordered.push(item.clone()) }
-    }
-    let batch = TrackAnalysisBatch { tracks: move ordered }
+    let batch = TrackAnalysisBatch { tracks: reports.clone() }
     let output = if json { std.json.encode(batch) } else { std.json.encode_pretty(batch) }
     std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
 }

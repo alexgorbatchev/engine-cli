@@ -1,0 +1,252 @@
+namespace engine_cli
+
+priv struct TrackAnalysisRequest {
+    identifiers: Vec<str>
+    selection: TrackAnalysisSelection
+    /// Sorted, distinct `ID` and `ID#analysis` entries to leave alone.
+    exclude: Vec<str>
+    /// Applies only what a review with this token showed.
+    plan_token: str
+    /// A review whose audio findings can be used again.
+    review_id: str
+    /// Whether a review reads the audio.
+    compute: bool
+}
+
+/// Audio findings of reviews. A follow-up review and the apply use them again
+/// instead of decoding the audio, while the file and the BPM range are the same.
+priv shareable service AnalysisReviews {
+    fn lookup(review: str, minimum: f64, track: i64, file: str) -> Option<AnalyzedAudio>
+    fn known(review: str, minimum: f64) -> bool
+    /// Adds findings to a review, or to a new one, and answers its ID.
+    fn store(review: str, minimum: f64, found: Map<i64, AnalyzedAudio>) -> str
+}
+
+priv layer NoAnalysisReviews: AnalysisReviews {
+    fn lookup(_review: str, _minimum: f64, _track: i64, _file: str) -> Option<AnalyzedAudio> { .None }
+    fn known(_review: str, _minimum: f64) -> bool { false }
+    fn store(_review: str, _minimum: f64, _found: Map<i64, AnalyzedAudio>) -> str { "" }
+}
+
+priv const ANALYSIS_REVIEW_NS: i64 = 1_800_000_000_000
+priv const ANALYSIS_REVIEWS: u64 = 16
+
+priv struct AnalysisReview { id: str, minimum: f64, used_ns: i64, tracks: Map<i64, AnalyzedAudio> }
+
+/// Keeps the newest reviews for half an hour after their last computation.
+priv layer KeptAnalysisReviews: AnalysisReviews needs { std.sys.Clock, std.sys.Random } {
+    let reviews: std.sync.Mutex<Vec<AnalysisReview>> = std.sync.Mutex.new([])
+    defer drop_reviews(move reviews)
+
+    fn lookup(review: str, minimum: f64, track: i64, file: str) -> Option<AnalyzedAudio> {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Mutex.with(reviews, { mut kept =>
+            let index = review_index(kept, review, minimum, now) ?? return .None
+            let found = kept[index].tracks.get_cloned(track) ?? return .None
+            if found.file == file { .Some(move found) } else { .None }
+        })
+    }
+
+    fn known(review: str, minimum: f64) -> bool {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Mutex.with(reviews, { mut kept => review_index(kept, review, minimum, now).is_some() })
+    }
+
+    fn store(review: str, minimum: f64, found: Map<i64, AnalyzedAudio>) -> str {
+        let now = std.sys.Clock.wall().ns
+        let fresh = new_job_id() ?? return ""
+        std.sync.Mutex.with(reviews, { mut kept =>
+            let index = match review_index(kept, review, minimum, now) {
+                .Some(at) => at,
+                .None => {
+                    let current = Vec<AnalysisReview>.new()
+                    for entry in kept { if now - entry.used_ns < ANALYSIS_REVIEW_NS { current.push(entry.clone()) } }
+                    while current.len() >= ANALYSIS_REVIEWS { let _ = current.try_remove(0) }
+                    current.push(AnalysisReview { id: fresh.clone(), minimum, used_ns: now, tracks: Map<i64, AnalyzedAudio>.new() })
+                    kept = move current
+                    kept.len() - 1
+                },
+            }
+            kept[index].used_ns = now
+            for id in found.keys_view() {
+                if found.get_cloned(id) is .Some(audio) { kept[index].tracks.insert(id, move audio) }
+            }
+            kept[index].id.clone()
+        })
+    }
+}
+
+priv fn drop_reviews(move reviews: std.sync.Mutex<Vec<AnalysisReview>>) { let _ = std.sync.Mutex.into_inner(move reviews) }
+
+priv fn review_index(kept: Vec<AnalysisReview>, review: str, minimum: f64, now: i64) -> Option<u64> {
+    for i in 0..kept.len() {
+        if kept[i].id == review && kept[i].minimum == minimum && now - kept[i].used_ns < ANALYSIS_REVIEW_NS { return .Some(i) }
+    }
+    .None
+}
+
+/// Sorted, distinct exclusions, or what is wrong with them.
+priv fn analysis_exclusions(entries: Vec<str>) -> Result<Vec<str>, str> {
+    let found = Set<str>.new()
+    for entry in entries {
+        let text = entry.trim()
+        if text.is_empty() { return .Err("exclude entries must name a track ID or <track_id>#<bpm|key|grid>") }
+        let mark = text.find("#") ?? text.len()
+        let id = json_integer(text[..mark]) ?? 0
+        if id <= 0 { return .Err("invalid exclude track ID ${std.json.encode(entry)}") }
+        if mark == text.len() { let _ = found.insert("$id") } else {
+            let field = text[mark + 1..]
+            if !(field is "bpm" | "key" | "grid") { return .Err("invalid exclude analysis ${std.json.encode(field)}: use bpm, key, or grid") }
+            let _ = found.insert("$id#$field")
+        }
+    }
+    let sorted = found.items_view().to_vec()
+    sorted.sort()
+    .Ok(move sorted)
+}
+
+priv fn analysis_excludes(exclude: Vec<str>, track: i64, field: str) -> bool {
+    exclude.contains("$track") || exclude.contains("$track#$field")
+}
+
+/// Writing a grid sets the tempo, so a grid cannot leave the BPM out.
+priv fn check_analysis_exclusion(report: TrackAnalysisReport, exclude: Vec<str>) fails { OperationError } {
+    let id = report.track_id
+    if analysis_pending(report.grid) && !analysis_excludes(exclude, id, "grid") && analysis_excludes(exclude, id, "bpm") {
+        fail OperationError { message: "invalid_parameters: excluding BPM requires excluding beat grid" }
+    }
+}
+
+priv fn with_status(outcome: Option<TrackAnalysisOutcome>, status: str) -> Option<TrackAnalysisOutcome> {
+    let .Some(found) = outcome else { return .None }
+    let changed = found.clone()
+    changed.status = status.clone()
+    .Some(move changed)
+}
+
+priv fn outcome_is(outcome: Option<TrackAnalysisOutcome>, statuses: [str]) -> bool {
+    let .Some(found) = outcome else { return false }
+    for status in statuses { if found.status == status { return true } }
+    false
+}
+
+priv fn analysis_eligible(outcome: Option<TrackAnalysisOutcome>) -> bool { outcome_is(outcome, ["planned", "excluded"]) }
+
+priv fn tempo_folded(before: Option<f64>, minimum: f64, after: Option<f64>) -> bool {
+    let .Some(saved) = before else { return false }
+    if saved < minimum || saved >= minimum * 2.0 { return true }
+    let ratio = (after ?? return false) / saved
+    (ratio - 2.0).abs() <= 0.1 || (ratio - 0.5).abs() <= 0.05
+}
+
+priv fn review_flags(mut report: TrackAnalysisReport, minimum: f64, after: Option<f64>) {
+    let replaces = report.before.bpm.is_some() && analysis_eligible(report.grid)
+    if replaces { report.replaces_bpm = .Some(true) }
+    if (replaces || analysis_eligible(report.bpm)) && tempo_folded(report.before.bpm, minimum, after) { report.tempo_folded = .Some(true) }
+}
+
+priv fn review_status(exclude: Vec<str>, track: i64, field: str, unchanged: bool = false) -> str {
+    if unchanged { "kept" } else if analysis_excludes(exclude, track, field) { "excluded" } else { "planned" }
+}
+
+/// What a review shows for a track whose audio was not read.
+priv fn planned_analysis(report: TrackAnalysisReport, exclude: Vec<str>, minimum: f64) -> TrackAnalysisReport {
+    let shown = report.clone()
+    let id = report.track_id
+    if analysis_pending(report.bpm) { shown.bpm = with_status(report.bpm, review_status(exclude, id, "bpm")) }
+    if analysis_pending(report.key) { shown.key = with_status(report.key, review_status(exclude, id, "key")) }
+    if analysis_pending(report.grid) { shown.grid = with_status(report.grid, review_status(exclude, id, "grid")) }
+    review_flags(mut shown, minimum, .None)
+    move shown
+}
+
+/// What a review shows for a track whose new values are known.
+priv fn computed_analysis(facts: TrackAnalysisFacts, pending: TrackAnalysisReport, plan: TrackAnalysisPlan, request: TrackAnalysisRequest) -> TrackAnalysisReport {
+    let id = facts.id
+    let shown = plan.report.clone()
+    shown.computed = .Some(true)
+    let replacing = !request.selection.missing_only
+    let after: Option<f64> = .None
+    if outcome_is(shown.grid, ["written"]) {
+        if shown.grid is .Some(grid) { after = grid.bpm }
+        let same = if facts.grid is .Some(data) { same_anchors(data.adjusted_grid, plan.anchors) } else { false }
+        shown.grid = with_status(shown.grid, review_status(request.exclude, id, "grid", replacing && same))
+    }
+    if outcome_is(shown.bpm, ["written"]) {
+        let bpm = if shown.bpm is .Some(found) { found.bpm ?? 0.0 } else { 0.0 }
+        if after.is_none() { after = .Some(bpm) }
+        let grid = analysis_eligible(shown.grid)
+        let same = replacing && !grid && pending.before.bpm is .Some(before) && (before - bpm).abs() < 0.000001
+        shown.bpm = with_status(shown.bpm, review_status(request.exclude, id, "bpm", !analysis_pending(pending.bpm) && grid || same))
+    }
+    if outcome_is(shown.key, ["written"]) {
+        let found: Option<i64> = if shown.key is .Some(outcome) { outcome.key } else { .None }
+        shown.key = with_status(shown.key, review_status(request.exclude, id, "key", replacing && pending.before.key.is_some() && pending.before.key == found))
+    }
+    review_flags(mut shown, request.selection.minimum, after)
+    move shown
+}
+
+priv fn same_anchors(left: Vec<djtools.BeatAnchor>, right: Vec<djtools.BeatAnchor>) -> bool {
+    if left.len() != right.len() || left.is_empty() { return false }
+    for i in 0..left.len() {
+        if left[i].sample != right[i].sample || left[i].beat != right[i].beat || left[i].beats_until_next != right[i].beats_until_next { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct AnalysisReviewInputs { selection: Vec<str>, exclude: Vec<str>, tracks: Vec<TrackAnalysisReport> }
+
+priv struct AnalysisReviewResult { tracks: Vec<TrackAnalysisReport>, plan_token: str, review_id: str }
+
+/// Shows what analysis would write. Only `compute` reads audio, and nothing is
+/// written either way.
+priv fn review_track_analysis(library: str, db: Database, targets: Vec<CueTarget>, request: TrackAnalysisRequest, compute: bool) -> AnalysisReviewResult
+    needs { Store, AnalysisReviews, Progress, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, MediaCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
+    let has_performance = has_performance_table(db)?
+    let saved = Vec<TrackAnalysisSaved>.new()
+    let facts = Vec<TrackAnalysisFacts>.new()
+    let pending = Vec<TrackAnalysisReport>.new()
+    for target in targets {
+        let track = read_analysis_track(db, target.id, has_performance)?
+        let known = track_analysis_facts(target.id, track, library)?
+        let report = saved_analysis_outcomes(known, request.selection)
+        check_analysis_exclusion(report, request.exclude)?
+        saved.push(move track)
+        facts.push(move known)
+        pending.push(move report)
+    }
+    let review = request.review_id.clone()
+    let minimum = request.selection.minimum
+    if compute {
+        let batch = AnalysisBatch { library: library.clone(), db: db.clone(), targets: targets.clone(), request: request.clone(), has_performance,
+            history: "", no_backup: true, facts: facts.clone(), pending: pending.clone() }
+        let run = AnalysisRun { receipt: TrackAnalysisReceipt { history_id: "", library_uuid: "", created_at: "", performance_table: has_performance, tracks: [] },
+            finished: Map<u64, TrackAnalysisReport>.new(), found: Map<i64, AnalyzedAudio>.new() }
+        run_analysis(batch, mut run)?
+        review = AnalysisReviews.store(request.review_id, minimum, run.found)
+    }
+    let tracks = Vec<TrackAnalysisReport>.new()
+    for i in 0..targets.len() {
+        let earlier = AnalysisReviews.lookup(review, minimum, facts[i].id, analysis_file_key(facts[i].path))
+        if earlier is .Some(audio) && audio_covers(pending[i], audio) {
+            tracks.push(computed_analysis(facts[i], pending[i], apply_track_analysis(facts[i], saved[i].values, pending[i], audio)?, request))
+        } else { tracks.push(planned_analysis(pending[i], request.exclude, minimum)) }
+    }
+    let chosen = request.selection
+    let inputs = AnalysisReviewInputs { selection: ["${chosen.bpm}", "${chosen.key}", "${chosen.grid}", "${chosen.missing_only}", std.json.encode(minimum)],
+        exclude: request.exclude.clone(), tracks: tracks.clone() }
+    AnalysisReviewResult { tracks: move tracks, plan_token: sha256_hex(std.json.encode(inputs)),
+        review_id: if AnalysisReviews.known(review, minimum) { move review } else { "" } }
+}
+
+priv fn analysis_review_json(review: AnalysisReviewResult) -> str {
+    let writing: i64 = 0
+    for track in review.tracks {
+        if outcome_is(track.bpm, ["planned"]) || outcome_is(track.key, ["planned"]) || outcome_is(track.grid, ["planned"]) { writing += 1 }
+    }
+    let kept = if review.review_id.is_empty() { "" } else { ",\"review_id\":${std.json.encode(review.review_id)}" }
+    "{\"tracks\":${escape_go_json(std.json.encode(review.tracks))},\"plan_token\":\"${review.plan_token}\"$kept,${undo_coverage("restores_values", writing, "track")}}"
+}

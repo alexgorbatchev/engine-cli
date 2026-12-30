@@ -1,0 +1,56 @@
+namespace engine_cli
+
+/// One step of a running operation. `percent` covers the whole operation.
+priv struct ProgressStep {
+    kind: str
+    phase: str
+    percent: f64
+    /// Finished items of `total`, for phases that count them.
+    processed: Option<u64>
+    total: u64
+    /// The outcome of one item as JSON, or an empty string.
+    result: str
+}
+
+/// Where an operation reports its progress and learns that it should stop.
+priv shareable service Progress {
+    fn emit(step: ProgressStep)
+    fn cancelled() -> bool
+}
+
+priv layer QuietProgress: Progress {
+    fn emit(_step: ProgressStep) {}
+    fn cancelled() -> bool { false }
+}
+
+/// Progress lines on stderr. The terminal ends a command with a signal.
+priv layer TextProgress(mode: cli_command_kit.Mode): Progress needs { std.sys.Stdio } {
+    fn emit(step: ProgressStep) {
+        let percent = std.text.fmt_f64_fixed(step.percent, 1)
+        std.sys.Stdio.write_err_bytes_no_sigpipe(if mode == .Agent { "progress: $percent phase: ${step.phase} type: ${step.kind}\n" }
+            else { "$percent% ${step.phase}\n" }) ?? ()
+    }
+    fn cancelled() -> bool { false }
+}
+
+/// Events of an API job.
+priv layer JobProgress(job: str): Progress needs { ApiState, std.sys.Clock } {
+    fn emit(step: ProgressStep) { ApiState.progress(job, api_now(), step) }
+    fn cancelled() -> bool { ApiState.cancelled(job) }
+}
+
+priv fn progress_stage(phase: str, percent: f64) needs { Progress } {
+    Progress.emit(ProgressStep { kind: "phase_start", phase: phase.clone(), percent, processed: .None, total: 0, result: "" })
+}
+
+/// Reports `done` of `total` items between two percentages. An item's own
+/// outcome makes the event a `result`.
+priv fn progress_item(phase: str, done: u64, total: u64, result: str = "", from: f64 = 10.0, to: f64 = 95.0) needs { Progress } {
+    let share = if total == 0 { 0.0 } else { done.to_f64() / total.to_f64() }
+    Progress.emit(ProgressStep { kind: if result.is_empty() { "progress" } else { "result" }, phase: phase.clone(),
+        percent: from + (to - from) * share, processed: .Some(done), total, result: result.clone() })
+}
+
+priv fn stop_when_cancelled() needs { Progress } fails { PublicationWaitCancelled } {
+    if Progress.cancelled() { fail PublicationWaitCancelled {} }
+}

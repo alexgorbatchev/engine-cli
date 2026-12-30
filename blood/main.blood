@@ -550,7 +550,12 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         },
         ("track", "update") => update_track(db, library, id_from(value(matches, command, "id"))?,
             track_changes(matches, command)?, no_backup, json)?,
-        ("library", "verify") => verify_library(db, library, json)?,
+        ("library", "verify") => {
+            media_phase(mode, "library.verify", "phase_start")?
+            let audit = provide { TextProgress(mode) } { verify_library(db, library)? }
+            media_phase(mode, "library.verify", "complete")?
+            if json { escape_go_json(std.json.encode_pretty(audit)) } else { library_check_text(audit, mode) }
+        },
         ("library", "register") => register_library(db, library, enabled(matches, command, "new-copy"), no_backup, json)?,
         ("library", "entity") => {
             let leaf = cli.chosen(matches, command)

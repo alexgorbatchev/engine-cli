@@ -83,12 +83,12 @@ priv fn operation_problem(bound: BoundOperation) -> Option<ApiFailure> {
 priv fn api_catalog() -> str { std.text.from_utf8_lossy(compact_json(std.bytes.of_str(API_CATALOG)[..])[..]) }
 
 priv fn run_job(run: ApiRun) -> ApiExecution
-    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.os.Libc, NativeProcesses } {
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.os.Libc, NativeProcesses, AnalysisReviews, std.tasks.Tasks } {
     let config = ApiState.config()
     // A started write always finishes: stopping one after it opened its
     // receipt would block every later write until somebody recovers it.
     let observed: Option<str> = if run.operation.writes { .None } else { .Some(run.id.clone()) }
-    provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(config.environment)), std.sys.Signals.Test, JobSignals(observed) } {
+    provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(config.environment)), std.sys.Signals.Test, JobSignals(observed), JobProgress(run.id) } {
         run_operation(run.library, config, run.operation)
     }
 }
@@ -96,7 +96,7 @@ priv fn run_job(run: ApiRun) -> ApiExecution
 /// The `sqlite3` executable a fixed environment selects.
 priv fn sqlite_in(environment: std.sys.EnvMap) -> str { environment.get("ENGINE_CLI_SQLITE") ?? "sqlite3" }
 
-priv fn job_task() needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.os.Libc, NativeProcesses } {
+priv fn job_task() needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.os.Libc, NativeProcesses, AnalysisReviews, std.tasks.Tasks } {
     loop {
         match ApiState.take() {
             .Run { run } => {
@@ -131,7 +131,7 @@ priv fn serve_api(options: ApiOptions)
     } catch { std.sys.IoError { kind, .. } => fail OperationError { message: "starting HTTP API: listen tcp 127.0.0.1:${options.port}: ${kind.message()}" } }
     let (server, handle) = move bound
     defer handle.release()
-    provide { LiveApiState(options.config, handle), http.SseHub.None } {
+    provide { LiveApiState(options.config, handle), KeptAnalysisReviews, http.SseHub.None } {
         let opened: Result<(), OperationError> = provide { LiveStore(sqlite_in(options.config.environment)) } {
             try open_startup_libraries(options.config.library, options.libraries)
         }

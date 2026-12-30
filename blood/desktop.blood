@@ -87,7 +87,7 @@ priv fn desktop_label(status: DesktopStatus) -> str {
     }
 }
 
-priv service DesktopProbe default DesktopProbe.Live {
+priv shareable service DesktopProbe default DesktopProbe.Live {
     fn status() -> DesktopStatus
 }
 

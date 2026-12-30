@@ -314,16 +314,16 @@ test "a result's history record moves to its job and failures keep pinned codes"
 
 /// Runs one operation as a job does and returns its result and history ID, or its failure code.
 priv fn test_run(library: str, operation: str, body: str) -> (str, str)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let config = ApiConfig { library: library.clone(), origins: [], state_path: std.path.join(library, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
-    let ended = run_operation(library, config, test_bound(operation, body)?)
+    let ended = provide { NoAnalysisReviews, QuietProgress } { run_operation(library, config, test_bound(operation, body)?) }
     if ended.failure is .Some(reason) { return (reason.code.clone(), "") }
     (ended.result.clone(), ended.history_id.clone())
 }
 
 test "operations edit a library below a linked folder and one undo restores it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-operations")?
         defer std.r#test.TempDir.close(move temp)?
         std.sys.Fs.create_dir_mode(temp.join("real")?, 0o700)?
@@ -372,7 +372,7 @@ test "operations edit a library below a linked folder and one undo restores it" 
 }
 
 test "a batch edit writes only changed values and a removal needs its review" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-batch")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
@@ -419,12 +419,12 @@ priv layer DesktopProbe.Intruding(move library: str, move change: str): DesktopP
 
 /// Runs an operation while another writer applies `change`, and returns its error code.
 priv fn refused_while_saving(root: str, change: str, operation: str, body: str) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery } fails { ApiFailure, std.NotFound } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.tasks.Tasks } fails { ApiFailure, std.NotFound } {
     provide { DesktopProbe.Intruding(move root.clone(), move change.clone()) } { test_run(root, operation, body)?.0 }
 }
 
 test "an edit refuses a track that changed after it was opened, even while the edit is being saved" {
-    provide { std.sys.Host, std.sys.ProcSys, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-revision")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
@@ -475,7 +475,7 @@ priv fn opened_revision(db: Database, id: i64) -> str
 }
 
 test "the playlist tree places Smartlists, names the unplaceable ones and protects tag playlists" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-tree")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
@@ -505,7 +505,7 @@ test "the playlist tree places Smartlists, names the unplaceable ones and protec
 }
 
 test "a complete beat grid replaces the saved one and one undo restores it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-grid")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
@@ -535,7 +535,7 @@ test "a complete beat grid replaces the saved one and one undo restores it" {
 }
 
 test "discovered libraries name their drive and keep a chosen name" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-discover")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -552,7 +552,7 @@ test "discovered libraries name their drive and keep a chosen name" {
 }
 
 test "staged items the import cannot take keep their own codes" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-staged")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
