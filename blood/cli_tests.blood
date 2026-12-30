@@ -1207,6 +1207,59 @@ test "metadata number flags retain Go base-zero values" {
     assert try { let _ = metadata_number("0__1")?; false } catch { std.Malformed => true, error => fail error }
 }
 
+test "track colors preserve origin assignments and the Go revision without enrolling storage" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-track-colors")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let main = temp.join("m.db")?
+        let db = engine_library.create(main)?
+        let first = engine_library.insert_track(db, "first.wav", "first.wav", .None)?
+        let second = engine_library.insert_track(db, "second.wav", "second.wav", .None)?
+        engine_library.transaction(db, "
+            UPDATE Track SET originDatabaseUuid='grid-collection',originTrackId=1 WHERE id=$first;
+            UPDATE Track SET originDatabaseUuid='grid-collection',originTrackId=2 WHERE id=$second;
+        ")?
+        let directory = temp.join(".engine-cli")?
+        let absent = std.json.decode<TrackColorList>(list_track_colors(db, root, true)?)?
+        assert absent.tracks.is_empty()
+        assert absent.unavailable_tracks == 0
+        assert !std.sys.Fs.exists(directory)?
+
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let path = temp.join(".engine-cli/colors.db")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("")[..])?
+        let store = engine_library.open_database(path, true, sqlite_program())?
+        engine_library.transaction(store, "
+            CREATE TABLE Metadata (id INTEGER PRIMARY KEY,version INTEGER NOT NULL);
+            INSERT INTO Metadata VALUES(1,1);
+            CREATE TABLE TrackColor (originUUID TEXT,originTrackId INTEGER,color TEXT);
+            INSERT INTO TrackColor VALUES('retired',4,'#448822'),('grid-collection',1,'#4078A0');
+        ")?
+        let before_main = std.sys.Fs.read(main)?
+        let before_colors = std.sys.Fs.read(path)?
+        let list = std.json.decode<TrackColorList>(list_track_colors(db, root, true)?)?
+        assert list.tracks.len() == 1
+        assert list.tracks[0].track_id == first
+        assert list.tracks[0].color == "#4078A0"
+        assert list.unavailable_tracks == 1
+        assert list.revision == "5ac70a8c476d5bb619ccce84eba259c13ac0cc8c817a2d4b72e2052fc29c1255"
+        let value = std.json.decode<TrackColorInspection>(inspect_track_color(db, root, "first.wav", true)?)?
+        assert value.track_id == first && value.color == "#4078A0" && !value.changed
+        assert value.revision == list.revision
+        let unassigned = std.json.decode<TrackColorInspection>(inspect_track_color(db, root, "$second", true)?)?
+        assert unassigned.color.is_empty() && unassigned.revision == list.revision
+        assert std.sys.Fs.read(main)? == before_main
+        assert std.sys.Fs.read(path)? == before_colors
+        assert !std.sys.Fs.exists("$path-wal")?
+        assert !std.sys.Fs.exists("$path-shm")?
+
+        engine_library.transaction(store, "UPDATE TrackColor SET color='#4078a0' WHERE originTrackId=1;")?
+        assert try { let _ = list_track_colors(db, root, true)?; false }
+            catch { OperationError { message } => message.starts_with("color_store_unavailable"), _ => ? }
+    }
+}
+
 test "played sessions preserve native ordering, repeated plays and path-before-origin resolution" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-sessions")?
