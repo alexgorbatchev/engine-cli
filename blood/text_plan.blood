@@ -1,0 +1,418 @@
+namespace engine_cli
+
+/// A track as a review reads it. The write compares the same rows again.
+@derive(std.Json)
+priv struct TextRow { id: i64, values: Vec<Option<str>> }
+
+@derive(std.Json)
+priv struct TextRead { uuid: str, selected: i64, fits: i64, rows: str }
+
+@derive(Copy, std.Json)
+priv struct ScopeRow { id: i64 }
+
+priv struct TextChange {
+    field: str
+    before: str
+    after: str
+    error_code: str
+    /// The step that changed the value last, or -1.
+    step: i64 = -1
+    excluded: bool = false
+}
+
+priv struct TextTrack { id: i64, title: str, artist: str, changes: Vec<TextChange> }
+
+/// A value a kept spelling left as it is.
+priv struct KeptText { field: str, value: str, would_be: str, spelling: str }
+
+priv struct TextPlan {
+    tracks: Vec<TextTrack> = []
+    changed_tracks: i64 = 0
+    changed_fields: i64 = 0
+    excluded_fields: i64 = 0
+    issue_fields: i64 = 0
+    spellings: SpellingChange
+    /// Kept values as published JSON.
+    kept: Vec<str> = []
+    token: str = ""
+    /// Holds when the library still is as this plan read it.
+    guard: str = ""
+}
+
+priv fn text_too_large() -> OperationError {
+    OperationError { message: "metadata_transform_too_large: choose fewer tracks, smaller metadata fields or a smaller replacement" }
+}
+
+/// The rows of a scope as `(id, ordinal)`.
+priv fn text_scope_sql(scope: TextScope, ids: Vec<i64>) -> str {
+    match scope {
+        .Named(_) => "SELECT value AS id,key AS ordinal FROM json_each(${engine_library.sql_text(std.json.encode(ids))})",
+        .Playlist(list) => "SELECT trackId AS id,min(id) AS ordinal FROM PlaylistEntity WHERE listId=$list GROUP BY trackId",
+        .Library => "SELECT id,id AS ordinal FROM Track",
+        .Genres(values) => "SELECT id,id AS ordinal FROM Track WHERE genre COLLATE BINARY IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(values))}))",
+    }
+}
+
+priv fn text_rows_sql(scope: str) -> str {
+    let values = Vec<str>.new()
+    for column in batch_text_fields() { values.push("CAST(t.$column AS TEXT)") }
+    "(SELECT COALESCE(json_group_array(json_object('id',t.id,'origin',t.originTrackId,'uuid',t.originDatabaseUuid,'path',t.path,'filename',t.filename,
+        'stamp',CAST(t.lastEditTime AS TEXT),'values',json_array(${std.text.join(values, ",")})) ORDER BY s.ordinal),'[]')
+        FROM ($scope) s JOIN Track t ON t.id=s.id)"
+}
+
+/// The IDs of named tracks in request order, with 0 for each that is missing.
+priv fn named_track_ids(db: Database, library: str, named: Vec<str>) -> Vec<i64>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let requested = engine_library.sql_text(std.json.encode(membership_track_selectors(db, library, named)?))
+    let ids = Vec<i64>.new()
+    for row in std.json.decode<Vec<ScopeRow>>(query_json(db, "
+        SELECT COALESCE((SELECT id FROM Track t WHERE t.id=json_extract(s.value,'$.id') OR t.path=json_extract(s.value,'$.path') LIMIT 1),0) AS id
+        FROM json_each($requested) s ORDER BY s.key;")?)? { ids.push(row.id) }
+    move ids
+}
+
+/// The tracks an edit names, each once. Other scopes are read with their rows.
+priv fn text_track_ids(db: Database, library: str, scope: TextScope) -> Vec<i64>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let ids = Vec<i64>.new()
+    match scope {
+        .Named(named) => for id in named_track_ids(db, library, named)? {
+            if id == 0 { fail OperationError { message: "not_found: a selected track no longer exists" } }
+            if !ids.contains(id) { ids.push(id) }
+        },
+        .Playlist(list) => if playlist_title(db, list)?.is_none() { fail OperationError { message: "not_found: playlist not found" } },
+        .Library | .Genres(_) => {},
+    }
+    move ids
+}
+
+/// Works out what an edit changes. It writes nothing.
+priv fn plan_text_edit(db: Database, library: str, edit: TextEdit) -> TextPlan
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let scope = text_scope_sql(edit.scope, text_track_ids(db, library, edit.scope)?)
+    let columns = ["originDatabaseUuid", "path", "filename", "lastEditTime"].to_vec()
+    for field in batch_text_fields() { columns.push(field.clone()) }
+    let sizes = Vec<str>.new()
+    for column in columns { sizes.push("COALESCE(length(CAST(t.$column AS BLOB)),0)") }
+    let rows = text_rows_sql(scope)
+    let read = std.json.decode<Vec<TextRead>>(query_json(db, "
+        SELECT uuid,selected,fits,iif(fits,$rows,'[]') AS rows FROM (
+            SELECT (SELECT uuid FROM Information WHERE id=1) AS uuid,count(*) AS selected,
+                count(*)<=$TEXT_SCOPE_TRACKS AND COALESCE(max(largest),0)<=$TEXT_FIELD_BYTES AND COALESCE(sum(total),0)<=$TEXT_BATCH_BYTES AS fits
+            FROM (SELECT max(${std.text.join(sizes, ",")}) AS largest,${std.text.join(sizes, "+")} AS total FROM ($scope) s JOIN Track t ON t.id=s.id));")?)?
+    if read.len() != 1 { fail OperationError { message: "the library has no identity" } }
+    let found = read[0].clone()
+    if found.fits == 0 { fail text_too_large() }
+    let saved = if edit.operation == "track.batch.transform" { read_kept_spellings(library)? } else { [] }
+    let plan = TextPlan { spellings: spelling_change(saved, edit.add, edit.remove)? }
+    let excluded = Map<i64, Vec<str>>.new()
+    for entry in edit.exclude {
+        let fields = excluded.remove(entry.track_id) ?? []
+        fields.push(entry.field.clone())
+        excluded.insert(entry.track_id, move fields)
+    }
+    let run = TextRun { kept: spelling_map(plan.spellings.next), patterns: [] }
+    for step in edit.steps { run.patterns.push(step_pattern(step)?) }
+    let drafts = Set<str>.new()
+    for spelling in plan.spellings.added { let _ = drafts.insert(spelling.clone()) }
+    for row in std.json.decode<Vec<TextRow>>(found.rows)? {
+        let kept = Vec<KeptText>.new()
+        let track = if edit.operation == "track.batch.transform" { transform_track(row, edit.steps, mut run, mut kept)? }
+            else { replace_track(row, edit.steps[0], mut run)? }
+        for text in kept {
+            let origin = if drafts.contains(text.spelling) { "draft" } else { "saved" }
+            plan.kept.push("{\"track_id\":${track.id},\"title\":${api_string(track.title)},\"artist\":${api_string(track.artist)},\"field\":\"${text.field}\",\"value\":${api_string(text.value)},\"would_be\":${api_string(text.would_be)},\"spelling\":${api_string(text.spelling)},\"source\":\"$origin\"}")
+        }
+        count_changes(mut plan, mut track, excluded.get_cloned(row.id) ?? [], edit.operation == "track.batch.transform")
+        plan.tracks.push(move track)
+    }
+    plan.guard = "(SELECT uuid FROM Information WHERE id=1) IS ${engine_library.sql_text(found.uuid)} AND $rows IS ${engine_library.sql_text(found.rows)}"
+    plan.token = sha256_hex(std.json.encode(["text.v1", library.clone(), found.uuid.clone(), edit.operation.clone(), std.json.encode(edit.scope),
+        std.json.encode(edit.steps), std.json.encode(edit.exclude), std.json.encode(edit.add), std.json.encode(edit.remove),
+        std.json.encode(plan.spellings.saved), found.rows.clone()].to_vec()))
+    move plan
+}
+
+/// What the steps share while they run over a selection.
+priv struct TextRun {
+    kept: Map<str, str>
+    patterns: Vec<Option<BatchRegex>>
+    /// Bytes written so far, which the whole batch limits.
+    written: u64 = 0
+}
+
+priv fn charge(mut run: TextRun, bytes: u64) fails { OperationError } {
+    run.written += bytes
+    if run.written > TEXT_BATCH_BYTES { fail text_too_large() }
+}
+
+/// The value a step writes. Kept spellings that mattered go to `kept`.
+priv fn step_text(step: TextStep, index: u64, field: str, source: str, run: TextRun, mut kept: Vec<KeptText>) -> str fails { OperationError } {
+    let limit = std.num.min(TEXT_FIELD_BYTES, TEXT_BATCH_BYTES - run.written)
+    let after = match step.kind[..] {
+        "set" => step.replacement.clone(),
+        "trim_spaces" => collapsed_spaces(source),
+        "find_replace" => {
+            let replaced = if step.regex {
+                let .Some(pattern) = run.patterns[index] else { fail text_problem("The regular expression was not compiled.") }
+                batch_replace_regex(source, pattern, limit)?
+            } else { batch_literal(source, step.find, step.replacement, step.match_case, limit)? }
+            if step.trim_spaces && replaced != source { collapsed_spaces(replaced) } else { move replaced }
+        },
+        _ => if step.recipe is "fix_case" | "smart_title" {
+            let result = smart_case(step.recipe, source, step.language, run.kept)
+            if !result.spelling.is_empty() {
+                kept.push(KeptText { field: field.clone(), value: source.clone(), would_be: result.would_be.clone(), spelling: result.spelling.clone() })
+            }
+            result.after.clone()
+        } else { recase(step.recipe, source, step.language) },
+    }
+    if after.len() > limit { fail text_too_large() }
+    move after
+}
+
+priv fn text_field_index(field: str) -> Option<u64> {
+    let names = batch_text_fields()
+    for index in 0..names.len() { if names[index] == field { return .Some(index) } }
+    .None
+}
+
+priv fn text_track(row: TextRow) -> TextTrack {
+    TextTrack { id: row.id, title: (row.values.get_cloned(0) ?? .None) ?? "", artist: (row.values.get_cloned(1) ?? .None) ?? "", changes: [] }
+}
+
+/// One replacement, in the order the request names the fields.
+priv fn replace_track(row: TextRow, step: TextStep, mut run: TextRun) -> TextTrack fails { OperationError } {
+    let track = text_track(row)
+    let kept = Vec<KeptText>.new()
+    for field in step.fields {
+        let index = text_field_index(field) ?? continue
+        let .Some(before) = row.values[index].clone() else { continue }
+        let after = step_text(step, 0, field, before, run, mut kept)?
+        charge(mut run, after.len())?
+        if after == before { continue }
+        let error = if field == "title" && trim_metadata_space(after).is_empty() { "metadata_title_required" } else { "" }
+        track.changes.push(TextChange { field: field.clone(), before: move before, after: move after, error_code: error.clone() })
+    }
+    move track
+}
+
+/// Runs every step in order over a working copy of the track's text.
+priv fn transform_track(row: TextRow, steps: Vec<TextStep>, mut run: TextRun, mut kept: Vec<KeptText>) -> TextTrack fails { OperationError } {
+    let track = text_track(row)
+    let names = batch_text_fields()
+    let values = row.values.clone()
+    let last = Vec.filled(names.len(), -1i64)
+    let errors = Vec.filled(names.len(), "")
+    let matched = Map<str, KeptText>.new()
+    for index in 0..steps.len() {
+        let step = steps[index].clone()
+        if step.kind == "split_artist_title" {
+            let .Some(title) = values[0].clone() else { continue }
+            if step.only_empty_artist && !trim_metadata_space(values[1].clone() ?? "").is_empty() { continue }
+            let .Some((artist, rest)) = split_title(title, step.separator) else { continue }
+            if artist.is_empty() {
+                errors[1] = "metadata_split_artist_empty"
+                last[1] = index.to_i64()
+                continue
+            }
+            last[0] = index.to_i64()
+            if rest.is_empty() {
+                values[0] = .Some("")
+                errors[0] = "metadata_title_required"
+                continue
+            }
+            charge(mut run, artist.len() + rest.len())?
+            values[1] = .Some(move artist)
+            values[0] = .Some(move rest)
+            last[1] = index.to_i64()
+            continue
+        }
+        for field in step.fields {
+            let at = text_field_index(field) ?? continue
+            let .Some(before) = values[at].clone() else { continue }
+            let spelled = Vec<KeptText>.new()
+            let after = step_text(step, index, field, before, run, mut spelled)?
+            if spelled.get_cloned(0) is .Some(text) { matched.insert(field.clone(), move text) }
+            if after == before { continue }
+            charge(mut run, after.len())?
+            values[at] = .Some(move after)
+            last[at] = index.to_i64()
+        }
+    }
+    for index in 0..names.len() {
+        let field = names[index].clone()
+        if matched.get_cloned(field) is .Some(text) { kept.push(move text) }
+        let before = row.values[index].clone() ?? ""
+        let after = values[index].clone() ?? ""
+        let error = errors[index].clone()
+        if error.is_empty() && after == before { continue }
+        if field == "title" && trim_metadata_space(after).is_empty() { error = "metadata_title_required" }
+        track.changes.push(TextChange { field: move field, before: move before, after: move after, error_code: move error, step: last[index] })
+    }
+    move track
+}
+
+/// Marks what the reader left out and adds the track to the plan's counts. A
+/// step edit skips the values it cannot write; one replacement is refused as a
+/// whole until they are left out.
+priv fn count_changes(mut plan: TextPlan, mut track: TextTrack, excluded: Vec<str>, skipping: bool) {
+    let applies = false
+    for index in 0..track.changes.len() {
+        let change = track.changes[index].clone()
+        let left_out = excluded.contains("") || excluded.contains(change.field)
+        let invalid = !change.error_code.is_empty()
+        if invalid { plan.issue_fields += 1 } else if left_out { plan.excluded_fields += 1 }
+        if left_out || (skipping && invalid) { track.changes[index].excluded = true } else {
+            plan.changed_fields += 1
+            applies = true
+        }
+    }
+    if applies { plan.changed_tracks += 1 }
+}
+
+/// Whether a value the edit would write is one it must not.
+priv fn text_plan_blocked(plan: TextPlan) -> bool {
+    for track in plan.tracks {
+        for change in track.changes { if !change.excluded && !change.error_code.is_empty() { return true } }
+    }
+    false
+}
+
+priv fn text_plan_applies(plan: TextPlan) -> bool {
+    let changes = plan.changed_fields > 0 || !plan.spellings.added.is_empty() || !plan.spellings.removed.is_empty()
+    changes && !text_plan_blocked(plan)
+}
+
+/// The plan of a write, which must be the one the reader reviewed.
+priv fn reviewed_text_plan(db: Database, library: str, edit: TextEdit, token: str) -> TextPlan
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = plan_text_edit(db, library, edit)?
+    if token.is_empty() || token != plan.token { fail text_stale() }
+    if !text_plan_applies(plan) { fail OperationError { message: "metadata_transform_unavailable: review matching changes and resolve invalid titles" } }
+    move plan
+}
+
+priv fn text_stale() -> OperationError {
+    OperationError { message: "metadata_transform_stale: review current metadata before applying replacements" }
+}
+
+/// Applies a reviewed edit in one transaction, then saves the kept spellings.
+priv fn apply_text_edit(db: Database, library: str, edit: TextEdit, token: str) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = reviewed_text_plan(db, library, edit, token)?
+    let ids = Vec<i64>.new()
+    let written = Set<str>.new()
+    let sql = std.text.Builder.new()
+    for track in plan.tracks {
+        let columns = Vec<str>.new()
+        for change in track.changes {
+            if change.excluded { continue }
+            columns.push("${change.field}=${engine_library.sql_text(change.after)}")
+            let _ = written.insert(change.field.clone())
+        }
+        if columns.is_empty() { continue }
+        sql.push_str("UPDATE Track SET ${std.text.join(columns, ",")},lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${track.id};
+            INSERT INTO temp.blood_text_check VALUES (changes()=1);\n")
+        ids.push(track.id)
+    }
+    if !ids.is_empty() {
+        require_desktop_closed(DesktopProbe.status())?
+        try { transaction(open_collection(library, true)?, "CREATE TEMP TABLE blood_text_check(ok INTEGER NOT NULL CHECK(ok=1));
+            INSERT INTO temp.blood_text_check VALUES (${plan.guard});\n${sql.finish()}")? } catch {
+            engine_library.Error.Sqlite { message } => {
+                if edit_refused(message) { fail text_stale() }
+                fail engine_library.Error.Sqlite { message }
+            },
+            error => fail error,
+        }
+    }
+    let members = ["\"track_ids\":${std.json.encode(ids)}", "\"changed_fields\":${plan.changed_fields}"].to_vec()
+    if edit.operation == "track.batch.transform" {
+        let fields = Vec<str>.new()
+        for field in batch_text_fields() { if written.contains(field) { fields.push(field.clone()) } }
+        for (name, values) in [("fields", fields), ("keep_as_written_added", plan.spellings.added.clone()), ("keep_as_written_removed", plan.spellings.removed.clone())] {
+            if !values.is_empty() { members.push("\"$name\":${std.json.encode(values)}") }
+        }
+        if !plan.spellings.added.is_empty() || !plan.spellings.removed.is_empty() {
+            try { write_kept_spellings(library, plan.spellings.next)? } catch {
+                std.sys.IoError { path, kind } => fail OperationError {
+                    message: if ids.is_empty() { "the keep-as-written list could not be saved: $path: ${kind.message()}" }
+                        else { "$HALFWAY: the tracks changed but the keep-as-written list did not; inspect it and use library undo --force to recover: $path: ${kind.message()}" },
+                },
+            }
+        }
+    }
+    escape_go_json("{${std.text.join(members, ",")}}")
+}
+
+/// The plan as the API and `--json` publish it.
+priv fn text_plan_json(plan: TextPlan) -> str {
+    let tracks = Vec<str>.new()
+    for track in plan.tracks {
+        let changes = Vec<str>.new()
+        for change in track.changes {
+            let extra = if change.error_code.is_empty() { "" } else { ",\"error_code\":\"${change.error_code}\"" }
+            if change.step >= 0 { extra.push(",\"step_index\":${change.step}") }
+            if change.excluded { extra.push(",\"excluded\":true") }
+            changes.push("{\"field\":\"${change.field}\",\"before\":${api_string(change.before)},\"after\":${api_string(change.after)}$extra}")
+        }
+        tracks.push("{\"track_id\":${track.id},\"title\":${api_string(track.title)},\"artist\":${api_string(track.artist)},\"changes\":[${std.text.join(changes, ",")}]}")
+    }
+    let members = ["\"tracks\":[${std.text.join(tracks, ",")}]", "\"selected_tracks\":${plan.tracks.len()}", "\"changed_tracks\":${plan.changed_tracks}",
+        "\"changed_fields\":${plan.changed_fields}"].to_vec()
+    if plan.excluded_fields > 0 { members.push("\"excluded_fields\":${plan.excluded_fields}") }
+    if plan.issue_fields > 0 { members.push("\"issue_fields\":${plan.issue_fields}") }
+    let spellings = plan.spellings.clone()
+    for (name, values) in [("list", spellings.saved.clone()), ("add", spellings.added.clone()), ("remove", spellings.removed.clone())] {
+        if !values.is_empty() { members.push("\"keep_as_written_$name\":${api_string_list(values)}") }
+    }
+    if !plan.kept.is_empty() { members.push("\"kept_as_written\":[${std.text.join(plan.kept, ",")}]") }
+    let effects = undo_effects([("restores_values", plan.changed_tracks, "track"),
+        ("restores_values", (spellings.added.len() + spellings.removed.len()).to_i64(), "value")])
+    "{${std.text.join(members, ",")},\"can_apply\":${text_plan_applies(plan)},\"plan_token\":\"${plan.token}\",\"undo_coverage\":$effects}"
+}
+
+priv fn api_string_list(values: Vec<str>) -> str { escape_go_json(std.json.encode(values)) }
+
+/// Runs a text edit for the API, which publishes its result as JSON.
+priv fn run_text_edit(library: str, bound: BoundOperation) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let edit = text_edit(bound)?
+    if bound.preview { text_plan_json(plan_text_edit(db, library, edit)?) } else { apply_text_edit(db, library, edit, text_parameter(bound, "plan_token"))? }
+}
+
+/// A text edit's result for people and for agents.
+priv fn text_edit_text(result: str, preview: bool, mode: cli_command_kit.Mode) -> str {
+    let agent = mode == .Agent
+    let names: [(str, str)] = if agent { [("selected_tracks", "selected_tracks"), ("changed_tracks", "changed_tracks"), ("changed_fields", "changed_fields")] }
+        else { [("Selected tracks", "selected_tracks"), ("Changed tracks", "changed_tracks"), ("Changed fields", "changed_fields")] }
+    if !preview {
+        let ids = json_member(result, "track_ids")
+        let count = json_member(result, "changed_fields")
+        if agent { return "status: ok\ntrack_ids: $ids\nchanged_fields: $count" }
+        return "Updated $count fields across ${(json_items(ids) ?? []).len()} tracks. One undo restores the complete edit."
+    }
+    let lines = [labelled(result, names)].to_vec()
+    for track in json_items(json_member(result, "tracks")) ?? [] {
+        let id = json_member(track, "track_id")
+        for change in json_items(json_member(track, "changes")) ?? [] {
+            let field = member_text(change, "field")
+            let (before, after) = (json_member(change, "before"), json_member(change, "after"))
+            lines.push(if agent { "track_id: $id\nfield: $field\nbefore: $before\nafter: $after" } else { "Track $id, $field: $before -> $after" })
+            let error = json_member(change, "error_code")
+            if error == "null" { continue }
+            lines.push(if agent { "error_code: ${json_text(error) ?? ""}" } else if error.contains("artist") { "  Not changed: the split leaves no artist." }
+                else { "  Blocked: track titles must contain text." })
+        }
+    }
+    let token = member_text(result, "plan_token")
+    if json_member(result, "can_apply") == "true" {
+        lines.push(if agent { "plan_token: $token" } else { "Plan token: $token\nApply identical options with --plan-token and without --dry-run." })
+    } else if !agent { lines.push("Cannot apply: review matching changes and resolve invalid titles.") }
+    std.text.join(lines, "\n")
+}

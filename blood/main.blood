@@ -193,7 +193,13 @@ priv fn commands() -> Commands {
     option(mut tree, reconcile_color, "revision", "", "Revision from track color list")
     option(mut tree, reconcile_color, "plan-token", "", "Apply the reviewed removal plan")
     flag(mut tree, reconcile_color, "dry-run", "Preview the removals without writing")
-    for leaf in [list_colors, inspect_color, update_color, reconcile_color] { flag(mut tree, leaf, "json", "Print structured results") }
+    let batch_color = subcommand(mut tree, color, "batch-update", "Review, then set or clear one color on several tracks")
+    repeat_option(mut tree, batch_color, "tracks", "Selected tracks in order, up to 500; repeat or separate with commas")
+    option(mut tree, batch_color, "color", "", "Six-digit RGB color or an empty value to clear")
+    option(mut tree, batch_color, "revision", "", "Revision from track color list or inspect")
+    option(mut tree, batch_color, "plan-token", "", "Apply the exact reviewed change")
+    flag(mut tree, batch_color, "dry-run", "Review each track's color change without writing")
+    for leaf in [list_colors, inspect_color, update_color, batch_color, reconcile_color] { flag(mut tree, leaf, "json", "Print structured results") }
     let cue = subcommand(mut tree, track, "cue", "Inspect and edit native saved hot cues A–H")
     let inspect_cue = subcommand(mut tree, cue, "inspect", "Read saved hot cues and loops")
     let set_cue = subcommand(mut tree, cue, "set", "Set a hot cue's exact source position, name and color")
@@ -231,7 +237,8 @@ priv fn commands() -> Commands {
     let update_batch = subcommand(mut tree, batch, "update", "Update selected tracks atomically with one snapshot and undo receipt")
     let replace_batch = subcommand(mut tree, batch, "find-replace", "Review and replace matching text in selected tracks")
     let capitalize_batch = subcommand(mut tree, batch, "capitalize", "Review casing changes to selected track fields")
-    for leaf in [update_batch, replace_batch, capitalize_batch] {
+    let transform_batch = subcommand(mut tree, batch, "transform", "Review and apply ordered cleanup steps as one undoable edit")
+    for leaf in [update_batch, replace_batch, capitalize_batch, transform_batch] {
         operands(mut tree, leaf, "tracks", "ID|REF|PATH", .Many)
         option(mut tree, leaf, "plan-token", "", "Apply the exact reviewed metadata changes")
         flag(mut tree, leaf, "dry-run", "Review each selected track without writing")
@@ -244,8 +251,14 @@ priv fn commands() -> Commands {
     option(mut tree, replace_batch, "replacement", "", "Replacement text with capture references in regex mode; empty removes matches")
     option(mut tree, replace_batch, "mode", "", "literal (default) or regex using Blood's native syntax")
     flag(mut tree, replace_batch, "match-case", "Match case exactly")
-    option(mut tree, capitalize_batch, "recipe", "", "Upper or lower casing")
-    option(mut tree, capitalize_batch, "language", "", "Neutral (default) or tr for Turkish")
+    option(mut tree, capitalize_batch, "recipe", "", "upper, lower, title, smart_title or fix_case")
+    option(mut tree, capitalize_batch, "language", "", "Language tag such as tr or nl; empty uses neutral Unicode rules")
+    option(mut tree, transform_batch, "steps", "", "JSON list of ordered find_replace, trim_spaces, capitalize or split_artist_title steps")
+    option(mut tree, transform_batch, "exclude", "", "JSON list of changes to leave out as {track_id,field}; without a field, the whole track")
+    option(mut tree, transform_batch, "playlist", "", "Edit every track of this playlist ID")
+    flag(mut tree, transform_batch, "library", "Edit every track of the library")
+    repeat_option(mut tree, transform_batch, "keep-as-written-add", "Spellings the library keeps when text is recapitalized; repeat or separate with commas")
+    repeat_option(mut tree, transform_batch, "keep-as-written-remove", "Spellings to remove from the kept list; repeat or separate with commas")
     for field in track_fields() {
         option(mut tree, update_batch, field, "", "Set $field")
     }
@@ -458,7 +471,8 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         if action == "rm" { return remove_staging(library, cli.texts(matches, command, "ids"))? }
         return staging_read(library, action == "inspect", value(matches, command, "id"), json)?
     }
-    if domain == "tag" || (domain == "track" && action == "custom-tags") { return tag_command(library, matches)? }
+    let (operation, _) = selected_operation(matches)
+    if is_checked(operation) { return checked_command(library, matches, mode)? }
     if domain == "track" && action == "color" {
         let leaf = cli.chosen(matches, command)
         let as_json = enabled(matches, leaf, "json")
@@ -569,10 +583,8 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         ("track", "batch") => {
             let leaf = cli.chosen(matches, command)
             let action = matches.spec.command_name(leaf)
-            if !["update", "find-replace", "capitalize"].to_vec().contains(action) {
-                fail OperationError { message: "Choose track batch update, find-replace, or capitalize" }
-            }
-            edit_batch(db, library, cli.texts(matches, leaf, "tracks"), batch_intent(matches, leaf, action)?,
+            if action != "update" { fail OperationError { message: "Choose track batch update, find-replace, capitalize, or transform" } }
+            edit_batch(db, library, cli.texts(matches, leaf, "tracks"), BatchIntent { fields: track_changes(matches, leaf)?, by_meaning: false },
                 enabled(matches, leaf, "dry-run"), value(matches, leaf, "plan-token"), no_backup, enabled(matches, leaf, "json"), mode)?
         },
         ("track", "update") => update_track(db, library, id_from(value(matches, command, "id"))?,

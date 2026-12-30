@@ -54,8 +54,7 @@ priv fn color_review(db: Database, library: str, intent: ColorIntent, revision: 
             if !color.is_empty() {
                 next.push(ColorAssignment { origin_uuid: track.origin_uuid.clone(), origin_track_id: track.origin_track_id,
                     color: color.clone() })
-                next.sort_by(|a, b| if a.origin_uuid == b.origin_uuid { a.origin_track_id.cmp(b.origin_track_id) }
-                    else { std.text.cmp(a.origin_uuid, b.origin_uuid) })
+                sort_colors(mut next)
             }
             track.id
         },
@@ -75,6 +74,11 @@ priv fn color_review(db: Database, library: str, intent: ColorIntent, revision: 
     ColorReview { before: move before, after: ColorState { present: true, assignments: move next }, track_id,
         cleanup: ColorCleanup { revision: revision.clone(), plan_token: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(encoded)[..])),
             unavailable_tracks: missing.len(), removed_assignments: missing.len(), applied: false } }
+}
+
+/// The order the store's revision is made from.
+priv fn sort_colors(mut assignments: Vec<ColorAssignment>) {
+    assignments.sort_by(|a, b| if a.origin_uuid == b.origin_uuid { a.origin_track_id.cmp(b.origin_track_id) } else { std.text.cmp(a.origin_uuid, b.origin_uuid) })
 }
 
 priv fn color_stale() -> OperationError {

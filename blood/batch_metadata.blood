@@ -24,7 +24,6 @@ priv struct BatchChange {
     field: str
     before: str
     after: str
-    invalid_title: bool
 }
 
 @derive(std.Json)
@@ -35,7 +34,6 @@ priv struct BatchTrack {
     path: str
     filename: str
     before_stamp: str
-    title: Option<str>
     changes: Vec<BatchChange>
 }
 
@@ -163,19 +161,13 @@ priv fn batch_requested(field: Field) -> str fails { std.json.Bad } {
 priv fn batch_review(db: Database, library: str, args: Vec<str>, intent: BatchIntent) -> BatchReview
     needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let update = intent.transform is .Update
-    let compiled: Option<BatchRegex> = if intent.transform is .Regex { find, replacement, match_case } {
-        .Some(batch_compile_regex(find, replacement, match_case)?)
-    } else { .None }
-    let columns = if update { Vec<str>.new() } else { batch_text_fields() }
+    let columns = Vec<str>.new()
     let desired = Vec<str>.new()
-    if update {
-        for field in intent.fields {
-            columns.push(field.name.clone())
-            let next = batch_requested(field)?
-            if next.len() > 131073 { fail batch_size_error() }
-            desired.push(move next)
-        }
+    for field in intent.fields {
+        columns.push(field.name.clone())
+        let next = batch_requested(field)?
+        if next.len() > 131073 { fail batch_size_error() }
+        desired.push(move next)
     }
     let ref_positions = Vec<u64>.new()
     let normalized = Vec<str>.new()
@@ -221,30 +213,20 @@ priv fn batch_review(db: Database, library: str, args: Vec<str>, intent: BatchIn
         let changes = Vec<BatchChange>.new()
         for field_index in 0..intent.fields.len() {
             let field = intent.fields[field_index].name.clone()
-            let column_index = if update { field_index } else {
-                for candidate in 0..columns.len() {
-                    if columns[candidate] == field { break candidate }
-                } else { fail OperationError { message: "Unknown metadata field." } }
-            }
-            let before = row.values[column_index].clone()
+            let before = row.values[field_index].clone()
             let text_field = field != "year" && field != "rating" && field != "key"
             if before != "n" && !before.starts_with(if text_field { "t" } else { "i" }) {
                 fail OperationError { message: "Track ${row.id} has unsupported storage for $field." }
             }
-            if !update && before == "n" { continue }
-            let after = if update { desired[field_index].clone() }
-                else { batch_text(batch_transform_text(batch_decode(before)?, intent.transform, compiled)?) }
+            let after = desired[field_index].clone()
             output_bytes += after.len()
             if output_bytes > 8388608 { fail batch_size_error() }
             if before != after && !(intent.by_meaning && batch_meaning(before, field) == batch_meaning(after, field)) {
-                let invalid_title = !update && field == "title" && trim_metadata_space(batch_decode(after)?).is_empty()
-                changes.push(BatchChange { field, before, after, invalid_title })
+                changes.push(BatchChange { field, before, after })
             }
         }
-        let title: Option<str> = if update { .None } else if row.values[0].starts_with("t") { .Some(batch_decode(row.values[0])?) }
-            else { .Some("") }
         tracks.push(BatchTrack { id: row.id, origin_id: row.origin_id, origin: row.origin.clone(),
-            path: row.path.clone(), filename: row.filename.clone(), before_stamp: row.stamp.clone(), title, changes: move changes })
+            path: row.path.clone(), filename: row.filename.clone(), before_stamp: row.stamp.clone(), changes: move changes })
     }
     let identity = std.json.encode(["track.batch.v1", library.clone(), read.uuid.clone(),
         std.json.encode(read.layout), std.json.encode(args), std.json.encode(intent), read.rows.clone()].to_vec())
@@ -263,7 +245,6 @@ priv fn batch_preview(review: BatchReview, json: bool, mode: cli_command_kit.Mod
     let details = Vec<str>.new()
     let changed_tracks = 0u64
     let changed_fields = 0u64
-    let valid = true
     for row in review.tracks {
         let changes = Vec<str>.new()
         if !row.changes.is_empty() { changed_tracks += 1 }
@@ -271,22 +252,16 @@ priv fn batch_preview(review: BatchReview, json: bool, mode: cli_command_kit.Mod
             let field = change.field
             let before = batch_preview_cell(change.before)?
             let after = batch_preview_cell(change.after)?
-            let error = if change.invalid_title { ",\"error_code\":\"metadata_title_required\"" } else { "" }
-            changes.push("{\"field\":\"$field\",\"before\":$before,\"after\":$after$error}")
+            changes.push("{\"field\":\"$field\",\"before\":$before,\"after\":$after}")
             details.push(if mode == .Agent { "track_id: ${row.id}\nfield: $field\nbefore: $before\nafter: $after" }
                 else { "Track ${row.id}, $field: $before -> $after" })
-            if change.invalid_title {
-                valid = false
-                details.push(if mode == .Agent { "error_code: metadata_title_required" } else { "  Blocked: track titles must contain text." })
-            }
             changed_fields += 1
         }
-        let title = if row.title is .Some(value) { ",\"title\":${std.json.encode(value)}" } else { "" }
-        rows.push("{\"track_id\":${row.id}$title,\"changes\":[${std.text.join(changes, ",")}]}")
+        rows.push("{\"track_id\":${row.id},\"changes\":[${std.text.join(changes, ",")}]}")
     }
     let selected = review.tracks.len()
     let token = review.token
-    let can_apply = valid && changed_fields > 0
+    let can_apply = changed_fields > 0
     if json {
         return "{\"tracks\":[${std.text.join(rows, ",")}],\"selected_tracks\":$selected,\"changed_tracks\":$changed_tracks,\"changed_fields\":$changed_fields,\"can_apply\":$can_apply,\"plan_token\":\"$token\"}"
     }
@@ -298,7 +273,7 @@ priv fn batch_preview(review: BatchReview, json: bool, mode: cli_command_kit.Mod
         lines.push(if mode == .Agent { "plan_token: $token" } else { "Plan token: $token" })
         if mode != .Agent { lines.push("Apply identical options with --plan-token and without --dry-run.") }
     } else if mode != .Agent {
-        lines.push(if valid { "No metadata values would change." } else { "Cannot apply: resolve invalid titles." })
+        lines.push("No metadata values would change.")
     }
     std.text.join(lines, "\n")
 }

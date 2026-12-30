@@ -88,7 +88,10 @@ priv fn system_check_response(req: http.Request) -> http.Response needs { Deskto
 }
 
 priv fn operation_problem(bound: BoundOperation) -> Option<ApiFailure> {
-    match parameter_problem(bound) { .Some(message) => .Some(invalid_parameters(message)), .None => .None }
+    let .Some(message) = parameter_problem(bound) else { return .None }
+    // A pattern has its own code, so a client can name the field.
+    if message.starts_with("metadata_find_pattern_invalid: ") { return coded_failure(message) }
+    .Some(invalid_parameters(message))
 }
 
 priv fn api_catalog() -> str { std.text.from_utf8_lossy(compact_json(std.bytes.of_str(API_CATALOG)[..])[..]) }

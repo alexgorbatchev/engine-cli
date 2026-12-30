@@ -1,0 +1,197 @@
+namespace engine_cli
+
+/// Limits on one text edit: a value, a whole review, and the tracks of a
+/// playlist, genre or library.
+priv const TEXT_FIELD_BYTES: u64 = 1_048_576
+priv const TEXT_BATCH_BYTES: u64 = 16_777_216
+priv const TEXT_SCOPE_TRACKS: i64 = 65_536
+priv const TEXT_EXCLUSIONS: u64 = 65_536
+
+/// Operations that rewrite the saved text of many tracks after a review.
+priv fn is_text_edit(operation: str) -> bool {
+    operation is "track.batch.find-replace" | "track.batch.capitalize" | "track.batch.transform" | "track.genre.merge"
+}
+
+/// The tracks an edit covers.
+@derive(std.Json)
+priv enum TextScope { Named(Vec<str>), Playlist(i64), Library, Genres(Vec<str>) }
+
+/// One pass over the text of a track.
+@derive(std.Json)
+priv struct TextStep {
+    kind: str
+    fields: Vec<str> = []
+    find: str = ""
+    replacement: str = ""
+    regex: bool = false
+    match_case: bool = false
+    trim_spaces: bool = false
+    recipe: str = ""
+    language: CaseLanguage = .Neutral
+    separator: str = ""
+    only_empty_artist: bool = false
+}
+
+/// A change, or with an empty field a whole track, the reader left out.
+@derive(std.Json)
+priv struct TextExclusion { track_id: i64 = 0, field: str = "" }
+
+priv struct TextEdit {
+    operation: str
+    scope: TextScope
+    steps: Vec<TextStep>
+    exclude: Vec<TextExclusion>
+    add: Vec<str>
+    remove: Vec<str>
+}
+
+priv fn text_problem(message: str) -> OperationError { OperationError { message: message.clone() } }
+
+/// The edit a request describes, or why the pin refuses the request.
+priv fn text_edit(bound: BoundOperation) -> TextEdit fails { OperationError } {
+    let edit = TextEdit { operation: bound.name.clone(), scope: .Named(text_parameters(bound, "identifiers")), steps: [], exclude: [], add: [], remove: [] }
+    if bound.name == "track.genre.merge" {
+        let values = text_parameters(bound, "values")
+        let canonical = text_parameter(bound, "canonical")
+        if values.is_empty() || values.len() > 128 { fail text_problem("choose between 1 and 128 genres to merge") }
+        if !genre_text(canonical) { fail text_problem("supply a nonempty canonical genre") }
+        let seen = Set<str>.new()
+        let _ = seen.insert(canonical.clone())
+        for value in values {
+            if !genre_text(value) || !seen.insert(value.clone()) { fail text_problem("choose distinct, nonempty source genres that differ from the canonical value") }
+        }
+        values.sort()
+        edit.scope = .Genres(move values)
+        edit.steps.push(TextStep { kind: "set", fields: ["genre"].to_vec(), replacement: move canonical })
+        return move edit
+    }
+    edit.exclude = text_exclusions(raw_parameter(bound, "exclude"))?
+    if bound.name == "track.batch.transform" {
+        edit.scope = transform_scope(bound)?
+        let steps = json_items(raw_parameter(bound, "steps")) ?? []
+        if steps.is_empty() || steps.len() > 16 { fail text_problem("supply between 1 and 16 transform steps") }
+        for raw in steps { edit.steps.push(text_step(object_fields(raw) ?? Map<str, str>.new())?) }
+        edit.add = normalized_spellings(text_parameters(bound, "keep_as_written_add"))?
+        edit.remove = normalized_spellings(text_parameters(bound, "keep_as_written_remove"))?
+        return move edit
+    }
+    if batch_selection_problem(text_parameters(bound, "identifiers")) is .Some(problem) { fail text_problem(problem) }
+    // These two name their one step in the request itself.
+    let step = bound.parameters.clone()
+    step.insert("kind", if bound.name == "track.batch.capitalize" { "\"capitalize\"" } else { "\"find_replace\"" })
+    edit.steps.push(text_step(step)?)
+    move edit
+}
+
+priv fn genre_text(value: str) -> bool { value.len() <= 65536 && !trim_metadata_space(value).is_empty() }
+
+priv fn transform_scope(bound: BoundOperation) -> TextScope fails { OperationError } {
+    let named = text_parameters(bound, "identifiers")
+    let playlist = integer_parameter(bound, "playlist_id")
+    let whole = flag_parameter(bound, "library")
+    let chosen = (if named.is_empty() { 0u64 } else { 1 }) + (if playlist == 0 { 0u64 } else { 1 }) + (if whole { 1u64 } else { 0 })
+    if chosen != 1 { fail text_problem("choose exactly one scope: identifiers, playlist_id, or library") }
+    if whole { return .Library }
+    if playlist < 0 { fail text_problem("playlist_id must be positive") }
+    if playlist > 0 { return .Playlist(playlist) }
+    if batch_selection_problem(named) is .Some(problem) { fail text_problem(problem) }
+    .Named(move named)
+}
+
+priv fn text_exclusions(raw: str) -> Vec<TextExclusion> fails { OperationError } {
+    let excluded = Vec<TextExclusion>.new()
+    let supported = batch_text_fields()
+    for item in json_items(raw) ?? [] {
+        let entry = TextExclusion { track_id: json_integer(json_member(item, "track_id")) ?? 0, field: json_text(json_member(item, "field")) ?? "" }
+        if entry.track_id <= 0 { fail text_problem("excluded track_id must be positive") }
+        if !entry.field.is_empty() && !supported.contains(entry.field) { fail text_problem("excluded field ${std.json.encode(entry.field)} is not supported") }
+        excluded.push(move entry)
+    }
+    if excluded.len() > TEXT_EXCLUSIONS { fail text_problem("exclude at most $TEXT_EXCLUSIONS changes") }
+    move excluded
+}
+
+priv fn step_fields(members: Map<str, str>) -> Vec<str> fails { OperationError } {
+    let fields = Vec<str>.new()
+    for item in json_items(members.get_cloned("fields") ?? "null") ?? [] { fields.push(json_text(item) ?? "") }
+    let supported = batch_text_fields()
+    if fields.is_empty() || fields.len() > supported.len() { fail text_problem("choose text fields to transform") }
+    let seen = Set<str>.new()
+    for field in fields {
+        if !supported.contains(field) || !seen.insert(field.clone()) { fail text_problem("choose each supported text field at most once") }
+    }
+    move fields
+}
+
+/// Reads one step from its JSON members.
+priv fn text_step(members: Map<str, str>) -> TextStep fails { OperationError } {
+    let kind = member_value(members, "kind")
+    match kind[..] {
+        "find_replace" => {
+            let step = TextStep { kind, fields: step_fields(members)?, find: member_value(members, "find"), replacement: member_value(members, "replacement"),
+                match_case: member_flag(members, "match_case"), trim_spaces: member_flag(members, "trim_spaces") }
+            if (members.get_cloned("replacement") ?? "null") == "null" || step.replacement.len() > 65536 {
+                fail text_problem("supply replacement text, including an empty string to remove matches")
+            }
+            if step.find.is_empty() || step.find.len() > 4096 { fail text_problem("supply nonempty find text of at most 4096 bytes") }
+            let mode = member_value(members, "mode")
+            if !(mode is "" | "literal" | "regex") { fail text_problem("choose literal or regex matching") }
+            step.regex = mode == "regex"
+            let _ = step_pattern(step)?
+            move step
+        },
+        "trim_spaces" => TextStep { kind, fields: step_fields(members)? },
+        "capitalize" => {
+            let fields = step_fields(members)?
+            let language = match case_language(member_value(members, "language")) { .Ok(found) => found, .Err(problem) => fail text_problem(problem) }
+            let recipe = member_value(members, "recipe")
+            if !(recipe is "fix_case" | "smart_title" | "title" | "lower" | "upper") { fail text_problem("choose fix_case, smart_title, title, lower or upper capitalization") }
+            TextStep { kind, fields: move fields, recipe: move recipe, language }
+        },
+        "split_artist_title" => {
+            let separator = member_value(members, "separator")
+            if separator.is_empty() { separator = " - " }
+            if separator.len() > 64 { fail text_problem("supply a valid separator of at most 64 bytes") }
+            TextStep { kind, separator: move separator, only_empty_artist: members.get_cloned("only_empty_artist") != .Some("false") }
+        },
+        _ => fail text_problem("unsupported transform step kind ${std.json.encode(kind)}"),
+    }
+}
+
+priv fn member_value(members: Map<str, str>, name: str) -> str { json_text(members.get_cloned(name) ?? "null") ?? "" }
+priv fn member_flag(members: Map<str, str>, name: str) -> bool { members.get_cloned(name) == .Some("true") }
+
+priv fn step_pattern(step: TextStep) -> Option<BatchRegex> fails { OperationError } {
+    if step.regex { .Some(batch_compile_regex(step.find, step.replacement, step.match_case)?) } else { .None }
+}
+
+/// Trims text and leaves one space for each run of spaces within a line.
+priv fn collapsed_spaces(source: str) -> str {
+    let out = std.text.Builder.new()
+    let trimmed = trim_metadata_space(source)
+    let run = Vec<std.text.Char>.new()
+    for rune in trimmed.chars() {
+        // The pin's pattern counts only ASCII white space here.
+        if rune is ' ' | '\t' | '\u{c}' {
+            run.push(rune)
+            continue
+        }
+        if run.len() == 1 { out.push_char(run[0]) } else if !run.is_empty() { out.push_str(" ") }
+        run.clear()
+        out.push_char(rune)
+    }
+    out.finish()
+}
+
+/// The artist and title a combined title holds, or nothing without a separator.
+priv fn split_title(title: str, separator: str) -> Option<(str, str)> {
+    let candidates = if separator == " - " { [" - ", " – ", " — "].to_vec() } else { [separator.clone()].to_vec() }
+    for candidate in candidates {
+        let at = title.find(candidate) ?? continue
+        return .Some((trim_metadata_space(title[..at]), trim_metadata_space(title[at + candidate.len()..])))
+    }
+    if separator != " - " { return .None }
+    if title.starts_with("- ") { return .Some(("", trim_metadata_space(title[2..]))) }
+    if title.ends_with(" -") { return .Some((trim_metadata_space(title[..title.len() - 2]), "")) }
+    .None
+}

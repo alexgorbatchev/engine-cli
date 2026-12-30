@@ -1,0 +1,109 @@
+namespace engine_cli
+
+/// One color set or cleared on several tracks.
+priv struct ColorBatch {
+    before: ColorState
+    after: ColorState
+    color: str
+    tracks: Vec<ColorTrackOrigin>
+    /// The selected tracks' colors before the change.
+    had: Vec<str>
+    token: str
+}
+
+priv fn plan_color_batch(db: Database, library: str, bound: BoundOperation) -> ColorBatch
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let selectors = text_parameters(bound, "tracks")
+    if selectors.len() > 500 { fail OperationError { message: "color_tracks_invalid: select between one and 500 tracks" } }
+    let origins = Map<i64, ColorTrackOrigin>.new()
+    for track in color_track_origins(db)? { origins.insert(track.id, track.clone()) }
+    let tracks = Vec<ColorTrackOrigin>.new()
+    let seen = Set<i64>.new()
+    for id in named_track_ids(db, library, selectors)? {
+        let .Some(track) = origins.get_cloned(id) else { fail OperationError { message: "track_not_found: The selected track no longer exists." } }
+        if track.origin_uuid.is_empty() || track.origin_track_id <= 0 {
+            fail OperationError { message: "color_track_identity_invalid: The selected track has no stable origin identity." }
+        }
+        if seen.insert(id) { tracks.push(move track) }
+    }
+    let color = requested_track_color(text_parameter(bound, "color"))?
+    let before = read_color_store(library)?
+    let revision = color_revision(before.assignments)
+    if text_parameter(bound, "revision") != revision { fail color_stale() }
+    let colors = Map<str, ColorAssignment>.new()
+    for entry in before.assignments { colors.insert("${entry.origin_uuid}:${entry.origin_track_id}", entry.clone()) }
+    let had = Vec<str>.new()
+    for track in tracks {
+        let key = "${track.origin_uuid}:${track.origin_track_id}"
+        had.push(if colors.get_cloned(key) is .Some(entry) { entry.color.clone() } else { "" })
+        if color.is_empty() { let _ = colors.remove(key) }
+        else { colors.insert(move key, ColorAssignment { origin_uuid: track.origin_uuid.clone(), origin_track_id: track.origin_track_id, color: color.clone() }) }
+    }
+    let next = Vec<ColorAssignment>.new()
+    for key in colors.keys() { if colors.get_cloned(key) is .Some(entry) { next.push(move entry) } }
+    sort_colors(mut next)
+    let token = sha256_hex(std.json.encode(["colors.v1", revision, color.clone(), std.json.encode(tracks), std.json.encode(had)].to_vec()))
+    ColorBatch { before: move before, after: ColorState { present: true, assignments: move next }, color: move color, tracks: move tracks, had: move had, token: move token }
+}
+
+/// The plan of a write, which must be the one the reader reviewed.
+priv fn reviewed_color_batch(db: Database, library: str, bound: BoundOperation) -> ColorBatch
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let plan = plan_color_batch(db, library, bound)?
+    if text_parameter(bound, "plan_token") != plan.token {
+        fail OperationError { message: "color_plan_stale: review the selected tracks and their colors before applying the change" }
+    }
+    if changed_colors(plan) == 0 { fail OperationError { message: "color_no_changes: the selected tracks already have this color" } }
+    move plan
+}
+
+priv fn changed_colors(plan: ColorBatch) -> i64 {
+    let changed = 0i64
+    for before in plan.had { if before != plan.color { changed += 1 } }
+    changed
+}
+
+/// Reviews or applies one color for the selected tracks.
+priv fn run_color_batch(library: str, bound: BoundOperation) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let db = open_collection(library, false)?
+    if bound.preview { return color_batch_json(plan_color_batch(db, library, bound)?, false) }
+    let plan = reviewed_color_batch(db, library, bound)?
+    require_desktop_closed(DesktopProbe.status())?
+    try { replace_colors(library, plan.before, plan.after, edit_id()?)? } catch {
+        engine_library.Error.Sqlite { message } => {
+            if edit_refused(message) { fail color_stale() }
+            fail engine_library.Error.Sqlite { message }
+        },
+        error => fail error,
+    }
+    let _ = reconcile_tag_playlists(library, "")?
+    color_batch_json(plan, true)
+}
+
+priv fn color_batch_json(plan: ColorBatch, applied: bool) -> str {
+    let ids = Vec<i64>.new()
+    let rows = Vec<str>.new()
+    for index in 0..plan.tracks.len() {
+        let id = plan.tracks[index].id
+        ids.push(id)
+        rows.push("{\"track_id\":$id,\"before\":\"${plan.had[index]}\",\"after\":\"${plan.color}\"}")
+    }
+    let changed = changed_colors(plan)
+    let revision = color_revision(if applied { plan.after.assignments } else { plan.before.assignments })
+    "{\"revision\":\"$revision\",\"track_ids\":${std.json.encode(ids)},\"color\":\"${plan.color}\",\"plan_token\":\"${plan.token}\",\"changed_tracks\":$changed,\"cleared_tracks\":${if plan.color.is_empty() { changed } else { 0 }},\"tracks\":[${std.text.join(rows, ",")}],\"applied\":$applied,${undo_coverage("restores_values", changed, "track")}}"
+}
+
+priv fn color_batch_text(result: str) -> str {
+    let color = member_text(result, "color")
+    let lines = [labelled(result, [("Selected tracks", "track_ids")]), "Color: ${if color.is_empty() { "cleared" } else { color }}",
+        labelled(result, [("Changed tracks", "changed_tracks"), ("Cleared tracks", "cleared_tracks"), ("Applied", "applied"), ("Revision", "revision"), ("Plan token", "plan_token")])].to_vec()
+    for row in json_items(json_member(result, "tracks")) ?? [] {
+        let (before, after) = (member_text(row, "before"), member_text(row, "after"))
+        lines.push("Track ${member_text(row, "track_id")}: ${if before.is_empty() { "none" } else { before }} -> ${if after.is_empty() { "none" } else { after }}")
+    }
+    std.text.join(lines, "\n")
+}

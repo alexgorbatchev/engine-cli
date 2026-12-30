@@ -26,10 +26,10 @@ priv struct RecordedWrite {
 /// Whether an operation's writes run inside a history entry of the whole
 /// collection. The others keep their own entries or change no library.
 priv fn records_collection(operation: str) -> bool {
-    edits_tags(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
+    edits_tags(operation) || is_text_edit(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
         | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import"
-        | "track.update" | "track.batch.update" | "track.batch.find-replace" | "track.batch.capitalize" | "track.analyze"
-        | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.reconcile"
+        | "track.update" | "track.batch.update" | "track.analyze"
+        | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.batch-update" | "track.color.reconcile"
         | "tag.playlist.create" | "tag.playlist.delete" | "tag.playlist.reconcile"
 }
 
@@ -44,7 +44,11 @@ priv const HALFWAY: str = "history_recovery_required"
 
 /// Files other than databases an operation always changes.
 priv fn recorded_files(operation: str) -> Vec<str> {
-    if operation == "library.register" { [".engine-cli/identity.json"].to_vec() } else { [] }
+    match operation {
+        "library.register" => [".engine-cli/identity.json"].to_vec(),
+        "track.batch.transform" => [KEPT_SPELLINGS_FILE.clone()].to_vec(),
+        _ => [],
+    }
 }
 
 /// Adding, removing or moving tracks that are already in place is no change.

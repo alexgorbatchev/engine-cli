@@ -57,10 +57,12 @@ just build
 | `track update ID` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. |
 | `track batch update ID\|REF\|PATH...` | Reviews the exact collection metadata changes and applies them together. Supports the scalar fields from `track update`. |
 | `track batch find-replace ID\|REF\|PATH...` | Reviews literal or regular-expression replacements in selected text fields. Add `--match-case` for case-sensitive matching. |
-| `track batch capitalize ID\|REF\|PATH...` | Reviews neutral ASCII upper or lower casing and Turkish dotted and dotless I. |
+| `track batch capitalize ID\|REF\|PATH...` | Reviews `upper`, `lower`, `title`, `smart_title` or `fix_case` casing in selected text fields, with neutral or language-specific rules. |
+| `track batch transform [ID\|REF\|PATH...] --steps JSON` | Reviews up to 16 ordered cleanup steps on named tracks, a `--playlist` or the whole `--library`. See [Batch track metadata](#batch-track-metadata). |
 | `track color list` | Lists color assignments in local track order and counts assignments whose origin is absent. |
 | `track color inspect ID\|REF\|PATH` | Reads one track color and the shared track-color revision. |
 | `track color update ID\|REF\|PATH --color '#RRGGBB' --revision HASH` | Sets a saved color. Use `--color=` to clear it. Get the revision from `track color inspect`. |
+| `track color batch-update --tracks SELECTORS --color '#RRGGBB' --revision HASH` | Reviews one color for up to 500 tracks with `--dry-run`, then applies it with `--plan-token`. `--color=` clears the colors. |
 | `track color reconcile --revision HASH` | Reviews colors for unavailable tracks with `--dry-run`. To remove the reviewed colors, repeat with `--plan-token` in place of `--dry-run`. Get the revision from `track color list`. |
 | `tag category list` | Reads the custom-tag categories in their saved order, with each one's choice mode, its values, per-value counts and the current revision. |
 | `tag category create NAME`, `tag value create NAME --category ID` | Adds a category, or a value to a category. |
@@ -107,7 +109,7 @@ Adding a value of a single-choice category to several tracks replaces the value 
 
 Tags live in `.engine-cli/tags.db`. This build reads versions 1, 2 and 3 of that store. A read never changes it or creates a missing one. The first edit of an older store upgrades it to version 3 in the same transaction: the categories and values keep the order they were listed in and stay multiple-choice. Undoing that edit restores the older version. A newer store is refused.
 
-A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_none`, `untagged`, `colors`, `rating_min`, `rating_max` and `missing`. Tags are value IDs. Colors are `#RRGGBB`, `none`, or `other` for a color outside Engine's palette. `missing` takes `rating`, `color` and `tags`. Tag edits and `track color update` update these playlists in the same history entry. The CLI's `track update` and `track batch update` do not; run `tag playlist reconcile` after them. `playlist track` commands refuse to edit a tag playlist, and deleting one also forgets its query.
+A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_none`, `untagged`, `colors`, `rating_min`, `rating_max` and `missing`. Tags are value IDs. Colors are `#RRGGBB`, `none`, or `other` for a color outside Engine's palette. `missing` takes `rating`, `color` and `tags`. Tag edits, `track color update` and `track color batch-update` update these playlists in the same history entry. The CLI's `track update` and `track batch update` do not; run `tag playlist reconcile` after them. `playlist track` commands refuse to edit a tag playlist, and deleting one also forgets its query.
 
 Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments.
 
@@ -196,8 +198,8 @@ Operations take the parameter names that the target revision documents. Review o
 | --- | --- |
 | Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
-| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
-| Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
+| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.duplicate.list` |
+| Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.batch-update`, `track.color.reconcile` |
 | Custom tags | `tag.category.list`, `tag.category.create`, `tag.category.update`, `tag.category.move`, `tag.category.mode`, `tag.category.delete`, `tag.value.create`, `tag.value.update`, `tag.value.move`, `tag.value.merge`, `tag.value.delete`, `tag.reconcile`, `tag.playlist.list`, `tag.playlist.create`, `tag.playlist.reconcile`, `tag.playlist.delete`, `track.custom-tags.list`, `track.custom-tags.inspect`, `track.custom-tags.batch-inspect`, `track.custom-tags.update`, `track.custom-tags.batch-update` |
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
 
@@ -215,10 +217,11 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` omits `track_upload` because track uploads are unavailable.
-- Some commands have no operation yet. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `track.duplicate.inspect` and the acquisition and tag inspection commands are not offered yet.
-- These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
+- Some commands have no operation yet. `track.duplicate.inspect` and the acquisition and tag inspection commands are not offered yet.
+- These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
+- A history summary names changed fields in the order of the changed rows' IDs. The target revision uses the order in which SQLite's change log lists the rows.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
 - Reviewing a batch edit fails when a track is missing. The target revision lists it as `unresolved`.
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
@@ -283,7 +286,26 @@ Cue edits require an existing readable performance row and beat blob. Use the re
 
 Select 1–500 positive local IDs, stable references from a registered library, or exact stored paths. Duplicate selectors resolve to one row in first-seen order. A missing or ambiguous selector, missing native origin, unsupported SQLite value, or unsupported timestamp trigger blocks the batch. Use `--dry-run --json` and then repeat the selection and edit options with the returned `--plan-token`. Blood tokens are specific to this build and library. The released Go `track batch update` applies directly.
 
-`update` accepts title, artist, album, genre, comment, label, composer, remixer, year, rating and key. A title must contain non-whitespace text. Text is stored exactly as supplied, including empty strings in other text fields. Year is 0–9999, rating is 0–5 stars and `--key none` stores NULL. Select up to eight text fields for a transform with repeated or comma-separated `--fields`. Individual names can be CSV-quoted, as in `--fields '"title","artist"'`. Use `--find TEXT --replacement TEXT` for literal replacement or an explicit empty replacement to delete matches. With `--mode regex`, find and replacement use Blood's native regex syntax, including numbered and named captures. For example, `--find '^(.+) \(Live\)$' --replacement '$1'` removes a trailing ` (Live)`. Capitalization takes `--recipe upper|lower` and optional `--language tr`. A transform preserves stored NULLs and a review that would empty a title cannot be applied. Title casing, full Unicode capitalization and other language tags are outside this build. Reviews enforce 64 KiB per value, 4 MiB for collected metadata and 4 MiB for proposed output.
+`update` accepts title, artist, album, genre, comment, label, composer, remixer, year, rating and key. A title must contain non-whitespace text. Text is stored exactly as supplied, including empty strings in other text fields. Year is 0–9999, rating is 0–5 stars and `--key none` stores NULL. An update enforces 64 KiB per value, 4 MiB for collected metadata and 4 MiB for proposed output.
+
+The other commands rewrite the text a track already has. Select up to eight text fields with repeated or comma-separated `--fields`. Stored NULLs stay NULL. A value can hold 1 MiB and one edit can read and write 16 MiB.
+
+- `find-replace` takes `--find TEXT --replacement TEXT`, with an explicit empty replacement to delete matches. With `--mode regex`, find and replacement use Blood's native regex syntax, including numbered and named captures. For example, `--find '^(.+) \(Live\)$' --replacement '$1'` removes a trailing ` (Live)`.
+- `capitalize` takes `--recipe` and an optional `--language` such as `tr`, `nl`, `el`, `lt` or `af`. `upper`, `lower` and `title` follow Unicode 17. `smart_title` keeps short words such as "of" in lower case and known acronyms in capitals. `fix_case` does the same, but only for text that is entirely in capitals or entirely in lower case.
+- A review that would empty a title cannot be applied until that change is left out with the API's `exclude`.
+
+`transform` takes `--steps` as a JSON list and runs the steps in order:
+
+| Step | Members |
+| --- | --- |
+| `{"kind":"find_replace"}` | `fields`, `find`, `replacement`, `mode`, `match_case`, and `trim_spaces` to clean up after a replacement |
+| `{"kind":"trim_spaces"}` | `fields` |
+| `{"kind":"capitalize"}` | `fields`, `recipe`, `language` |
+| `{"kind":"split_artist_title"}` | `separator` (default ` - `, which also matches an en or em dash) and `only_empty_artist` (default `true`) |
+
+`transform` skips a change that would empty a title or an artist and applies the rest. `--exclude` leaves out more, as a JSON list of `{"track_id":1,"field":"title"}`. Without a field, it leaves out the whole track. `--keep-as-written-add` and `--keep-as-written-remove` edit the spellings that `smart_title` and `fix_case` keep, such as "deadmau5". The library saves up to 2,048 of them in `.engine-cli/keep-as-written.json`, which the target revision reads too. The edit's undo also restores that list.
+
+The API's `track.genre.merge` replaces up to 128 exact genre values with one in the whole library. It has no command, as at the target revision. A language that has no rules of its own uses the neutral ones. The target revision refuses language codes that are not registered.
 
 A changed apply requires Desktop to be closed. It rechecks selection and exact preimages under the SQLite writer lock and commits the changed collection fields and native edit timestamps together. Artwork, audio, performance data and other rows stay in place. `--no-backup` skips the automatic backup and retains history and Desktop protection.
 

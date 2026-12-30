@@ -1,0 +1,84 @@
+namespace engine_cli
+
+/// Operations whose requests are checked in full before a write takes a backup
+/// or opens a history entry. The CLI and the HTTP API share them.
+priv fn is_checked(operation: str) -> bool {
+    is_tag_operation(operation) || is_text_edit(operation) || operation == "track.color.batch-update"
+}
+
+/// Refuses a write before anything is saved for it.
+priv fn check_operation(library: str, bound: BoundOperation)
+    needs { Store, std.sys.Fs }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if is_tag_operation(bound.name) { return check_tag_operation(library, bound)? }
+    let db = open_collection(library, false)?
+    if is_text_edit(bound.name) { let _ = reviewed_text_plan(db, library, text_edit(bound)?, text_parameter(bound, "plan_token"))? }
+    else { let _ = reviewed_color_batch(db, library, bound)? }
+}
+
+priv fn run_checked(library: str, bound: BoundOperation) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if is_tag_operation(bound.name) { return run_tag_operation(library, bound)? }
+    if is_text_edit(bound.name) { return run_text_edit(library, bound)? }
+    run_color_batch(library, bound)?
+}
+
+priv fn checked_command(library: str, matches: cli.Matches, mode: cli_command_kit.Mode) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let (_, command) = selected_operation(matches)
+    let bound = command_request(matches)?
+    let result = run_checked(library, bound)?
+    if enabled(matches, command, "json") { return move result }
+    if is_tag_operation(bound.name) { return tag_text(bound.name, result) }
+    if is_text_edit(bound.name) { return text_edit_text(result, bound.preview, mode) }
+    color_batch_text(result)
+}
+
+/// The option or argument that gives a parameter its value.
+priv fn command_argument(operation: str, parameter: str) -> str {
+    match parameter {
+        "identifiers" => "tracks",
+        "playlist_id" => "playlist",
+        _ => std.text.replace(parameter, "_", "-"),
+    }
+}
+
+/// The request a command line makes, checked like one over HTTP.
+priv fn command_request(matches: cli.Matches) -> BoundOperation fails { OperationError } {
+    let (operation, command) = selected_operation(matches)
+    let .Some(spec) = operation_specs().get_cloned(operation) else { fail OperationError { message: "Choose a command with --help" } }
+    let members = Vec<str>.new()
+    for name in spec.parameters.keys_view() {
+        // The pin offers these only over HTTP.
+        if name == "with_track_changes" || (name == "exclude" && operation != "track.batch.transform") { continue }
+        let argument = command_argument(operation, name)
+        let kind = spec.parameters.get_cloned(name) ?? ""
+        if kind == "bool" {
+            if enabled(matches, command, argument) { members.push("\"$name\":true") }
+            continue
+        }
+        let given = cli.texts(matches, command, argument)
+        let .Some(first) = given.get_cloned(0) else { continue }
+        let encoded = match kind {
+            "string" | "*string" => std.json.encode(first),
+            "[]string" => std.json.encode(if name == "identifiers" { given } else { tag_flag_values(given, argument)? }),
+            "int64" => {
+                if json_integer(first).is_none() { fail OperationError { message: "--$argument must be an integer" } }
+                first.clone()
+            },
+            _ => {
+                let list = kind.starts_with("[]")
+                if (if list { json_items(first).is_none() } else { object_fields(first).is_none() }) {
+                    fail OperationError { message: "--$argument must be JSON: expected ${if list { "a list" } else { "an object" }}" }
+                }
+                first.clone()
+            },
+        }
+        members.push("\"$name\":$encoded")
+    }
+    try { bind_operation(spec, "{${std.text.join(members, ",")}}")? } catch {
+        ApiFailure { code, message, .. } => fail OperationError { message: if code == "invalid_parameters" { message.clone() } else { "$code: $message" } },
+    }
+}

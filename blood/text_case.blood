@@ -1,0 +1,460 @@
+namespace engine_cli
+
+@derive(Copy)
+priv struct CaseRune { code: u32, class: u32 }
+
+priv const CASED: u32 = 1
+priv const CASE_IGNORED: u32 = 2
+priv const WORD_JOINER: u32 = 4
+priv const WORD_BREAK: u32 = 8
+priv const CASE_OTHER: u32 = 16
+priv const RUNE_LETTER: u32 = 32
+priv const RUNE_DIGIT: u32 = 64
+priv const RUNE_UPPER: u32 = 128
+priv const RUNE_LOWER: u32 = 256
+priv const RUNE_SPACE: u32 = 512
+priv const RUNE_GREEK: u32 = 1024
+priv const SOFT_DOTTED: u32 = 2048
+
+/// How far casing looks past ignored characters.
+priv const CASE_LOOKAHEAD: u64 = 30
+
+priv fn case_class(code: u32) -> u32 {
+    let low = 0u64
+    let high = CASE_CLASSES.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (first, last, class) = CASE_CLASSES[mid]
+        if code < first { high = mid } else if code > last { low = mid + 1 } else { return class }
+    }
+    24
+}
+
+priv fn case_runes(text: str) -> Vec<CaseRune> {
+    let runes = Vec<CaseRune>.new()
+    for (_, rune) in std.text.char_indices(text) {
+        let code: u32 = rune
+        runes.push(CaseRune { code, class: case_class(code) })
+    }
+    move runes
+}
+
+priv fn has_class(rune: CaseRune, class: u32) -> bool { rune.class & class != 0 }
+
+@derive(Copy, std.Eq)
+priv enum Casing { Lower, Upper, Title }
+
+priv fn push_cased(mut out: std.text.Builder, code: u32, casing: Casing) {
+    let low = 0u64
+    let high = CASE_MAPPINGS.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (source, lower, upper, title) = CASE_MAPPINGS[mid]
+        if code < source { high = mid } else if code > source { low = mid + 1 } else {
+            out.push_str(match casing { .Lower => lower, .Upper => upper, .Title => title })
+            return
+        }
+    }
+    let rune = std.text.Char(code)
+    out.push_char(if casing == .Lower { std.text.lower_char(rune) } else { std.text.upper_char(rune) })
+}
+
+/// Languages whose casing differs from the neutral rules.
+@derive(Copy, std.Eq, std.Json)
+priv enum CaseLanguage { Neutral, Turkic, Dutch, Afrikaans, Greek, Lithuanian }
+
+/// The casing rules of a language tag, or why it cannot be used.
+priv fn case_language(tag: str) -> Result<CaseLanguage, str> {
+    if tag.is_empty() { return .Ok(.Neutral) }
+    if tag.len() > 128 { return .Err("supply a valid language tag of at most 128 bytes") }
+    let parts = std.text.ascii_lower_str(tag.replace("_", "-")).split("-")
+    for index in 0..parts.len() {
+        let part = parts[index]
+        let wanted = if index == 0 { part.len() >= 2 && part.len() <= 8 && part.len() != 4 } else { part.len() >= 1 && part.len() <= 8 }
+        let plain = for at in 0..part.len() {
+            if !(if index == 0 { std.text.is_ascii_alpha(part.byte(at)) } else { std.text.is_ascii_alnum(part.byte(at)) }) { break false }
+        } else { true }
+        if !wanted || !plain { return .Err("supply a valid BCP 47 language tag") }
+    }
+    match parts[0][..] {
+        "tr" | "tur" | "az" | "aze" => .Ok(.Turkic),
+        "nl" | "nld" => .Ok(.Dutch),
+        "af" | "afr" => .Ok(.Afrikaans),
+        "el" | "ell" => .Ok(.Greek),
+        "lt" | "lit" => .Ok(.Lithuanian),
+        _ => .Ok(.Neutral),
+    }
+}
+
+priv struct CaseWriter { runes: Vec<CaseRune>, at: u64 = 0, in_word: bool = false, out: std.text.Builder }
+
+priv fn case_writer(text: str) -> CaseWriter { CaseWriter { runes: case_runes(text), out: std.text.Builder.new() } }
+
+/// Writes a capital sigma as σ inside a word and as ς at its end, with the
+/// ignored characters that had to be read to know.
+priv fn write_sigma(mut writer: CaseWriter) {
+    writer.at += 1
+    let end = writer.at
+    let joined = false
+    while end < writer.runes.len() && end - writer.at <= CASE_LOOKAHEAD && has_class(writer.runes[end], CASE_IGNORED) {
+        let joins = has_class(writer.runes[end], WORD_JOINER)
+        if (joined && joins) || has_class(writer.runes[end], WORD_BREAK) { writer.in_word = false }
+        joined = joins
+        end += 1
+    }
+    let within = end < writer.runes.len() && end - writer.at <= CASE_LOOKAHEAD && has_class(writer.runes[end], CASED)
+    writer.out.push_str(if within { "σ" } else { "ς" })
+    while writer.at < end { copy_rune(mut writer) }
+}
+
+priv fn copy_rune(mut writer: CaseWriter) {
+    writer.out.push_char(std.text.Char(writer.runes[writer.at].code))
+    writer.at += 1
+}
+
+priv fn write_lower(mut writer: CaseWriter, language: CaseLanguage) {
+    if language == .Lithuanian {
+        write_lithuanian_lower(mut writer)
+        return
+    }
+    let code = writer.runes[writer.at].code
+    if language == .Turkic && code == 0x130 {
+        writer.out.push_byte('i')
+        writer.at += 1
+        return
+    }
+    if language == .Turkic && code == 'I' {
+        // A dot above that follows the letter belongs to it.
+        writer.at += 1
+        let end = writer.at
+        while end < writer.runes.len() && end - writer.at < CASE_LOOKAHEAD && blocks_no_dot(writer.runes[end].code) { end += 1 }
+        let dotted = end < writer.runes.len() && end - writer.at < CASE_LOOKAHEAD && writer.runes[end].code == 0x307
+        writer.out.push_str(if dotted { "i" } else { "ı" })
+        while writer.at < end { copy_rune(mut writer) }
+        if dotted { writer.at += 1 }
+        return
+    }
+    push_cased(mut writer.out, code, .Lower)
+    writer.at += 1
+}
+
+/// Whether a mark may stand between a letter and the dot above it.
+priv fn blocks_no_dot(code: u32) -> bool {
+    let class = combining_class(code)
+    class != 0 && class != 230
+}
+
+/// Lithuanian keeps the dot of a small i or j below another accent.
+priv fn write_lithuanian_lower(mut writer: CaseWriter) {
+    let code = writer.runes[writer.at].code
+    writer.at += 1
+    let parts = Vec<(u32, u32)>.new()
+    decompose(mut parts, code)
+    let (letter, _) = parts[0]
+    push_cased(mut writer.out, if parts.len() > 1 && (letter == 'I' || letter == 'J') && parts[1].0 <= 0x311 { letter } else { code }, .Lower)
+    if letter != 'I' && letter != 'J' { return }
+    if parts.len() > 1 && parts[1].0 <= 0x311 {
+        writer.out.push_char(std.text.Char(0x307))
+        for index in 1..parts.len() { writer.out.push_char(std.text.Char(parts[index].0)) }
+        return
+    }
+    for _ in 0..CASE_LOOKAHEAD {
+        if writer.at >= writer.runes.len() { return }
+        let class = combining_class(writer.runes[writer.at].code)
+        if class == 0 { return }
+        if class == 230 { writer.out.push_char(std.text.Char(0x307)) }
+        copy_rune(mut writer)
+        if class == 230 { return }
+    }
+}
+
+/// Drops the dot above a small i or j that is now a capital letter.
+priv fn write_lithuanian_capital(mut writer: CaseWriter, casing: Casing) {
+    let rune = writer.runes[writer.at]
+    writer.at += 1
+    let start = writer.out.len()
+    push_cased(mut writer.out, rune.code, casing)
+    if !has_class(rune, SOFT_DOTTED) { return }
+    let bare = rune.code == 'i'
+    for index in 0..CASE_LOOKAHEAD {
+        if writer.at >= writer.runes.len() { return }
+        let code = writer.runes[writer.at].code
+        let class = combining_class(code)
+        if class == 0 { return }
+        if code == 0x307 {
+            writer.at += 1
+            if writer.at >= writer.runes.len() { return }
+            let mark = writer.runes[writer.at].code
+            if bare && index == 0 && (mark is 0x300 | 0x301 | 0x303 | 0x308) {
+                writer.out.truncate(start)
+                writer.out.push_char(std.text.Char(compose('I', mark) ?? mark))
+                writer.at += 1
+                return
+            }
+        }
+        copy_rune(mut writer)
+        if class == 230 { return }
+    }
+}
+
+/// Greek capitals have no accents.
+priv fn write_greek_upper(mut writer: CaseWriter) {
+    let rune = writer.runes[writer.at]
+    writer.at += 1
+    let shown = std.text.Builder.new()
+    push_cased(mut shown, rune.code, .Upper)
+    let text = shown.finish()
+    if !has_class(rune, RUNE_GREEK) {
+        writer.out.push_str(text)
+        return
+    }
+    let parts = Vec<(u32, u32)>.new()
+    let first: u32 = std.text.decode_char(text, 0).c
+    decompose(mut parts, first)
+    if parts.len() > 1 || parts[0].0 != first {
+        if parts[0].0 <= 0xFF {
+            writer.out.push_str(text)
+            return
+        }
+        writer.out.push_char(std.text.Char(parts[0].0))
+    } else { writer.out.push_str(text) }
+    for _ in (parts.len() - 1)..CASE_LOOKAHEAD {
+        if writer.at >= writer.runes.len() { return }
+        let code = writer.runes[writer.at].code
+        if code is 0x300 | 0x301 | 0x304 | 0x306 | 0x308 | 0x313 | 0x314 | 0x342 | 0x345 {
+            writer.at += 1
+            continue
+        }
+        let class = combining_class(code)
+        if class == 0 { return }
+        copy_rune(mut writer)
+        if class == 230 { return }
+    }
+}
+
+priv fn write_title(mut writer: CaseWriter, language: CaseLanguage) {
+    if language == .Lithuanian {
+        write_lithuanian_capital(mut writer, .Title)
+        return
+    }
+    let code = writer.runes[writer.at].code
+    writer.at += 1
+    if language == .Turkic && code == 'i' { writer.out.push_str("İ") }
+    else if language == .Dutch && (code == 'i' || code == 'I') {
+        writer.out.push_byte('I')
+        if writer.at < writer.runes.len() && (writer.runes[writer.at].code == 'j' || writer.runes[writer.at].code == 'J') {
+            writer.out.push_byte('J')
+            writer.at += 1
+        }
+    } else { push_cased(mut writer.out, code, .Title) }
+}
+
+priv fn upper_text(text: str, language: CaseLanguage) -> str {
+    let writer = case_writer(text)
+    while writer.at < writer.runes.len() {
+        let code = writer.runes[writer.at].code
+        if language == .Greek { write_greek_upper(mut writer) }
+        else if language == .Lithuanian { write_lithuanian_capital(mut writer, .Upper) }
+        else {
+            if language == .Turkic && code == 'i' { writer.out.push_str("İ") } else { push_cased(mut writer.out, code, .Upper) }
+            writer.at += 1
+        }
+    }
+    writer.out.finish()
+}
+
+priv fn lower_text(text: str, language: CaseLanguage) -> str {
+    let writer = case_writer(text)
+    while writer.at < writer.runes.len() {
+        let rune = writer.runes[writer.at]
+        if !writer.in_word {
+            if has_class(rune, CASED) {
+                write_lower(mut writer, language)
+                writer.in_word = true
+            } else { copy_rune(mut writer) }
+        } else if has_class(rune, CASE_OTHER) {
+            copy_rune(mut writer)
+            writer.in_word = false
+        } else if rune.code == 0x3A3 {
+            write_sigma(mut writer)
+            writer.in_word = true
+        } else { write_lower(mut writer, language) }
+    }
+    writer.out.finish()
+}
+
+/// Capitalizes the first letter of each word and lowers the others.
+priv fn title_text(text: str, language: CaseLanguage) -> str {
+    let writer = case_writer(text)
+    while writer.at < writer.runes.len() {
+        let rune = writer.runes[writer.at]
+        // Dutch and Afrikaans keep the letter after an initial apostrophe small.
+        if (language == .Dutch || language == .Afrikaans) && (rune.code == '\'' || rune.code == 0x2019) { writer.in_word = true }
+        if has_class(rune, CASED) {
+            if !writer.in_word {
+                write_title(mut writer, language)
+                writer.in_word = true
+            } else if rune.code == 0x3A3 { write_sigma(mut writer) }
+            else { write_lower(mut writer, language) }
+        } else {
+            copy_rune(mut writer)
+            if has_class(rune, WORD_BREAK) { writer.in_word = false }
+        }
+        if has_class(rune, WORD_JOINER) && writer.at < writer.runes.len() && has_class(writer.runes[writer.at], WORD_JOINER) { writer.in_word = false }
+    }
+    writer.out.finish()
+}
+
+priv const KEPT_ACRONYMS: [str; 29] = ["AM", "BPM", "CD", "DJ", "DNB", "EP", "FM", "HD", "HQ", "ID", "II", "III", "IV", "IX", "LA", "LP", "MC", "NYC", "TV", "UK", "US", "USA", "VI", "VII", "VIII", "VIP", "VS", "XI", "XII"]
+/// Words that stay small inside a title.
+priv const MINOR_WORDS: [str; 26] = ["a", "an", "and", "as", "at", "but", "by", "en", "for", "from", "if", "in", "nor", "of", "on", "or", "per", "the", "to", "v", "v.", "via", "vs", "vs.", "with", "x"]
+/// Words that are always small.
+priv const FEATURING_WORDS: [str; 5] = ["feat", "feat.", "ft", "ft.", "featuring"]
+
+priv fn listed(words: [str], word: str) -> bool {
+    for item in words { if item == word { return true } }
+    false
+}
+
+priv struct CaseToken { text: str, word: bool }
+
+priv fn is_word_rune(rune: CaseRune) -> bool { has_class(rune, RUNE_LETTER | RUNE_DIGIT) }
+
+priv fn runes_text(runes: Vec<CaseRune>, start: u64, end: u64) -> str {
+    let out = std.text.Builder.new()
+    for index in start..end { out.push_char(std.text.Char(runes[index].code)) }
+    out.finish()
+}
+
+priv fn case_tokens(source: str) -> Vec<CaseToken> {
+    let runes = case_runes(source)
+    let tokens = Vec<CaseToken>.new()
+    let at = 0u64
+    while at < runes.len() {
+        let start = at
+        let word = is_word_rune(runes[at])
+        if word {
+            while at < runes.len() {
+                let apostrophe = (runes[at].code == '\'' || runes[at].code == 0x2019) && at > 0 && at + 1 < runes.len()
+                    && has_class(runes[at - 1], RUNE_LETTER) && has_class(runes[at + 1], RUNE_LETTER)
+                if !is_word_rune(runes[at]) && !apostrophe { break }
+                at += 1
+            }
+            if at < runes.len() && runes[at].code == '.' {
+                let abbreviation = std.text.lower(runes_text(runes, start, at + 1))
+                if listed(FEATURING_WORDS, abbreviation) || listed(MINOR_WORDS, abbreviation) { at += 1 }
+            }
+        } else { while at < runes.len() && !is_word_rune(runes[at]) { at += 1 } }
+        tokens.push(CaseToken { text: runes_text(runes, start, at), word })
+    }
+    move tokens
+}
+
+/// Which kinds of characters a text holds, as class bits.
+priv fn text_classes(text: str) -> u32 {
+    let found = 0u32
+    for rune in case_runes(text) { found |= rune.class }
+    found
+}
+
+/// Whether every letter of a text has the class, and there is one.
+priv fn all_letters(text: str, class: u32) -> bool {
+    let letters = false
+    for rune in case_runes(text) {
+        if !has_class(rune, RUNE_LETTER) { continue }
+        if !has_class(rune, class) { return false }
+        letters = true
+    }
+    letters
+}
+
+priv fn is_consonant_acronym(word: str) -> bool {
+    let runes = case_runes(word)
+    if runes.len() < 2 || runes.len() > 4 { return false }
+    for rune in runes {
+        if !has_class(rune, RUNE_UPPER) || rune.code is 'A' | 'E' | 'I' | 'O' | 'U' | 'Y' { return false }
+    }
+    true
+}
+
+priv fn starts_title_part(separator: str) -> bool {
+    for (_, rune) in std.text.char_indices(separator) {
+        if rune is ':' | '-' | '–' | '—' | '(' | '[' | '/' | '!' | '?' { return true }
+    }
+    false
+}
+
+priv fn title_word(word: str, language: CaseLanguage) -> str {
+    let lower = lower_text(word, language)
+    for (at, rune) in std.text.char_indices(lower) {
+        if rune != '\'' && rune != '’' { continue }
+        let after = at + (if rune == '\'' { 1 } else { 3 })
+        if at == 0 || after >= lower.len() { break }
+        let suffix = lower[after..lower.len()].clone()
+        let shown = if suffix is "s" | "t" | "ll" | "re" | "ve" | "m" | "d" { suffix.clone() } else { title_text(suffix, language) }
+        return "${title_text(lower[0..at], language)}${lower[at..after]}$shown"
+    }
+    title_text(lower, language)
+}
+
+/// Capitalizes a title as music stores do. Returns the text with the kept
+/// spelling that decided about a part of it, or "".
+priv fn smart_title(source: str, language: CaseLanguage, kept: Map<str, str>) -> (str, str) {
+    if text_classes(source) & RUNE_LETTER == 0 { return (source.clone(), "") }
+    let whole = trim_metadata_space(source)
+    if kept.get_cloned(std.text.lower(whole)) is .Some(spelling) { if spelling == whole { return (source.clone(), move spelling) } }
+    let tokens = case_tokens(source)
+    let first = tokens.len()
+    let last = 0u64
+    for index in 0..tokens.len() {
+        if !tokens[index].word { continue }
+        if first == tokens.len() { first = index }
+        last = index
+    }
+    let used = ""
+    let out = std.text.Builder.new()
+    for index in 0..tokens.len() {
+        let text = tokens[index].text.clone()
+        if !tokens[index].word {
+            out.push_str(text)
+            continue
+        }
+        let small = std.text.lower(text)
+        if kept.get_cloned(small) is .Some(spelling) {
+            out.push_str(spelling)
+            if used.is_empty() { used = move spelling }
+            continue
+        }
+        let classes = text_classes(text)
+        let mixed = classes & RUNE_UPPER != 0 && classes & RUNE_LOWER != 0
+        let acronym = all_letters(text, RUNE_UPPER) && (listed(KEPT_ACRONYMS, text) || is_consonant_acronym(text))
+        let edge = index == first || index == last || (index > 0 && starts_title_part(tokens[index - 1].text))
+        if listed(FEATURING_WORDS, small) { out.push_str(small) }
+        else if classes & RUNE_DIGIT != 0 || mixed || acronym { out.push_str(text) }
+        else if !edge && listed(MINOR_WORDS, small) { out.push_str(small) }
+        else { out.push_str(title_word(text, language)) }
+    }
+    (out.finish(), move used)
+}
+
+/// What a smart recipe writes, and what it would write without the kept
+/// spelling that it used.
+priv struct SmartCase { after: str, spelling: str = "", would_be: str = "" }
+
+priv fn smart_case(recipe: str, source: str, language: CaseLanguage, kept: Map<str, str>) -> SmartCase {
+    // fix_case only touches text without any mixed case.
+    if recipe == "fix_case" && !all_letters(source, RUNE_UPPER) && !all_letters(source, RUNE_LOWER) { return SmartCase { after: source.clone() } }
+    let (after, spelling) = smart_title(source, language, kept)
+    if spelling.is_empty() { return SmartCase { after: move after } }
+    let (would_be, _) = smart_title(source, language, Map<str, str>.new())
+    if would_be == after { SmartCase { after: move after } } else { SmartCase { after: move after, spelling: move spelling, would_be: move would_be } }
+}
+
+/// Changes the case of a text with a recipe other than the smart ones.
+priv fn recase(recipe: str, source: str, language: CaseLanguage) -> str {
+    match recipe[..] {
+        "upper" => upper_text(source, language),
+        "lower" => lower_text(source, language),
+        _ => title_text(source, language),
+    }
+}

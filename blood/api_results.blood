@@ -202,8 +202,8 @@ priv fn review_value(field: str, raw: str) -> str {
     if shown.is_empty() { "null" } else { move shown }
 }
 
-/// Names each track of a batch review. Text transforms also give the artist.
-priv fn named_batch_tracks(db: Database, plan: str, with_artist: bool) -> Vec<str>
+/// Names each track of a batch review.
+priv fn named_batch_tracks(db: Database, plan: str) -> Vec<str>
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let raw = json_member(plan, "tracks")
     let ids = Vec<i64>.new()
@@ -214,28 +214,23 @@ priv fn named_batch_tracks(db: Database, plan: str, with_artist: bool) -> Vec<st
     for index in 0..rows.len() {
         let id = ids[index]
         let label = track_label(labels, id)
-        let names = if with_artist { "${api_string(label.title)},\"artist\":${api_string(label.artist)}" } else { api_string(review_title(label)) }
-        let changes = json_member(rows[index], "changes")
-        named.push("{\"track_id\":$id,\"title\":$names,\"changes\":${if with_artist { changes } else { review_changes(changes) }}}")
+        named.push("{\"track_id\":$id,\"title\":${api_string(review_title(label))},\"changes\":${review_changes(json_member(rows[index], "changes"))}}")
     }
     move named
 }
 
-priv fn batch_plan_result(db: Database, plan: str, transform: bool) -> str
+priv fn batch_plan_result(db: Database, plan: str) -> str
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let tracks = named_batch_tracks(db, plan, transform)?
+    let tracks = named_batch_tracks(db, plan)?
     let changed = json_integer(json_member(plan, "changed_tracks")) ?? 0
-    let unresolved = if transform { "" } else { "\"unresolved\":[]," }
     let cleared = 0i64
-    if !transform {
-        for track in tracks {
-            for change in json_items(json_member(track, "changes")) ?? [] {
-                if json_member(change, "before") != "null" && json_member(change, "after") == "null" { cleared += 1 }
-            }
+    for track in tracks {
+        for change in json_items(json_member(track, "changes")) ?? [] {
+            if json_member(change, "before") != "null" && json_member(change, "after") == "null" { cleared += 1 }
         }
     }
     let clearing = if cleared > 0 { "\"cleared_fields\":$cleared," } else { "" }
-    "{\"tracks\":[${std.text.join(tracks, ",")}],$unresolved\"selected_tracks\":${json_member(plan, "selected_tracks")},\"changed_tracks\":$changed,\"changed_fields\":${json_member(plan, "changed_fields")},$clearing\"can_apply\":${json_member(plan, "can_apply")},\"plan_token\":${json_member(plan, "plan_token")},${undo_coverage("restores_values", changed, "track")}}"
+    "{\"tracks\":[${std.text.join(tracks, ",")}],\"unresolved\":[],\"selected_tracks\":${json_member(plan, "selected_tracks")},\"changed_tracks\":$changed,\"changed_fields\":${json_member(plan, "changed_fields")},$clearing\"can_apply\":${json_member(plan, "can_apply")},\"plan_token\":${json_member(plan, "plan_token")},${undo_coverage("restores_values", changed, "track")}}"
 }
 
 /// Applies shared fields to the selected tracks. Without a reviewed plan it
@@ -246,8 +241,8 @@ priv fn batch_update_operation(db: Database, library: str, bound: BoundOperation
     let selected = text_parameters(bound, "identifiers")
     let expected = text_map_parameter(bound, "expected_revisions")
     if expected.is_some() { require_tracks(db, library, selected, "track_changed_since_view")? }
-    let plan = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, true, "", no_backup, true, .Agent, expected)?
-    if bound.preview { return batch_plan_result(db, plan, false)? }
+    let plan = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), by_meaning: true }, true, "", no_backup, true, .Agent, expected)?
+    if bound.preview { return batch_plan_result(db, plan)? }
     let token = text_parameter(bound, "plan_token")
     let current = json_text(json_member(plan, "plan_token")) ?? ""
     if !token.is_empty() && token != current {
@@ -258,8 +253,8 @@ priv fn batch_update_operation(db: Database, library: str, bound: BoundOperation
         return "{\"track_ids\":[],\"changed_fields\":0,\"tracks\":[]}"
     }
     let rows = Vec<str>.new()
-    for row in named_batch_tracks(db, plan, false)? { if json_member(row, "changes") != "[]" { rows.push(row.clone()) } }
-    let applied = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, false, current, no_backup, true, .Agent, expected)?
+    for row in named_batch_tracks(db, plan)? { if json_member(row, "changes") != "[]" { rows.push(row.clone()) } }
+    let applied = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), by_meaning: true }, false, current, no_backup, true, .Agent, expected)?
     extended_object(applied, "\"tracks\":[${std.text.join(rows, ",")}]")
 }
 
@@ -299,7 +294,8 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if metadata_fields(bound).is_empty() { return .Some("choose at least one field to update") }
             if bound.preview && reviewed { .Some("review without a plan token, then apply with it") } else { .None }
         },
-        "track.batch.find-replace" => transform_problem(bound),
+        "track.batch.find-replace" | "track.batch.capitalize" | "track.batch.transform" | "track.genre.merge" =>
+            try { let _ = text_edit(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) },
         "track.analyze" => {
             if bound.preview && reviewed { return .Some("review without a plan token, then apply with it") }
             if flag_parameter(bound, "compute") && !bound.preview { return .Some("compute requires dry_run") }
@@ -335,21 +331,4 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() { .Some("identifier or identifiers is required") } else { .None },
         _ => .None,
     }
-}
-
-priv fn transform_problem(bound: BoundOperation) -> Option<str> {
-    if batch_selection_problem(text_parameters(bound, "identifiers")) is .Some(problem) { return .Some(problem) }
-    let fields = text_parameters(bound, "fields")
-    let supported = batch_text_fields()
-    if fields.is_empty() || fields.len() > supported.len() { return .Some("choose text fields to transform") }
-    let seen = Set<str>.new()
-    for field in fields {
-        if !supported.contains(field) || !seen.insert(field.clone()) { return .Some("choose each supported text field at most once") }
-    }
-    if raw_parameter(bound, "replacement") == "null" || text_parameter(bound, "replacement").len() > 65536 {
-        return .Some("supply replacement text, including an empty string to remove matches")
-    }
-    let find = text_parameter(bound, "find")
-    if find.is_empty() || find.len() > 4096 { return .Some("supply nonempty find text of at most 4096 bytes") }
-    if text_parameter(bound, "mode") is "" | "literal" | "regex" { .None } else { .Some("choose literal or regex matching") }
 }

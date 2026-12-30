@@ -1,0 +1,69 @@
+namespace engine_cli
+
+/// Spellings a library keeps as they are when text is recapitalized.
+@derive(std.Json)
+priv struct KeptSpellings { version: i64 = 1, spellings: Option<Vec<str>> = .None }
+
+priv const MAX_KEPT_SPELLINGS: u64 = 2048
+priv const KEPT_SPELLINGS_FILE: str = ".engine-cli/keep-as-written.json"
+
+/// Trims spellings, keeps the last of those that differ only in case, and sorts them.
+priv fn normalized_spellings(items: Vec<str>) -> Vec<str> fails { OperationError } {
+    if items.len() > MAX_KEPT_SPELLINGS { fail OperationError { message: "keep at most $MAX_KEPT_SPELLINGS spellings" } }
+    let spellings = Map<str, str>.new()
+    for raw in items {
+        let text = trim_metadata_space(raw)
+        if text.is_empty() { fail OperationError { message: "keep-as-written spellings must not be empty" } }
+        if text.len() > 512 { fail OperationError { message: "a keep-as-written spelling must have at most 512 bytes" } }
+        spellings.insert(std.text.lower(text), move text)
+    }
+    let keys = spellings.keys()
+    keys.sort()
+    let sorted = Vec<str>.new()
+    for key in keys { sorted.push(spellings.get_cloned(key) ?? "") }
+    move sorted
+}
+
+priv fn read_kept_spellings(library: str) -> Vec<str>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let path = std.path.join(library, KEPT_SPELLINGS_FILE)
+    if stat_if_present(path)?.is_none() { return [] }
+    normalized_spellings(std.json.decode<KeptSpellings>(std.sys.Fs.read_text(path)?)?.spellings ?? [])?
+}
+
+/// What a request adds to and removes from the saved spellings.
+priv struct SpellingChange {
+    saved: Vec<str> = []
+    next: Vec<str> = []
+    added: Vec<str> = []
+    removed: Vec<str> = []
+}
+
+priv fn spelling_change(saved: Vec<str>, add: Vec<str>, remove: Vec<str>) -> SpellingChange fails { OperationError } {
+    let kept = Map<str, str>.new()
+    for spelling in saved { kept.insert(std.text.lower(spelling), spelling.clone()) }
+    let change = SpellingChange { saved: saved.clone() }
+    for spelling in normalized_spellings(remove)? {
+        if kept.remove(std.text.lower(spelling)) is .Some(existing) { change.removed.push(move existing) }
+    }
+    for spelling in normalized_spellings(add)? {
+        let key = std.text.lower(spelling)
+        if kept.get_cloned(key) == .Some(spelling.clone()) { continue }
+        kept.insert(move key, spelling.clone())
+        change.added.push(spelling.clone())
+    }
+    let all = Vec<str>.new()
+    for key in kept.keys_view() { all.push(kept.get_cloned(key) ?? "") }
+    change.next = normalized_spellings(all)?
+    move change
+}
+
+priv fn spelling_map(spellings: Vec<str>) -> Map<str, str> {
+    let map = Map<str, str>.new()
+    for spelling in spellings { map.insert(std.text.lower(spelling), spelling.clone()) }
+    move map
+}
+
+priv fn write_kept_spellings(library: str, spellings: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_edit_status(std.path.join(library, KEPT_SPELLINGS_FILE), escape_go_json(std.json.encode(KeptSpellings { spellings: .Some(spellings.clone()) })))?
+}

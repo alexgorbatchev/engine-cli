@@ -18,15 +18,6 @@ priv fn metadata_fields(bound: BoundOperation) -> Vec<Field> {
     move fields
 }
 
-priv fn transform_intent(bound: BoundOperation) -> BatchIntent fails { OperationError } {
-    let find = text_parameter(bound, "find")
-    let replacement = text_parameter(bound, "replacement")
-    let match_case = flag_parameter(bound, "match_case")
-    let transform = if text_parameter(bound, "mode") == "regex" { BatchTransform.Regex { find: move find, replacement: move replacement, match_case } }
-        else { BatchTransform.Replace { find: move find, replacement: move replacement, match_case } }
-    BatchIntent { fields: batch_fields(text_parameters(bound, "fields"))?, transform: move transform, by_meaning: false }
-}
-
 /// The complete grid of a request, or nothing when an anchor is malformed.
 priv fn requested_anchors(bound: BoundOperation) -> Option<Vec<djtools.BeatAnchor>> {
     let anchors = Vec<djtools.BeatAnchor>.new()
@@ -209,7 +200,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let removed = json_integer(json_member(result, "removed_assignments")) ?? 0
             return extended_object(result, undo_coverage("restores_removed", removed, "value"))
         },
-        _ => if is_tag_operation(bound.name) { return run_tag_operation(library, bound)? },
+        _ => if is_checked(bound.name) { return run_checked(library, bound)? },
     }
     let db = open_collection(library, false)?
     match bound.name {
@@ -251,10 +242,6 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let result = batch_update_operation(db, library, bound, no_backup)?
             if !dry && raw_parameter(bound, "rating_stars") != "null" { let _ = reconcile_tag_playlists(library, "")? }
             move result
-        },
-        "track.batch.find-replace" => {
-            let result = edit_batch(db, library, text_parameters(bound, "identifiers"), transform_intent(bound)?, dry, token, no_backup, true, .Agent)?
-            if dry { batch_plan_result(db, result, true)? } else { move result }
         },
         "track.cue.inspect" => inspect_cues(db, cue_track(db, library, bound)?.id, true)?,
         "track.cue.set" | "track.cue.clear" => {
@@ -324,7 +311,7 @@ priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) ->
     let recorded = restoring || (!bound.preview && records_collection(bound.name))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
     let write = if restoring { attempt_restore(library, bound, origin) }
-        else if recorded && is_tag_operation(bound.name) && checked_operation(library, config, bound) is .Err(reason) {
+        else if recorded && is_checked(bound.name) && checked_operation(library, config, bound) is .Err(reason) {
             RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
         }
         else if recorded { record_write(library, origin) { attempt_operation(library, config, bound, true) } }
@@ -365,7 +352,7 @@ priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
     let answer: Result<str, ApiFailure> = try {
         if checking {
-            check_tag_operation(library, bound)?
+            check_operation(library, bound)?
             return .Ok("{}")
         }
         .Ok(run_command(library, config.state_path, bound, no_backup)?)

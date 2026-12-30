@@ -52,7 +52,7 @@ priv fn batch_read_receipt(path: str, token: str) -> BatchReceipt
             fail OperationError { message: "Invalid track in metadata batch receipt." }
         }
         for change in row.changes {
-            if !fields.contains(change.field) || !seen.insert(change.field.clone()) || change.before == change.after || change.invalid_title {
+            if !fields.contains(change.field) || !seen.insert(change.field.clone()) || change.before == change.after {
                 fail OperationError { message: "Invalid field in metadata batch receipt." }
             }
         }
@@ -157,15 +157,7 @@ priv fn edit_batch(db: Database, library: str, args: Vec<str>, intent: BatchInte
     let changed = for row in first.tracks {
         if !row.changes.is_empty() { break true }
     } else { false }
-    if !changed && intent.transform is .Update { return batch_result(Vec<i64>.new(), 0, "", json, mode) }
-    if !changed { fail OperationError { message: "metadata_transform_unavailable: The reviewed transform has no matching changes." } }
-    for row in first.tracks {
-        for change in row.changes {
-            if change.invalid_title {
-                fail OperationError { message: "metadata_transform_unavailable: Resolve invalid titles before applying the reviewed transform." }
-            }
-        }
-    }
+    if !changed { return batch_result(Vec<i64>.new(), 0, "", json, mode) }
     require_desktop_closed(DesktopProbe.status())?
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
@@ -193,7 +185,7 @@ priv fn edit_batch(db: Database, library: str, args: Vec<str>, intent: BatchInte
     let writer = open_collection(library, true)?
     require_desktop_closed(DesktopProbe.status())?
     let edit = BatchReceipt { version: 1, history_id: id.clone(), library_uuid: review.read.uuid.clone(),
-        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), operation: batch_operation(intent.transform),
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), operation: "track.batch.update",
         after_stamp: review.read.stamp.clone(), tracks: move tracks }
     write_history_file(batch_receipt_path(history, id), std.json.encode(edit))?
     try { batch_write(writer, edit, review.read.layout, "$guard AND $unchanged", false)? } catch {

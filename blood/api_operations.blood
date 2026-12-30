@@ -107,6 +107,28 @@ priv fn json_number(raw: str) -> Option<f64> {
     try { Option<f64>.Some(std.json.decode<f64>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
 
+/// The members of a structured parameter whose names and types are checked
+/// before the operation reads them.
+priv fn parameter_members(kind: str) -> Vec<(str, str)> {
+    match kind {
+        "track.TransformExclusion" => [("track_id", "int64"), ("field", "string")].to_vec(),
+        "track.TransformStep" => [("kind", "string"), ("fields", "[]string"), ("find", "string"), ("replacement", "*string"), ("mode", "string"),
+            ("match_case", "bool"), ("trim_spaces", "bool"), ("recipe", "string"), ("language", "string"), ("separator", "string"), ("only_empty_artist", "*bool")].to_vec(),
+        _ => [],
+    }
+}
+
+priv fn accepts_structure(kind: str, raw: str) -> bool {
+    let .Some(values) = object_fields(raw) else { return false }
+    let members = parameter_members(kind)
+    if members.is_empty() { return true }
+    for name in values.keys_view() {
+        let known = for (member, expected) in members { if member == name { break accepts_type(expected, values.get_cloned(name) ?? "null") } } else { false }
+        if !known { return false }
+    }
+    true
+}
+
 /// Whether a value has the catalog's parameter type. `null` means not supplied.
 priv fn accepts_type(kind: str, raw: str) -> bool {
     if raw == "null" { return true }
@@ -129,8 +151,7 @@ priv fn accepts_type(kind: str, raw: str) -> bool {
         "bool" => raw == "true" || raw == "false",
         "int" | "int64" => json_integer(raw).is_some(),
         "float64" => json_number(raw).is_some(),
-        // Structured values are decoded by the operation that owns them.
-        _ => raw.starts_with("{"),
+        _ => accepts_structure(kind, raw),
     }
 }
 
@@ -190,7 +211,7 @@ priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fai
 priv fn require_parameter(bound: BoundOperation, key: str) fails { ApiFailure } {
     let raw = bound.parameters.get_cloned(key) ?? "null"
     if raw == "null" { fail invalid_parameters("$key is required") }
-    let allow_empty = bound.name == "track.color.update" && key == "color"
+    let allow_empty = bound.name is "track.color.update" | "track.color.batch-update" && key == "color"
         || bound.name.starts_with("track.custom-tags.") && (key is "values" | "add" | "remove")
     if json_text(raw) is .Some(text) {
         if text.trim().is_empty() && !allow_empty { fail invalid_parameters("$key must not be empty") }

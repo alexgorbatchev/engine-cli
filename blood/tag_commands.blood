@@ -136,36 +136,6 @@ priv fn tag_operand(operation: str) -> str {
     }
 }
 
-/// The request a tag command line makes, checked like one over HTTP.
-priv fn tag_request(matches: cli.Matches) -> BoundOperation fails { OperationError } {
-    let (operation, command) = selected_operation(matches)
-    let .Some(spec) = operation_specs().get_cloned(operation) else { fail OperationError { message: "Choose a command with --help" } }
-    let members = Vec<str>.new()
-    for name in spec.parameters.keys_view() {
-        // The pin offers this one only over HTTP.
-        if name == "with_track_changes" { continue }
-        let argument = std.text.replace(name, "_", "-")
-        if spec.parameters.get_cloned(name) == .Some("bool") {
-            if enabled(matches, command, argument) { members.push("\"$name\":true") }
-            continue
-        }
-        let given = cli.texts(matches, command, argument)
-        let .Some(first) = given.get_cloned(0) else { continue }
-        let encoded = match spec.parameters.get_cloned(name) ?? "" {
-            "string" => std.json.encode(first),
-            "[]string" => std.json.encode(tag_flag_values(given, argument)?),
-            _ => {
-                if object_fields(first).is_none() { fail OperationError { message: "--$argument must be JSON: expected an object" } }
-                first.clone()
-            },
-        }
-        members.push("\"$name\":$encoded")
-    }
-    try { bind_operation(spec, "{${std.text.join(members, ",")}}")? } catch {
-        ApiFailure { code, message, .. } => fail OperationError { message: if code == "invalid_parameters" { message.clone() } else { "$code: $message" } },
-    }
-}
-
 priv fn tag_flag_values(flags: Vec<str>, flag: str) -> Vec<str> fails { OperationError } {
     let values = Vec<str>.new()
     for raw in flags { if !raw.is_empty() { read_tag_values(raw, mut values, flag)? } }
@@ -213,15 +183,6 @@ priv fn read_tag_values(raw: str, mut values: Vec<str>, flag: str) fails { Opera
         if bytes[cursor] != ',' { fail tag_csv_error(flag) }
         cursor += 1
     }
-}
-
-priv fn tag_command(library: str, matches: cli.Matches) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
-    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let (_, command) = selected_operation(matches)
-    let bound = tag_request(matches)?
-    let result = run_tag_operation(library, bound)?
-    if enabled(matches, command, "json") { result } else { tag_text(bound.name, result) }
 }
 
 /// A result with the history entry that can undo it.

@@ -1,0 +1,125 @@
+namespace engine_cli
+
+priv fn recased(recipe: str, text: str, tag: str) -> str {
+    recase(recipe, text, match case_language(tag) { .Ok(found) => found, .Err(_) => .Neutral })
+}
+
+test "casing follows languages, word breaks and Greek final sigma" {
+    assert recased("upper", "straße i", "") == "STRASSE I"
+    assert recased("upper", "i ı", "tr") == "İ I"
+    assert recased("lower", "I İ", "tr") == "ı i"
+    assert recased("title", "ijsland is mooi", "nl") == "IJsland Is Mooi"
+    assert recased("title", "ijsland", "") == "Ijsland"
+    assert recased("title", "don't STOP o'neill", "") == "Don't Stop O'neill"
+    assert recased("lower", "ΟΔΟΣ ΣΑΣ", "") == "οδος σας"
+    assert recased("title", "ﬁn ǆ", "") == "Fin ǅ"
+    assert case_language("no tag").is_err() && case_language("en-US").is_ok()
+}
+
+test "smart casing keeps minor words, acronyms and saved spellings" {
+    let none = Map<str, str>.new()
+    assert smart_case("smart_title", "THE END OF THE LINE", .Neutral, none).after == "The End of the Line"
+    assert smart_case("smart_title", "live at the BBC feat. someone", .Neutral, none).after == "Live at the BBC feat. Someone"
+    assert smart_case("fix_case", "Already Mixed the way", .Neutral, none).after == "Already Mixed the way"
+    let kept = spelling_map(["deadmau5", "A-Trak"].to_vec())
+    let result = smart_case("smart_title", "DEADMAU5 LIVE", .Neutral, kept)
+    assert result.after == "deadmau5 Live" && result.spelling == "deadmau5"
+}
+
+test "spelling changes keep the last of equal names and skip what is already saved" {
+    let change = spelling_change(["ABBA", "INXS"].to_vec(), [" inxs ", "ABBA", "MSTRKRFT"].to_vec(), ["abba", "unknown"].to_vec())?
+    assert change.removed == ["ABBA"].to_vec()
+    assert change.added == ["ABBA", "inxs", "MSTRKRFT"].to_vec()
+    assert change.next == ["ABBA", "inxs", "MSTRKRFT"].to_vec()
+    assert try { let _ = normalized_spellings([" "].to_vec())?; false } catch { OperationError { .. } => true }
+}
+
+test "combined titles split once and spaces collapse within lines" {
+    assert split_title("A - B - C", " - ") == .Some(("A", "B - C"))
+    assert split_title("A — B", " - ") == .Some(("A", "B"))
+    assert split_title("- B", " - ") == .Some(("", "B")) && split_title("A -", " - ") == .Some(("A", ""))
+    assert split_title("A-B", " - ").is_none() && split_title("A|B", "|") == .Some(("A", "B"))
+    assert collapsed_spaces("  a  \t b\tc\n  d ") == "a b\tc\n d"
+}
+
+priv fn text_request(operation: str, members: str) -> BoundOperation fails { ApiFailure } {
+    let .Some(spec) = operation_specs().get_cloned(operation) else { fail invalid_parameters("unknown operation") }
+    bind_operation(spec, "{$members}")?
+}
+
+/// The same request where a refusal ends the test.
+priv fn text_asked(operation: str, members: str) -> BoundOperation fails { OperationError } {
+    try { text_request(operation, members)? } catch { ApiFailure { message, .. } => fail OperationError { message: message.clone() } }
+}
+
+test "text edits refuse incomplete requests before anything is read" {
+    for (operation, members, code) in [
+        ("track.batch.transform", "\"steps\":[{\"kind\":\"trim_spaces\",\"fields\":[\"title\"]}]", "invalid_parameters"),
+        ("track.batch.transform", "\"library\":true,\"playlist_id\":1,\"steps\":[{\"kind\":\"trim_spaces\",\"fields\":[\"title\"]}]", "invalid_parameters"),
+        ("track.batch.transform", "\"library\":true,\"steps\":[{\"kind\":\"trim_spaces\",\"fields\":[\"title\"],\"other\":1}]", "invalid_parameters"),
+        ("track.batch.transform", "\"library\":true,\"steps\":[{\"kind\":\"unknown\"}]", "invalid_parameters"),
+        ("track.batch.transform", "\"library\":true,\"steps\":[{\"kind\":\"find_replace\",\"fields\":[\"title\"],\"find\":\"a(\",\"replacement\":\"\",\"mode\":\"regex\"}]", "metadata_find_pattern_invalid"),
+        ("track.batch.capitalize", "\"identifiers\":[\"1\"],\"fields\":[\"title\"],\"recipe\":\"shout\"", "invalid_parameters"),
+        ("track.batch.capitalize", "\"identifiers\":[\"1\"],\"fields\":[\"title\"],\"recipe\":\"upper\",\"exclude\":[{\"track_id\":0}]", "invalid_parameters"),
+        ("track.genre.merge", "\"values\":[\"House\",\"House\"],\"canonical\":\"Deep\"", "invalid_parameters"),
+        ("track.genre.merge", "\"values\":[\"House\"],\"canonical\":\"House\"", "invalid_parameters"),
+    ] {
+        let refused = try { let _ = text_request(operation, members)?; "" } catch { ApiFailure { code: found, .. } => found.clone() }
+        assert refused == code
+    }
+}
+
+priv fn text_library(temp: std.r#test.TempDir) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+    let db = created(temp.join("Database2/m.db")?)?
+    let _ = engine_library.insert_track(native(db)?, "one.wav", "one.wav", .Some("  mau  -  STROBE "))?
+    let _ = engine_library.insert_track(native(db)?, "two.wav", "two.wav", .Some("- NAMELESS"))?
+    let _ = engine_library.insert_track(native(db)?, "three.wav", "three.wav", .Some("Plain"))?
+    transaction(db, "UPDATE Track SET genre='house'; UPDATE Track SET genre='House',artist='X' WHERE id=3;")?
+    std.sys.Fs.resolve(temp.path())?
+}
+
+test "a step edit reviews every step, applies only its review and undoes text and spellings together" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-text")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = text_library(temp)?
+        let steps = "\"library\":true,\"keep_as_written_add\":[\"MAU\"],\"steps\":[{\"kind\":\"trim_spaces\",\"fields\":[\"title\"]},{\"kind\":\"capitalize\",\"fields\":[\"title\"],\"recipe\":\"smart_title\"},{\"kind\":\"split_artist_title\"}]"
+        let review = run_text_edit(root, text_asked("track.batch.transform", "$steps,\"dry_run\":true")?)?
+        assert review.contains("\"field\":\"artist\",\"before\":\"\",\"after\":\"MAU\",\"step_index\":2")
+        assert review.contains("\"field\":\"title\",\"before\":\"  mau  -  STROBE \",\"after\":\"Strobe\"")
+        assert review.contains("\"error_code\":\"metadata_split_artist_empty\",\"step_index\":2,\"excluded\":true")
+        assert review.contains("\"spelling\":\"MAU\",\"source\":\"draft\"") && review.contains("\"issue_fields\":1")
+        let token = member_text(review, "plan_token")
+        let apply = text_asked("track.batch.transform", "$steps,\"plan_token\":\"$token\"")?
+        let db = open_collection(root, true)?
+        transaction(db, "UPDATE Track SET comment='meanwhile' WHERE id=3;")?
+        assert try { let _ = run_text_edit(root, apply)?; false } catch { OperationError { message } => message.starts_with("metadata_transform_stale: "), error => fail error }
+        transaction(db, "UPDATE Track SET comment=NULL WHERE id=3;")?
+        let write = record_write(root, WriteOrigin { operation: "track.batch.transform", no_backup: true }) {
+            try { .Ok(run_text_edit(root, apply)?) } catch { _ => .Err(ApiFailure { code: "failed", message: "" }) }
+        }
+        assert write.outcome is .Ok(result) && result.contains("\"fields\":[\"title\",\"artist\"],\"keep_as_written_added\":[\"MAU\"]")
+        assert read_kept_spellings(root)? == ["MAU"].to_vec()
+        let _ = apply_undo(root, UndoRequest { ids: [write.history_id.clone()].to_vec(), exclude: [], keep_later: false, force: false, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
+        assert read_kept_spellings(root)?.is_empty()
+        assert engine_library.track_json(native(open_collection(root, false)?)?, 1)?.contains("  mau  -  STROBE ")
+    }
+}
+
+test "a genre merge matches exact values and a blank title blocks one replacement" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-genre")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = text_library(temp)?
+        let merge = text_asked("track.genre.merge", "\"values\":[\"house\"],\"canonical\":\"House\",\"dry_run\":true")?
+        let review = run_text_edit(root, merge)?
+        assert review.contains("\"selected_tracks\":2,\"changed_tracks\":2,\"changed_fields\":2,\"can_apply\":true")
+        let blank = "\"identifiers\":[\"3\",\"1\"],\"fields\":[\"title\"],\"find\":\"plain\",\"replacement\":\"\",\"dry_run\":true"
+        let blocked = run_text_edit(root, text_asked("track.batch.find-replace", blank)?)?
+        assert blocked.contains("\"issue_fields\":1,\"can_apply\":false")
+        let excluded = run_text_edit(root, text_asked("track.batch.find-replace", "$blank,\"exclude\":[{\"track_id\":3}]")?)?
+        assert excluded.contains("\"excluded\":true") && excluded.contains("\"changed_fields\":0")
+    }
+}

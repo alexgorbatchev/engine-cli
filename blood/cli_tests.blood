@@ -1189,7 +1189,7 @@ test "metadata batch binds exact rows, rolls back later failures and restores th
         let intent = BatchIntent { fields: [
             Field { name: "title", encoded: std.json.encode("  Set  ") },
             Field { name: "artist", encoded: std.json.encode("") },
-        ].to_vec(), transform: .Update, by_meaning: false }
+        ].to_vec(), by_meaning: false }
         let review = batch_review(db, root, args, intent)?
         assert review.tracks.len() == 2 && review.tracks[0].id == two
         transaction(db, "UPDATE Track SET title='Intervening' WHERE id=$one;")?
@@ -1221,44 +1221,29 @@ test "metadata batch binds exact rows, rolls back later failures and restores th
     }
 }
 
-test "batch fields read the first CSV record per flag and preserve selection order" {
-    let fields = batch_fields(["", "\r\n\"artist\",title\r\n", "\"album\"\nignored", "genre\r"].to_vec())?
-    assert fields.len() == 4
-    assert fields[0].name == "artist"
-    assert fields[1].name == "title"
-    assert fields[2].name == "album"
-    assert fields[3].name == "genre"
-    for invalid in ["\n", "\"\"", "\"title", "title,", "title,\"title\"", "\"title,artist\"", "\"ti\"\"tle\"", "\"title\n\"", "title, artist"] {
-        assert try { let _ = batch_fields(["remixer", invalid.clone()].to_vec())?; false }
-            catch { OperationError { .. } => true }
-    }
-}
-
 test "literal batch text uses simple Unicode folding and retains exact replacement text" {
-    assert batch_literal("Sſ Kk Σςσ Straße ß İıiI", "s", "$1", false)? == "$1$1 Kk Σςσ $1traße ß İıiI"
-    assert batch_literal("Kk Σςσ", "k", "X", false)? == "XX Σςσ"
-    assert batch_literal("Kk Σςσ", "Σ", "X", false)? == "Kk XXX"
-    assert batch_literal("Straße ß", "ss", "X", false)? == "Straße ß"
-    assert batch_literal("İıiI", "i", "X", false)? == "İıXX"
-    assert batch_literal("Kk", "k", "", true)? == "K"
-    assert batch_capitalize("i ı I İ", "upper", "tr")? == "İ I I İ"
-    assert batch_capitalize("i ı I İ", "lower", "tr")? == "i ı ı i"
+    assert batch_literal("Sſ Kk Σςσ Straße ß İıiI", "s", "$1", false, 1000)? == "$1$1 Kk Σςσ $1traße ß İıiI"
+    assert batch_literal("Kk Σςσ", "k", "X", false, 1000)? == "XX Σςσ"
+    assert batch_literal("Kk Σςσ", "Σ", "X", false, 1000)? == "Kk XXX"
+    assert batch_literal("Straße ß", "ss", "X", false, 1000)? == "Straße ß"
+    assert batch_literal("İıiI", "i", "X", false, 1000)? == "İıXX"
+    assert batch_literal("Kk", "k", "", true, 1000)? == "K"
     assert trim_metadata_space(" 　\t").is_empty()
 }
 
 test "regex batch text expands captures with leftmost-first matching" {
     let suffix = batch_compile_regex("^(.+) \\(Live\\)$", "$1", false)?
-    assert batch_replace_regex("Night Drive (LIVE)", suffix)? == "Night Drive"
+    assert batch_replace_regex("Night Drive (LIVE)", suffix, 1000)? == "Night Drive"
     let exact = batch_compile_regex("^(.+) \\(Live\\)$", "$1", true)?
-    assert batch_replace_regex("Night Drive (LIVE)", exact)? == "Night Drive (LIVE)"
+    assert batch_replace_regex("Night Drive (LIVE)", exact, 1000)? == "Night Drive (LIVE)"
     let named = batch_compile_regex("(?P<artist>[^:]+): (.+)", "$${artist}/$2/$$$$", true)?
-    assert batch_replace_regex("Søren: Café", named)? == "Søren/Café/$"
+    assert batch_replace_regex("Søren: Café", named, 1000)? == "Søren/Café/$"
     let ordered = batch_compile_regex("a|ab", "X", true)?
-    assert batch_replace_regex("ab ab", ordered)? == "Xb Xb"
+    assert batch_replace_regex("ab ab", ordered, 1000)? == "Xb Xb"
     let empty = batch_compile_regex("a*", "X", true)?
-    assert batch_replace_regex("aé", empty)? == "XéX"
+    assert batch_replace_regex("aé", empty, 1000)? == "XéX"
     let anchored = batch_compile_regex("^|$", "-", true)?
-    assert batch_replace_regex("ø", anchored)? == "-ø-"
+    assert batch_replace_regex("ø", anchored, 1000)? == "-ø-"
 }
 
 test "regex batch text rejects replacements exceeding the value limit" {
@@ -1266,7 +1251,7 @@ test "regex batch text rejects replacements exceeding the value limit" {
     let source = std.text.Builder.new()
     for _ in 0..22000 { source.push_str("a") }
     let value = source.finish()
-    assert try { let _ = batch_replace_regex(value, compiled)?; false }
+    assert try { let _ = batch_replace_regex(value, compiled, 65536)?; false }
         catch { OperationError { message } => message.starts_with("metadata_transform_too_large") }
 }
 

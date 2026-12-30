@@ -1,94 +1,14 @@
 namespace engine_cli
 
 @derive(std.Json)
-priv enum BatchTransform {
-    Update,
-    Replace { find: str, replacement: str, match_case: bool },
-    Regex { find: str, replacement: str, match_case: bool },
-    Capitalize { recipe: str, language: str },
-}
-
-@derive(std.Json)
 priv struct BatchIntent {
     fields: Vec<Field>
-    transform: BatchTransform
     // Leaves a field alone when both values mean the same, such as no text and empty text.
     by_meaning: bool
 }
 
 priv fn batch_text_fields() -> Vec<str> {
     ["title", "artist", "album", "genre", "comment", "label", "composer", "remixer"].to_vec()
-}
-
-priv fn batch_fields(values: Vec<str>) -> Vec<Field> fails { OperationError } {
-    let supported = batch_text_fields()
-    let fields = Vec<Field>.new()
-    let seen = Set<str>.new()
-    for raw in values {
-        if raw.is_empty() { continue }
-        // Go's flag reads the first nonblank CSV record of each occurrence.
-        // A supported name contains no comma, quote, or newline, so a quoted name
-        // needs only its enclosing quotes removed. Other CSV fields cannot be valid names.
-        let found = for line in std.text.split(raw, "\n") {
-            let record = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
-            if record.is_empty() { continue }
-            for cell in std.text.split(record, ",") {
-                let name = if cell.len() >= 2 && cell.starts_with("\"") && cell.ends_with("\"") {
-                    cell[1..cell.len() - 1].clone()
-                } else { cell.clone() }
-                if !supported.contains(name) || !seen.insert(name.clone()) {
-                    fail OperationError { message: "Choose each supported text field at most once." }
-                }
-                fields.push(Field { name: move name, encoded: "" })
-            }
-            break true
-        } else { false }
-        if !found { fail OperationError { message: "Supply a text field in each nonempty --fields value." } }
-    }
-    if fields.is_empty() { fail OperationError { message: "Choose text fields with --fields." } }
-    fields
-}
-
-priv fn batch_operation(transform: BatchTransform) -> str {
-    match transform {
-        .Update => "track.batch.update",
-        .Replace { .. } => "track.batch.find-replace",
-        .Regex { .. } => "track.batch.find-replace",
-        .Capitalize { .. } => "track.batch.capitalize",
-    }
-}
-
-priv fn batch_intent(matches: cli.Matches, leaf: cli.CmdId, action: str) -> BatchIntent
-    fails { OperationError } {
-    if action == "update" {
-        return BatchIntent { fields: track_changes(matches, leaf)?, transform: .Update, by_meaning: false }
-    }
-    let fields = batch_fields(cli.texts(matches, leaf, "fields"))?
-    let transform = if action == "find-replace" {
-        let matching = value(matches, leaf, "mode")
-        if matching != "" && matching != "literal" && matching != "regex" {
-            fail OperationError { message: "Choose --mode literal or regex." }
-        }
-        let find = value(matches, leaf, "find")
-        if find.is_empty() || find.len() > 4096 {
-            fail OperationError { message: "Supply nonempty find text of at most 4096 bytes." }
-        }
-        let .Some(replacement) = cli.texts(matches, leaf, "replacement").get_cloned(0) else {
-            fail OperationError { message: "Supply --replacement, including an empty string to remove matches." }
-        }
-        if replacement.len() > 65536 { fail batch_size_error() }
-        let match_case = enabled(matches, leaf, "match-case")
-        if matching == "regex" { BatchTransform.Regex { find: move find, replacement: move replacement, match_case } }
-        else { BatchTransform.Replace { find: move find, replacement: move replacement, match_case } }
-    } else {
-        let recipe = value(matches, leaf, "recipe")
-        let language = std.text.ascii_lower_str(value(matches, leaf, "language"))
-        if (recipe != "upper" && recipe != "lower") || (language != "" && language != "und" && language != "tr") {
-            fail OperationError { message: "metadata_transform_unsupported: This build supports upper and lower casing with neutral or Turkish (tr) rules. Use the released CLI for other recipes or languages." }
-        }
-        BatchTransform.Capitalize { recipe: move recipe, language: move language }
-    }
-    BatchIntent { fields: move fields, transform: move transform, by_meaning: false }
 }
 
 priv fn batch_size_error() -> OperationError {
@@ -112,7 +32,7 @@ priv fn batch_fold(source: str) -> FoldedMetadata {
     FoldedMetadata { value: value.finish(), offsets: move offsets }
 }
 
-priv fn batch_literal(source: str, find: str, replacement: str, match_case: bool) -> str
+priv fn batch_literal(source: str, find: str, replacement: str, match_case: bool, limit: u64) -> str
     fails { OperationError } {
     let haystack = if match_case { FoldedMetadata { value: source.clone(), offsets: Vec<u64>.new() } }
         else { batch_fold(source) }
@@ -125,35 +45,13 @@ priv fn batch_literal(source: str, find: str, replacement: str, match_case: bool
         next = hit + needle.len()
         let match_start = if match_case { hit } else { haystack.offsets[hit] }
         let match_end = if match_case { next } else { haystack.offsets[next] }
-        if out.len() + (match_start - start) + replacement.len() > 65536 { fail batch_size_error() }
+        if out.len() + (match_start - start) + replacement.len() > limit { fail text_too_large() }
         out.push_str_range(source, start, match_start - start)
         out.push_str(replacement)
         start = match_end
     }
-    if out.len() + (source.len() - start) > 65536 { fail batch_size_error() }
+    if out.len() + (source.len() - start) > limit { fail text_too_large() }
     out.push_str_range(source, start, source.len() - start)
-    out.finish()
-}
-
-priv fn batch_capitalize(source: str, recipe: str, language: str) -> str fails { OperationError } {
-    let upper = recipe == "upper"
-    let tr = language == "tr"
-    let out = std.text.Builder.new()
-    for (offset, rune) in std.text.char_indices(source) {
-        let ch = std.text.scalar_at(source, offset)
-        if tr && upper && ch == 105 { out.push_str("İ") }
-        else if tr && upper && ch == 305 { out.push_byte(73) }
-        else if tr && !upper && ch == 73 { out.push_str("ı") }
-        else if tr && !upper && ch == 304 { out.push_byte(105) }
-        else if tr && (ch == 304 || ch == 305) { out.push_char(rune) }
-        else if ch < 128 {
-            let byte = ch.to_u8()
-            out.push_byte(if upper { std.text.ascii_upper(byte) } else { std.text.ascii_lower(byte) })
-        } else {
-            fail OperationError { message: "metadata_transform_unsupported: This casing needs the released CLI. This build accepts ASCII text and Turkish dotted and dotless I when using tr." }
-        }
-        if out.len() > 65536 { fail batch_size_error() }
-    }
     out.finish()
 }
 
@@ -164,7 +62,7 @@ priv struct BatchRegex {
 
 priv fn batch_compile_regex(find: str, replacement: str, match_case: bool) -> BatchRegex fails { OperationError } {
     let pattern = try { regex.pike_unicode(if match_case { find.clone() } else { "(?i)$find" })? }
-        catch { regex.Refused { why, .. } => fail OperationError { message: "Invalid regular expression. $why" } }
+        catch { regex.Refused { why, .. } => fail OperationError { message: "metadata_find_pattern_invalid: supply a valid regular expression. $why" } }
     // Each chunk can expand at most one capture. Leave token parsing to the regex package
     // and enforce the value limit between chunks, even for a template full of references.
     let chunks = Vec<str>.new()
@@ -181,7 +79,7 @@ priv fn batch_compile_regex(find: str, replacement: str, match_case: bool) -> Ba
     BatchRegex { pattern: move pattern, replacement: move chunks }
 }
 
-priv fn batch_replace_regex(source: str, compiled: BatchRegex) -> str fails { OperationError } {
+priv fn batch_replace_regex(source: str, compiled: BatchRegex, limit: u64) -> str fails { OperationError } {
     let bytes: [u8] = source
     let work = compiled.pattern.work()
     let out = std.bytes.Bytes.new()
@@ -193,11 +91,11 @@ priv fn batch_replace_regex(source: str, compiled: BatchRegex) -> str fails { Op
         let .Some(span) = captures.get(0) else { break }
         let empty = span.lo == span.hi
         if !empty || previous_end != .Some(span.lo) {
-            if out.len() + (span.lo - copied) > 65536 { fail batch_size_error() }
+            if out.len() + (span.lo - copied) > limit { fail text_too_large() }
             out.push_bytes(bytes[copied..span.lo])
             for chunk in compiled.replacement {
                 regex.expand_template_into(chunk, bytes, captures, mut out)
-                if out.len() > 65536 { fail batch_size_error() }
+                if out.len() > limit { fail text_too_large() }
             }
             copied = span.hi
         }
@@ -208,20 +106,8 @@ priv fn batch_replace_regex(source: str, compiled: BatchRegex) -> str fails { Op
             while next < bytes.len && (bytes[next] & 192u8) == 128u8 { next += 1 }
         }
     }
-    if out.len() + (bytes.len - copied) > 65536 { fail batch_size_error() }
+    if out.len() + (bytes.len - copied) > limit { fail text_too_large() }
     out.push_bytes(bytes[copied..])
     try { std.text.from_utf8_slice(out.view_of())? }
         catch { std.Malformed => fail OperationError { message: "Regex replacement would produce invalid UTF-8." } }
-}
-
-priv fn batch_transform_text(source: str, transform: BatchTransform, compiled: Option<BatchRegex>) -> str fails { OperationError } {
-    match transform {
-        .Replace { find, replacement, match_case } => batch_literal(source, find, replacement, match_case)?,
-        .Regex { .. } => {
-            let .Some(expression) = compiled else { fail OperationError { message: "The regular expression was not compiled." } }
-            batch_replace_regex(source, expression)?
-        },
-        .Capitalize { recipe, language } => batch_capitalize(source, recipe, language)?,
-        .Update => fail OperationError { message: "Choose a text transform." },
-    }
 }
