@@ -1,6 +1,6 @@
 namespace engine_cli
 
-priv struct BackupFixture { root: str, db: engine_library.Database, track: i64 }
+priv struct BackupFixture { root: str, db: Database, track: i64 }
 
 /// A library with one track, one cover and a color store.
 priv fn backup_library(folder: str) -> BackupFixture
@@ -8,28 +8,28 @@ priv fn backup_library(folder: str) -> BackupFixture
     fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
     let root = std.path.join(std.sys.Fs.resolve(folder)?, "Library")
     for name in ["Database2", "Artwork", ".engine-cli"] { std.sys.Fs.make_dir_all(std.path.join(root, name))? }
-    let db = engine_library.create(std.path.join(root, "Database2/m.db"))?
-    let track = engine_library.insert_track(db, "one.wav", "one.wav", .Some("Saved"))?
+    let db = created(std.path.join(root, "Database2/m.db"))?
+    let track = engine_library.insert_track(native(db)?, "one.wav", "one.wav", .Some("Saved"))?
     std.sys.write_text(std.path.join(root, "Artwork/cover"), "old cover")?
     BackupFixture { root: move root, db: move db, track }
 }
 
 priv fn quiet_backup(root: str, request: BackupRequest) -> BackupInfo
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     let signals = std.sys.Signals.open([])?
     defer std.sys.Signals.close(move signals)?
     create_backup(root, request, signals)?
 }
 
 priv fn restored(root: str, path: str, token: str) -> RecordedWrite
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     restore_backup(root, path, token, WriteOrigin { operation: "library.restore", source: "Backups", no_backup: true })?
 }
 
 priv fn restore_refusal(root: str, path: str, token: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { std.sys.IoError, std.json.Bad } {
     let write = try { restored(root, path, token)? } catch { OperationError { message } => return message.clone(), error => fail error }
     match write.outcome { .Err(reason) => "${reason.code}: ${reason.message}", .Ok(_) => "" }
@@ -41,7 +41,7 @@ priv fn write_store(root: str, name: str, value: str)
 }
 
 test "a reviewed restore puts back databases, artwork and stores, and one undo reverses it" {
-    provide { std.sys.Host, DesktopProbe.Closed } {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-backup")?
         defer std.r#test.TempDir.close(move temp)?
         let library = backup_library(temp.path())?
@@ -67,19 +67,19 @@ test "a reviewed restore puts back databases, artwork and stores, and one undo r
 
         let _ = recorded_change(root, "track.update", "UPDATE Track SET title='Latest' WHERE id=${library.track};")
         assert restore_refusal(root, made.path, review.plan_token)?.starts_with("restore_plan_stale: ")
-        assert engine_library.track_json(library.db, library.track)?.contains("Latest")
+        assert engine_library.track_json(native(library.db)?, library.track)?.contains("Latest")
         assert library_history(root)?.len() == 2
 
         let write = restored(root, made.path, review_restore(root, made.path)?.plan_token)?
         assert write.outcome is .Ok(_) && !write.history_id.is_empty()
-        assert engine_library.track_json(library.db, library.track)?.contains("Saved")
+        assert engine_library.track_json(native(library.db)?, library.track)?.contains("Saved")
         assert std.sys.Fs.read_text(std.path.join(root, "Artwork/cover"))? == "old cover"
         assert std.sys.Fs.read_text(std.path.join(root, "Artwork/later"))? == "kept"
         assert undo_test_value(root, "colors.db")? == "saved"
         assert !std.sys.Fs.exists(std.path.join(root, ".engine-cli/tags.db"))?
 
         let _ = undo_all(root, UndoRequest { ids: [write.history_id.clone()].to_vec() })?
-        assert engine_library.track_json(library.db, library.track)?.contains("Latest")
+        assert engine_library.track_json(native(library.db)?, library.track)?.contains("Latest")
         assert std.sys.Fs.read_text(std.path.join(root, "Artwork/cover"))? == "new cover"
         assert undo_test_value(root, "colors.db")? == "changed" && undo_test_value(root, "tags.db")? == "later"
         // The undo names the store it brought back as missing before it.
@@ -89,21 +89,21 @@ test "a reviewed restore puts back databases, artwork and stores, and one undo r
 }
 
 priv fn undo_test_value(root: str, name: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
-    let db = engine_library.open_database(std.path.join(root, ".engine-cli/$name"), false, sqlite_program())?
-    let rows = std.json.decode<Vec<Map<str, str>>>(engine_library.query_json(db, "SELECT value FROM Kept;")?)?
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_database(std.path.join(root, ".engine-cli/$name"), false)?
+    let rows = std.json.decode<Vec<Map<str, str>>>(query_json(db, "SELECT value FROM Kept;")?)?
     rows[0].get_cloned("value") ?? ""
 }
 
 test "a restore refuses damaged backups, live links and a running Desktop before any change" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-backup-refusal")?
         defer std.r#test.TempDir.close(move temp)?
         let library = backup_library(temp.path())?
         let root = library.root.clone()
         let outside = temp.join("Elsewhere")?
         let made = quiet_backup(root, BackupRequest { folder: outside.clone() })?
-        engine_library.transaction(library.db, "UPDATE Track SET title='Current' WHERE id=${library.track};")?
+        transaction(library.db, "UPDATE Track SET title='Current' WHERE id=${library.track};")?
         provide { DesktopProbe.Running } { assert restore_refusal(root, made.path, "")?.starts_with("engine_desktop_running: ") }
         assert std.sys.Fs.list(outside)?.len() == 1
         provide { DesktopProbe.Closed } {
@@ -125,7 +125,7 @@ test "a restore refuses damaged backups, live links and a running Desktop before
             std.sys.Fs.symlink(outside, std.path.join(root, "Artwork/cover"))?
             assert restore_refusal(root, made.path, "")?.contains("non-regular file")
             assert library_history(root)?.is_empty()
-            assert engine_library.track_json(library.db, library.track)?.contains("Current")
+            assert engine_library.track_json(native(library.db)?, library.track)?.contains("Current")
             std.sys.Fs.remove(std.path.join(root, "Artwork/cover"))?
             write_store(root, "intake.db", "queue")?
             assert restore_refusal(root, made.path, "")?.contains("intake queue")
@@ -134,13 +134,13 @@ test "a restore refuses damaged backups, live links and a running Desktop before
 }
 
 test "a restore that stops halfway stays open until its recovery" {
-    provide { std.sys.Host, DesktopProbe.Closed } {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-backup-halfway")?
         defer std.r#test.TempDir.close(move temp)?
         let library = backup_library(temp.path())?
         let root = library.root.clone()
         let made = quiet_backup(root, BackupRequest {})?
-        engine_library.transaction(library.db, "UPDATE Track SET title='Current' WHERE id=${library.track};")?
+        transaction(library.db, "UPDATE Track SET title='Current' WHERE id=${library.track};")?
         let write = record_write(root, WriteOrigin { operation: "library.restore", no_backup: true }) {
             try {
                 replace_database(sqlite_program(), std.path.join(root, "Database2/m.db"), std.path.join(made.path, "Database2/m.db"))?
@@ -152,18 +152,18 @@ test "a restore that stops halfway stays open until its recovery" {
         let blocked = record_write(root, WriteOrigin { operation: "track.update" }) { .Ok("must not run") }
         assert blocked.outcome is .Err(refused) && refused.code == HALFWAY && blocked.backup.is_empty()
         let _ = undo_all(root, UndoRequest { ids: [write.history_id.clone()].to_vec(), force: true })?
-        assert engine_library.track_json(library.db, library.track)?.contains("Current")
+        assert engine_library.track_json(native(library.db)?, library.track)?.contains("Current")
     }
 }
 
 test "every recorded write has one automatic backup that names it" {
-    provide { std.sys.Host, DesktopProbe.Closed } {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-backup-automatic")?
         defer std.r#test.TempDir.close(move temp)?
         let library = backup_library(temp.path())?
         let root = library.root.clone()
         let write = record_write(root, WriteOrigin { operation: "track.update" }) {
-            try { engine_library.transaction(library.db, "UPDATE Track SET title='Later' WHERE id=${library.track};")? } catch {
+            try { transaction(library.db, "UPDATE Track SET title='Later' WHERE id=${library.track};")? } catch {
                 _ => return .Err(command_failure("the fixture could not be edited"))
             }
             .Ok("")
@@ -171,8 +171,8 @@ test "every recorded write has one automatic backup that names it" {
         let listed = list_backups(root, "")?
         assert listed.len() == 1 && listed[0].record.kind == "automatic" && listed[0].artwork == 0 && listed[0].path == write.backup
         assert backups_report(root, "")?.contains("\"precedes\":\"${write.history_id}\"")
-        let saved = engine_library.open(std.path.join(write.backup, "Database2/m.db"), false)?
-        assert engine_library.track_json(saved, library.track)?.contains("Saved")
+        let saved = open_engine_database(std.path.join(write.backup, "Database2/m.db"), false)?
+        assert engine_library.track_json(native(saved)?, library.track)?.contains("Saved")
         let _ = apply_undo(root, UndoRequest { ids: [write.history_id.clone()].to_vec() }, WriteOrigin { operation: "library.undo" }, false)?
         assert list_backups(root, "")?.len() == 2
         assert preceded_entry(library_history(root)?, "2000-01-01T00:00:00Z").is_empty()

@@ -25,7 +25,7 @@ priv fn decode_overview(stored: [u8]) -> Option<Vec<u8>> {
 
 /// The stored overviews of the given tracks in request order, each track once.
 priv fn read_track_overviews(library: str, ids: Vec<i64>) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let db = try { open_collection(library, false)? } catch {
         _ => fail read_refusal("library_unavailable", "Could not open the library. Check the configured library folder."),
@@ -34,7 +34,7 @@ priv fn read_track_overviews(library: str, ids: Vec<i64>) -> str
     let seen = Set<i64>.new()
     for id in ids { if seen.insert(id) { wanted.push(id) } }
     let items = Vec<str>.new()
-    for row in std.json.decode<Vec<OverviewRow>>(engine_library.query_json(db, "
+    for row in std.json.decode<Vec<OverviewRow>>(query_json(db, "
         SELECT w.value AS id, EXISTS(SELECT 1 FROM Track t WHERE t.id=w.value) AS found,
             (SELECT hex(p.overviewWaveFormData) FROM PerformanceData p WHERE p.trackId=w.value AND p.overviewWaveFormData IS NOT NULL) AS data
         FROM json_each(${engine_library.sql_text(std.json.encode(wanted))}) w ORDER BY w.key;")?)? {
@@ -69,18 +69,18 @@ priv fn analysis_json(id: i64, row: AnalysisRow) -> str {
     "{\"track_id\":$id,\"bpm\":${row.bpm != 0},\"key\":${row.key != 0},\"grid\":${has_usable_grid(row.beat)},\"grid_locked\":${row.locked != 0}}"
 }
 
-priv fn analysis_rows(db: engine_library.Database, members: str, source: str) -> Vec<AnalysisRow>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn analysis_rows(db: Database, members: str, source: str) -> Vec<AnalysisRow>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let (beat, join) = if has_performance_table(db)? { ("CASE WHEN pd.beatData IS NOT NULL THEN hex(pd.beatData) END", "LEFT JOIN PerformanceData pd ON pd.trackId=t.id") }
         else { ("NULL", "") }
-    std.json.decode<Vec<AnalysisRow>>(engine_library.query_json(db, "
+    std.json.decode<Vec<AnalysisRow>>(query_json(db, "
         SELECT $members,t.id AS id,(t.bpmAnalyzed>0) IS TRUE AS bpm,(t.key>=0) IS TRUE AS key,
             (t.isBeatGridLocked<>0) IS TRUE AS locked,$beat AS beat ${std.text.replace(source, "{performance}", join)};")?)?
 }
 
 /// What is saved for every track of the library, in ID order.
 priv fn read_collection_analysis(library: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let db = open_collection(library, false)?
     let items = Vec<str>.new()
@@ -91,7 +91,7 @@ priv fn read_collection_analysis(library: str) -> str
 /// What is saved for the tracks of a playlist, in playlist order. Members that
 /// name no track of the library are left out.
 priv fn read_playlist_analysis(library: str, playlist: i64) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     if playlist <= 0 { fail read_refusal("invalid_parameters", "playlist_id must be positive") }
     let db = open_collection(library, false)?
@@ -131,7 +131,7 @@ priv fn revalidated_response(req: http.Request, body: str) -> http.Response {
 }
 
 priv fn overviews_response(req: http.Request, library: str) -> http.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let ids = Vec<i64>.new()
     for (key, value) in request_query(req) ?? [] {
         if key != "ids" { return api_error(400, "invalid_ids", "Use the ids query parameter.") }

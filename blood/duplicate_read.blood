@@ -34,8 +34,8 @@ priv struct DuplicateMembership { track_id: i64, title: str }
 @derive(std.Json)
 priv struct DuplicateInspection { output: str, error: str }
 
-priv fn duplicate_tracks(db: engine_library.Database) -> (Vec<DuplicateRow>, Vec<DuplicateTrack>)
-    needs { std.sys.Process } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+priv fn duplicate_tracks(db: Database) -> (Vec<DuplicateRow>, Vec<DuplicateTrack>)
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
     let sql = "SELECT COALESCE(t.originTrackId,0) AS origin_id, COALESCE(t.originDatabaseUuid,'') AS origin_uuid,
         json_object('id',t.id,'ref','','title',COALESCE(t.title,''),'color','',
             'artist',COALESCE(t.artist,''),'album',COALESCE(t.album,''),
@@ -47,14 +47,14 @@ priv fn duplicate_tracks(db: engine_library.Database) -> (Vec<DuplicateRow>, Vec
             'has_loops',json(CASE WHEN length(p.loops)>0 THEN 'true' ELSE 'false' END),
             'playlists',json('[]')) AS data
         FROM Track t LEFT JOIN PerformanceData p ON p.trackId=t.id ORDER BY t.id;"
-    let rows = std.json.decode<Vec<DuplicateRow>>(engine_library.query_json(db, sql)?)?
+    let rows = std.json.decode<Vec<DuplicateRow>>(query_json(db, sql)?)?
     let tracks = Vec<DuplicateTrack>.new()
     for row in rows { tracks.push(std.json.decode<DuplicateTrack>(row.data)?) }
     (move rows, move tracks)
 }
 
-priv fn duplicate_memberships(db: engine_library.Database, ids: Vec<i64>) -> Map<i64, Vec<str>>
-    needs { std.sys.Process } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+priv fn duplicate_memberships(db: Database, ids: Vec<i64>) -> Map<i64, Vec<str>>
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
     let by_track = Map<i64, Vec<str>>.new()
     if ids.is_empty() { return move by_track }
     let encoded = std.json.encode(ids)
@@ -62,7 +62,7 @@ priv fn duplicate_memberships(db: engine_library.Database, ids: Vec<i64>) -> Map
         JOIN PlaylistEntity pe ON pe.trackId=t.originTrackId AND pe.databaseUuid=t.originDatabaseUuid
         JOIN Playlist p ON p.id=pe.listId
         WHERE t.id IN (SELECT value FROM json_each('$encoded')) ORDER BY t.id,p.id;"
-    for row in std.json.decode<Vec<DuplicateMembership>>(engine_library.query_json(db, sql)?)? {
+    for row in std.json.decode<Vec<DuplicateMembership>>(query_json(db, sql)?)? {
         let names = by_track.remove(row.track_id) ?? Vec<str>.new()
         names.push(row.title.clone())
         by_track.insert(row.track_id, move names)
@@ -133,8 +133,8 @@ priv fn duplicate_groups(tracks: Vec<DuplicateTrack>, kind: str) -> Vec<Vec<u64>
     move groups
 }
 
-priv fn duplicate_entities(db: engine_library.Database, library: str) -> Vec<StableEntity>
-    needs { std.sys.Process, std.sys.Fs }
+priv fn duplicate_entities(db: Database, library: str) -> Vec<StableEntity>
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if read_registration(library)?.is_none() { return Vec<StableEntity>.new() }
     std.json.decode<Vec<StableEntity>>(list_entities(db, library, true)?)?
@@ -211,7 +211,7 @@ priv fn duplicate_display(mut text: std.text.Builder, track: DuplicateTrack, mod
 }
 
 priv fn duplicate_list(library: str, kind: str, mode: cli_command_kit.Mode, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if kind == "audio" {
         fail OperationError { message: "Indexed audio comparison is unavailable in this build. Use --type metadata or --type filename-len." }
@@ -272,7 +272,7 @@ priv fn duplicate_numeric_id(selector: str) -> i64 {
 }
 
 priv fn duplicate_inspect(library: str, selectors: Vec<str>, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if selectors.is_empty() {
         fail OperationError { message: "requires at least 1 arg(s), only received 0" }
@@ -329,7 +329,7 @@ priv fn duplicate_inspect(library: str, selectors: Vec<str>, mode: cli_command_k
 }
 
 priv fn duplicate_command(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let listing = matches.spec.command_name(command) == "list"
     let selectors = cli.texts(matches, command, "id")

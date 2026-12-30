@@ -140,12 +140,12 @@ priv fn forest_nodes(forest: PlaylistForest, parent: i64, depth: u64) -> (Vec<st
 /// The playlist hierarchy. The mixed form also holds saved Smartlists and marks
 /// playlists kept by tags; the plain form counts only tracks in the collection.
 priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let db = open_collection(library, false)?
-    let playlists = std.json.decode<Vec<PlaylistNode>>(engine_library.query_json(db,
+    let playlists = std.json.decode<Vec<PlaylistNode>>(query_json(db,
         "SELECT id,COALESCE(title,'') AS title,COALESCE(parentListId,0) AS parent,nextListId AS next,NULL AS persisted,'' AS edited,NULL AS exported FROM Playlist ORDER BY id;")?)?
-    let members = std.json.decode<Vec<TreeMember>>(engine_library.query_json(db, if mixed {
+    let members = std.json.decode<Vec<TreeMember>>(query_json(db, if mixed {
         "SELECT listId AS list,trackId AS track,COALESCE(databaseUuid,'') AS origin FROM PlaylistEntity;"
     } else {
         "SELECT e.listId AS list,t.id AS track,'' AS origin FROM PlaylistEntity e
@@ -167,7 +167,7 @@ priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
         return if nodes.is_empty() { "null" } else { "[${std.text.join(nodes, ",")}]" }
     }
     let saved = if smartlist_schema(db)? {
-        std.json.decode<Vec<TreeSmartlist>>(engine_library.query_json(db,
+        std.json.decode<Vec<TreeSmartlist>>(query_json(db,
             "SELECT listUuid AS id,COALESCE(title,'') AS title,COALESCE(parentPlaylistPath,'') AS parent,COALESCE(nextPlaylistPath,'') AS next,
                 COALESCE(nextListUuid,'') AS next_id,COALESCE(rules,'') AS rules FROM Smartlist ORDER BY listUuid;")?)?
     } else { Vec<TreeSmartlist>.new() }
@@ -180,11 +180,11 @@ priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
 
 /// Every collection track in ID order.
 priv fn read_track_list(library: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let db = open_collection(library, false)?
     let ids = Vec<i64>.new()
-    for row in std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "SELECT id AS highest FROM Track ORDER BY id;")?)? { ids.push(row.highest) }
+    for row in std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT id AS highest FROM Track ORDER BY id;")?)? { ids.push(row.highest) }
     let tracks = api_tracks(db, ids, track_plays(library, db)?)?
     let items = Vec<str>.new()
     for id in ids { if tracks.get_view(id) is .Some(track) { items.push("${track.data}}") } }

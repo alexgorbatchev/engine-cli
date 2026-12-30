@@ -7,7 +7,7 @@ priv fn is_tag_operation(operation: str) -> bool {
 
 /// Refuses a tag write before it takes a backup or opens a history entry.
 priv fn check_tag_operation(library: str, bound: BoundOperation)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     match bound.name {
         "tag.playlist.create" => { let _ = plan_tag_playlist(library, bound)? },
@@ -18,7 +18,7 @@ priv fn check_tag_operation(library: str, bound: BoundOperation)
 
 /// Reads and reviews, which change nothing.
 priv fn read_tags(library: str, bound: BoundOperation) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     match bound.name {
         "tag.category.list" => tag_taxonomy(library)?,
@@ -32,7 +32,7 @@ priv fn read_tags(library: str, bound: BoundOperation) -> str
 }
 
 priv fn run_tag_operation(library: str, bound: BoundOperation) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if bound.effect == "read" { return read_with_history(library, .Tags { request: bound.clone() }, true)? }
     match bound.name {
@@ -216,7 +216,7 @@ priv fn read_tag_values(raw: str, mut values: Vec<str>, flag: str) fails { Opera
 }
 
 priv fn tag_command(library: str, matches: cli.Matches) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let (_, command) = selected_operation(matches)
     let bound = tag_request(matches)?

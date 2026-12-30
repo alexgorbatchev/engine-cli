@@ -53,7 +53,7 @@ priv fn forgets_unchanged(operation: str) -> bool { operation.starts_with("playl
 /// Runs one write between two snapshots of the library and keeps them as the
 /// entry that undoes it. The history lock is held throughout.
 priv fn record_write(library: str, origin: WriteOrigin, run: || -> Result<str, ApiFailure>) -> RecordedWrite
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } {
     let reason = try { return record_between_snapshots(library, origin, run)? } catch {
         OperationError { message } => command_failure(message),
         PublicationWaitCancelled {} => ApiFailure { code: "cancelled", message: "context canceled" },
@@ -67,7 +67,7 @@ priv fn record_write(library: str, origin: WriteOrigin, run: || -> Result<str, A
 }
 
 priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Result<str, ApiFailure>) -> RecordedWrite
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let .Some(history) = storage(folder, "history", true)? else {
         fail OperationError { message: "Cannot open the library history directory." }
@@ -100,7 +100,7 @@ priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Re
 }
 
 priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, origin: WriteOrigin, signals: std.sys.SignalWatcher) -> HistoryEntry
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let entry = new_history_entry(entries, origin.operation, "")?
     entry.scope = "collection"
@@ -132,7 +132,7 @@ priv fn latest_images(entries: Vec<HistoryEntry>) -> Map<str, SavedDatabase> {
 /// Completes an entry from the library as the write left it. Reports whether
 /// the entry stays: a refused write that changed nothing leaves none.
 priv fn finish_entry(library: str, history: str, mut entry: HistoryEntry, outcome: Result<str, ApiFailure>, signals: std.sys.SignalWatcher) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let after = HistorySnapshot {}
     if entry.scope == "collection" { after.databases = capture_databases(library, entry.id, "after", signals, entry.before.databases)? }
@@ -237,7 +237,7 @@ priv fn remove_writer_receipts(library: str, earlier: Vec<str>) -> str needs { s
 
 /// Names the rows an operation changed and sums them up for people.
 priv fn describe_entry(folder: str, mut entry: HistoryEntry)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let .Some(after) = entry.after.clone() else { return }
     let library = std.sys.Fs.resolve(folder)?
     let sqlite = sqlite_program()

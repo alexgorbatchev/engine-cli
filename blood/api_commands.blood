@@ -51,11 +51,11 @@ priv fn cue_request(bound: BoundOperation) -> CueEdit {
 }
 
 /// Fails with the operation's own code when a selector names no track.
-priv fn require_tracks(db: engine_library.Database, library: str, selectors: Vec<str>, code: str = "track_not_found")
-    needs { std.sys.Fs, std.sys.Process }
+priv fn require_tracks(db: Database, library: str, selectors: Vec<str>, code: str = "track_not_found")
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let requested = membership_track_selectors(db, library, selectors)?
-    let missing = std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "
+    let missing = std.json.decode<Vec<MemberHighwater>>(query_json(db, "
         SELECT s.key AS highest FROM json_each(${engine_library.sql_text(std.json.encode(requested))}) s
         WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.id=json_extract(s.value,'$.id') OR t.path=json_extract(s.value,'$.path'))
         ORDER BY s.key LIMIT 1;")?)?
@@ -63,8 +63,8 @@ priv fn require_tracks(db: engine_library.Database, library: str, selectors: Vec
     fail OperationError { message: "$code: track ${std.json.encode(selectors[missing[0].highest.to_u64()])} not found in collection" }
 }
 
-priv fn cue_track(db: engine_library.Database, library: str, bound: BoundOperation) -> CueTarget
-    needs { std.sys.Fs, std.sys.Process }
+priv fn cue_track(db: Database, library: str, bound: BoundOperation) -> CueTarget
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let selector = text_parameter(bound, "identifier")
     require_tracks(db, library, [selector.clone()].to_vec())?
@@ -73,7 +73,7 @@ priv fn cue_track(db: engine_library.Database, library: str, bound: BoundOperati
 
 /// Reads that keep one consistent view of the collection and its stores.
 priv fn read_operation(library: str, bound: BoundOperation) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let request: HistoryRead = match bound.name {
         "track.inspect" => .Api { request: .Details { kind: "track", ids: integer_parameters(bound, "ids"), refs: text_parameters(bound, "refs") } },
@@ -115,7 +115,7 @@ priv fn undo_request(bound: BoundOperation) -> UndoRequest {
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let token = text_parameter(bound, "plan_token")
     let dry = bound.preview
@@ -287,7 +287,7 @@ priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
 /// Runs one operation. A write that can change the collection runs inside a
 /// history entry, whose ID belongs on the job.
 priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) -> ApiExecution
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
     let restoring = !bound.preview && bound.name == "library.restore"
     let recorded = restoring || (!bound.preview && records_collection(bound.name))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
@@ -313,7 +313,7 @@ priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) ->
 
 /// A restore names the artwork it replaces before its entry begins.
 priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin) -> RecordedWrite
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
     let reason = try { return restore_backup(library, text_parameter(bound, "path"), text_parameter(bound, "plan_token"), origin)? } catch {
         OperationError { message } => command_failure(message),
         std.sys.IoError { kind, path } => file_failure(kind, path),
@@ -324,13 +324,13 @@ priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin
 
 /// Only the checks an operation makes before a backup or a history entry is made.
 priv fn checked_operation(library: str, config: ApiConfig, bound: BoundOperation) -> Result<str, ApiFailure>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
     attempt_operation(library, config, bound, true, true)
 }
 
 /// Runs an operation, or only the checks it makes before anything is written.
 priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation, no_backup: bool, checking: bool = false) -> Result<str, ApiFailure>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
     let answer: Result<str, ApiFailure> = try {
         if checking {
             check_tag_operation(library, bound)?

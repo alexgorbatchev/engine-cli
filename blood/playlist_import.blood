@@ -68,17 +68,17 @@ priv fn import_regular(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn import_revision(db: engine_library.Database, smartlists: bool) -> StructureRead
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let rows = std.json.decode<Vec<StructureRead>>(engine_library.query_json(db,
+priv fn import_revision(db: Database, smartlists: bool) -> StructureRead
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let rows = std.json.decode<Vec<StructureRead>>(query_json(db,
         "SELECT uuid,${structure_sql(smartlists, 0)} AS state,0 AS last_id,'' AS moved_at FROM Information WHERE id=1;")?)?
     let .Some(row) = rows.get_cloned(0) else { fail import_error("target", "The collection has no Engine UUID.") }
     if row.uuid.is_empty() { fail import_error("target", "The collection has no Engine UUID.") }
     move row
 }
 
-priv fn review_import_destination(db: engine_library.Database, library: str, name: str, parent: i64)
-    -> ReviewedImportDestination needs { std.sys.Fs, std.sys.Process }
+priv fn review_import_destination(db: Database, library: str, name: str, parent: i64)
+    -> ReviewedImportDestination needs { Store, std.sys.Fs, std.sys.Process }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     require_repair_clear(library)?
     let has_smartlists = smartlist_schema(db)?
@@ -87,21 +87,21 @@ priv fn review_import_destination(db: engine_library.Database, library: str, nam
     if !state.smartlists.is_empty() {
         fail import_error("target", "This collection has saved Smartlists. Use the released CLI to import.")
     }
-    let target = try { engine_library.review_playlist_import_target(db, name, parent)? } catch {
+    let target = try { engine_library.review_playlist_import_target(library_handle(db)?, name, parent)? } catch {
         engine_library.Error.Invalid { message } => fail import_error("target", message),
         error => fail error,
     }
     ReviewedImportDestination { target, revision, has_smartlists }
 }
 
-priv fn import_track_rows(db: engine_library.Database) -> Vec<ImportTrackRow>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    std.json.decode<Vec<ImportTrackRow>>(engine_library.query_json(db,
+priv fn import_track_rows(db: Database) -> Vec<ImportTrackRow>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.json.decode<Vec<ImportTrackRow>>(query_json(db,
         "SELECT id,path,originTrackId AS origin_track_id,originDatabaseUuid AS origin_database_uuid FROM Track ORDER BY id;")?)?
 }
 
-priv fn review_import(db: engine_library.Database, library: str, request: ImportRequest) -> ImportReview
-    needs { std.sys.Fs, std.sys.Process }
+priv fn review_import(db: Database, library: str, request: ImportRequest) -> ImportReview
+    needs { Store, std.sys.Fs, std.sys.Process }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     let flavor = std.path.host_flavor()
     let path = std.path.normalize_in(flavor, std.path.join_in(flavor, std.sys.Fs.resolve(".")?, request.path))
@@ -231,9 +231,9 @@ priv fn imported_structure(before: StructureState, applied: engine_library.Playl
     StructureState { playlists: move nodes, smartlists: before.smartlists.clone(), members: "[${std.text.join(members, ",")}]" }
 }
 
-priv fn import_m3u(db: engine_library.Database, library: str, request: ImportRequest,
+priv fn import_m3u(db: Database, library: str, request: ImportRequest,
     dry_run: bool, token: str, no_backup: bool, json: bool) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     if dry_run { return import_preview(review_import(db, library, request)?.plan, json) }
     require_desktop_closed(DesktopProbe.status())?
@@ -258,9 +258,9 @@ priv fn import_m3u(db: engine_library.Database, library: str, request: ImportReq
     "Imported ${plan.track_ids.len()} tracks into ${std.json.encode(plan.name)} [id:$playlist]\nRepeated entries omitted: ${plan.duplicate_count}\nUnresolved entries skipped: ${plan.unresolved_count}${undo_hint(id)}"
 }
 
-priv fn commit_reviewed_import(writer: engine_library.Database, publication: ImportPublication,
+priv fn commit_reviewed_import(writer: Database, publication: ImportPublication,
     plan: str, destination: ReviewedImportDestination, tracks: Vec<engine_library.PlaylistImportTrack>)
-    -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    -> i64 needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { std.sys.IoError, std.json.Bad, OperationError } {
     let at = std.time.format_rfc3339(std.sys.Clock.wall())
     let before = std.json.decode<StructureState>(destination.revision.state)?
@@ -269,7 +269,8 @@ priv fn commit_reviewed_import(writer: engine_library.Database, publication: Imp
         created_at: at.clone(), plan: std.json.decode<std.json.Value>(plan)?, target: destination.target.clone(),
         tracks: tracks.clone(), before: before.clone(), snapshot: publication.snapshot.clone(),
     }))?
-    let applied = try { engine_library.import_playlist(writer, destination.target, tracks)? } catch {
+    Store.release(writer.path)
+    let applied = try { engine_library.import_playlist(library_handle(writer)?, destination.target, tracks)? } catch {
         _ => fail import_error("recovery_required", "Import did not report a commit. Inspect the collection and safety snapshot before retrying. Receipt: $start"),
     }
     let after = imported_structure(before, applied)

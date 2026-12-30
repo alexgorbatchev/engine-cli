@@ -219,6 +219,12 @@ Differences from the target revision:
 - `/v1/libraries/{key}` without a further path answers 404 without a redirect.
 - A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.
 
+## SQLite access
+
+The SQLite program does all database work. Within one command or API job, reads of a database share one read-only `sqlite3` process, which ends with the job or when its parent dies. Each transaction runs in a process of its own, which receives the whole transaction at once, so it cannot write on behalf of a job that ended. Copies for backups and history are made in one process for all databases of a folder, checked, and flushed together.
+
+Blood's own SQLite file reader, `bsqlite`, is not used. It refused 21 of 72 query shapes that this CLI sends, among them recursive queries.
+
 ## Write safety
 
 Close Engine DJ Desktop before applying a write. The CLI checks again before snapshotting and committing. An unknown status blocks writes. Apply obtains a per-library Blood edit lock and uses SQLite to compare the database identity, entity identity and recorded values in the write transaction. Desktop and other tools do not share this advisory lock. While evaluating the build, keep other writers closed.

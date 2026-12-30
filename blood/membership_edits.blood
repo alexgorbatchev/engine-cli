@@ -41,9 +41,9 @@ priv fn membership_state_sql(id: i64) -> str {
         )))) FROM Playlist p WHERE p.id=$id)"
 }
 
-priv fn read_membership_state(db: engine_library.Database, id: i64, code: str) -> MembershipRead
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let raw = engine_library.query_json(db, "SELECT uuid,''||${membership_state_sql(id)} AS state FROM Information WHERE id=1;")?
+priv fn read_membership_state(db: Database, id: i64, code: str) -> MembershipRead
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let raw = query_json(db, "SELECT uuid,''||${membership_state_sql(id)} AS state FROM Information WHERE id=1;")?
     let .Some(row) = std.json.decode<Vec<MembershipRead>>(raw)?.get_cloned(0) else {
         fail OperationError { message: "The collection has no Engine database UUID" }
     }
@@ -109,10 +109,10 @@ priv fn membership_condition(uuid: str, states: Vec<MembershipState>) -> str {
     std.text.join(guards, " AND ")
 }
 
-priv fn membership_matches(db: engine_library.Database, uuid: str, states: Vec<MembershipState>, extra: str) -> bool
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn membership_matches(db: Database, uuid: str, states: Vec<MembershipState>, extra: str) -> bool
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let condition = membership_condition(uuid, states)
-    engine_library.query_json(db, "SELECT 1 AS present WHERE ($condition) AND ($extra);")? != "[]"
+    query_json(db, "SELECT 1 AS present WHERE ($condition) AND ($extra);")? != "[]"
 }
 
 priv fn membership_stale(operation: str) -> OperationError {
@@ -120,8 +120,8 @@ priv fn membership_stale(operation: str) -> OperationError {
     OperationError { message: "$code: The saved playlist changed. Review its current order and try again." }
 }
 
-priv fn guarded_memberships(db: engine_library.Database, receipt: MembershipReceipt, reverse: bool, extra_guard: str)
-    needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+priv fn guarded_memberships(db: Database, receipt: MembershipReceipt, reverse: bool, extra_guard: str)
+    needs { Store, std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let expected = if reverse { receipt.after } else { receipt.before }
     let desired = if reverse { receipt.before } else { receipt.after }
     let before_guard = membership_condition(receipt.library_uuid, expected)
@@ -154,7 +154,7 @@ priv fn guarded_memberships(db: engine_library.Database, receipt: MembershipRece
             AND e.nextEntityId IS NOT d.nextEntityId;
         INSERT INTO blood_membership_check SELECT ($after_guard);")
     require_desktop_closed(DesktopProbe.status())?
-    try { engine_library.transaction(db, std.text.join(statements, "\n"))? } catch {
+    try { transaction(db, std.text.join(statements, "\n"))? } catch {
         failure => {
             if !membership_matches(db, receipt.library_uuid, expected, extra_guard)? {
                 if reverse { fail OperationError { message: "undo_conflict: The saved playlist changed." } }
@@ -165,9 +165,9 @@ priv fn guarded_memberships(db: engine_library.Database, receipt: MembershipRece
     }
 }
 
-priv fn apply_membership_change(db: engine_library.Database, library: str, operation: str, uuid: str,
+priv fn apply_membership_change(db: Database, library: str, operation: str, uuid: str,
         before: Vec<MembershipState>, after: Vec<MembershipState>, extra_guard: str, no_backup: bool) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
     let history = storage(library, "blood-history", true)?.unwrap_or("")
@@ -228,8 +228,8 @@ priv fn membership_undo_guard(edit: MembershipReceipt) -> str {
         OR ($resolved) IS NOT json_extract(m.value,'$.local_track_id'))"
 }
 
-priv fn membership_receipt_state(db: engine_library.Database, history: str, edit: MembershipReceipt) -> str
-    needs { std.sys.Process, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn membership_receipt_state(db: Database, history: str, edit: MembershipReceipt) -> str
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let reversing = std.sys.Fs.exists(undo_marker(history, edit.history_id))?
     if membership_matches(db, edit.library_uuid, edit.after, membership_undo_guard(edit))? {
         return if reversing { "undo_pending" } else { "applied" }
@@ -238,9 +238,9 @@ priv fn membership_receipt_state(db: engine_library.Database, history: str, edit
     "conflict"
 }
 
-priv fn undo_memberships(db: engine_library.Database, library: str, history: str, edit: MembershipReceipt,
+priv fn undo_memberships(db: Database, library: str, history: str, edit: MembershipReceipt,
         dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let token = edit.history_id
     if dry_run { return undo_preview(token, membership_receipt_state(db, history, edit)?, json) }

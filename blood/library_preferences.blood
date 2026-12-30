@@ -17,7 +17,7 @@ priv struct KnownLibraryPreference {
 }
 
 priv fn describe_known_library(move saved: SavedLibraryPreference) -> KnownLibraryPreference
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    needs { Store, std.sys.Fs } {
     let output = KnownLibraryPreference {
         path: saved.path, name: saved.name, hidden: saved.hidden, retired: saved.retired,
         instance: .None, engine_uuid: .None, registration: "unavailable",
@@ -25,8 +25,8 @@ priv fn describe_known_library(move saved: SavedLibraryPreference) -> KnownLibra
     let rows = try {
         let directory = std.path.join(output.path, "Database2")
         if std.sys.Fs.lstat(directory)?.kind != .Dir { return move output }
-        let db = engine_library.open_database(std.path.join(directory, "m.db"), false, sqlite_program())?
-        std.json.decode<Vec<LibraryIdentity>>(engine_library.query_json(db, "SELECT uuid FROM Information LIMIT 1;")?)?
+        let db = open_database(std.path.join(directory, "m.db"), false)?
+        std.json.decode<Vec<LibraryIdentity>>(query_json(db, "SELECT uuid FROM Information LIMIT 1;")?)?
     } catch {
         std.sys.IoError { .. } | std.json.Bad { .. }
         | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
@@ -63,7 +63,7 @@ priv fn has_preference_name(name: str) -> bool {
 /// even when no database remembers them.
 priv fn known_libraries(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>, extra: Vec<str>)
     -> Vec<KnownLibraryPreference>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let statements = Vec<str>.new()
     if path is .Some(input) {
@@ -116,7 +116,7 @@ priv fn known_libraries(state: str, path: Option<str>, name: Option<str>, hidden
 }
 
 priv fn library_preferences(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let home = std.sys.home_dir() ?? ""
     let display = Vec<KnownLibraryPreference>.new()

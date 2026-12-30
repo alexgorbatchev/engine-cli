@@ -1,0 +1,78 @@
+namespace engine_cli
+
+/// The same database for the Engine Library package's fixture functions.
+priv fn native(db: Database) -> engine_library.Database
+    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    engine_library.open_database(db.path, db.writable)?
+}
+
+/// A new, empty collection.
+priv fn created(path: str) -> Database
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    Database { path: engine_library.create(path)?.path(), writable: true }
+}
+
+test "one connection sees later commits, survives a refused query and follows a replaced file" {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-store")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = std.path.join(temp.path(), "m.db")
+        let db = created(path)?
+        assert query_json(db, "SELECT count(*) AS n FROM Track")? == "[{\"n\":0}]"
+        assert query_json(db, "SELECT id FROM Track;")? == "[]"
+        // The package writes through a process of its own.
+        let _ = engine_library.insert_track(native(db)?, "a.wav", "a.wav", .Some("engine-cli-answered\n"))?
+        assert query_json(db, "SELECT title FROM Track;")? == "[{\"title\":\"engine-cli-answered\\n\"}]"
+        let refused = try { let _ = query_json(db, "SELECT missing FROM Track;")?; "" } catch {
+            engine_library.Error.Sqlite { message } => message.clone(), _ => ? }
+        assert refused.contains("no such column: missing")
+        assert query_json(db, "SELECT count(*) AS n FROM Track;")? == "[{\"n\":1}]"
+        std.sys.Fs.remove(path)?
+        assert try { let _ = query_json(db, "SELECT 1;")?; false } catch { std.sys.IoError { kind: .NotFound, .. } => true, _ => ? }
+        let _ = created(path)?
+        assert query_json(db, "SELECT count(*) AS n FROM Track;")? == "[{\"n\":0}]"
+    }
+}
+
+test "an operation can read more databases than it keeps connections" {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-store")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = created(std.path.join(temp.path(), "m.db"))?
+        let copies = Vec<DatabaseCopy>.new()
+        for i in 0..STORE_CONNECTIONS + 3 { copies.push(DatabaseCopy { source: source.path.clone(), name: "copy \"$i\".db" }) }
+        snapshot_databases(copies, temp.path())?
+        for round in 0..2 {
+            for copy in copies {
+                let db = open_engine_database(std.path.join(temp.path(), copy.name), false)?
+                assert query_json(db, "SELECT count(*) + $round AS n FROM Track;")? == "[{\"n\":$round}]"
+                assert std.sys.Fs.lstat(db.path)?.mode % 512 == 0o600
+            }
+        }
+        // Only the named copies stay.
+        assert std.sys.Fs.list(temp.path())?.len() == copies.len() + 1
+    }
+}
+
+test "a copy is refused for a link, a locked or damaged database, or a taken name" {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-store")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = created(std.path.join(temp.path(), "m.db"))?
+        let damaged = std.path.join(temp.path(), "damaged.db")
+        std.sys.write_text(damaged, "not a database, and longer than one hundred bytes so that SQLite reads a whole header from it before refusing")?
+        let folder = std.path.join(temp.path(), "copies")
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        assert try { snapshot_database(damaged, std.path.join(folder, "a.db"))?; false } catch { engine_library.Error.Sqlite { .. } => true, _ => ? }
+        std.os.symlink(source.path, std.path.join(temp.path(), "link.db"))?
+        assert try { snapshot_database(std.path.join(temp.path(), "link.db"), std.path.join(folder, "a.db"))?; false } catch {
+            engine_library.Error.Invalid { .. } => true, _ => ? }
+        // One failed copy leaves no other behind.
+        let pair = [DatabaseCopy { source: source.path.clone(), name: "good.db" }, DatabaseCopy { source: damaged, name: "bad.db" }].to_vec()
+        assert try { snapshot_databases(pair, folder)?; false } catch { engine_library.Error.Sqlite { .. } => true, _ => ? }
+        assert std.sys.Fs.list(folder)?.is_empty()
+        snapshot_database(source.path, std.path.join(folder, "a.db"))?
+        assert try { snapshot_database(source.path, std.path.join(folder, "a.db"))?; false } catch { std.sys.IoError { kind: .Exists, .. } => true, _ => ? }
+        assert std.sys.Fs.list(folder)?.len() == 1
+    }
+}

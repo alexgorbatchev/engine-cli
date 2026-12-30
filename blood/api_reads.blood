@@ -57,12 +57,12 @@ priv fn coded_failure(text: str) -> Option<ApiFailure> {
 }
 
 /// Recorded plays by library track, or `None` without a readable history.
-priv fn track_plays(library: str, db: engine_library.Database) -> Option<Map<i64, ApiPlays>>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn track_plays(library: str, db: Database) -> Option<Map<i64, ApiPlays>>
+    needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let rows: Option<Vec<ApiPlayRow>> = try {
         let .Some(history) = history_database(library)? else { return .None }
-        .Some(std.json.decode<Vec<ApiPlayRow>>(engine_library.query_json(history, "
+        .Some(std.json.decode<Vec<ApiPlayRow>>(query_json(history, "
             SELECT ${history_identity("t")} AS identity, COUNT(*) AS count,
                 CAST(COALESCE(MAX(CASE WHEN l.timezone IS NOT NULL AND e.startTime>0 THEN e.startTime END),0) AS TEXT) AS last
             FROM HistorylistEntity e JOIN Historylist l ON l.id=e.listId AND l.isDeleted=0
@@ -93,11 +93,11 @@ priv struct ApiTrack { data: str, length: i64 }
 
 /// The pin's track records without their closing brace, so that callers can
 /// add a reference.
-priv fn api_tracks(db: engine_library.Database, ids: Vec<i64>, plays: Option<Map<i64, ApiPlays>>) -> Map<i64, ApiTrack>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn api_tracks(db: Database, ids: Vec<i64>, plays: Option<Map<i64, ApiPlays>>) -> Map<i64, ApiTrack>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let tracks = Map<i64, ApiTrack>.new()
     if ids.is_empty() { return move tracks }
-    let rows = std.json.decode<Vec<ApiTrackRow>>(engine_library.query_json(db, "
+    let rows = std.json.decode<Vec<ApiTrackRow>>(query_json(db, "
         SELECT json_remove(${track_projection("t.path")},'$.playCount','$.lastPlayed','$.bpmAnalyzed') AS data,
             $REVISION_COLUMNS,t.length,CASE WHEN t.bpmAnalyzed IS NOT NULL THEN printf('%!.17g',t.bpmAnalyzed) END AS bpm,t.dateAdded AS added
         FROM Track t WHERE t.id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)?
@@ -120,8 +120,8 @@ priv fn api_tracks(db: engine_library.Database, ids: Vec<i64>, plays: Option<Map
 /// References by kind and local ID, or `None` for an unregistered library.
 priv struct ApiReferences { tracks: Map<i64, str>, playlists: Map<i64, str>, ids: Map<str, i64> }
 
-priv fn api_references(db: engine_library.Database, library: str) -> Option<ApiReferences>
-    needs { std.sys.Fs, std.sys.Process }
+priv fn api_references(db: Database, library: str) -> Option<ApiReferences>
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let .Some(registry) = read_registration(library)? else { return .None }
     check_registration(registry, database_identity(db)?)?
@@ -147,7 +147,7 @@ priv fn reference_field(references: Option<ApiReferences>, kind: str, id: i64) -
 }
 
 priv fn read_api_details(library: str, kind: str, ids: Vec<i64>, refs: Vec<str>) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let db = open_collection(library, false)?
     let references = api_references(db, library)?
@@ -177,8 +177,8 @@ priv fn read_api_details(library: str, kind: str, ids: Vec<i64>, refs: Vec<str>)
     "{\"items\":[${std.text.join(items, ",")}]}"
 }
 
-priv fn api_playlist(db: engine_library.Database, id: i64, plays: Option<Map<i64, ApiPlays>>, references: Option<ApiReferences>) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn api_playlist(db: Database, id: i64, plays: Option<Map<i64, ApiPlays>>, references: Option<ApiReferences>) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let .Some(playlist) = playlist_title(db, id)? else { return "" }
     let ids = local_ids(db, id)?
     let tracks = api_tracks(db, ids, plays)?
@@ -193,25 +193,25 @@ priv fn api_playlist(db: engine_library.Database, id: i64, plays: Option<Map<i64
 }
 
 /// Opens the library and resolves the track that a `/tracks/{id}` route names.
-priv fn route_track(library: str, selector: str) -> (engine_library.Database, i64)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+priv fn route_track(library: str, selector: str) -> (Database, i64)
+    needs { Store, std.sys.Fs } fails { OperationError } {
     let db = try { open_collection(library, false)? } catch {
         _ => fail read_refusal("library_unavailable", "Could not open the library. Check the configured library folder."),
     }
     let found = try {
         let id = if selector.starts_with("eng:") { reference_id(reference_index(db, library, "track")?, selector)? }
             else { std.text.parse_i64(selector)? }
-        if engine_library.query_json(db, "SELECT id FROM Track WHERE id=$id;")? == "[]" { 0i64 } else { id }
+        if query_json(db, "SELECT id FROM Track WHERE id=$id;")? == "[]" { 0i64 } else { id }
     } catch { _ => fail read_refusal("library_unavailable", "Could not read this track from the library.") }
     if found == 0 { fail read_refusal("track_not_found", "This track is no longer in the library.") }
     (move db, found)
 }
 
-priv fn read_api_grid(db: engine_library.Database, id: i64) -> str
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn read_api_grid(db: Database, id: i64) -> str
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let missing = "{\"grid\":null}"
     if !has_performance_table(db)? { return missing }
-    let rows = std.json.decode<Vec<ApiGridRow>>(engine_library.query_json(db, "
+    let rows = std.json.decode<Vec<ApiGridRow>>(query_json(db, "
         SELECT CASE WHEN p.beatData IS NOT NULL THEN hex(p.beatData) END AS beat, COALESCE(t.isBeatGridLocked,0)<>0 AS locked
         FROM Track t JOIN PerformanceData p ON p.trackId=t.id WHERE t.id=$id LIMIT 1;")?)?
     if rows.is_empty() { return missing }
@@ -231,8 +231,8 @@ priv fn read_api_grid(db: engine_library.Database, id: i64) -> str
     }
 }
 
-priv fn read_api_performance(db: engine_library.Database, id: i64) -> str
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn read_api_performance(db: Database, id: i64) -> str
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     try { inspect_cues(db, id, true)? } catch {
         djtools.Error.Invalid { .. } => fail read_refusal("invalid_saved_performance", "Could not read saved cues and loops."),
         error => fail error,
@@ -249,8 +249,8 @@ priv fn api_session(row: SessionRow, zone: time.TimeZone, city: str) -> ApiSessi
 
 /// Requires the collection as the pin does, so that a missing library is not
 /// reported as one without history.
-priv fn session_collection(library: str) -> engine_library.Database
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+priv fn session_collection(library: str) -> Database
+    needs { Store, std.sys.Fs } fails { OperationError } {
     try {
         if stat_if_present(std.path.join(library, "Database2/m.db"))?.is_none() {
             fail read_refusal("library_not_found", "The library database is missing. Check the configured library folder.")
@@ -272,12 +272,12 @@ priv fn contains_terms(text: str, terms: Vec<str>) -> bool {
 }
 
 /// Sessions whose saved title or any one play contains every search term.
-priv fn matching_sessions(history: engine_library.Database, sessions: Vec<ApiSession>, query: str) -> Vec<ApiSession>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn matching_sessions(history: Database, sessions: Vec<ApiSession>, query: str) -> Vec<ApiSession>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let terms = std.text.split_whitespace(folded_name(canonical_name(query)))
     if terms.is_empty() || sessions.is_empty() { return sessions.clone() }
     let matched = Set<i64>.new()
-    for row in std.json.decode<Vec<ApiPlayText>>(engine_library.query_json(history, "
+    for row in std.json.decode<Vec<ApiPlayText>>(query_json(history, "
         SELECT DISTINCT l.id, COALESCE(t.title,'')||' '||COALESCE(t.artist,'') AS text
         FROM Historylist l JOIN HistorylistEntity e ON e.listId=l.id JOIN Track t ON t.id=e.trackId
         WHERE l.isDeleted=0 AND l.startTime IS NOT NULL;")?)? {
@@ -291,10 +291,10 @@ priv fn matching_sessions(history: engine_library.Database, sessions: Vec<ApiSes
 }
 
 /// Sessions that played one library track, latest play of it first.
-priv fn sessions_with_track(history: engine_library.Database, tracks: LibraryTracks, sessions: Vec<ApiSession>, track: i64) -> Vec<ApiSession>
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn sessions_with_track(history: Database, tracks: LibraryTracks, sessions: Vec<ApiSession>, track: i64) -> Vec<ApiSession>
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let latest = Map<i64, i64>.new()
-    for row in std.json.decode<Vec<ApiSessionPlay>>(engine_library.query_json(history, "
+    for row in std.json.decode<Vec<ApiSessionPlay>>(query_json(history, "
         SELECT l.id, ${history_identity("t")} AS identity,
             CAST(COALESCE(MAX(CASE WHEN l.timezone IS NOT NULL AND e.startTime>0 THEN e.startTime END),0) AS TEXT) AS last
         FROM Historylist l JOIN HistorylistEntity e ON e.listId=l.id JOIN Track t ON t.id=e.trackId
@@ -314,7 +314,7 @@ priv fn sessions_with_track(history: engine_library.Database, tracks: LibraryTra
 }
 
 priv fn read_api_sessions(library: str, query: str, track: i64) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Env, std.sys.Fs } fails { OperationError } {
     let db = session_collection(library)?
     let tracks = try { library_tracks(if track > 0 { import_track_rows(db)? } else { [] }) } catch {
         _ => fail read_refusal("library_unavailable", "Could not read the library."),
@@ -337,7 +337,7 @@ priv fn read_api_sessions(library: str, query: str, track: i64) -> str
 }
 
 priv fn read_api_session(library: str, id: i64) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Env, std.sys.Fs } fails { OperationError } {
     let db = session_collection(library)?
     let tracks = try { import_track_rows(db)? } catch { _ => fail read_refusal("library_unavailable", "Could not read the library.") }
     let details: Option<str> = try {
@@ -363,7 +363,7 @@ priv fn read_api_session(library: str, id: i64) -> str
 }
 
 priv fn observe_api_read(library: str, request: ApiRead) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     match request {
         .Details { kind, ids, refs } => read_api_details(library, kind, ids, refs)?,
@@ -402,13 +402,13 @@ priv fn refusal_status(code: str) -> u16 {
 }
 
 priv fn api_read_response(library: str, move request: ApiRead, fallback: ApiFailure, repair: str) -> http.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     match api_read(library, move request, fallback, repair) { .Ok(body) => api_json(200, body), .Err(refusal) => move refusal }
 }
 
 /// The body of a read, or the response that refuses it.
 priv fn api_read(library: str, move request: ApiRead, fallback: ApiFailure, repair: str) -> Result<str, http.Response>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let result: Result<str, str> = try { .Ok(read_with_history(library, .Api { request: move request }, true)?) } catch {
         OperationError { message } => .Err(move message),
         _ => .Err(""),
@@ -430,7 +430,7 @@ priv const TRACK_REPAIR: str = "Finish the interrupted Smartlist repair before r
 priv fn unreadable_library() -> ApiFailure { ApiFailure { code: "library_unavailable", message: READ_FAILED } }
 
 priv fn details_response(req: http.Request, library: str, kind: str) -> http.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let ids = Vec<i64>.new()
     let refs = Vec<str>.new()
     for (key, value) in request_query(req) ?? [] {
@@ -466,7 +466,7 @@ priv fn positive_id(text: str) -> i64 {
 }
 
 priv fn track_response(req: http.Request, target: ApiTarget) -> http.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let id = path_param(req, target.offset)
     if positive_id(id) <= 0 && !id.starts_with("eng:") { return api_error(400, "invalid_track", "Use a positive numeric track ID.") }
     let library = target.library.path
@@ -480,7 +480,7 @@ priv fn track_response(req: http.Request, target: ApiTarget) -> http.Response
 }
 
 priv fn sessions_response(req: http.Request, library: str) -> http.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let query: Option<str> = .None
     let track: Option<str> = .None
     // The first value of a repeated key counts.
@@ -494,7 +494,7 @@ priv fn sessions_response(req: http.Request, library: str) -> http.Response
 }
 
 priv fn session_response(req: http.Request, target: ApiTarget) -> http.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let id = positive_id(path_param(req, target.offset))
     if id <= 0 { return api_error(400, "invalid_session", "Use a positive numeric session ID.") }
     api_read_response(target.library.path, .Session { id }, ApiFailure { code: "library_unavailable", message: "Could not read the library." }, READ_FAILED)

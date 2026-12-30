@@ -1,7 +1,7 @@
 namespace engine_cli
 
 test "staging selection expands mix order and rejects an intake-owned child" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-import-selection")?
         defer std.r#test.TempDir.close(move temp)?
         let mix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -54,7 +54,7 @@ test "staging import derives collection metadata from FFprobe tags and filename"
 }
 
 test "staging database fingerprint matches Go for logical SQLite state" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-fingerprint")?
         defer std.r#test.TempDir.close(move temp)?
         let signals = std.sys.Signals.open([.Int, .Term])?
@@ -86,17 +86,17 @@ test "staging database fingerprint matches Go for logical SQLite state" {
         let expected = "69a71a6acc32dd085e05c624e3e96d7d86cb01fab68ef2eb239992c8e174e17c"
         assert database_fingerprint(database, "sqlite3", signals)? == expected
 
-        let db = engine_library.open_database(database, true)?
-        engine_library.snapshot(db, backup)?
+        let db = open_database(database, true)?
+        snapshot_database(db.path, backup)?
         assert database_fingerprint(backup, "sqlite3", signals)? == expected
-        engine_library.transaction(db, "UPDATE Sort SET marker=3 WHERE label='Zulu';")?
+        transaction(db, "UPDATE Sort SET marker=3 WHERE label='Zulu';")?
         assert database_fingerprint(database, "sqlite3", signals)? != expected
         assert database_fingerprint(backup, "sqlite3", signals)? == expected
     }
 }
 
 test "the import writer opens its locks below a linked folder" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-import-locks")?
         defer std.r#test.TempDir.close(move temp)?
         let real = std.sys.Fs.resolve(temp.path())?
@@ -110,7 +110,7 @@ test "the import writer opens its locks below a linked folder" {
         }
         let history = std.path.join(linked, "history")
         std.sys.write_text(staging_import_receipt_path(history, entry), staging_import_receipt(entry))?
-        let _ = engine_library.create(std.path.join(real, "m.db"))?
+        let _ = created(std.path.join(real, "m.db"))?
         let command = std.sys.command(sqlite_program())
         command.args = ["-noinit", "-batch", "-bail", "-ifexists", "-nofollow", "--", std.path.join(real, "m.db")]
         let script = "${staging_admission_sql(history, std.path.join(linked, "staging"), entry)?}SELECT 'admitted';"

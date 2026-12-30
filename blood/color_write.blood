@@ -31,8 +31,8 @@ priv struct ColorReceipt {
     after: ColorState
 }
 
-priv fn color_review(db: engine_library.Database, library: str, intent: ColorIntent, revision: str) -> ColorReview
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn color_review(db: Database, library: str, intent: ColorIntent, revision: str) -> ColorReview
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     let before = read_color_store(library)?
     if revision != color_revision(before.assignments) {
@@ -121,7 +121,7 @@ priv fn require_color_sidecars_absent(path: str) needs { std.sys.Fs } fails { Op
 }
 
 priv fn replace_colors(library: str, before: ColorState, after: ColorState, token: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let path = color_store_path(library)
     let encoded = engine_library.sql_text(std.json.encode(after.assignments))
@@ -130,8 +130,8 @@ priv fn replace_colors(library: str, before: ColorState, after: ColorState, toke
         SELECT json_extract(value, '$.origin_uuid'), json_extract(value, '$.origin_track_id'),
                json_extract(value, '$.color') FROM json_each($encoded);"
     if before.present && after.present {
-        let store = engine_library.open_database(path, true, sqlite_program())?
-        engine_library.transaction(store,
+        let store = open_database(path, true)?
+        transaction(store,
             "$check ${color_guard(before.assignments)} DELETE FROM TrackColor; $insert ${color_guard(after.assignments)}")?
         return
     }
@@ -139,8 +139,8 @@ priv fn replace_colors(library: str, before: ColorState, after: ColorState, toke
     if !after.present {
         // A first assignment created the file. Refuse to remove it if another
         // program has added schema objects that the color revision cannot see.
-        let store = engine_library.open_database(path, false, sqlite_program())?
-        let extra = engine_library.query_json(store,
+        let store = open_database(path, false)?
+        let extra = query_json(store,
             "SELECT name FROM sqlite_schema WHERE name NOT IN ('Metadata', 'TrackColor', 'sqlite_autoindex_TrackColor_1');")?
         if extra != "[]" || !color_state_matches(read_color_store(library)?, before) {
             fail color_stale()
@@ -156,8 +156,8 @@ priv fn replace_colors(library: str, before: ColorState, after: ColorState, toke
     let staged = std.path.join(stage, "colors.db")
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 0o600)?
     std.sys.Fs.close_quiet(move file)
-    let store = engine_library.open_database(staged, true, sqlite_program())?
-    engine_library.transaction(store, "CREATE TABLE Metadata(id INTEGER NOT NULL PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
+    let store = open_database(staged, true)?
+    transaction(store, "CREATE TABLE Metadata(id INTEGER NOT NULL PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
         INSERT INTO Metadata VALUES(1,1);
         CREATE TABLE TrackColor(originUUID TEXT NOT NULL CHECK(length(originUUID)>0),
             originTrackId INTEGER NOT NULL CHECK(originTrackId>0),color TEXT NOT NULL, PRIMARY KEY(originUUID,originTrackId));
@@ -213,7 +213,7 @@ priv fn read_color_receipt(path: str, id: str) -> ColorReceipt
 }
 
 priv fn record_color_write(library: str, history: str, edit: ColorReceipt, reversing: bool)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, engine_library.Error } {
     let id = edit.history_id
     let before = if reversing { edit.after.clone() } else { edit.before.clone() }
@@ -240,9 +240,9 @@ priv fn record_color_write(library: str, history: str, edit: ColorReceipt, rever
     }
 }
 
-priv fn edit_colors(db: engine_library.Database, library: str, intent: ColorIntent, revision: str,
+priv fn edit_colors(db: Database, library: str, intent: ColorIntent, revision: str,
         plan: str, no_backup: bool, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.Malformed, std.json.Bad, engine_library.Error } {
     require_repair_clear(library)?
     let first = color_review(db, library, intent, revision)?
@@ -281,8 +281,8 @@ priv fn edit_colors(db: engine_library.Database, library: str, intent: ColorInte
     }
 }
 
-priv fn color_receipt_state(db: engine_library.Database, library: str, history: str, edit: ColorReceipt) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn color_receipt_state(db: Database, library: str, history: str, edit: ColorReceipt) -> str
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
     if database_identity(db)? != edit.library_uuid { return "conflict" }
     let apply = color_apply_status(history, edit.history_id)?
@@ -294,9 +294,9 @@ priv fn color_receipt_state(db: engine_library.Database, library: str, history: 
     if color_state_matches(read_color_store(library)?, edit.after) { "applied" } else { "conflict" }
 }
 
-priv fn undo_colors(db: engine_library.Database, library: str, history: str, edit: ColorReceipt,
+priv fn undo_colors(db: Database, library: str, history: str, edit: ColorReceipt,
         dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let id = edit.history_id
     if dry_run { return undo_preview(id, color_receipt_state(db, library, history, edit)?, json) }

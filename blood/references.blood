@@ -22,11 +22,11 @@ priv fn read_registration(library: str) -> Option<RegisteredLibrary>
     .Some(std.json.decode<RegisteredLibrary>(content)?)
 }
 
-priv fn reference_candidates(db: engine_library.Database, kind: str) -> Vec<RefCandidate>
-    needs { std.sys.Process } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+priv fn reference_candidates(db: Database, kind: str) -> Vec<RefCandidate>
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
     let projection = if kind == "playlist" { "SELECT id,NULL AS origin_id,NULL AS origin_uuid FROM Playlist" }
         else { "SELECT id,originTrackId AS origin_id,originDatabaseUuid AS origin_uuid FROM Track" }
-    std.json.decode<Vec<RefCandidate>>(engine_library.query_json(db, "$projection ORDER BY id;")?)?
+    std.json.decode<Vec<RefCandidate>>(query_json(db, "$projection ORDER BY id;")?)?
 }
 
 priv fn stable_entity(registry: RegisteredLibrary, kind: str, row: RefCandidate) -> Option<StableEntity> {
@@ -44,8 +44,8 @@ priv fn stable_entity(registry: RegisteredLibrary, kind: str, row: RefCandidate)
     .Some(StableEntity { kind: kind.clone(), id, ref: "eng:${registry.id}:$kind:$encoded", entity_id: move key })
 }
 
-priv fn reference_index(db: engine_library.Database, library: str, kind: str) -> Map<str, i64>
-    needs { std.sys.Process, std.sys.Fs }
+priv fn reference_index(db: Database, library: str, kind: str) -> Map<str, i64>
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let .Some(registry) = read_registration(library)? else {
         fail OperationError { message: "This library is not registered. Select a numeric ID or run library register." }
@@ -62,8 +62,8 @@ priv fn reference_index(db: engine_library.Database, library: str, kind: str) ->
     move result
 }
 
-priv fn list_entities(db: engine_library.Database, library: str, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs }
+priv fn list_entities(db: Database, library: str, json: bool) -> str
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let .Some(registry) = read_registration(library)? else {
         fail OperationError { message: "library is not registered; run library register" }
@@ -99,8 +99,8 @@ priv fn reference_id(index: Map<str, i64>, selector: str) -> i64 fails { Operati
     id
 }
 
-priv fn playlist_selector(db: engine_library.Database, library: str, selector: str) -> i64
-    needs { std.sys.Process, std.sys.Fs }
+priv fn playlist_selector(db: Database, library: str, selector: str) -> i64
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let value = selector.trim()
     if value.starts_with("eng:") { return reference_id(reference_index(db, library, "playlist")?, value)? }

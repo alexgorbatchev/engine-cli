@@ -2,18 +2,18 @@ namespace engine_cli
 
 /// Two tracks, and a store at the given version with one mood on the first,
 /// two on a track the collection no longer has.
-priv fn tag_library(root: str, version: i64) -> engine_library.Database
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+priv fn tag_library(root: str, version: i64) -> Database
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
-    let db = engine_library.create(std.path.join(root, "Database2/m.db"))?
-    for name in ["one", "two"] { let _ = engine_library.insert_track(db, "../$name.wav", "$name.wav", .Some(name.clone()))? }
-    engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='seen',originTrackId=id;")?
+    let db = created(std.path.join(root, "Database2/m.db"))?
+    for name in ["one", "two"] { let _ = engine_library.insert_track(native(db)?, "../$name.wav", "$name.wav", .Some(name.clone()))? }
+    transaction(db, "UPDATE Track SET originDatabaseUuid='seen',originTrackId=id;")?
     if version == 0 { return db }
     std.sys.Fs.create_dir_mode(std.path.join(root, ".engine-cli"), 0o700)?
     let path = tag_store_path(root)
     std.sys.Fs.write_atomic(path, std.bytes.of_str("")[..])?
-    let store = engine_library.open_database(path, true, sqlite_program())?
+    let store = open_database(path, true)?
     let older = "CREATE TABLE Metadata (id INTEGER NOT NULL PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
         INSERT INTO Metadata VALUES(1,1);
         CREATE TABLE Category (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, nameKey TEXT NOT NULL UNIQUE);
@@ -21,7 +21,7 @@ priv fn tag_library(root: str, version: i64) -> engine_library.Database
             name TEXT NOT NULL, nameKey TEXT NOT NULL, UNIQUE(categoryId,nameKey));
         CREATE TABLE Assignment (originUUID TEXT NOT NULL, originTrackId INTEGER NOT NULL CHECK(originTrackId>0),
             valueId TEXT NOT NULL REFERENCES Value(id) ON DELETE CASCADE, PRIMARY KEY(originUUID,originTrackId,valueId));"
-    engine_library.transaction(store, "${if version < 3 { older } else { TAG_SCHEMA }}
+    transaction(store, "${if version < 3 { older } else { TAG_SCHEMA }}
         INSERT INTO Category(id,name,nameKey) VALUES('b-mood','Mood','mood'),('a-time','Time','time');
         INSERT INTO Value(id,categoryId,name,nameKey) VALUES('warm','b-mood','Warm','warm'),('deep','b-mood','Deep','deep'),('late','a-time','Late','late');
         INSERT INTO Assignment VALUES('seen',1,'deep'),('gone',9,'deep'),('gone',9,'warm');")?
@@ -29,7 +29,7 @@ priv fn tag_library(root: str, version: i64) -> engine_library.Database
 }
 
 priv fn tag_state_now(root: str) -> (str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
     fails { ApiFailure, std.NotFound } {
     let taxonomy = test_run(root, "tag.category.list", "{}")?.0
     let revision = json_text(json_member(taxonomy, "revision")) ?? ""
@@ -37,7 +37,7 @@ priv fn tag_state_now(root: str) -> (str, str)
 }
 
 test "a write to an older custom-tag store keeps its order and upgrades it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-older")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -56,15 +56,15 @@ test "a write to an older custom-tag store keeps its order and upgrades it" {
         assert read_tag_store(root)?.version == 1
 
         // A newer store is refused, never rewritten.
-        let store = engine_library.open_database(tag_store_path(root), true, sqlite_program())?
-        engine_library.transaction(store, "UPDATE Metadata SET version=4;")?
+        let store = open_database(tag_store_path(root), true)?
+        transaction(store, "UPDATE Metadata SET version=4;")?
         assert test_run(root, "tag.category.list", "{}")?.0 == "tag_store_unavailable"
         assert test_run(root, "tag.category.create", "{\"name\":\"New\",\"revision\":\"$revision\"}")?.0 == "tag_store_unavailable"
     }
 }
 
 test "custom-tag names, order and choice mode refuse stale, repeated and conflicting edits" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-names")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -113,7 +113,7 @@ test "custom-tag names, order and choice mode refuse stale, repeated and conflic
 }
 
 test "tag deletion, merging and batches apply only what was reviewed and one undo restores it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-reviewed")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -132,9 +132,9 @@ test "tag deletion, merging and batches apply only what was reviewed and one und
             let token = json_text(json_member(review, "plan_token")) ?? ""
             if operation == "tag.category.delete" {
                 // The review counted a track that the collection has since lost.
-                engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='changed' WHERE id=1;")?
+                transaction(db, "UPDATE Track SET originDatabaseUuid='changed' WHERE id=1;")?
                 assert test_run(root, operation, "{$request,\"plan_token\":\"$token\"}")?.0 == "tag_plan_stale"
-                engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='seen' WHERE id=1;")?
+                transaction(db, "UPDATE Track SET originDatabaseUuid='seen' WHERE id=1;")?
             }
             let (applied, history) = test_run(root, operation, "{$request,\"plan_token\":\"$token\"}")?
             assert applied.contains("\"applied\":true") && tag_state_now(root)?.0 != original
@@ -147,14 +147,14 @@ test "tag deletion, merging and batches apply only what was reviewed and one und
 }
 
 test "a tag write that lost a race to another one is refused inside its transaction" {
-    provide { std.sys.Host, DesktopProbe.Closed } {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-race")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
         let _ = tag_library(root, 1)?
         let read = read_tag_store(root)?
-        let store = engine_library.open_database(tag_store_path(root), true, sqlite_program())?
-        engine_library.transaction(store, "DELETE FROM Assignment WHERE originUUID='gone';")?
+        let store = open_database(tag_store_path(root), true)?
+        transaction(store, "DELETE FROM Assignment WHERE originUUID='gone';")?
         assert try { write_tag_store(root, read, "DELETE FROM Category;")?; false }
             catch { OperationError { message } => message.starts_with("tag_revision_stale"), _ => ? }
         let now = read_tag_store(root)?
@@ -163,7 +163,7 @@ test "a tag write that lost a race to another one is refused inside its transact
 }
 
 test "a tag playlist follows tags, ratings and colors, and undo restores both databases" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-playlists")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
@@ -197,7 +197,7 @@ test "a tag playlist follows tags, ratings and colors, and undo restores both da
 }
 
 test "removing a tag playlist from the command line forgets its query, and a preview keeps it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-removal")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?

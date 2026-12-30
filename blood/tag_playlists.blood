@@ -32,13 +32,13 @@ priv const PALETTE: [str; 8] = ["#FF007F", "#FF0000", "#FFA500", "#FFFF00", "#00
 
 /// The playlists that tag queries keep, in the order they were made.
 priv fn stored_tag_playlists(library: str) -> Vec<StoredTagPlaylist>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Fs } fails { OperationError } {
     let found = try {
         let .Some(store) = open_tag_store(library)? else { return [] }
-        let versions = std.json.decode<Vec<TagStoreVersion>>(engine_library.query_json(store, "SELECT (SELECT version FROM Metadata WHERE id=1) AS version;")?)?
+        let versions = std.json.decode<Vec<TagStoreVersion>>(query_json(store, "SELECT (SELECT version FROM Metadata WHERE id=1) AS version;")?)?
         // Older stores have no such playlists.
         if (versions[0].version ?? 0) < 3 { return [] }
-        std.json.decode<Vec<StoredTagPlaylist>>(engine_library.query_json(store,
+        std.json.decode<Vec<StoredTagPlaylist>>(query_json(store,
             "SELECT id,playlistId AS playlist,name,queryJson AS query FROM TagPlaylist ORDER BY rowid;")?)?
     } catch {
         OperationError { message } => fail OperationError { message },
@@ -55,15 +55,15 @@ priv fn stored_tag_playlists(library: str) -> Vec<StoredTagPlaylist>
 
 /// Playlists that tag queries keep, with the tag playlist that owns each one.
 priv fn managed_playlists(library: str) -> Map<i64, str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Fs } fails { OperationError } {
     let managed = Map<i64, str>.new()
     for row in stored_tag_playlists(library)? { managed.insert(row.playlist, row.id.clone()) }
     move managed
 }
 
 /// Refuses to edit the tracks of a playlist that tags keep.
-priv fn require_manual_playlist(db: engine_library.Database, library: str, selector: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn require_manual_playlist(db: Database, library: str, selector: str)
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let managed = managed_playlists(library)?
     if managed.len() == 0 { return }
@@ -155,8 +155,8 @@ priv fn checked_tag_query(query: TagQuery, state: TagState) -> TagQuery fails { 
 /// What tag playlists select from: every track with its tags and color.
 priv struct TagSelection { tracks: Vec<TagCandidate>, held: Map<str, Vec<str>>, colors: Map<str, str> }
 
-priv fn tag_selection(db: engine_library.Database, library: str, state: TagState) -> TagSelection
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn tag_selection(db: Database, library: str, state: TagState) -> TagSelection
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let held = Map<str, Vec<str>>.new()
     for row in state.assignments {
@@ -167,7 +167,7 @@ priv fn tag_selection(db: engine_library.Database, library: str, state: TagState
     }
     let colors = Map<str, str>.new()
     for row in read_color_store(library)?.assignments { colors.insert(tag_origin_key(row.origin_track_id, row.origin_uuid), row.color.clone()) }
-    let tracks = std.json.decode<Vec<TagCandidate>>(engine_library.query_json(db, "SELECT id,COALESCE(originDatabaseUuid,'') AS origin_uuid,
+    let tracks = std.json.decode<Vec<TagCandidate>>(query_json(db, "SELECT id,COALESCE(originDatabaseUuid,'') AS origin_uuid,
         COALESCE(originTrackId,0) AS origin_track_id,COALESCE(rating,0) AS rating FROM Track ORDER BY id;")?)?
     TagSelection { tracks: move tracks, held: move held, colors: move colors }
 }
@@ -203,7 +203,7 @@ priv fn matches_tag_query(query: TagQuery, held: Vec<str>, color: str, stars: i6
 }
 
 priv fn list_tag_playlists(library: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let revision = tag_revision(read_tag_store(library)?.state)
     let db = open_collection(library, false)?
@@ -219,7 +219,7 @@ priv fn list_tag_playlists(library: str) -> str
 priv struct TagPlaylistPlan { store: TagStore, folder: i64, name: str, unique: bool, query: TagQuery, tracks: Vec<i64> }
 
 priv fn plan_tag_playlist(library: str, bound: BoundOperation) -> TagPlaylistPlan
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let (chosen, _) = require_tag_name(text_parameter(bound, "name"))?
     let store = read_tag_store(library)?
@@ -228,12 +228,12 @@ priv fn plan_tag_playlist(library: str, bound: BoundOperation) -> TagPlaylistPla
     let query = checked_tag_query(tag_query(raw_parameter(bound, "query"), true) ?? TagQuery {}, store.state)?
     let db = open_collection(library, false)?
     let tracks = matching_tag_tracks(query, tag_selection(db, library, store.state)?)
-    let folders = std.json.decode<Vec<TagFolder>>(engine_library.query_json(db,
+    let folders = std.json.decode<Vec<TagFolder>>(query_json(db,
         "SELECT id,title FROM Playlist WHERE parentListId=0 AND lower(title)=lower('$TAG_FOLDER') ORDER BY id LIMIT 1;")?)?
     let folder = if folders.is_empty() { 0 } else { folders[0].id }
     let taken = Set<str>.new()
     if folder != 0 {
-        for row in std.json.decode<Vec<TagFolder>>(engine_library.query_json(db, "SELECT id,COALESCE(title,'') AS title FROM Playlist WHERE parentListId=$folder;")?)? {
+        for row in std.json.decode<Vec<TagFolder>>(query_json(db, "SELECT id,COALESCE(title,'') AS title FROM Playlist WHERE parentListId=$folder;")?)? {
             taken.insert(folded_name(trim_tag_name(row.title)))
         }
     }
@@ -252,8 +252,8 @@ priv fn tag_playlist_answer(plan: TagPlaylistPlan, id: str, playlist: i64) -> st
     "{$made$folder\"name\":${api_string(plan.name)},\"unique_name\":${plan.unique},\"query\":${tag_query_json(plan.query)},\"matched_tracks\":${plan.tracks.len()},\"revision\":\"${tag_revision(plan.store.state)}\",\"applied\":${!id.is_empty()}}"
 }
 
-priv fn add_playlist(db: engine_library.Database, library: str, title: str, parent: i64) -> i64
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+priv fn add_playlist(db: Database, library: str, title: str, parent: i64) -> i64
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let made = edit_structure(db, library, StructureRequest { creating: true, subject: title.clone(), parent: if parent == 0 { "" } else { "$parent" },
         before: "", folder: parent == 0 }, true, true, .Agent)?
@@ -261,8 +261,8 @@ priv fn add_playlist(db: engine_library.Database, library: str, title: str, pare
 }
 
 /// Adds or removes tracks of a playlist, in batches the membership edit accepts.
-priv fn change_playlist_tracks(db: engine_library.Database, library: str, action: str, playlist: i64, tracks: Vec<i64>)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+priv fn change_playlist_tracks(db: Database, library: str, action: str, playlist: i64, tracks: Vec<i64>)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let batch = Vec<str>.new()
     for at in 0..tracks.len() {
@@ -274,7 +274,7 @@ priv fn change_playlist_tracks(db: engine_library.Database, library: str, action
 }
 
 priv fn create_tag_playlist(library: str, bound: BoundOperation) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let plan = plan_tag_playlist(library, bound)?
     let db = open_collection(library, false)?
@@ -290,14 +290,14 @@ priv fn create_tag_playlist(library: str, bound: BoundOperation) -> str
 priv fn tag_playlist_gone() -> OperationError { read_refusal("tag_playlist_not_found", "the tag playlist no longer exists") }
 
 priv fn require_tag_playlist(library: str, id: str) -> StoredTagPlaylist
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Fs } fails { OperationError } {
     for row in stored_tag_playlists(library)? { if row.id == id { return row.clone() } }
     fail tag_playlist_gone()
 }
 
 /// Forgets a tag playlist and, unless it is kept, removes the playlist itself.
 priv fn delete_tag_playlist(library: str, id: str, keep: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let target = require_tag_playlist(library, id)?
     let db = open_collection(library, false)?
@@ -309,14 +309,14 @@ priv fn delete_tag_playlist(library: str, id: str, keep: bool) -> str
 }
 
 priv fn forget_tag_playlists(library: str, ids: Vec<str>)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError } {
     write_tag_store(library, read_tag_store(library)?, "DELETE FROM TagPlaylist WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?
 }
 
 /// Forgets tag playlists whose playlist was removed.
-priv fn prune_tag_playlists(db: engine_library.Database, library: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+priv fn prune_tag_playlists(db: Database, library: str)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let gone = Vec<str>.new()
     for row in stored_tag_playlists(library)? { if playlist_title(db, row.playlist)?.is_none() { gone.push(row.id.clone()) } }
@@ -326,7 +326,7 @@ priv fn prune_tag_playlists(db: engine_library.Database, library: str)
 /// Makes one tag playlist, or all of them, hold exactly the tracks its query
 /// selects now.
 priv fn reconcile_tag_playlists(library: str, only: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let chosen = if only.is_empty() { stored_tag_playlists(library)? } else { [require_tag_playlist(library, only)?].to_vec() }
     let rows = Vec<str>.new()

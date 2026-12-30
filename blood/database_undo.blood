@@ -9,9 +9,9 @@ priv struct DatabaseUndoColumn { name: str, pk: i64, hidden: i64 }
 @derive(std.Json, Copy)
 priv struct DatabaseUndoFlag { changed: i64 }
 
-priv fn database_undo_schema(db: engine_library.Database) -> Vec<DatabaseUndoSchema>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    std.json.decode<Vec<DatabaseUndoSchema>>(engine_library.query_json(db,
+priv fn database_undo_schema(db: Database) -> Vec<DatabaseUndoSchema>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.json.decode<Vec<DatabaseUndoSchema>>(query_json(db,
         "SELECT type AS kind,name,coalesce(sql,'') AS definition FROM sqlite_schema
          WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name;")?)?
 }
@@ -75,13 +75,13 @@ priv struct DatabaseUndoTable {
     data: Vec<str>
 }
 
-priv fn database_undo_tables(db: engine_library.Database, schema: Vec<DatabaseUndoSchema>)
+priv fn database_undo_tables(db: Database, schema: Vec<DatabaseUndoSchema>)
     -> Option<Vec<DatabaseUndoTable>>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let tables = Vec<DatabaseUndoTable>.new()
     for object in schema {
         if object.kind != "table" { continue }
-        let columns = std.json.decode<Vec<DatabaseUndoColumn>>(engine_library.query_json(db,
+        let columns = std.json.decode<Vec<DatabaseUndoColumn>>(query_json(db,
             "SELECT name,pk,hidden FROM pragma_table_xinfo(${engine_library.sql_text(object.name)}) ORDER BY cid;")?)?
         let table = DatabaseUndoTable {
             name: fingerprint_identifier(object.name), fields: Vec<str>.new(), keys: Vec<str>.new(), data: Vec<str>.new(),

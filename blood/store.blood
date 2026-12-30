@@ -1,0 +1,313 @@
+namespace engine_cli
+
+/// A SQLite database of a library. Opening one creates and migrates nothing.
+priv struct Database { path: str, writable: bool }
+
+/// The SQLite connections of one operation. Every read of a database goes
+/// through one `sqlite3` process, which ends with the operation or, when the
+/// operation is killed, with its input. Each statement still sees the latest
+/// committed state and holds no lock once it is answered.
+priv shareable service Store {
+    /// The `sqlite3` executable.
+    fn program() -> str
+    fn read(path: str, sql: str) -> str fails { engine_library.Error, std.sys.IoError }
+    /// Ends the connection to a database that is about to change.
+    fn release(path: str)
+    /// Gives a complete file a name that nothing holds yet.
+    fn publish(file: str, destination: str) fails { std.sys.IoError }
+}
+
+priv linear struct Connection { path: str, file: (u64, u64), child: std.sys.PipeChild }
+
+/// More would keep `sqlite3` processes for images that are read once.
+priv const STORE_CONNECTIONS: u64 = 6
+priv const STORE_TIMEOUT_NS: u64 = 120_000_000_000
+/// Follows each answer. Rows are JSON, so none of their lines can equal it.
+priv const STORE_MARK: str = "engine-cli-answered\n"
+
+priv layer LiveStore(sqlite: str): Store needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let connections: std.sync.Mutex<Vec<Connection>> = new_connections()
+    defer end_connections(move connections)
+
+    fn program() -> str { sqlite.clone() }
+    fn read(path: str, sql: str) -> str fails { engine_library.Error, std.sys.IoError } {
+        std.sync.Mutex.with(connections, { mut open => read_connected(mut open, sqlite, path, sql)? })
+    }
+    fn release(path: str) {
+        std.sync.Mutex.with(connections, { mut open => release_connection(mut open, path) })
+    }
+    fn publish(file: str, destination: str) fails { std.sys.IoError } {
+        std.os.link(file, destination) catch { std.os.Errno { code } => fail std.sys.io_of(code, destination) }
+    }
+}
+
+priv fn new_connections() -> std.sync.Mutex<Vec<Connection>> { std.sync.Mutex.new(Vec.new_linear<Connection>()) }
+
+priv fn end_connections(move connections: std.sync.Mutex<Vec<Connection>>) needs { std.sys.Process } {
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move connections)) { move connection => end_connection(move connection) }
+}
+
+priv fn end_connection(move connection: Connection) needs { std.sys.Process } {
+    let Connection { child, .. } = move connection
+    std.sys.PipeChild.abort(move child)
+}
+
+priv fn connection_index(open: Vec<Connection>, path: str) -> Option<u64> {
+    let list = open.view_linear()
+    for i in 0..list.len() { if list[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn release_connection(mut open: Vec<Connection>, path: str) needs { std.sys.Process } {
+    if connection_index(open, path) is .Some(index) {
+        match try open.remove(index) { .Ok(old) => end_connection(move old), .Err(_) => () }
+    }
+}
+
+priv fn read_connected(mut open: Vec<Connection>, sqlite: str, path: str, sql: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError } {
+    // The file may have been replaced since an earlier read opened it.
+    let info = std.sys.Fs.lstat(path)?
+    let file = (info.dev, info.inode)
+    let known = connection_index(open, path)
+    let current = known is .Some(index) && open.view_linear()[index].file == file
+    let connection = if current { open.remove(known.unwrap_or(0)) catch { std.NotFound {} => fail std.sys.io(.NotFound, path) } } else {
+        release_connection(mut open, path)
+        if open.len_linear() >= STORE_CONNECTIONS {
+            match try open.remove(0) { .Ok(oldest) => end_connection(move oldest), .Err(_) => () }
+        }
+        Connection { path: path.clone(), file, child: start_connection(sqlite, path)? }
+    }
+    let answer = try { ask_connection(mut connection.child, sql)? } catch {
+        error => {
+            let Connection { child, .. } = move connection
+            // The shell ends at the first SQL error, which its own output names.
+            if error.kind is .BrokenPipe | .UnexpectedEof {
+                let ended = std.sys.PipeChild.close(move child)?
+                if !(ended.status is .Code { code: 0 }) { fail engine_library.Error.Sqlite { message: ended.stderr.clone() } }
+                fail std.sys.io(.UnexpectedEof, path)
+            }
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+    }
+    // The least recently read connection is the first to go.
+    open.push_linear(move connection)
+    move answer
+}
+
+priv fn start_connection(sqlite: str, path: str) -> std.sys.PipeChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(sqlite)
+    command.args = ["-noinit", "-batch", "-bail", "-json", "-cmd", ".timeout 5000", "-safe", "-ifexists", "-nofollow",
+        "-readonly", "--", path.clone()].to_vec()
+    std.sys.spawn_stdin(command)?
+}
+
+priv fn ask_connection(mut child: std.sys.PipeChild, sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns().saturating_add(STORE_TIMEOUT_NS)
+    std.sys.PipeChild.write_all(mut child, std.bytes.of_str("$sql\n;\n.print ${STORE_MARK}")[..])?
+    let mark = std.bytes.of_str(STORE_MARK)
+    let answer = std.bytes.Bytes.new()
+    loop {
+        if std.sys.PipeChild.read_within(mut child, mut answer, deadline.saturating_sub(std.perf.now_ns()))? == 0 {
+            fail std.sys.io(.UnexpectedEof, "sqlite3")
+        }
+        let length = answer.len()
+        if length < mark.len() || answer.view_of()[length - mark.len()..length] != mark[..] { continue }
+        let end = length - mark.len()
+        if end > 0 && answer.view_of()[end - 1] != 10 { continue }
+        return std.text.from_utf8_lossy(answer.view_of()[0..end])
+    }
+}
+
+/// Opens a database of a library, which must be a regular file.
+priv fn open_database(path: str, writable: bool) -> Database
+    needs { std.sys.Fs, Store } fails { engine_library.Error, std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.lstat(path)?.kind != .File {
+        fail engine_library.Error.Invalid { message: "expected an existing regular database file" }
+    }
+    let db = Database { path: std.sys.Fs.resolve(path)?, writable }
+    let _ = Store.read(db.path, "SELECT name FROM sqlite_schema LIMIT 0;")?
+    move db
+}
+
+/// Opens a collection after checking its core tables.
+priv fn open_engine_database(path: str, writable: bool) -> Database
+    needs { std.sys.Fs, Store } fails { engine_library.Error, std.sys.IoError } {
+    let db = open_database(path, writable)?
+    let _ = Store.read(db.path, "SELECT id, uuid FROM Information LIMIT 0;
+        SELECT id, path, originTrackId, originDatabaseUuid FROM Track LIMIT 0;
+        SELECT id, title, parentListId FROM Playlist LIMIT 0;
+        SELECT id, listId, trackId, databaseUuid, nextEntityId, membershipReference FROM PlaylistEntity LIMIT 0;")?
+    move db
+}
+
+/// The rows of one statement as JSON. Use hex() for BLOB columns.
+priv fn query_json(db: Database, sql: str) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let text = Store.read(db.path, sql)?.trim().clone()
+    if text.is_empty() { return "[]" }
+    let _ = std.json.decode_value_bytes(std.bytes.of_str(text)[..], 64)?
+    move text
+}
+
+/// Runs statements in one transaction of a process of their own. It gets the
+/// whole transaction at once, so it can never act for an operation that ended.
+priv fn transaction(db: Database, sql: str)
+    needs { Store, std.sys.Process } fails { engine_library.Error, std.sys.IoError } {
+    if !db.writable { fail engine_library.Error.Invalid { message: "database is read-only" } }
+    Store.release(db.path)
+    let _ = run_sqlite(["-safe", "-ifexists", "-nofollow", "--", db.path.clone()].to_vec(), "",
+        "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;\n$sql\nCOMMIT;\n")?
+}
+
+priv fn run_sqlite(options: Vec<str>, folder: str, input: str) -> str
+    needs { Store, std.sys.Process } fails { engine_library.Error, std.sys.IoError } {
+    let command = std.sys.command(Store.program())
+    command.cwd = folder.clone()
+    command.timeout_ns = STORE_TIMEOUT_NS
+    command.args = ["-noinit", "-batch", "-bail", "-json", "-cmd", ".timeout 5000"].to_vec()
+    for option in options { command.args.push(option.clone()) }
+    let child = std.sys.spawn_stdin(command)?
+    try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str("$input\n")[..])? } catch {
+        error => {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+    }
+    let output = std.sys.PipeChild.close(move child)?
+    if !(output.status is .Code { code: 0 }) || !output.stderr.trim().is_empty() {
+        fail engine_library.Error.Sqlite { message: output.stderr.clone() }
+    }
+    output.stdout.clone()
+}
+
+/// A database file and the name for a copy of it.
+priv struct DatabaseCopy { source: str, name: str }
+
+/// Copies the committed state of databases into one folder. Each copy is
+/// checked, then named only once all of them are complete, and the last flush
+/// covers them all.
+priv fn snapshot_databases(copies: Vec<DatabaseCopy>, folder: str)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { engine_library.Error, std.sys.IoError } {
+    if copies.is_empty() { return }
+    let script = Vec<str>.new()
+    let expected = Vec<str>.new()
+    // The shell goes on with an empty database when it cannot open a file.
+    let opened = "SELECT file<>'' AS opened FROM pragma_database_list WHERE name='main';"
+    for i in 0..copies.len() {
+        let source = copies[i].source
+        if std.sys.Fs.lstat(source)?.kind != .File {
+            fail engine_library.Error.Invalid { message: "expected an existing regular database file" }
+        }
+        script.push(".open --readonly --ifexists --nofollow ${shell_argument(std.sys.Fs.resolve(source)?)?}\n.timeout 5000\n$opened")
+        script.push(".backup database$i\n.open --readonly database$i\n$opened\nPRAGMA quick_check;")
+        for line in ["[{\"opened\":1}]", "[{\"opened\":1}]", "[{\"quick_check\":\"ok\"}]"] { expected.push(line.clone()) }
+    }
+    let stage = std.path.join(std.sys.Fs.resolve(folder)?, ".engine-library-${snapshot_name()?}")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    defer std.sys.Fs.remove_tree(stage)?
+    // The shell sees only fixed names in this private folder.
+    if run_sqlite(["--", ":memory:"].to_vec(), stage, std.text.join(script, "\n"))?.trim() != std.text.join(expected, "\n") {
+        fail engine_library.Error.Invalid { message: "invalid SQLite backup of ${copies[0].source}" }
+    }
+    for i in 0..copies.len() {
+        let file = std.path.join(stage, "database$i")
+        let written = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close_quiet(move written)
+        std.sys.set_file_mode(written, 0o600)?
+        std.sys.Fs.sync(written, .Ordered)?
+        Store.publish(file, std.path.join(folder, copies[i].name))?
+    }
+    sync_directory(folder)?
+}
+
+priv fn snapshot_database(source: str, destination: str)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { engine_library.Error, std.sys.IoError } {
+    let folder = std.path.parent(destination) catch { std.NotFound {} => "." }
+    snapshot_databases([DatabaseCopy { source: source.clone(), name: discovery_name(destination) }], folder)?
+}
+
+/// Quotes a path for a dot command.
+priv fn shell_argument(path: str) -> str fails { engine_library.Error } {
+    for char in path.chars() {
+        let code: u32 = char
+        if code < 0x20 { fail engine_library.Error.Invalid { message: "unsupported character in a database path" } }
+    }
+    "\"${std.text.replace(std.text.replace(path, "\\", "\\\\"), "\"", "\\\"")}\""
+}
+
+priv fn snapshot_name() -> str needs { std.sys.Random } fails { engine_library.Error } {
+    let id = try { std.Uuid.v4()? } catch {
+        _ => fail engine_library.Error.Invalid { message: "could not generate a snapshot name" },
+    }
+    id.text()
+}
+
+/// The playlists directly below a parent in their saved order.
+priv fn child_playlists(db: Database, parent_id: i64) -> Vec<engine_library.Playlist>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let columns = query_json(db, "SELECT name FROM pragma_table_info('Playlist') WHERE lower(name)='nextlistid';")?
+    let link = if columns == "[]" { "NULL" } else { "nextListId" }
+    let rows = std.json.decode<Vec<engine_library.Playlist>>(query_json(db, "SELECT id,title,COALESCE(parentListId,0) AS parent_id,
+        $link AS next_id FROM Playlist WHERE COALESCE(parentListId,0)=$parent_id ORDER BY id;")?)?
+    let result = Vec<engine_library.Playlist>.new()
+    for index in chain_order(rows, |row| row.id, |row| row.next_id)? { result.push(rows[index].clone()) }
+    move result
+}
+
+/// A playlist's direct members in their saved order. Some builds write members
+/// with the collection's UUID and the local track ID.
+priv fn playlist_memberships(db: Database, playlist_id: i64) -> Vec<engine_library.Membership>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<engine_library.Membership>>(query_json(db, "SELECT p.id,p.listId AS playlist_id,p.trackId AS origin_track_id,
+        p.databaseUuid AS origin_database_uuid,COALESCE(origin.id,local.id) AS local_track_id,
+        p.nextEntityId AS next_id,
+        p.membershipReference AS membership_reference
+        FROM PlaylistEntity p
+        LEFT JOIN Track origin ON origin.originTrackId=p.trackId AND origin.originDatabaseUuid=p.databaseUuid
+        LEFT JOIN Track local ON local.id=p.trackId
+            AND p.databaseUuid=(SELECT NULLIF(uuid,'') FROM Information ORDER BY id LIMIT 1)
+        WHERE p.listId=$playlist_id ORDER BY p.id;")?)?
+    let result = Vec<engine_library.Membership>.new()
+    for index in chain_order(rows, |row| row.id, |row| row.next_id)? { result.push(rows[index].clone()) }
+    move result
+}
+
+/// The positions of linked rows from each first row to its last.
+priv fn chain_order<T>(rows: Vec<T>, id_of: |T| -> i64, next_of: |T| -> Option<i64>) -> Vec<u64>
+    from { id_of, next_of } fails { engine_library.Error } {
+    let index = Map<i64, u64>.new()
+    let referenced = Set<i64>.new()
+    for i in 0..rows.len() {
+        let id = id_of(rows[i])
+        if id == 0 || index.contains(id) {
+            fail engine_library.Error.Invalid { message: "duplicate or zero ID in playlist chain" }
+        }
+        index.insert(id, i)
+        if next_of(rows[i]) is .Some(next) && next != 0 { referenced.insert(next) }
+    }
+    let seen = Set<i64>.new()
+    let positions = Vec<u64>.new()
+    for i in 0..rows.len() {
+        let cursor = id_of(rows[i])
+        if referenced.contains(cursor) { continue }
+        while cursor != 0 && !seen.contains(cursor) {
+            let .Some(position) = index.lookup(cursor) else { break }
+            positions.push(position)
+            seen.insert(cursor)
+            cursor = next_of(rows[position]).unwrap_or(0)
+        }
+    }
+    if positions.len() != rows.len() { fail engine_library.Error.Invalid { message: "cyclic playlist chain" } }
+    move positions
+}
+
+/// The same database for operations that only the Engine Library package has.
+priv fn library_handle(db: Database) -> engine_library.Database
+    needs { Store, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    engine_library.open_database(db.path, db.writable, Store.program())?
+}

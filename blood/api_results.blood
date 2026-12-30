@@ -36,16 +36,16 @@ priv fn undo_effects(effects: [(str, i64, str)]) -> str {
     "{\"scope\":\"collection\",\"single_record\":true,\"effects\":[${std.text.join(shown, ",")}]}"
 }
 
-priv fn playlist_record(db: engine_library.Database, id: i64) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn playlist_record(db: Database, id: i64) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let .Some(row) = playlist_title(db, id)? else { return "null" }
     "{\"id\":$id,\"title\":${api_string(row.title ?? "")},\"parentListId\":${row.parentId}}"
 }
 
-priv fn track_labels(db: engine_library.Database, ids: Vec<i64>) -> Map<i64, TrackLabel>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn track_labels(db: Database, ids: Vec<i64>) -> Map<i64, TrackLabel>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let labels = Map<i64, TrackLabel>.new()
-    for row in std.json.decode<Vec<TrackLabel>>(engine_library.query_json(db, "
+    for row in std.json.decode<Vec<TrackLabel>>(query_json(db, "
         SELECT id,COALESCE(title,'') AS title,COALESCE(artist,'') AS artist,COALESCE(filename,'') AS filename
         FROM Track WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)? {
         labels.insert(row.id, row.clone())
@@ -65,8 +65,8 @@ priv fn review_title(label: TrackLabel) -> str {
     label.filename[0..end].clone()
 }
 
-priv fn create_playlist_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+priv fn create_playlist_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let parent = text_parameter(bound, "parent")
     if !parent.trim().is_empty() && playlist_title(db, playlist_selector(db, library, parent)?)?.is_none() {
@@ -81,8 +81,8 @@ priv fn create_playlist_operation(db: engine_library.Database, library: str, bou
     "{\"id\":${json_member(made, "id")},\"title\":${json_member(made, "title")},\"parentListId\":${json_member(made, "parent_id")},\"isFolder\":${json_member(made, "is_folder")}$filled,\"undo_id\":${json_member(made, "undo_id")}}"
 }
 
-priv fn move_playlist_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+priv fn move_playlist_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let to = text_parameter(bound, "to")
     if to.trim().is_empty() { to = "0" }
@@ -95,14 +95,14 @@ priv fn move_playlist_operation(db: engine_library.Database, library: str, bound
 
 /// Reviews or applies one playlist's removal. The token covers what the review
 /// shows, as at the pin.
-priv fn remove_playlist_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+priv fn remove_playlist_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let selector = text_parameter(bound, "identifier")
     let force = flag_parameter(bound, "force")
     let token = text_parameter(bound, "plan_token")
     let id = playlist_selector(db, library, selector)?
-    let rows = std.json.decode<Vec<RemovalFacts>>(engine_library.query_json(db, "
+    let rows = std.json.decode<Vec<RemovalFacts>>(query_json(db, "
         WITH RECURSIVE above(id,title,parent,depth) AS (
             SELECT p.id,p.title,p.parentListId,1 FROM Playlist p WHERE p.id=(SELECT parentListId FROM Playlist WHERE id=$id)
             UNION SELECT p.id,p.title,p.parentListId,a.depth+1 FROM Playlist p JOIN above a ON p.id=a.parent WHERE a.depth<128),
@@ -139,8 +139,8 @@ priv fn remove_playlist_operation(db: engine_library.Database, library: str, bou
 }
 
 /// Adds, removes or moves playlist tracks and reports each requested track.
-priv fn membership_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+priv fn membership_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let moving = bound.name == "playlist.track.move"
     let adding = bound.name == "playlist.track.add"
@@ -203,8 +203,8 @@ priv fn review_value(field: str, raw: str) -> str {
 }
 
 /// Names each track of a batch review. Text transforms also give the artist.
-priv fn named_batch_tracks(db: engine_library.Database, plan: str, with_artist: bool) -> Vec<str>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn named_batch_tracks(db: Database, plan: str, with_artist: bool) -> Vec<str>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let raw = json_member(plan, "tracks")
     let ids = Vec<i64>.new()
     for row in std.json.decode<Vec<TransformTrack>>(raw)? { ids.push(row.track_id) }
@@ -221,8 +221,8 @@ priv fn named_batch_tracks(db: engine_library.Database, plan: str, with_artist: 
     move named
 }
 
-priv fn batch_plan_result(db: engine_library.Database, plan: str, transform: bool) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn batch_plan_result(db: Database, plan: str, transform: bool) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let tracks = named_batch_tracks(db, plan, transform)?
     let changed = json_integer(json_member(plan, "changed_tracks")) ?? 0
     let unresolved = if transform { "" } else { "\"unresolved\":[]," }
@@ -240,8 +240,8 @@ priv fn batch_plan_result(db: engine_library.Database, plan: str, transform: boo
 
 /// Applies shared fields to the selected tracks. Without a reviewed plan it
 /// applies the current one, which the command still guards against changes.
-priv fn batch_update_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+priv fn batch_update_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let selected = text_parameters(bound, "identifiers")
     let expected = text_map_parameter(bound, "expected_revisions")

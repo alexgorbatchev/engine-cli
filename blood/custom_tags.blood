@@ -86,23 +86,23 @@ priv fn empty_tag_state() -> TagState {
 }
 
 /// Opens the store when the library has one. Browsing never creates it.
-priv fn open_tag_store(library: str) -> Option<engine_library.Database>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn open_tag_store(library: str) -> Option<Database>
+    needs { Store, std.sys.Fs }
+    fails { OperationError, engine_library.Error, std.sys.IoError } {
     if !real_directory(std.path.join(library, ".engine-cli"), false)? { return .None }
     let path = tag_store_path(library)
     let .Some(info) = stat_if_present(path)? else { return .None }
     if info.kind != .File { fail read_refusal("tag_store_unavailable", "expected a regular custom-tag database") }
-    .Some(engine_library.open_database(path, false, sqlite_program())?)
+    .Some(open_database(path, false)?)
 }
 
 priv fn read_tag_store(library: str) -> TagStore
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Fs } fails { OperationError } {
     try {
         let .Some(store) = open_tag_store(library)? else {
             return TagStore { present: false, version: TAG_STORE_VERSION, raw: "", state: empty_tag_state() }
         }
-        let raw = std.json.decode<Vec<DataRow>>(engine_library.query_json(store, "SELECT $TAG_SNAPSHOT AS data;")?)?[0].data.clone()
+        let raw = std.json.decode<Vec<DataRow>>(query_json(store, "SELECT $TAG_SNAPSHOT AS data;")?)?[0].data.clone()
         let saved = std.json.decode<StoredTags>(raw)?
         let version = saved.version ?? 0
         if version < 1 || version > TAG_STORE_VERSION {
@@ -139,10 +139,10 @@ priv fn tag_origin_key(id: i64, uuid: str) -> str { "$id:$uuid" }
 priv fn assignment_origin(row: TagAssignment) -> str { tag_origin_key(row.origin_track_id, row.origin_uuid) }
 
 priv fn tag_collection_tracks(library: str) -> Vec<ColorTrackOrigin>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let db = open_collection(library, false)?
-    std.json.decode<Vec<ColorTrackOrigin>>(engine_library.query_json(db,
+    std.json.decode<Vec<ColorTrackOrigin>>(query_json(db,
         "SELECT id, originDatabaseUuid AS origin_uuid, originTrackId AS origin_track_id FROM Track ORDER BY id;")?)?
 }
 
@@ -193,7 +193,7 @@ priv fn present_taxonomy(state: TagState, present: Set<str>) -> (Vec<TagCategory
 }
 
 priv fn tag_taxonomy(library: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let state = read_tag_store(library)?.state
     let tracks = if state.assignments.is_empty() { Vec<ColorTrackOrigin>.new() } else { tag_collection_tracks(library)? }
@@ -202,7 +202,7 @@ priv fn tag_taxonomy(library: str) -> str
 }
 
 priv fn tag_collection(library: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let state = read_tag_store(library)?.state
     let identities = tag_collection_tracks(library)?
@@ -224,14 +224,14 @@ priv fn tag_collection(library: str) -> str
 }
 
 priv fn select_tag_tracks(library: str, args: Vec<str>) -> Vec<ColorTrackOrigin>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let db = open_collection(library, false)?
     let selectors = membership_track_selectors(db, library, args)?
     let requested = engine_library.sql_text(std.json.encode(selectors))
     // A stored path resolves to the first matching local row. Different local
     // rows may share the same origin and still count separately in a selection.
-    let raw = engine_library.query_json(db, "SELECT t.id,
+    let raw = query_json(db, "SELECT t.id,
         COALESCE(t.originDatabaseUuid, '') AS origin_uuid, COALESCE(t.originTrackId, 0) AS origin_track_id
         FROM json_each($requested) s JOIN Track t ON t.id=COALESCE(json_extract(s.value,'$.id'),
             (SELECT id FROM Track WHERE path=json_extract(s.value,'$.path') ORDER BY id LIMIT 1))
@@ -259,7 +259,7 @@ priv fn held_tag_values(state: TagState, track: ColorTrackOrigin) -> Vec<str> {
 }
 
 priv fn inspect_track_tags(library: str, selector: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let track = select_tag_tracks(library, [selector.clone()].to_vec())?[0].clone()
     let state = read_tag_store(library)?.state
@@ -267,7 +267,7 @@ priv fn inspect_track_tags(library: str, selector: str) -> str
 }
 
 priv fn inspect_batch_tags(library: str, selectors: Vec<str>) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let tracks = select_tag_tracks(library, selectors)?
     let state = read_tag_store(library)?.state

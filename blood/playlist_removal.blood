@@ -179,20 +179,20 @@ priv fn removed_structure(state: StructureState, target: PlaylistNode) -> Struct
     StructureState { playlists: move nodes, smartlists: move saved, members: "[]" }
 }
 
-priv fn plan_removal(db: engine_library.Database, library: str, subject: str) -> RemovalPlan
-    needs { std.sys.Process, std.sys.Fs }
+priv fn plan_removal(db: Database, library: str, subject: str) -> RemovalPlan
+    needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
     require_repair_clear(library)?
     let id = playlist_selector(db, library, subject)?
     let has_smartlists = smartlist_schema(db)?
-    if engine_library.query_json(db, "SELECT 1 AS supported WHERE ${removal_schema(has_smartlists)};")? == "[]" {
+    if query_json(db, "SELECT 1 AS supported WHERE ${removal_schema(has_smartlists)};")? == "[]" {
         fail structure_error("Playlist removal cannot restore every column in this database schema. Use the released CLI.")
     }
     let removed = "SELECT id FROM removed"
     let state = structure_sql(has_smartlists, id, "listId IN ($removed)")
     let invalid_links = external_membership_link(removed)
     let invalid_values = unsupported_removal_values(removed, has_smartlists)
-    let read = engine_library.query_json(db, "WITH RECURSIVE removed(id) AS (
+    let read = query_json(db, "WITH RECURSIVE removed(id) AS (
         SELECT $id UNION SELECT p.id FROM Playlist p JOIN removed r ON p.parentListId=r.id
     )
     SELECT uuid,$state AS state,$invalid_links AS cross_membership_link,$invalid_values AS unsupported_values,
@@ -334,9 +334,9 @@ priv fn removal_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fails 
     std.text.join(statements, "\n")
 }
 
-priv fn remove_playlist(db: engine_library.Database, library: str, subject: str, force: bool, dry_run: bool,
+priv fn remove_playlist(db: Database, library: str, subject: str, force: bool, dry_run: bool,
     no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
     if !dry_run { require_desktop_closed(DesktopProbe.status())? }
     let plan = plan_removal(db, library, subject)?
@@ -377,7 +377,7 @@ priv fn remove_playlist(db: engine_library.Database, library: str, subject: str,
     require_desktop_closed(DesktopProbe.status())?
     let path = structure_receipt_path(history, token)
     write_history_file(path, std.json.encode(receipt))?
-    try { engine_library.transaction(writer, sql)? } catch {
+    try { transaction(writer, sql)? } catch {
         error => {
             if structure_receipt_state(db, history, receipt)? == "unchanged" {
                 std.sys.Fs.remove(path)?

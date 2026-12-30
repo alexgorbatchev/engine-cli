@@ -160,8 +160,8 @@ priv fn batch_requested(field: Field) -> str fails { std.json.Bad } {
     batch_text(std.json.decode<str>(field.encoded)?)
 }
 
-priv fn batch_review(db: engine_library.Database, library: str, args: Vec<str>, intent: BatchIntent) -> BatchReview
-    needs { std.sys.Process, std.sys.Fs }
+priv fn batch_review(db: Database, library: str, args: Vec<str>, intent: BatchIntent) -> BatchReview
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let update = intent.transform is .Update
     let compiled: Option<BatchRegex> = if intent.transform is .Regex { find, replacement, match_case } {
@@ -191,7 +191,7 @@ priv fn batch_review(db: engine_library.Database, library: str, args: Vec<str>, 
     let selectors = membership_track_selectors(db, library, normalized)?
     let selection = batch_select(selectors, columns, ref_positions)
     let layout = batch_layout()
-    let results = std.json.decode<Vec<BatchRead>>(engine_library.query_json(db, "
+    let results = std.json.decode<Vec<BatchRead>>(query_json(db, "
         SELECT uuid, $layout AS layout, CASE $layout WHEN 1 THEN 'i'||strftime('%s')
           ELSE 't'||hex(strftime('%Y-%m-%dT%H:%M:%fZ')) END AS stamp,
           ($selection) AS rows FROM Information WHERE id=1;")?)?

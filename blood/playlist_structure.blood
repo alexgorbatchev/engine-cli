@@ -66,9 +66,9 @@ priv fn structure_sql(has_smartlists: bool, id: i64, member_filter: str = "") ->
         FROM Playlist ORDER BY id))), 'smartlists',json($saved), 'members',$membership)"
 }
 
-priv fn smartlist_schema(db: engine_library.Database) -> bool
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let exists = engine_library.query_json(db, "SELECT type AS data FROM sqlite_schema WHERE lower(name)='smartlist';")?
+priv fn smartlist_schema(db: Database) -> bool
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let exists = query_json(db, "SELECT type AS data FROM sqlite_schema WHERE lower(name)='smartlist';")?
     if exists == "[]" { return false }
     if std.json.decode<Vec<DataRow>>(exists)?[0].data != "table" {
         fail OperationError { message: "Unsupported Smartlist schema. Use the released CLI." }
@@ -419,8 +419,8 @@ priv fn read_structure_receipt(path: str, token: str) -> StructureReceipt
     move receipt
 }
 
-priv fn structure_receipt_state(db: engine_library.Database, history: str, receipt: StructureReceipt) -> str
-    needs { std.sys.Process, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+priv fn structure_receipt_state(db: Database, history: str, receipt: StructureReceipt) -> str
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     if receipt.has_smartlists != smartlist_schema(db)? { return "conflict" }
     let marker = undo_marker(history, receipt.history_id)
     let reversing = if receipt.operation == "playlist.rm" {
@@ -430,18 +430,18 @@ priv fn structure_receipt_state(db: engine_library.Database, history: str, recei
         } else { false }
     } else { std.sys.Fs.exists(marker)? }
     let applied = structure_revision(receipt, receipt.after)
-    if engine_library.query_json(db, "SELECT 1 AS present WHERE $applied;")? != "[]" {
+    if query_json(db, "SELECT 1 AS present WHERE $applied;")? != "[]" {
         return if reversing { "undo_pending" } else { "applied" }
     }
     let unchanged = structure_revision(receipt, receipt.before)
-    if engine_library.query_json(db, "SELECT 1 AS present WHERE $unchanged;")? != "[]" {
+    if query_json(db, "SELECT 1 AS present WHERE $unchanged;")? != "[]" {
         return if reversing { "undone" } else { "unchanged" }
     }
     "conflict"
 }
 
-priv fn undo_structure(db: engine_library.Database, library: str, history: str, receipt: StructureReceipt, dry_run: bool, no_backup: bool, json: bool)
-    -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+priv fn undo_structure(db: Database, library: str, history: str, receipt: StructureReceipt, dry_run: bool, no_backup: bool, json: bool)
+    -> str needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let token = receipt.history_id
     let removing = receipt.operation == "playlist.rm"
@@ -465,7 +465,7 @@ priv fn undo_structure(db: engine_library.Database, library: str, history: str, 
     let writer = open_collection(library, true)?
     require_desktop_closed(DesktopProbe.status())?
     if !retry { write_history_file(undo_marker(history, token), "undo started\n")? }
-    engine_library.transaction(writer, sql)?
+    transaction(writer, sql)?
     undo_success(token, json)
 }
 
@@ -479,9 +479,9 @@ priv struct StructureRequest {
     tracks: Vec<str> = []
 }
 
-priv fn edit_structure(db: engine_library.Database, library: str, request: StructureRequest,
+priv fn edit_structure(db: Database, library: str, request: StructureRequest,
     no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
     let operation = if request.creating { "playlist.create" } else { "playlist.move" }
@@ -500,7 +500,7 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
     let last_id = if request.creating {
         "MAX(COALESCE((SELECT max(id) FROM Playlist),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='Playlist'),0))"
     } else { "0" }
-    let rows = std.json.decode<Vec<StructureRead>>(engine_library.query_json(db,
+    let rows = std.json.decode<Vec<StructureRead>>(query_json(db,
         "SELECT uuid,${structure_sql(has_smartlists, target)} AS state,$last_id AS last_id,
             CURRENT_TIMESTAMP AS moved_at FROM Information WHERE id=1;")?)?
     let .Some(read) = rows.get_cloned(0) else { fail structure_error("The collection has no Engine database UUID") }
@@ -522,7 +522,7 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
         let selectors = membership_track_selectors(db, library, request.tracks)?
         let selected = membership_track_rows(db, membership_tracks_sql(selectors), selectors.len())?
         for track in selected { if !added.contains(track.id) { added.push(track.id) } }
-        let highest = std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "SELECT $LAST_MEMBER AS highest;")?)?[0].highest
+        let highest = std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT $LAST_MEMBER AS highest;")?)?[0].highest
         next.members = created_members(id, selected, highest)?
     }
     let token = ""
@@ -535,7 +535,7 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
         let writer = open_collection(library, true)?
         require_desktop_closed(DesktopProbe.status())?
         write_history_file(structure_receipt_path(history, token), std.json.encode(receipt))?
-        engine_library.transaction(writer, sql)?
+        transaction(writer, sql)?
     }
     if json {
         let folder = if request.creating { ",\"is_folder\":${request.folder}" } else { "" }

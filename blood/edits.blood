@@ -106,18 +106,18 @@ priv fn identity_expression(playlist: bool) -> str {
     if playlist { "json_array(parentListId,isPersisted)" } else { "json_array(originTrackId,originDatabaseUuid)" }
 }
 
-priv fn database_identity(db: engine_library.Database) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let rows = std.json.decode<Vec<LibraryIdentity>>(engine_library.query_json(db, "SELECT uuid FROM Information WHERE id=1;")?)?
+priv fn database_identity(db: Database) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let rows = std.json.decode<Vec<LibraryIdentity>>(query_json(db, "SELECT uuid FROM Information WHERE id=1;")?)?
     if rows.is_empty() || rows[0].uuid.is_empty() {
         fail OperationError { message: "The collection has no Engine database UUID" }
     }
     rows[0].uuid.clone()
 }
 
-priv fn read_field(db: engine_library.Database, playlist: bool, id: i64, expression: str) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let rows = std.json.decode<Vec<DataRow>>(engine_library.query_json(db,
+priv fn read_field(db: Database, playlist: bool, id: i64, expression: str) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let rows = std.json.decode<Vec<DataRow>>(query_json(db,
         "SELECT $expression AS data FROM ${table_name(playlist)} WHERE id=$id;")?)?
     if rows.is_empty() { fail OperationError { message: "No ${std.text.ascii_lower_str(table_name(playlist))} with ID $id" } }
     rows[0].data.clone()
@@ -192,9 +192,9 @@ priv fn write_edit_status(path: str, content: str) needs { std.sys.Fs } fails { 
     std.sys.AtomicFile.commit_durable(move file, .Stable)?
 }
 
-priv fn snapshot_edit(db: engine_library.Database, library: str, token: str, include_colors: bool = false)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
-    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+priv fn snapshot_edit(db: Database, library: str, token: str, include_colors: bool = false)
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
     let backup = storage(library, "backups", true)?.unwrap_or("")
     let stage = std.path.join(backup, ".blood-$token")
@@ -205,14 +205,13 @@ priv fn snapshot_edit(db: engine_library.Database, library: str, token: str, inc
         let collection = std.path.join(library, "Database2")
         let staged_collection = std.path.join(stage, "Database2")
         std.sys.Fs.create_dir_mode(staged_collection, 0o700)?
-        engine_library.snapshot(db, std.path.join(staged_collection, "m.db"))?
+        snapshot_database(db.path, std.path.join(staged_collection, "m.db"))?
         snapshot_side_databases(collection, staged_collection, true)?
         snapshot_side_databases(library, stage, false)?
         if include_colors {
             let directory = std.path.join(stage, ".engine-cli")
             std.sys.Fs.create_dir_mode(directory, 0o700)?
-            let colors = engine_library.open_database(color_store_path(library), false, sqlite_program())?
-            engine_library.snapshot(colors, std.path.join(directory, "colors.db"))?
+            snapshot_database(color_store_path(library), std.path.join(directory, "colors.db"))?
             sync_directory(directory)?
         }
         require_desktop_closed(DesktopProbe.status())?
@@ -227,18 +226,25 @@ priv fn snapshot_edit(db: engine_library.Database, library: str, token: str, inc
 }
 
 priv fn snapshot_side_databases(source: str, destination: str, skip_main: bool)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
-    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let sqlite = std.sys.Env.var("ENGINE_CLI_SQLITE") ?? "sqlite3"
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, OperationError } {
     for child in std.sys.Fs.list(source)? {
         if !child.name.ends_with(".db") || (skip_main && child.name == "m.db") { continue }
         if child.kind == .Dir { continue }
         require_desktop_closed(DesktopProbe.status())?
-        let path = std.path.join(source, child.name)
-        let db = engine_library.open_database(path, false, sqlite)?
-        engine_library.snapshot(db, std.path.join(destination, child.name))?
+        snapshot_database(std.path.join(source, child.name), std.path.join(destination, child.name))?
     }
     sync_directory(destination)?
+}
+
+/// Makes the names in folders of one drive durable, in order. The last flush
+/// also empties the drive's cache, so the earlier ones need not.
+priv fn sync_folders(paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..paths.len() {
+        let directory = std.sys.Fs.open(paths[i], .Read)?
+        defer std.sys.Fs.close_quiet(move directory)
+        std.sys.Fs.sync(directory, if i + 1 == paths.len() { .Stable } else { .Ordered })?
+    }
 }
 
 priv fn sync_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -259,8 +265,8 @@ priv fn condition(edit: Edit, fields: Vec<Field>) -> str {
     std.text.join(parts, " AND ")
 }
 
-priv fn guarded_edit(db: engine_library.Database, edit: Edit, reverse: bool, unchanged: str = "1")
-    needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+priv fn guarded_edit(db: Database, edit: Edit, reverse: bool, unchanged: str = "1")
+    needs { Store, std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let expected = if reverse { edit.after } else { edit.before }
     let desired = if reverse { edit.before } else { edit.after }
     let where_clause = condition(edit, expected)
@@ -282,7 +288,7 @@ priv fn guarded_edit(db: engine_library.Database, edit: Edit, reverse: bool, unc
     let uuid = engine_library.sql_text(edit.library_uuid)
     let guard = smartlist_guard(db, edit.playlist)?
     require_desktop_closed(DesktopProbe.status())?
-    engine_library.transaction(db, "
+    transaction(db, "
         CREATE TEMP TABLE blood_edit_check (ok INTEGER CHECK(ok=1) NOT NULL);
         INSERT INTO blood_edit_check SELECT ($guard) AND ($unchanged)
             AND EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=$uuid)
@@ -295,13 +301,13 @@ priv fn edit_refused(message: str) -> bool { message.contains("CHECK constraint 
 
 // Renames also rewrite Smartlist paths in the released CLI. Until that operation
 // is available, refuse a database with Smartlists even if none appear affected.
-priv fn smartlist_guard(db: engine_library.Database, playlist: bool) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+priv fn smartlist_guard(db: Database, playlist: bool) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     if !playlist { return "1" }
     let absent = "NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='smartlist')"
-    if engine_library.query_json(db, "SELECT 1 AS present WHERE $absent;")? != "[]" { return absent }
+    if query_json(db, "SELECT 1 AS present WHERE $absent;")? != "[]" { return absent }
     let empty = "NOT EXISTS(SELECT 1 FROM Smartlist)"
-    if engine_library.query_json(db, "SELECT 1 AS empty WHERE $empty;")? == "[]" {
+    if query_json(db, "SELECT 1 AS empty WHERE $empty;")? == "[]" {
         fail OperationError { message: "This library has Smartlists. Use the released CLI to rename this playlist safely." }
     }
     empty
@@ -309,9 +315,9 @@ priv fn smartlist_guard(db: engine_library.Database, playlist: bool) -> str
 
 /// With `expected`, the edit applies only while the track still has that
 /// metadata revision.
-priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id: i64, requested: Vec<Field>, no_backup: bool,
+priv fn apply_edit(db: Database, library: str, playlist: bool, id: i64, requested: Vec<Field>, no_backup: bool,
         expected: str = "") -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
     let history = storage(library, "blood-history", true)?.unwrap_or("")
@@ -366,8 +372,8 @@ priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id
     token
 }
 
-priv fn rename_playlist(db: engine_library.Database, library: str, id: i64, raw_title: str, no_backup: bool, json: bool) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+priv fn rename_playlist(db: Database, library: str, id: i64, raw_title: str, no_backup: bool, json: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let title = raw_title.trim()
     if title.is_empty() { fail OperationError { message: "Playlist title must not be empty" } }
@@ -377,8 +383,8 @@ priv fn rename_playlist(db: engine_library.Database, library: str, id: i64, raw_
     "Renamed playlist to ${std.json.encode(title)}.${undo_hint(token)}"
 }
 
-priv fn update_track(db: engine_library.Database, library: str, id: i64, fields: Vec<Field>, no_backup: bool, json: bool, expected: str = "") -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+priv fn update_track(db: Database, library: str, id: i64, fields: Vec<Field>, no_backup: bool, json: bool, expected: str = "") -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let token = apply_edit(db, library, false, id, fields, no_backup, expected)?
     if json { return "{\"track_id\":$id,\"undo_id\":${std.json.encode(token)}}" }
@@ -421,24 +427,24 @@ priv fn read_receipt(history: str, token: str) -> Edit
     move edit
 }
 
-priv fn receipt_state(db: engine_library.Database, history: str, edit: Edit) -> str
-    needs { std.sys.Process, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+priv fn receipt_state(db: Database, history: str, edit: Edit) -> str
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     if edit.library_uuid != database_identity(db)? { return "conflict" }
     let table = table_name(edit.playlist)
     let after = condition(edit, edit.after)
     let before = condition(edit, edit.before)
     let reversing = std.sys.Fs.exists(undo_marker(history, edit.history_id))?
-    if engine_library.query_json(db, "SELECT 1 AS present FROM $table WHERE $after;")? != "[]" {
+    if query_json(db, "SELECT 1 AS present FROM $table WHERE $after;")? != "[]" {
         return if reversing { "undo_pending" } else { "applied" }
     }
-    if engine_library.query_json(db, "SELECT 1 AS present FROM $table WHERE $before;")? != "[]" {
+    if query_json(db, "SELECT 1 AS present FROM $table WHERE $before;")? != "[]" {
         return if reversing { "undone" } else { "unchanged" }
     }
     "conflict"
 }
 
-priv fn history_list(db: engine_library.Database, library: str, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+priv fn history_list(db: Database, library: str, json: bool) -> str
+    needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
     let rows = Vec<str>.new()
     let lines = Vec<str>.new()
@@ -537,8 +543,8 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
     if json { "[${std.text.join(rows, ",")}]" } else if lines.is_empty() { "No recorded Blood edits." } else { std.text.join(lines, "\n") }
 }
 
-priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Signals, DesktopProbe }
+priv fn undo(db: Database, library: str, token: str, dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError, PublicationWaitCancelled } {
     let .Some(history) = storage(library, "blood-history", false)? else {
         fail OperationError { message: "No recorded Blood edits for this library" }

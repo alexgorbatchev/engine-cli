@@ -22,18 +22,18 @@ test "an overview keeps the smaller count and damaged ones are refused" {
 }
 
 test "overviews and analysis states tell what is saved for each track" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-saved-analysis")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = engine_library.create(temp.join("Database2/m.db")?)?
-        for name in ["a", "b", "c"] { let _ = engine_library.insert_track(db, "$name.wav", "$name.wav", .Some(name.clone()))? }
+        let db = created(temp.join("Database2/m.db")?)?
+        for name in ["a", "b", "c"] { let _ = engine_library.insert_track(native(db)?, "$name.wav", "$name.wav", .Some(name.clone()))? }
         let anchors: Vec<djtools.BeatAnchor> = [djtools.BeatAnchor { sample: 0.0, beat: 0, beats_until_next: 100 }, djtools.BeatAnchor { sample: 4800000.0, beat: 100, beats_until_next: 0 }]
         let grid = std.enc.hex_str(djtools.encode_beat_data(djtools.new_beat_data(48000.0, 9600000.0, anchors[..])?)?[..])
         let entries: Vec<u8> = [10, 20, 30]
         let overview = std.enc.hex_str(overview_blob(1, 1, entries)?[..])
-        engine_library.transaction(db, "
+        transaction(db, "
             INSERT OR REPLACE INTO PerformanceData(trackId,beatData,overviewWaveFormData) VALUES(1,x'$grid',x'$overview'),(2,x'0000000901',x'0000000901');
             DELETE FROM PerformanceData WHERE trackId=3;
             UPDATE Track SET bpmAnalyzed=120.5,key=0,isBeatGridLocked=1 WHERE id=1; UPDATE Track SET bpmAnalyzed=0,key=-1 WHERE id=2;
@@ -48,12 +48,12 @@ test "overviews and analysis states tell what is saved for each track" {
         assert observe_api_read(root, .CollectionAnalysis)?.starts_with("[$first,$second,{\"track_id\":3,")
         assert observe_api_read(root, .PlaylistAnalysis { playlist: 1 })? == "[$second,$first]"
         assert observe_api_read(root, .PlaylistAnalysis { playlist: 2 })? == "[]"
-        engine_library.transaction(db, "UPDATE PlaylistEntity SET nextEntityId=2 WHERE id=1;")?
+        transaction(db, "UPDATE PlaylistEntity SET nextEntityId=2 WHERE id=1;")?
         for (playlist, code) in [(0i64, "invalid_parameters"), (9, "not_found"), (1, "playlist_membership_order_invalid")] {
             let failed: Result<str, str> = try { .Ok(observe_api_read(root, .PlaylistAnalysis { playlist })?) } catch { OperationError { message } => .Err(move message), error => fail error }
             assert failed is .Err(message) && coded_failure(message) is .Some(reason) && reason.code == code
         }
-        engine_library.transaction(db, "DROP TABLE PerformanceData;")?
+        transaction(db, "DROP TABLE PerformanceData;")?
         assert observe_api_read(root, .CollectionAnalysis)?.starts_with("[${std.text.replace(first, "\"grid\":true", "\"grid\":false")},")
     }
 }

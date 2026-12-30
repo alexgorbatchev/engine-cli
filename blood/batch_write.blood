@@ -84,8 +84,8 @@ priv fn batch_receipt_guard(edit: BatchReceipt, after: bool) -> str {
     "(${std.text.join(clauses, " AND ")})"
 }
 
-priv fn batch_write(db: engine_library.Database, edit: BatchReceipt, layout: i64, before: str, reversing: bool)
-    needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, OperationError, std.Malformed } {
+priv fn batch_write(db: Database, edit: BatchReceipt, layout: i64, before: str, reversing: bool)
+    needs { Store, std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, OperationError, std.Malformed } {
     let sql = std.text.Builder.new()
     sql.push_str("CREATE TEMP TABLE blood_batch_check (ok INTEGER NOT NULL CHECK(ok=1));
         INSERT INTO blood_batch_check VALUES (($before) AND ${batch_layout()}=$layout);
@@ -117,7 +117,7 @@ priv fn batch_write(db: engine_library.Database, edit: BatchReceipt, layout: i64
     let after = batch_receipt_guard(edit, !reversing)
     sql.push_str("INSERT INTO blood_batch_check VALUES ($after);")
     require_desktop_closed(DesktopProbe.status())?
-    engine_library.transaction(db, sql.finish())?
+    transaction(db, sql.finish())?
 }
 
 priv fn batch_result(ids: Vec<i64>, count: u64, id: str, json: bool, mode: cli_command_kit.Mode) -> str {
@@ -135,8 +135,8 @@ priv fn batch_result(ids: Vec<i64>, count: u64, id: str, json: bool, mode: cli_c
 }
 
 /// Checks the revisions a client read for its whole selection.
-priv fn batch_revision_guard(db: engine_library.Database, review: BatchReview, expected: Option<Map<i64, str>>) -> str
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn batch_revision_guard(db: Database, review: BatchReview, expected: Option<Map<i64, str>>) -> str
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let .Some(revisions) = expected else { return "1" }
     let selected = for row in review.tracks {
         if !revisions.contains(row.id) { break false }
@@ -145,10 +145,10 @@ priv fn batch_revision_guard(db: engine_library.Database, review: BatchReview, e
     require_track_revisions(db, revisions)?
 }
 
-priv fn edit_batch(db: engine_library.Database, library: str, args: Vec<str>, intent: BatchIntent,
+priv fn edit_batch(db: Database, library: str, args: Vec<str>, intent: BatchIntent,
         dry_run: bool, token: str, no_backup: bool, json: bool, mode: cli_command_kit.Mode,
         expected: Option<Map<i64, str>> = .None) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let first = batch_review(db, library, args, intent)?
     let _ = batch_revision_guard(db, first, expected)?
@@ -222,13 +222,13 @@ priv fn batch_recovery_error(id: str) -> OperationError {
     OperationError { message: "batch_recovery_required: Inspect metadata batch $id with library undo $id --dry-run." }
 }
 
-priv fn batch_receipt_state(db: engine_library.Database, history: str, edit: BatchReceipt) -> str
-    needs { std.sys.Process, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn batch_receipt_state(db: Database, history: str, edit: BatchReceipt) -> str
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let apply_status = batch_apply_status(history, edit.history_id)?
     if apply_status == "rolled back\n" { return "unchanged" }
     let after = batch_receipt_guard(edit, true)
     let before = batch_receipt_guard(edit, false)
-    let rows = std.json.decode<Vec<DataRow>>(engine_library.query_json(db,
+    let rows = std.json.decode<Vec<DataRow>>(query_json(db,
         "SELECT CASE WHEN $after THEN 'after' WHEN $before THEN 'before' ELSE 'conflict' END AS data;")?)?
     let state = rows[0].data
     let undo_status = batch_undo_status(history, edit.history_id)?
@@ -241,12 +241,12 @@ priv fn batch_receipt_state(db: engine_library.Database, history: str, edit: Bat
     "conflict"
 }
 
-priv fn undo_batch(db: engine_library.Database, library: str, history: str, edit: BatchReceipt,
+priv fn undo_batch(db: Database, library: str, history: str, edit: BatchReceipt,
         dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let id = edit.history_id
-    let rows = std.json.decode<Vec<DataRow>>(engine_library.query_json(db, "SELECT CAST(${batch_layout()} AS TEXT) AS data;")?)?
+    let rows = std.json.decode<Vec<DataRow>>(query_json(db, "SELECT CAST(${batch_layout()} AS TEXT) AS data;")?)?
     let layout: i64 = if rows[0].data == "1" { 1 } else if rows[0].data == "0" { 0 } else { -1 }
     if dry_run {
         let state = batch_receipt_state(db, history, edit)?

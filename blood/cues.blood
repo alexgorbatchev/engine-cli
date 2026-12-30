@@ -40,14 +40,14 @@ priv struct SavedCues {
     loops: Vec<SavedLoop>
 }
 
-priv fn has_performance_table(db: engine_library.Database) -> bool
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    engine_library.query_json(db,
+priv fn has_performance_table(db: Database) -> bool
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    query_json(db,
         "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='PerformanceData';")? != "[]"
 }
 
-priv fn cue_storage(db: engine_library.Database, id: i64, has_table: bool, write_check: bool = false) -> CueStorage
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn cue_storage(db: Database, id: i64, has_table: bool, write_check: bool = false) -> CueStorage
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let columns = if has_table {
         "(p.trackId IS NOT NULL) AS has_row,
         CASE WHEN p.beatData IS NOT NULL THEN hex(p.beatData) END AS beat,
@@ -58,7 +58,7 @@ priv fn cue_storage(db: engine_library.Database, id: i64, has_table: bool, write
     let join = if has_table { "LEFT JOIN PerformanceData p ON p.trackId=t.id" } else { "" }
     let other = if write_check { cue_other_columns() } else { "NULL" }
     let valid = if write_check { cue_column_types() } else { "1" }
-    let rows = std.json.decode<Vec<CueStorage>>(engine_library.query_json(db, "
+    let rows = std.json.decode<Vec<CueStorage>>(query_json(db, "
         SELECT t.originDatabaseUuid AS origin,t.originTrackId AS origin_id,
             COALESCE(t.path,'') AS path,COALESCE(t.filename,'') AS filename, $columns, $other AS other
         FROM Track t $join WHERE t.id=$id AND ($valid);")?)?
@@ -113,8 +113,8 @@ priv fn marker_display_name(name: str) -> str {
     escaped[1..escaped.len - 1].clone()
 }
 
-priv fn inspect_cues(db: engine_library.Database, id: i64, json: bool) -> str
-    needs { std.sys.Process }
+priv fn inspect_cues(db: Database, id: i64, json: bool) -> str
+    needs { Store }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     let row = cue_storage(db, id, has_performance_table(db)?)?
     let revision: Option<str> = if (row.beat ?? "").is_empty() { .None } else { .Some(cue_revision(id, row)?) }

@@ -43,8 +43,8 @@ priv fn analysis_other_performance() -> str {
     "json_array(hex(p.quickCues),typeof(p.quickCues),hex(p.loops),typeof(p.loops),${cue_other_columns()})"
 }
 
-priv fn read_analysis_track(db: engine_library.Database, id: i64, performance_table: bool) -> TrackAnalysisSaved
-    needs { std.sys.Process }
+priv fn read_analysis_track(db: Database, id: i64, performance_table: bool) -> TrackAnalysisSaved
+    needs { Store }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let join = if performance_table { "LEFT JOIN PerformanceData p ON p.trackId=t.id" } else { "" }
     let columns = if performance_table {
@@ -56,7 +56,7 @@ priv fn read_analysis_track(db: engine_library.Database, id: i64, performance_ta
     let check = if performance_table {
         "typeof(p.beatData) IN ('null','blob') AND typeof(p.trackData) IN ('null','blob')"
     } else { "1" }
-    let rows = std.json.decode<Vec<TrackAnalysisRow>>(engine_library.query_json(db, "
+    let rows = std.json.decode<Vec<TrackAnalysisRow>>(query_json(db, "
         SELECT ${grid_bpm_value("t.bpm")} AS bpm,${grid_bpm_value("t.bpmAnalyzed")} AS analyzed,
             t.key AS key,t.isBeatGridLocked AS locked,COALESCE(t.title,'') AS title,
             COALESCE(t.filename,'') AS filename,COALESCE(t.path,'') AS path,${analysis_track_identity()} AS identity,
@@ -141,12 +141,12 @@ priv fn analysis_checked_mutation(statement: str, timestamp: str) -> str {
         total_changes()-(SELECT preimage FROM blood_analysis_changes)=1+($timestamp);"
 }
 
-priv fn analysis_write_transaction(db: engine_library.Database, sql: str, performance: bool)
-    needs { std.sys.Process, DesktopProbe }
+priv fn analysis_write_transaction(db: Database, sql: str, performance: bool)
+    needs { Store, std.sys.Process, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError } {
     let schema = if performance { "INSERT INTO blood_analysis_check VALUES ((${cue_schema()}));" } else { "" }
     require_desktop_closed(DesktopProbe.status())?
-    engine_library.transaction(db, "
+    transaction(db, "
         CREATE TEMP TABLE blood_analysis_check(ok INTEGER NOT NULL CHECK(ok=1));
         CREATE TEMP TABLE blood_analysis_changes AS SELECT total_changes() AS preimage;
         $schema
@@ -175,15 +175,15 @@ priv fn read_analysis_receipt(path: str, token: str) -> TrackAnalysisReceipt
     move receipt
 }
 
-priv fn analysis_receipt_state(db: engine_library.Database, history: str, receipt: TrackAnalysisReceipt) -> str
-    needs { std.sys.Process, std.sys.Fs }
+priv fn analysis_receipt_state(db: Database, history: str, receipt: TrackAnalysisReceipt) -> str
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if std.sys.Fs.exists(analysis_fence_path(history))? { return "interrupted" }
     analysis_receipt_state_without_fence(db, history, receipt)?
 }
 
-priv fn analysis_receipt_state_without_fence(db: engine_library.Database, history: str, receipt: TrackAnalysisReceipt) -> str
-    needs { std.sys.Process, std.sys.Fs }
+priv fn analysis_receipt_state_without_fence(db: Database, history: str, receipt: TrackAnalysisReceipt) -> str
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if database_identity(db)? != receipt.library_uuid { return "conflict" }
     if receipt.tracks.is_empty() { return "unchanged" }
@@ -198,9 +198,9 @@ priv fn analysis_receipt_state_without_fence(db: engine_library.Database, histor
     if reversing { "undone" } else { "applied" }
 }
 
-priv fn undo_track_analysis(db: engine_library.Database, library: str, history: str, receipt: TrackAnalysisReceipt,
+priv fn undo_track_analysis(db: Database, library: str, history: str, receipt: TrackAnalysisReceipt,
         dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let token = receipt.history_id.clone()
     if dry_run { return undo_preview(token, analysis_receipt_state(db, history, receipt)?, json) }

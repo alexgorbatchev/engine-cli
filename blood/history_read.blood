@@ -21,7 +21,7 @@ priv fn check_publication_signal(signals: std.sys.SignalWatcher)
 }
 
 priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     match request {
         .Sessions { id } => session_read(library, id, json)?,
@@ -46,7 +46,7 @@ priv fn enrolled_history(library: str) -> Option<str>
 }
 
 priv fn read_with_history(library: str, request: HistoryRead, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let directory = enrolled_history(library)?
     if directory.is_none() {

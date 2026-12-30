@@ -62,8 +62,8 @@ priv fn registration_receipt_path(history: str, token: str) -> str {
     std.path.join(history, "$token.registration.json")
 }
 
-priv fn register_library(db: engine_library.Database, library: str, new_copy: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+priv fn register_library(db: Database, library: str, new_copy: bool, no_backup: bool, json: bool) -> str
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let (registry, token) = save_registration(db, library, new_copy, no_backup)?
     if json { return std.json.encode(registry) }
@@ -73,8 +73,8 @@ priv fn register_library(db: engine_library.Database, library: str, new_copy: bo
 
 /// Registers a library and answers its identity with the history ID, which is
 /// empty when nothing changed.
-priv fn save_registration(db: engine_library.Database, library: str, new_copy: bool, no_backup: bool) -> (RegisteredLibrary, str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+priv fn save_registration(db: Database, library: str, new_copy: bool, no_backup: bool) -> (RegisteredLibrary, str)
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     require_desktop_closed(DesktopProbe.status())?
     require_repair_clear(library)?
@@ -144,8 +144,8 @@ priv fn read_registration_receipt(path: str, token: str) -> RegistrationReceipt
     move receipt
 }
 
-priv fn registration_receipt_state(db: engine_library.Database, library: str, history: str, receipt: RegistrationReceipt) -> str
-    needs { std.sys.Process, std.sys.Fs }
+priv fn registration_receipt_state(db: Database, library: str, history: str, receipt: RegistrationReceipt) -> str
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if database_identity(db)? != receipt.library_uuid { return "conflict" }
     let current = identity_source(identity_path(library))?
@@ -155,9 +155,9 @@ priv fn registration_receipt_state(db: engine_library.Database, library: str, hi
     "conflict"
 }
 
-priv fn undo_registration(db: engine_library.Database, library: str, history: str, receipt: RegistrationReceipt,
+priv fn undo_registration(db: Database, library: str, history: str, receipt: RegistrationReceipt,
     dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let token = receipt.history_id
     require_repair_clear(library)?

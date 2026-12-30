@@ -250,7 +250,7 @@ priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode
 }
 
 priv fn verify_media_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode)
-    -> cli_command_kit.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
+    -> cli_command_kit.Response needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
     let (source, item, minimum) = try { verification_selection(matches, cmd)? } catch {
         OperationError { message } => return tool_failure(mode, message),

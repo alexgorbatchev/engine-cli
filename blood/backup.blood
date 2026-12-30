@@ -122,32 +122,33 @@ priv fn enrolled_companions(library: str) -> Vec<str> needs { std.sys.Fs } fails
     move found
 }
 
-priv fn copy_database(source: str, destination: str, mut copied: CopiedFiles)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env }
-    fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
-    engine_library.snapshot(engine_library.open_database(source, false, sqlite_program())?, destination)?
-    copied.count += 1
-    copied.bytes += std.sys.Fs.lstat(destination)?.len
+/// Copies databases of one folder under their own names.
+priv fn copy_named(source: str, names: Vec<str>, destination: str, mut copied: CopiedFiles)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, engine_library.Error } {
+    snapshot_databases(names.map { name => DatabaseCopy { source: std.path.join(source, name), name: name.clone() } }, destination)?
+    for name in names {
+        copied.count += 1
+        copied.bytes += std.sys.Fs.lstat(std.path.join(destination, name))?.len
+    }
 }
 
 /// Copies the committed state of every database directly in a folder.
 priv fn copy_databases(source: str, destination: str, signals: std.sys.SignalWatcher, mut copied: CopiedFiles)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Signals }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     std.sys.Fs.create_dir_mode(destination, 0o755)?
-    for entry in folder_entries(source)? {
-        if entry.kind == .Dir || !named_database(entry.name) { continue }
-        check_publication_signal(signals)?
-        copy_database(std.path.join(source, entry.name), std.path.join(destination, entry.name), mut copied)?
-    }
-    sync_directory(destination)?
+    let names = Vec<str>.new()
+    for entry in folder_entries(source)? { if entry.kind != .Dir && named_database(entry.name) { names.push(entry.name.clone()) } }
+    check_publication_signal(signals)?
+    copy_named(source, names, destination, mut copied)?
 }
 
 /// Copies the companion stores and records which ones the library has, so that
 /// a restore can tell an absent store from a lost one.
 priv fn copy_companions(library: str, staging: str, signals: std.sys.SignalWatcher, mut copied: CopiedFiles)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Signals }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     let folder = std.path.join(staging, "Companion")
     std.sys.Fs.create_dir_mode(folder, 0o700)?
     let state = std.path.join(library, ".engine-cli")
@@ -158,10 +159,10 @@ priv fn copy_companions(library: str, staging: str, signals: std.sys.SignalWatch
         let lock = hold_publication_lock(state, signals, true, "intake-state.db")?
         defer std.sys.IoChild.abort(move lock)
         names = enrolled_companions(library)?
-        for name in names { copy_database(std.path.join(state, name), std.path.join(folder, name), mut copied)? }
+        copy_named(state, names, folder, mut copied)?
         release_publication_lock(mut lock)?
     } else {
-        for name in names { copy_database(std.path.join(state, name), std.path.join(folder, name), mut copied)? }
+        copy_named(state, names, folder, mut copied)?
     }
     let presence = CompanionPresence { version: 5, tags: .Some(names.contains("tags.db")), imports: .Some(names.contains("imports.db")),
         colors: .Some(names.contains("colors.db")), intake: .Some(names.contains("intake.db")), watch: .Some(names.contains("watch.db")) }
@@ -189,8 +190,8 @@ priv fn copy_artwork(source: str, destination: str, signals: std.sys.SignalWatch
 /// backup, artwork. The folder appears under its name only when complete. Each
 /// database is copied on its own, committed changes included.
 priv fn create_backup(library: str, request: BackupRequest, signals: std.sys.SignalWatcher) -> BackupInfo
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     if label_problem(request.label.trim()) is .Some(problem) { fail OperationError { message: move problem } }
     // SQLite refuses any link in a path, and the library may lie below one.
     let source = std.sys.Fs.resolve(library)?
@@ -244,8 +245,8 @@ priv fn newest_entry(library: str) -> str needs { std.sys.Fs } {
 
 /// The safety copy a write takes before it changes the collection.
 priv fn automatic_backup(library: str, signals: std.sys.SignalWatcher) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     require_desktop_closed(DesktopProbe.status())?
     create_backup(library, BackupRequest { automatic: true }, signals)?.path
 }
@@ -402,8 +403,8 @@ priv fn backup_listing(library: str, folder: str, mode: cli_command_kit.Mode) ->
 
 /// `library backup`: lists the backups of a folder with `--list`, or adds one.
 priv fn backup_command(library: str, request: BackupRequest, listing: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     if listing { return backup_listing(library, request.folder, mode)? }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?

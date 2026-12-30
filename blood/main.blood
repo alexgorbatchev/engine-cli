@@ -393,19 +393,19 @@ priv fn library_path(matches: cli.Matches) -> str needs { std.sys.Env, std.sys.F
     std.sys.Fs.resolve(std.path.join(home, "Music/Engine Library"))?
 }
 
-priv fn open_collection(root: str, writable: bool) -> engine_library.Database
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+priv fn open_collection(root: str, writable: bool) -> Database
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error } {
     let directory = std.path.join(root, "Database2")
     if std.sys.Fs.lstat(directory)?.kind != .Dir {
         fail OperationError { message: "Expected a Database2 directory inside the selected library" }
     }
-    engine_library.open(std.path.join(directory, "m.db"), writable, sqlite_program())?
+    open_engine_database(std.path.join(directory, "m.db"), writable)?
 }
 
 /// Runs one command. A recorded write has its automatic backup already.
 priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = false) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
@@ -677,17 +677,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 } else if matches.spec.command_name(domain) == "ai" {
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "api" {
-                    provide { std.tasks.PoolTasks, NativeDiscovery } { api_serve_command(matches, command)? }
+                    provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc } { api_serve_command(matches, command)? }
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
-                    provide { std.tasks.PoolTasks } { track_analysis_live(matches, command, mode)? }
+                    provide { std.tasks.PoolTasks, std.os.Libc } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
                     inspect_mix_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "retry" {
                     staging_retry_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "import" {
-                    staging_import_live(matches, command)?
+                    provide { std.os.Libc } { staging_import_live(matches, command)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
                     mix_fetch_command(matches, command, mode)?
                 } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
@@ -695,13 +695,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "fetch" {
                     track_fetch_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
-                    verify_media_command(matches, command, mode)?
+                    provide { std.os.Libc, LiveStore(sqlite_program()) } { verify_media_command(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
-                    tag_inspection_command(matches, cli.chosen(matches, command), mode)?
+                    provide { std.os.Libc, LiveStore(sqlite_program()) } { tag_inspection_command(matches, cli.chosen(matches, command), mode)? }
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "duplicate" {
-                    duplicate_command(matches, cli.chosen(matches, command), mode)?
+                    provide { std.os.Libc, LiveStore(sqlite_program()) } { duplicate_command(matches, cli.chosen(matches, command), mode)? }
                 } else {
-                    let result = provide { NativeDiscovery } { run_live(matches, mode)? }
+                    let result = provide { NativeDiscovery, std.os.Libc } { run_live(matches, mode)? }
                     cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
                 }
             },

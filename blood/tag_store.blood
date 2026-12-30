@@ -28,15 +28,15 @@ priv fn tag_upgrade(version: i64) -> str {
 
 /// Applies statements to exactly the store that was read, in one transaction.
 priv fn write_tag_store(library: str, store: TagStore, sql: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError } {
     if sql.is_empty() && (!store.present || store.version == TAG_STORE_VERSION) { return }
     require_desktop_closed(DesktopProbe.status())?
     if !store.present { return create_tag_store(library, sql)? }
-    let db = engine_library.open_database(tag_store_path(library), true, sqlite_program())?
+    let db = open_database(tag_store_path(library), true)?
     let guard = "CREATE TEMP TABLE blood_tag_check(ok INTEGER NOT NULL CHECK(ok=1));
         INSERT INTO temp.blood_tag_check SELECT ($TAG_SNAPSHOT) IS ${engine_library.sql_text(store.raw)};"
-    try { engine_library.transaction(db, "$guard ${tag_upgrade(store.version)} $sql")? } catch {
+    try { transaction(db, "$guard ${tag_upgrade(store.version)} $sql")? } catch {
         engine_library.Error.Sqlite { message } => {
             if read_tag_store(library)?.raw != store.raw { fail tag_stale() }
             fail read_refusal("tag_store_unavailable", message)
@@ -47,8 +47,8 @@ priv fn write_tag_store(library: str, store: TagStore, sql: str)
 
 /// Publishes a complete new store. One that appeared meanwhile wins.
 priv fn create_tag_store(library: str, sql: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, engine_library.Error, std.sys.IoError } {
     let directory = std.path.join(library, ".engine-cli")
     let _ = real_directory(directory, true)?
     let path = tag_store_path(library)
@@ -61,8 +61,8 @@ priv fn create_tag_store(library: str, sql: str)
     let staged = std.path.join(stage, "tags.db")
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 0o600)?
     std.sys.Fs.close_quiet(move file)
-    let db = engine_library.open_database(staged, true, sqlite_program())?
-    engine_library.transaction(db, "$TAG_SCHEMA $sql")?
+    let db = open_database(staged, true)?
+    transaction(db, "$TAG_SCHEMA $sql")?
     let written = std.sys.Fs.open(staged, .Read)?
     defer std.sys.Fs.close_quiet(move written)
     std.sys.Fs.sync(written, .Stable)?

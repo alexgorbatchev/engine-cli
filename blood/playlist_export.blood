@@ -90,11 +90,11 @@ priv fn export_parent(path: str) -> str {
     if parent.is_empty() { "." } else { move parent }
 }
 
-priv fn read_export_source(db: engine_library.Database, playlist: i64) -> ExportSource
-    needs { std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+priv fn read_export_source(db: Database, playlist: i64) -> ExportSource
+    needs { Store } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
     // The title, UUID and origin matches share a single SQLite read snapshot.
     // Unlike browse and reorder, the released file export does not fall back to local IDs.
-    let raw = engine_library.query_json(db, "SELECT ''||json_object(
+    let raw = query_json(db, "SELECT ''||json_object(
         'uuid', i.uuid, 'title', p.title, 'members', json((SELECT json_group_array(json(member)) FROM (
             SELECT json_object('entity_id', e.id, 'next_id', e.nextEntityId, 'origin_id', e.trackId,
                 'origin_uuid', e.databaseUuid, 'track_id', t.id, 'path', t.path, 'title', t.title,
@@ -236,8 +236,8 @@ priv fn encode_export(text: str, encoding: str) -> Vec<u8> fails { OperationErro
     move output
 }
 
-priv fn review_export(db: engine_library.Database, library: str, selector: str, request: ExportRequest) -> ExportReview
-    needs { std.sys.Fs, std.sys.Process }
+priv fn review_export(db: Database, library: str, selector: str, request: ExportRequest) -> ExportReview
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let (options, parent) = normalize_export(request)?
     let playlist = playlist_selector(db, library, selector)?
@@ -348,9 +348,9 @@ priv fn publish_playlist_export(review: ExportReview) needs { std.sys.Fs } fails
     }
 }
 
-priv fn export_playlist(db: engine_library.Database, library: str, selector: str, request: ExportRequest,
+priv fn export_playlist(db: Database, library: str, selector: str, request: ExportRequest,
     dry_run: bool, token: str, as_json: bool) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    needs { Store, std.sys.Fs, std.sys.Env }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let review = review_export(db, library, selector, request)?
     let result = review.result

@@ -100,7 +100,7 @@ priv fn replay_column(mut provenance: Provenance, step: ReplayStep, mut state: C
 
 /// Replays one step on the rows it may have changed.
 priv fn replay_step(mut provenance: Provenance, step: ReplayStep, rows: Vec<u64>, sqlite: str)
-    needs { std.sys.Fs, std.sys.Process } {
+    needs { Store, std.sys.Fs } {
     provenance.position.insert(step.id.clone(), provenance.position.len())
     let keys = Vec<Vec<str>>.new()
     for row in rows { keys.push(provenance.rows[row].key.clone()) }
@@ -154,7 +154,7 @@ priv fn touched_rows(provenance: Provenance, entry: HistoryEntry) -> Vec<u64> {
 /// Starts the provenance of every track the undo's records updated and replays
 /// the history since the oldest of them.
 priv fn trace_provenance(library: str, sqlite: str, entries: Vec<HistoryEntry>, targets: Vec<UndoTarget>, live: str) -> Option<Provenance>
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
     let provenance = Provenance { table: StoredTable { name: "Track", columns: [], keys: [] }, owners: [], rows: [], position: Map<str, u64>.new() }
     let ids = Set<str>.new()
     for target in targets {
@@ -265,7 +265,7 @@ priv fn column_ownership(mut provenance: Provenance, record: str, key: Vec<str>,
 
 /// Replays the plan's own undo of a record, so an older record of the same undo
 /// sees the owners it leaves.
-priv fn replay_planned(mut provenance: Provenance, step: ReplayStep, sqlite: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn replay_planned(mut provenance: Provenance, step: ReplayStep, sqlite: str) needs { Store, std.sys.Fs } {
     let rows = Vec<u64>.new()
     for index in 0..provenance.rows.len() { rows.push(index) }
     replay_step(mut provenance, step, rows, sqlite)

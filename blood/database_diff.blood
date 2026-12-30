@@ -103,13 +103,13 @@ priv fn bookkeeping_column(table: str, column: str) -> bool {
 }
 
 /// The stored tables of a database, or nothing when one has no primary key.
-priv fn stored_tables(db: engine_library.Database) -> Option<Vec<StoredTable>>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn stored_tables(db: Database) -> Option<Vec<StoredTable>>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let tables = Vec<StoredTable>.new()
     for object in database_undo_schema(db)? {
         if object.kind != "table" { continue }
         let table = StoredTable { name: object.name.clone(), columns: [], keys: [] }
-        for column in std.json.decode<Vec<DatabaseUndoColumn>>(engine_library.query_json(db,
+        for column in std.json.decode<Vec<DatabaseUndoColumn>>(query_json(db,
             "SELECT name,pk,hidden FROM pragma_table_xinfo(${engine_library.sql_text(object.name)}) ORDER BY cid;")?)? {
             // Generated columns cannot be written back as stored values.
             if column.hidden != 0 { return .None }
@@ -138,10 +138,10 @@ priv fn row_differs(table: StoredTable) -> str {
 }
 
 priv fn diff_databases(sqlite: str, before: str, after: str) -> DatabaseDiff
-    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    needs { Store, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let diff = DatabaseDiff { wide: true, tables: Map<str, StoredTable>.new(), rows: [] }
-    let old = engine_library.open_database(before, false, sqlite)?
-    let new = engine_library.open_database(after, false, sqlite)?
+    let old = open_database(before, false)?
+    let new = open_database(after, false)?
     if std.json.encode(database_undo_schema(old)?) != std.json.encode(database_undo_schema(new)?) { return move diff }
     let .Some(tables) = stored_tables(new)? else { return move diff }
     diff.wide = false
@@ -178,11 +178,11 @@ priv struct KeyedCells { key: str, cells: str }
 
 /// The current values of rows, by key identity. Absent rows are left out.
 priv fn read_stored_rows(sqlite: str, path: str, table: StoredTable, keys: Vec<Vec<str>>) -> Map<str, Vec<str>>
-    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let found = Map<str, Vec<str>>.new()
     if keys.is_empty() { return move found }
-    let db = engine_library.open_database(path, false, sqlite)?
-    for row in std.json.decode<Vec<KeyedCells>>(engine_library.query_json(db, "SELECT ${cells_sql("t", table.keys)} AS key,${cells_sql("t", table.columns)} AS cells
+    let db = open_database(path, false)?
+    for row in std.json.decode<Vec<KeyedCells>>(query_json(db, "SELECT ${cells_sql("t", table.keys)} AS key,${cells_sql("t", table.columns)} AS cells
         FROM ${fingerprint_identifier(table.name)} t WHERE ${rows_selected("t", table, keys)};")?)? {
         found.insert(key_identity(std.json.decode<Vec<str>>(row.key)?), std.json.decode<Vec<str>>(row.cells)?)
     }
@@ -234,13 +234,13 @@ priv struct RowTitle { id: i64, title: str }
 
 /// Names rows by ID from the first database that has a title for each.
 priv fn row_titles(sqlite: str, table: str, ids: Vec<i64>, databases: Vec<str>) -> Map<i64, str>
-    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let titles = Map<i64, str>.new()
     if ids.is_empty() { return move titles }
     for path in databases {
-        let db = engine_library.open_database(path, false, sqlite)?
-        if engine_library.query_json(db, "SELECT 1 AS present FROM pragma_table_info(${engine_library.sql_text(table)}) WHERE name='title';")? == "[]" { continue }
-        for row in std.json.decode<Vec<RowTitle>>(engine_library.query_json(db, "SELECT id,CAST(COALESCE(title,'') AS TEXT) AS title FROM ${fingerprint_identifier(table)}
+        let db = open_database(path, false)?
+        if query_json(db, "SELECT 1 AS present FROM pragma_table_info(${engine_library.sql_text(table)}) WHERE name='title';")? == "[]" { continue }
+        for row in std.json.decode<Vec<RowTitle>>(query_json(db, "SELECT id,CAST(COALESCE(title,'') AS TEXT) AS title FROM ${fingerprint_identifier(table)}
             WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)? {
             if (titles.get_cloned(row.id) ?? "").is_empty() { titles.insert(row.id, row.title.clone()) }
         }

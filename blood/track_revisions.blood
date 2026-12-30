@@ -47,11 +47,11 @@ priv fn track_changed(message: str = "track information changed after it was ope
 /// Refuses tracks that differ from the revisions a client read. The answer is a
 /// SQL condition that holds only while those tracks keep the values just
 /// checked, so the write can test them again inside its own transaction.
-priv fn require_track_revisions(db: engine_library.Database, expected: Map<i64, str>) -> str
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn require_track_revisions(db: Database, expected: Map<i64, str>) -> str
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let ids = engine_library.sql_text(std.json.encode(expected.keys()))
     // One statement reads the revision's input and the values the write tests.
-    let rows = std.json.decode<Vec<ApiTrackRow>>(engine_library.query_json(db, "
+    let rows = std.json.decode<Vec<ApiTrackRow>>(query_json(db, "
         SELECT $REVISION_STATE AS data,$REVISION_COLUMNS,NULL AS length,NULL AS bpm,NULL AS added
         FROM Track t WHERE t.id IN (SELECT value FROM json_each($ids)) ORDER BY t.id;")?)?
     if rows.len() != expected.len() { fail track_changed("the track is no longer in the collection") }

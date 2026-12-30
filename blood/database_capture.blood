@@ -2,7 +2,7 @@ namespace engine_cli
 
 priv fn verified_database_image(library: str, id: str, after: bool, image: SavedDatabase, sqlite: str,
         signals: std.sys.SignalWatcher) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
     let phase = if !after { "before" } else if image.snapshot.starts_with(".engine-cli/history/$id/recovered/") { "recovered" } else { "after" }
     let prefix = ".engine-cli/history/$id/$phase/"
@@ -71,7 +71,7 @@ priv fn library_databases(library: str) -> Vec<str>
 priv fn capture_databases(library: str, id: str, phase: str, signals: std.sys.SignalWatcher,
         known: std.Map<str, SavedDatabase> = std.Map<str, SavedDatabase>.new())
     -> std.Map<str, SavedDatabase>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     if !valid_staged_id(id) { fail OperationError { message: "Invalid staging history ID." } }
     check_publication_signal(signals)?
@@ -87,15 +87,17 @@ priv fn capture_databases(library: str, id: str, phase: str, signals: std.sys.Si
     let sqlite = sqlite_program()
     let images = std.Map<str, SavedDatabase>.new()
     try {
+        let copies = Vec<DatabaseCopy>.new()
         for relative in paths {
-            check_publication_signal(signals)?
-            if phase == "before" { require_desktop_closed(DesktopProbe.status())? }
             let path = std.path.join(library, relative)
-            let name = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path)[..]))
-            let snapshot = ".engine-cli/history/$id/$phase/$name.db"
+            copies.push(DatabaseCopy { source: path.clone(), name: "${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path)[..]))}.db" })
+        }
+        snapshot_databases(copies, directory)?
+        for i in 0..paths.len() {
+            check_publication_signal(signals)?
+            let relative = paths[i]
+            let snapshot = ".engine-cli/history/$id/$phase/${copies[i].name}"
             let backup = std.path.join(library, snapshot)
-            let database = engine_library.open_database(path, false, sqlite)?
-            engine_library.snapshot(database, backup)?
             let earlier = known.get_cloned(relative) ?? SavedDatabase {}
             let hash = if !earlier.snapshot.is_empty() && same_bytes(std.path.join(library, earlier.snapshot), backup)? { earlier.hash.clone() }
                 else { database_fingerprint(backup, sqlite, signals)? }
@@ -103,9 +105,7 @@ priv fn capture_databases(library: str, id: str, phase: str, signals: std.sys.Si
         }
         check_publication_signal(signals)?
         if phase == "before" { require_desktop_closed(DesktopProbe.status())? }
-        sync_directory(directory)?
-        sync_directory(operation)?
-        sync_directory(history)?
+        sync_folders([operation.clone(), history])?
     } catch {
         error => {
             std.sys.Fs.remove_tree(directory)?

@@ -56,7 +56,7 @@ priv struct UndoReview {
 
 /// Reviews an undo without writing the library or its history.
 priv fn review_undo(folder: str, request: UndoRequest) -> UndoReview
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let missing = OperationError { message: "operation ${std.json.encode(request.ids.get_cloned(0) ?? "")} not found in library history" }
     let _ = parse_exclusions(request.exclude)?
@@ -103,7 +103,7 @@ priv fn undo_scope(session: UndoSession, plan: UndoPlan) -> str {
 
 /// Lists what applying a plan changes, removes and restores.
 priv fn describe_plan(session: UndoSession, plan: UndoPlan, mut review: UndoReview)
-    needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let paths = plan.images.keys()
     paths.sort()
     for path in paths {
@@ -146,7 +146,7 @@ priv fn count_change(mut counts: ReviewCounts, table: str) {
 }
 
 priv fn describe_rows(sqlite: str, changes: DatabaseDiff, images: Vec<str>, mut review: UndoReview)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
     let track_ids = Vec<i64>.new()
     let list_ids = Vec<i64>.new()
     for change in changes.rows {
@@ -194,7 +194,7 @@ priv fn field_deltas(table: StoredTable, change: RowChange) -> Vec<FieldDelta> {
 
 /// Names each later change a plan met, and the entry that made it.
 priv fn describe_conflicts(session: UndoSession, plan: UndoPlan, mut review: UndoReview)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
     let seen = Set<str>.new()
     for found in plan.conflicts {
         let conflict = ReviewConflict { kind: "row", record: found.record.clone() }
@@ -215,7 +215,7 @@ priv fn describe_conflicts(session: UndoSession, plan: UndoPlan, mut review: Und
 }
 
 priv fn describe_row_conflict(session: UndoSession, found: UndoConflict, mut conflict: ReviewConflict)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
     let .Some(table) = found.table.clone() else { return }
     conflict.table = table.name.clone()
     conflict.entity = row_selector(table.name, found.key)
@@ -273,7 +273,7 @@ priv fn later_file_change(entries: Vec<HistoryEntry>, record: str, path: str) ->
 /// Shows what forcing the whole undo would do to the fields in conflict. A
 /// forced undo that cannot be planned leaves the review without it.
 priv fn describe_forced(session: UndoSession, plan: UndoPlan, exclude: Vec<str>, forced: bool, mut review: UndoReview, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let needed = false
     for conflict in review.conflicts { if conflict.collection && !conflict.fields.is_empty() { needed = true } }

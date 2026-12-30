@@ -28,14 +28,14 @@ priv fn session_import_error(code: str, message: str) -> OperationError {
 @derive(std.Json)
 priv struct SessionSibling { title: Option<str> }
 
-priv fn session_import_name(db: engine_library.Database, parent: i64, name: str, title: str) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+priv fn session_import_name(db: Database, parent: i64, name: str, title: str) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let explicit = name.trim()
     let base = if explicit.is_empty() { title.trim() } else { explicit.clone() }
     if base.is_empty() {
         fail session_import_error("target", "choose a name for a playlist from an untitled, undated session")
     }
-    let rows = std.json.decode<Vec<SessionSibling>>(engine_library.query_json(db,
+    let rows = std.json.decode<Vec<SessionSibling>>(query_json(db,
         "SELECT title FROM Playlist WHERE parentListId=$parent;")?)?
     let taken = false
     let last = 1i64
@@ -59,8 +59,8 @@ priv fn session_import_name(db: engine_library.Database, parent: i64, name: str,
     "$base ${last + 1}"
 }
 
-priv fn review_session_import(db: engine_library.Database, library: str, request: SessionImportRequest)
-    -> SessionImportReview needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+priv fn review_session_import(db: Database, library: str, request: SessionImportRequest)
+    -> SessionImportReview needs { Store, std.sys.Fs, std.sys.Process, std.sys.Env }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     require_repair_clear(library)?
     let .Some(history) = history_database(library)? else {
@@ -157,9 +157,9 @@ priv fn check_session_import_plan(plan: SessionImportPlan, token: str) fails { O
     if !plan.can_apply { fail session_import_error("unresolved", "review skipping tracks that are no longer in the library") }
 }
 
-priv fn import_session(db: engine_library.Database, library: str, request: SessionImportRequest,
+priv fn import_session(db: Database, library: str, request: SessionImportRequest,
     dry_run: bool, token: str, no_backup: bool, json: bool) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     if dry_run { return session_import_preview(review_session_import(db, library, request)?.plan, json) }
     require_desktop_closed(DesktopProbe.status())?

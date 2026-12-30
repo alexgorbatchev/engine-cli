@@ -1,7 +1,7 @@
 namespace engine_cli
 
-priv fn resolve_analysis_tracks(db: engine_library.Database, library: str, identifiers: Vec<str>) -> Vec<CueTarget>
-    needs { std.sys.Fs, std.sys.Process }
+priv fn resolve_analysis_tracks(db: Database, library: str, identifiers: Vec<str>) -> Vec<CueTarget>
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if identifiers.is_empty() || identifiers.len() > 500 {
         fail OperationError { message: "choose between 1 and 500 tracks" }
@@ -27,9 +27,9 @@ priv fn analysis_has_changes(before: TrackAnalysisValues, after: TrackAnalysisVa
         before.beat != after.beat || before.track_data != after.track_data || before.performance_row != after.performance_row
 }
 
-priv fn apply_analysis_change(db: engine_library.Database, writer: engine_library.Database, history: str,
+priv fn apply_analysis_change(db: Database, writer: Database, history: str,
         mut receipt: TrackAnalysisReceipt, target: CueTarget, change: TrackAnalysisChange)
-    needs { std.sys.Fs, std.sys.Process, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let sql = analysis_track_sql(receipt.library_uuid, target, change, receipt.performance_table, false)?
     require_desktop_closed(DesktopProbe.status())?
@@ -78,10 +78,10 @@ priv struct AnalysisCompletion {
     result: Result<(TrackAnalysisSaved, TrackAnalysisPlan), str>
 }
 
-priv fn prepare_analysis_jobs(db: engine_library.Database, library: str, selection: TrackAnalysisSelection,
+priv fn prepare_analysis_jobs(db: Database, library: str, selection: TrackAnalysisSelection,
         has_performance: bool, jobs: std.sync.Channel<(u64, i64)>,
         results: std.sync.Channel<AnalysisCompletion>, cancel: std.tasks.CancelSource)
-    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    needs { Store, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
     while !cancel.is_cancelled() {
         let job = match jobs.try_recv() {
             .Ok(job) => move job,
@@ -110,7 +110,7 @@ priv fn prepare_analysis_jobs(db: engine_library.Database, library: str, selecti
 
 priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode)
     -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
+    needs { Store, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
         std.sys.Random, std.sys.Stdio, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let selection = track_analysis_selection(matches, command)?
@@ -147,9 +147,9 @@ priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: c
 
 /// Analyzes and saves each track, leaving a report for every finished one.
 /// Answers whether it was told to stop.
-priv fn analyze_tracks(library: str, db: engine_library.Database, targets: Vec<CueTarget>, selection: TrackAnalysisSelection,
+priv fn analyze_tracks(library: str, db: Database, targets: Vec<CueTarget>, selection: TrackAnalysisSelection,
         mut reports: Vec<Option<TrackAnalysisReport>>, no_backup: bool, mode: cli_command_kit.Mode) -> bool
-    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
+    needs { Store, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
         std.sys.Random, std.sys.Stdio, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     require_desktop_closed(DesktopProbe.status())?

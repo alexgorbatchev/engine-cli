@@ -55,7 +55,7 @@ priv fn media_selection(matches: cli.Matches, cmd: cli.CmdId) -> MediaSelection 
 priv struct MediaTrackPath { path: str }
 
 priv fn collection_media_path(library: str, selection: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let db = open_collection(library, false)?
     let selector = if selection.starts_with("+") && collection_argument(selection) { selection[1..].clone() } else { selection.clone() }
@@ -63,7 +63,7 @@ priv fn collection_media_path(library: str, selection: str) -> str
         fail OperationError { message: "track not found" }
     }
     let condition = if track.id is .Some(id) { "id=$id" } else { "path=${engine_library.sql_text(track.path ?? "")}" }
-    let rows = std.json.decode<Vec<MediaTrackPath>>(engine_library.query_json(db,
+    let rows = std.json.decode<Vec<MediaTrackPath>>(query_json(db,
         "SELECT COALESCE(path,'') AS path FROM Track WHERE $condition LIMIT 1;")?)?
     let .Some(row) = rows.get_cloned(0) else { fail OperationError { message: "track not found" } }
     let flavor = std.path.host_flavor()
@@ -258,7 +258,7 @@ priv fn run_tag_inspection(path: str, mode: cli_command_kit.Mode) -> (TagInspect
 }
 
 priv fn resolve_media_item(matches: cli.Matches, source: MediaSource, item: str) -> (TagInspectionEntry, Option<str>)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let entry = TagInspectionEntry {}
     match source {
         .Library => { entry.identifier = .Some(item.clone()) },
@@ -307,7 +307,7 @@ priv fn resolve_media_item(matches: cli.Matches, source: MediaSource, item: str)
 }
 
 priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str, mode: cli_command_kit.Mode) -> TagInspectionEntry
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let (entry, resolved) = resolve_media_item(matches, source, item)
     let .Some(path) = resolved else { return move entry }
     let (result, error, error_code) = run_tag_inspection(path, mode)
@@ -325,7 +325,7 @@ priv fn media_phase(mode: cli_command_kit.Mode, operation: str, phase: str) need
 }
 
 priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
     let selected = try { media_selection(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
     let compact = enabled(matches, cmd, "json")
     media_phase(mode, "track.tags.inspect", "phase_start")?

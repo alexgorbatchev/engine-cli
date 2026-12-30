@@ -194,14 +194,14 @@ test "the published catalog decodes and its operations are unique" {
 }
 
 test "track reads keep the pinned revision, exact numbers and plays by library track" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-reads")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = engine_library.create(temp.join("Database2/m.db")?)?
-        let track = engine_library.insert_track(db, "first.wav", "first.wav", .Some("A <b>"))?
-        engine_library.transaction(db, "UPDATE Track SET bpmAnalyzed=0.1+0.2,lastEditTime=1719828000 WHERE id=$track;")?
+        let db = created(temp.join("Database2/m.db")?)?
+        let track = engine_library.insert_track(native(db)?, "first.wav", "first.wav", .Some("A <b>"))?
+        transaction(db, "UPDATE Track SET bpmAnalyzed=0.1+0.2,lastEditTime=1719828000 WHERE id=$track;")?
         let row = ApiTrackRow { data: "{}", id: 1, path: .Some("a"), filename: .None, edited: .Some("1719828000"), title: .Some("A <b>"),
             artist: .None, album: .None, genre: .None, comment: .None, label: .None, composer: .None, remixer: .None, year: .Some(2020),
             rating: .None, key: .None, art_id: .None, art: .None, art_hash: .None, length: .None, bpm: .None, added: .None }
@@ -211,8 +211,8 @@ test "track reads keep the pinned revision, exact numbers and plays by library t
         assert unplayed.contains("\"bpmAnalyzed\":0.30000000000000004") && unplayed.contains("\"playCount\":null,\"lastPlayed\":null")
         assert !unplayed.contains("\"ref\"")
         std.sys.Fs.write_atomic(temp.join("Database2/hm.db")?, std.bytes.of_str("")[..])?
-        let history = engine_library.open_database(temp.join("Database2/hm.db")?, true, sqlite_program())?
-        engine_library.transaction(history, "
+        let history = open_database(temp.join("Database2/hm.db")?, true)?
+        transaction(history, "
             CREATE TABLE Historylist (id INTEGER PRIMARY KEY,title TEXT,startTime INTEGER,timezone TEXT,originDriveName TEXT,isDeleted INTEGER);
             CREATE TABLE HistorylistEntity (id INTEGER PRIMARY KEY,listId INTEGER,trackId INTEGER,startTime INTEGER);
             CREATE TABLE Track (id INTEGER PRIMARY KEY,path TEXT,title TEXT,artist TEXT,length INTEGER,originTrackId INTEGER,originDatabaseUuid TEXT);
@@ -231,7 +231,7 @@ test "track reads keep the pinned revision, exact numbers and plays by library t
 }
 
 test "read failures name the pinned codes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-missing")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
@@ -247,7 +247,7 @@ test "read failures name the pinned codes" {
 }
 
 test "the state database opens below a linked folder but not through a linked file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-state-link")?
         defer std.r#test.TempDir.close(move temp)?
         std.sys.Fs.create_dir_mode(temp.join("real")?, 0o700)?
@@ -314,7 +314,7 @@ test "a result's history record moves to its job and failures keep pinned codes"
 
 /// Runs one operation as a job does and returns its result and history ID, or its failure code.
 priv fn test_run(library: str, operation: str, body: str) -> (str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
     fails { ApiFailure, std.NotFound } {
     let config = ApiConfig { library: library.clone(), origins: [], state_path: std.path.join(library, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
     let ended = run_operation(library, config, test_bound(operation, body)?)
@@ -323,15 +323,15 @@ priv fn test_run(library: str, operation: str, body: str) -> (str, str)
 }
 
 test "operations edit a library below a linked folder and one undo restores it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-operations")?
         defer std.r#test.TempDir.close(move temp)?
         std.sys.Fs.create_dir_mode(temp.join("real")?, 0o700)?
         std.sys.Fs.create_dir_mode(temp.join("real/Database2")?, 0o700)?
         std.sys.Fs.symlink(temp.join("real")?, temp.join("linked")?)?
         let root = temp.join("linked")?
-        let db = engine_library.create(temp.join("real/Database2/m.db")?)?
-        let track = engine_library.insert_track(db, "../one.wav", "one.wav", .Some("\u{2028}One "))?
+        let db = created(temp.join("real/Database2/m.db")?)?
+        let track = engine_library.insert_track(native(db)?, "../one.wav", "one.wav", .Some("\u{2028}One "))?
 
         let (created, _) = test_run(root, "playlist.create", "{\"name\":\"Set <1>\"}")?
         assert created == "{\"id\":1,\"title\":\"Set <1>\",\"parentListId\":0,\"isFolder\":false}"
@@ -339,10 +339,10 @@ test "operations edit a library below a linked folder and one undo restores it" 
         assert added.contains("\"changed\":1,\"already_present\":0") && added.contains("\"title\":\"One\",\"status\":\"added\"")
         let (undone, _) = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
         assert undone.contains("\"undo_of\":\"$history\"")
-        assert engine_library.query_json(db, "SELECT id FROM PlaylistEntity;")? == "[]"
+        assert query_json(db, "SELECT id FROM PlaylistEntity;")? == "[]"
 
         // A playlist can start with tracks. A refused one is not created.
-        let other = engine_library.insert_track(db, "../two.wav", "two.wav", .Some("Two"))?
+        let other = engine_library.insert_track(native(db)?, "../two.wav", "two.wav", .Some("Two"))?
         for (body, code) in [("\"tracks\":[\"$other\",\"99\"]", "track_not_found"), ("\"folder\":true,\"tracks\":[\"$other\"]", "invalid_request")] {
             assert test_run(root, "playlist.create", "{\"name\":\"Filled\",$body}")?.0 == code
         }
@@ -351,7 +351,7 @@ test "operations edit a library below a linked folder and one undo restores it" 
         assert filled == "{\"id\":$playlist,\"title\":\"Filled\",\"parentListId\":0,\"isFolder\":false,\"track_ids\":[$other,$track]}"
         assert local_ids(db, playlist)? == [other, track]
         let _ = test_run(root, "library.undo", "{\"id\":\"$made\"}")?
-        assert playlist_title(db, playlist)?.is_none() && engine_library.query_json(db, "SELECT id FROM PlaylistEntity;")? == "[]"
+        assert playlist_title(db, playlist)?.is_none() && query_json(db, "SELECT id FROM PlaylistEntity;")? == "[]"
 
         // A color edit reads the collection again under the publication lock.
         let (colors, _) = test_run(root, "track.color.list", "{}")?
@@ -372,20 +372,20 @@ test "operations edit a library below a linked folder and one undo restores it" 
 }
 
 test "a batch edit writes only changed values and a removal needs its review" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-batch")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = engine_library.create(temp.join("Database2/m.db")?)?
-        let _ = engine_library.insert_track(db, "../one.wav", "one.wav", .Some("One"))?
-        engine_library.transaction(db, "UPDATE Track SET rating=50,year=NULL,comment=NULL;")?
+        let db = created(temp.join("Database2/m.db")?)?
+        let _ = engine_library.insert_track(native(db)?, "../one.wav", "one.wav", .Some("One"))?
+        transaction(db, "UPDATE Track SET rating=50,year=NULL,comment=NULL;")?
         let (plan, _) = test_run(root, "track.batch.update", "{\"identifiers\":[\"1\"],\"genre\":\"G\",\"comment\":\"\",\"year\":0,\"rating_stars\":2,\"dry_run\":true}")?
         assert plan.contains("\"changes\":[{\"field\":\"genre\",\"before\":null,\"after\":\"G\"}]") && plan.contains("\"changed_fields\":1")
         let token = json_text(json_member(plan, "plan_token")) ?? ""
         let body = "{\"identifiers\":[\"1\"],\"genre\":\"G\",\"comment\":\"\",\"year\":0,\"rating_stars\":2,\"plan_token\":\"$token\"}"
         assert !test_run(root, "track.batch.update", body)?.1.is_empty()
-        assert engine_library.query_json(db, "SELECT genre,comment,year,rating FROM Track;")?.trim() == "[{\"genre\":\"G\",\"comment\":null,\"year\":null,\"rating\":50}]"
+        assert query_json(db, "SELECT genre,comment,year,rating FROM Track;")?.trim() == "[{\"genre\":\"G\",\"comment\":null,\"year\":null,\"rating\":50}]"
         assert test_run(root, "track.batch.update", body)?.0 == "metadata_edit_stale"
 
         let _ = test_run(root, "playlist.create", "{\"name\":\"Folder\",\"folder\":true}")?
@@ -403,14 +403,14 @@ test "a batch edit writes only changed values and a removal needs its review" {
 
 /// Changes track 1 as soon as an edit has written its receipt. The probe runs
 /// last before the write transaction, so only that transaction can notice.
-priv layer DesktopProbe.Intruding(move library: str, move change: str): DesktopProbe needs { std.sys.Fs, std.sys.Process } {
+priv layer DesktopProbe.Intruding(move library: str, move change: str): DesktopProbe needs { Store, std.sys.Fs, std.sys.Process } {
     fn status() -> DesktopStatus {
         let receipts = std.path.join(library, ".engine-cli/blood-history")
         try {
             for file in (if std.sys.Fs.exists(receipts)? { std.sys.Fs.list(receipts)? } else { [] }) {
                 if !file.name.ends_with(".json") { continue }
-                let db = engine_library.open(std.path.join(library, "Database2/m.db"), true)?
-                engine_library.transaction(db, "UPDATE Track SET $change WHERE id=1;")?
+                let db = open_engine_database(std.path.join(library, "Database2/m.db"), true)?
+                transaction(db, "UPDATE Track SET $change WHERE id=1;")?
             }
             DesktopStatus { status: "ok", running: .Some(false), pids: [], error: .None }
         } catch { _ => DesktopStatus { status: "unknown", running: .None, pids: [], error: .Some(CheckError { code: "probe_failed", message: "the collection could not be changed" }) } }
@@ -419,18 +419,18 @@ priv layer DesktopProbe.Intruding(move library: str, move change: str): DesktopP
 
 /// Runs an operation while another writer applies `change`, and returns its error code.
 priv fn refused_while_saving(root: str, change: str, operation: str, body: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery } fails { ApiFailure, std.NotFound } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery } fails { ApiFailure, std.NotFound } {
     provide { DesktopProbe.Intruding(move root.clone(), move change.clone()) } { test_run(root, operation, body)?.0 }
 }
 
 test "an edit refuses a track that changed after it was opened, even while the edit is being saved" {
-    provide { std.sys.Host, std.sys.ProcSys, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-revision")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = engine_library.create(temp.join("Database2/m.db")?)?
-        for name in ["one", "two"] { let _ = engine_library.insert_track(db, "../$name.wav", "$name.wav", .Some(name.clone()))? }
+        let db = created(temp.join("Database2/m.db")?)?
+        for name in ["one", "two"] { let _ = engine_library.insert_track(native(db)?, "../$name.wav", "$name.wav", .Some(name.clone()))? }
         let one = "{\"identifier\":\"1\",\"rating_stars\":4,\"expected_revision\":"
         let both = "{\"identifiers\":[\"1\",\"2\"],\"genre\":\"G\",\"expected_revisions\":"
         let opened = opened_revision(db, 1)?
@@ -440,9 +440,9 @@ test "an edit refuses a track that changed after it was opened, even while the e
         // A batch compares paths anyway; only the revision covers the cover's source.
         for change in ["path='../moved.wav'", "albumArtSourceHash='x'"] {
             for (operation, body) in [("track.update", "$one\"$opened\"}"), ("track.batch.update", "$both$batch}")] {
-                engine_library.transaction(db, "UPDATE Track SET path='../one.wav',albumArtSourceHash=NULL WHERE id=1;")?
+                transaction(db, "UPDATE Track SET path='../one.wav',albumArtSourceHash=NULL WHERE id=1;")?
                 assert refused_while_saving(root, change, operation, body)? == "track_changed_since_view"
-                assert engine_library.query_json(db, ratings)?.contains("\"--,--\"")
+                assert query_json(db, ratings)?.contains("\"--,--\"")
                 assert !history_list(db, root, true)?.contains("\"applied\"")
                 // A refusal leaves nothing that would block the next write.
                 std.sys.Fs.remove_tree(temp.join(".engine-cli/blood-history")?)?
@@ -457,33 +457,33 @@ test "an edit refuses a track that changed after it was opened, even while the e
                 ("track.batch.update", "$both{\"1\":\"$opened\"},\"dry_run\":true}")] {
                 assert test_run(root, operation, body)?.0 == "track_changed_since_view"
             }
-            assert engine_library.query_json(db, ratings)?.contains("\"--,--\"")
+            assert query_json(db, ratings)?.contains("\"--,--\"")
             assert !test_run(root, "track.update", "$one\"${opened_revision(db, 1)?}\"}")?.1.is_empty()
             let current = "{\"1\":\"${opened_revision(db, 1)?}\",\"2\":\"${opened_revision(db, 2)?}\"}"
             assert !test_run(root, "track.batch.update", "$both$current}")?.1.is_empty()
-            assert engine_library.query_json(db, ratings)?.contains("\"80G,-G\"")
+            assert query_json(db, ratings)?.contains("\"80G,-G\"")
             // An empty revision asks for no check, as at the pin.
             assert !test_run(root, "track.update", "{\"identifier\":\"1\",\"year\":1,\"expected_revision\":\"\"}")?.1.is_empty()
         }
     }
 }
 
-priv fn opened_revision(db: engine_library.Database, id: i64) -> str
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound } {
+priv fn opened_revision(db: Database, id: i64) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound } {
     let shown = api_tracks(db, [id].to_vec(), .None)?.get(id)?
     json_text(json_member("${shown.data}}", "metadataRevision")) ?? ""
 }
 
 test "the playlist tree places Smartlists, names the unplaceable ones and protects tag playlists" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-tree")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = engine_library.create(temp.join("Database2/m.db")?)?
-        let _ = engine_library.insert_track(db, "../one.wav", "one.wav", .Some("One"))?
+        let db = created(temp.join("Database2/m.db")?)?
+        let _ = engine_library.insert_track(native(db)?, "../one.wav", "one.wav", .Some("One"))?
         for name in ["First", "Second"] { let _ = test_run(root, "playlist.create", "{\"name\":\"$name\"}")? }
-        engine_library.transaction(db, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules) VALUES
+        transaction(db, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules) VALUES
             ('a','Before second','','Second;','','{\"rv\":1}'),('b','Last','','','','{\"rv\":9}'),('c','Lost','Gone;','','','{}');")?
         let (tree, _) = test_run(root, "playlist.tree", "{}")?
         assert tree.contains("\"issues\":[{\"uuid\":\"c\",\"title\":\"Lost\",\"code\":\"parent_path_unresolved\"}]")
@@ -492,36 +492,36 @@ test "the playlist tree places Smartlists, names the unplaceable ones and protec
         assert order == ["First:null", "Before second:false", "Second:null", "Last:true"]
 
         std.sys.Fs.write_atomic(temp.join(".engine-cli/tags.db")?, std.bytes.of_str("")[..])?
-        let tags = engine_library.open_database(temp.join(".engine-cli/tags.db")?, true, sqlite_program())?
-        engine_library.transaction(tags, "$TAG_SCHEMA INSERT INTO TagPlaylist VALUES('kept',2,'Second','{\"untagged\":true}');")?
+        let tags = open_database(temp.join(".engine-cli/tags.db")?, true)?
+        transaction(tags, "$TAG_SCHEMA INSERT INTO TagPlaylist VALUES('kept',2,'Second','{\"untagged\":true}');")?
         assert test_run(root, "playlist.tree", "{}")?.0.contains("\"tagPlaylistId\":\"kept\"")
         assert test_run(root, "playlist.track.add", "{\"playlist\":\"2\",\"tracks\":[\"1\"]}")?.0 == "tag_playlist_read_only"
         assert test_run(root, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"1\"]}")?.0.contains("\"changed\":1")
         // Removing the playlist forgets the query that kept it.
-        engine_library.transaction(db, "DELETE FROM Smartlist;")?
+        transaction(db, "DELETE FROM Smartlist;")?
         let _ = test_run(root, "playlist.rm", "{\"identifier\":\"2\"}")?
-        assert engine_library.query_json(tags, "SELECT id FROM TagPlaylist;")? == "[]"
+        assert query_json(tags, "SELECT id FROM TagPlaylist;")? == "[]"
     }
 }
 
 test "a complete beat grid replaces the saved one and one undo restores it" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-grid")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let db = created(temp.join("Database2/m.db")?)?
         let id = grid_test_track(db)?.id
         let saved = "SELECT hex(beatData) AS grid,bpm,bpmAnalyzed FROM PerformanceData JOIN Track ON id=trackId;"
-        let before = engine_library.query_json(db, saved)?
+        let before = query_json(db, saved)?
         let grid = "[{\"sample\":10.5,\"beat\":-4,\"beatsUntilNext\":44},{\"sample\":960010.5,\"beat\":40,\"beatsUntilNext\":0}]"
         let (_, history) = test_run(root, "track.grid.update", "{\"identifier\":\"$id\",\"anchors\":$grid}")?
         assert !history.is_empty()
-        let blob = json_text(json_member((json_items(engine_library.query_json(db, saved)?) ?? [])[0], "grid")) ?? ""
+        let blob = json_text(json_member((json_items(query_json(db, saved)?) ?? [])[0], "grid")) ?? ""
         let data = djtools.decode_beat_data(std.enc.hex_decode_vec(blob)?[..])?
         assert data.is_set && data.adjusted_grid.len() == 2 && data.adjusted_grid[0].beat == -4 && data.adjusted_grid[1].sample == 960010.5
         let _ = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
-        assert engine_library.query_json(db, saved)? == before
+        assert query_json(db, saved)? == before
 
         let early = "[{\"sample\":0,\"beat\":0,\"beatsUntilNext\":4},{\"sample\":96000,\"beat\":4,\"beatsUntilNext\":0}]"
         let backwards = "[{\"sample\":96000,\"beat\":4,\"beatsUntilNext\":4},{\"sample\":0,\"beat\":0,\"beatsUntilNext\":0}]"
@@ -529,18 +529,18 @@ test "a complete beat grid replaces the saved one and one undo restores it" {
             assert test_run(root, "track.grid.update", "{\"identifier\":\"$track\",\"anchors\":$anchors}")?.0 == code
         }
         // A saved grid nobody can read is not the caller's mistake.
-        engine_library.transaction(db, "UPDATE PerformanceData SET beatData=X'0000';")?
+        transaction(db, "UPDATE PerformanceData SET beatData=X'0000';")?
         assert test_run(root, "track.grid.update", "{\"identifier\":\"$id\",\"anchors\":$grid}")?.0 == "invalid_beatgrid"
     }
 }
 
 test "discovered libraries name their drive and keep a chosen name" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-discover")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let _ = engine_library.create(temp.join("Database2/m.db")?)?
+        let _ = created(temp.join("Database2/m.db")?)?
         let (found, _) = test_run(root, "library.discover", "{\"paths\":[${std.json.encode(root)}]}")?
         let libraries = json_items(json_member(found, "libraries")) ?? []
         assert libraries.len() == 1 && json_text(json_member(libraries[0], "path")) == .Some(root.clone())
@@ -552,18 +552,18 @@ test "discovered libraries name their drive and keep a chosen name" {
 }
 
 test "staged items the import cannot take keep their own codes" {
-    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-staged")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
         std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let db = created(temp.join("Database2/m.db")?)?
         let queued = std.text.repeat("a", 32)
         for folder in [".engine-cli", ".engine-cli/staging", ".engine-cli/staging/$queued"] { std.sys.Fs.create_dir_mode(temp.join(folder)?, 0o700)? }
         std.sys.write_text(temp.join(".engine-cli/staging/$queued/item.json")?,
             std.json.encode(StagedMedia { id: queued.clone(), kind: "track", status: "ready", owner: "intake" }))?
         assert test_run(root, "staging.import", "{\"ids\":[\"$queued\"]}")?.0 == "staging_queue_owned"
         assert test_run(root, "staging.import", "{\"ids\":[\"x\"]}")?.0 == "operation_failed"
-        assert engine_library.query_json(db, "SELECT id FROM Track;")? == "[]"
+        assert query_json(db, "SELECT id FROM Track;")? == "[]"
     }
 }

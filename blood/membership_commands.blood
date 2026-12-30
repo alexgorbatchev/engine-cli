@@ -14,8 +14,8 @@ priv struct TrackSelector { id: Option<i64>, path: Option<str> }
 @derive(std.Json, Copy)
 priv struct MemberHighwater { highest: i64 }
 
-priv fn membership_track_selectors(db: engine_library.Database, library: str, args: Vec<str>) -> Vec<TrackSelector>
-    needs { std.sys.Process, std.sys.Fs }
+priv fn membership_track_selectors(db: Database, library: str, args: Vec<str>) -> Vec<TrackSelector>
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if args.is_empty() || args.len() > 500 {
         fail OperationError { message: "Provide between 1 and 500 track IDs or exact stored paths." }
@@ -56,9 +56,9 @@ priv fn membership_tracks_sql(selectors: Vec<TrackSelector>) -> str {
         ORDER BY s.key"
 }
 
-priv fn membership_track_rows(db: engine_library.Database, selection: str, count: u64) -> Vec<SelectedTrack>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let tracks = std.json.decode<Vec<SelectedTrack>>(engine_library.query_json(db, "$selection;")?)?
+priv fn membership_track_rows(db: Database, selection: str, count: u64) -> Vec<SelectedTrack>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let tracks = std.json.decode<Vec<SelectedTrack>>(query_json(db, "$selection;")?)?
     if tracks.len() != count {
         fail OperationError { message: "playlist_membership_track: A track ID or exact path is missing or ambiguous." }
     }
@@ -157,9 +157,9 @@ priv fn report_membership_change(action: str, source: MembershipState, destinati
     std.text.join(lines, "\n")
 }
 
-priv fn edit_playlist_tracks(db: engine_library.Database, library: str, action: str, source_id: i64,
+priv fn edit_playlist_tracks(db: Database, library: str, action: str, source_id: i64,
         destination_id: i64, args: Vec<str>, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     require_desktop_closed(DesktopProbe.status())?
     let selectors = membership_track_selectors(db, library, args)?
@@ -177,7 +177,7 @@ priv fn edit_playlist_tracks(db: engine_library.Database, library: str, action: 
         std.json.decode<MembershipState>(row.state.unwrap_or(""))?
     }
     let highest = if action == "rm" { 0 } else {
-        let raw = engine_library.query_json(db, "SELECT $LAST_MEMBER AS highest;")?
+        let raw = query_json(db, "SELECT $LAST_MEMBER AS highest;")?
         std.json.decode<Vec<MemberHighwater>>(raw)?[0].highest
     }
     let before = [source.clone()].to_vec()

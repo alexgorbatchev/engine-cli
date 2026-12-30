@@ -168,7 +168,7 @@ priv fn restore_plan_stale() -> OperationError {
 /// database, companion store and artwork file as it was. A token from a review
 /// refuses anything that changed since, before the automatic backup.
 priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) -> RecordedWrite
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let library = std.sys.Fs.resolve(folder)?
     let plan = plan_restore(library, path)?
@@ -201,7 +201,6 @@ priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) 
             OperationError { message } => message.clone(),
             PublicationWaitCancelled {} => "context canceled",
             std.sys.IoError { kind, path: at } => "$at: ${kind.message()}",
-            std.json.Bad { .. } => "saved library data could not be read",
             engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => message.clone(),
             engine_library.Error.Collision { path: at } => "$at already exists",
             engine_library.Error.Cleanup { operation, .. } => operation.clone(),
@@ -212,7 +211,7 @@ priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) 
 
 /// Reads every database of the backup through before one replaces a live file.
 priv fn check_restore_sources(plan: RestorePlan)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let copies = Vec<str>.new()
     for section in plan.sections {
@@ -231,8 +230,8 @@ priv fn check_restore_sources(plan: RestorePlan)
     for store in plan.stores { if !store.source.is_empty() { copies.push(store.source.clone()) } }
     for copy in copies {
         let sound = try {
-            let db = engine_library.open_database(copy, false, sqlite_program())?
-            let results = std.json.decode<Vec<Map<str, str>>>(engine_library.query_json(db, "PRAGMA quick_check;")?)?
+            let db = open_database(copy, false)?
+            let results = std.json.decode<Vec<Map<str, str>>>(query_json(db, "PRAGMA quick_check;")?)?
             results.len() == 1 && results[0].get_cloned("quick_check") == .Some("ok")
         } catch { engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => false, error => fail error }
         if !sound { fail backup_unavailable("$copy is damaged") }
@@ -240,8 +239,8 @@ priv fn check_restore_sources(plan: RestorePlan)
 }
 
 priv fn install_backup(library: str, plan: RestorePlan)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     // Once files change, stopping early would leave a mix of two libraries.
     let quiet = std.sys.Signals.open([])?
     defer std.sys.Signals.close(move quiet)?
@@ -266,12 +265,12 @@ priv fn install_backup(library: str, plan: RestorePlan)
 }
 
 priv fn install_database(source: str, destination: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
-    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error } {
     require_desktop_closed(DesktopProbe.status())?
     let sqlite = sqlite_program()
     if stat_if_present(destination)?.is_some() { replace_database(sqlite, destination, source)? }
-    else { engine_library.snapshot(engine_library.open_database(source, false, sqlite)?, destination)? }
+    else { snapshot_database(source, destination)? }
 }
 
 priv fn remove_database(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -290,7 +289,7 @@ priv fn install_artwork(source: str, destination: str, signals: std.sys.SignalWa
 
 /// `library restore`: reviews a restore with `--dry-run`, or applies one.
 priv fn restore_command(library: str, matches: cli.Matches, command: cli.CmdId, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, std.sys.Stdio, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, std.sys.Stdio, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     let path = value(matches, command, "path")
     let token = value(matches, command, "plan-token")

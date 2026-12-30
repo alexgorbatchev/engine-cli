@@ -170,20 +170,20 @@ priv fn session_summary(row: SessionRow, zone: time.TimeZone, city: str) -> Sess
         drive: row.drive.clone(), track_count: row.track_count }
 }
 
-priv fn history_database(root: str) -> Option<engine_library.Database>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+priv fn history_database(root: str) -> Option<Database>
+    needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let path = std.sys.Fs.resolve(std.path.join(root, "Database2/hm.db"))?
     if stat_if_present(path)? is .None { return .None }
-    let db = engine_library.open_database(path, false, sqlite_program())?
-    let tables = engine_library.query_json(db, "SELECT name FROM sqlite_schema
+    let db = open_database(path, false)?
+    let tables = query_json(db, "SELECT name FROM sqlite_schema
         WHERE type='table' AND name IN ('Historylist','HistorylistEntity','Track');")?
     if std.json.decode<Vec<std.json.Value>>(tables)?.len() == 3 { .Some(move db) } else { .None }
 }
 
-priv fn session_rows(history: engine_library.Database, id: i64) -> Vec<SessionRow>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let rows = engine_library.query_json(history, "${session_summary_sql(id)} ORDER BY startTime DESC,id DESC;")?
+priv fn session_rows(history: Database, id: i64) -> Vec<SessionRow>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = query_json(history, "${session_summary_sql(id)} ORDER BY startTime DESC,id DESC;")?
     std.json.decode<Vec<SessionRow>>(rows)?
 }
 
@@ -209,10 +209,10 @@ priv fn history_origin(track: SessionTrack) -> str fails { OperationError } {
 
 priv const SESSION_GONE: str = "this played session is no longer in the history"
 
-priv fn session_snapshot(history: engine_library.Database, id: i64) -> SessionSnapshot
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn session_snapshot(history: Database, id: i64) -> SessionSnapshot
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let identity = history_identity("t")
-    let rows = engine_library.query_json(history, "SELECT json_object('id',id,'title',title,'start',start,
+    let rows = query_json(history, "SELECT json_object('id',id,'title',title,'start',start,
         'timezone',timezone,'drive',drive,'track_count',track_count,'last',last) AS summary,
         (SELECT json_group_array(json_object('played',played,'untimed',untimed,'identity',identity,
         'title',title,'artist',artist,'length',length)) FROM (
@@ -297,14 +297,14 @@ priv fn session_table(rows: Vec<[str; 5]>, columns: u64) -> str {
 }
 
 priv fn session_read(root: str, id: i64, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     if std.sys.Fs.lstat(root)?.kind != .Dir {
         fail OperationError { message: "library is not a directory: $root" }
     }
-    let db: Option<engine_library.Database> = if id > 0 {
-        .Some(engine_library.open_database(std.path.join(root, "Database2/m.db"), false, sqlite_program())?)
-    } else { Option<engine_library.Database>.None }
+    let db: Option<Database> = if id > 0 {
+        .Some(open_database(std.path.join(root, "Database2/m.db"), false)?)
+    } else { Option<Database>.None }
     let .Some(history) = history_database(root)? else {
         if id > 0 { fail OperationError { message: "this library has no play history yet" } }
         return if json { std.json.encode(SessionList { available: false, sessions: [] }) }

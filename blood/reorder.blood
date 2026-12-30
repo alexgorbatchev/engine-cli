@@ -179,8 +179,8 @@ priv fn set_membership_links(mut state: MembershipState, order: Vec<i64>) {
     }
 }
 
-priv fn plan_reorder(db: engine_library.Database, id: i64, intent: ReorderIntent) -> ReorderPlan
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn plan_reorder(db: Database, id: i64, intent: ReorderIntent) -> ReorderPlan
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let input = read_membership_state(db, id, "playlist_reorder_target")?
     let before = std.json.decode<MembershipState>(input.state.clone().unwrap_or(""))?
     let chain = membership_order(before)?
@@ -195,7 +195,7 @@ priv fn plan_reorder(db: engine_library.Database, id: i64, intent: ReorderIntent
     for entity in order {
         if local.get_cloned(entity) is .Some(track) { track_ids.push(track) }
     }
-    let fingerprint = std.json.encode([db.path(), input.uuid.clone(), input.state.unwrap_or(""),
+    let fingerprint = std.json.encode([db.path.clone(), input.uuid.clone(), input.state.unwrap_or(""),
         std.json.encode(intent), std.json.encode(order)].to_vec())
     let plan_token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
     let after = before.clone()
@@ -210,9 +210,9 @@ priv fn go_id_list(ids: Vec<i64>) -> str {
     "[${std.text.join(items, " ")}]"
 }
 
-priv fn reorder_playlist(db: engine_library.Database, library: str, id: i64, intent: ReorderIntent,
+priv fn reorder_playlist(db: Database, library: str, id: i64, intent: ReorderIntent,
         dry_run: bool, token: str, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let plan = plan_reorder(db, id, intent)?
     let preview = plan.preview

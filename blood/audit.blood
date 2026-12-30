@@ -36,16 +36,16 @@ priv struct Audit {
     isHealthy: bool
 }
 
-priv fn verify_library(db: engine_library.Database, library: str, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+priv fn verify_library(db: Database, library: str, json: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Env }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let tracks = std.json.decode<Vec<AuditTrack>>(engine_library.query_json(db,
+    let tracks = std.json.decode<Vec<AuditTrack>>(query_json(db,
         "SELECT t.id,t.path,t.fileBytes,
             CASE WHEN t.albumArtId>0 AND a.id IS NULL THEN t.albumArtId END AS missing_art
          FROM Track t LEFT JOIN AlbumArt a ON a.id=t.albumArtId ORDER BY t.id;")?)?
-    let playlists = std.json.decode<Vec<PlaylistTitle>>(engine_library.query_json(db,
+    let playlists = std.json.decode<Vec<PlaylistTitle>>(query_json(db,
         "SELECT id,title,COALESCE(parentListId,0) AS parentId FROM Playlist ORDER BY id;")?)?
-    let orphans = std.json.decode<Vec<Orphan>>(engine_library.query_json(db,
+    let orphans = std.json.decode<Vec<Orphan>>(query_json(db,
         "SELECT e.id,e.listId,e.trackId FROM PlaylistEntity e
          WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.originTrackId=e.trackId
              AND t.originDatabaseUuid=e.databaseUuid)

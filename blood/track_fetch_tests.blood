@@ -1,7 +1,7 @@
 namespace engine_cli
 
 test "staged acquisition accepts only the reviewed query options and URL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-selection")?
         defer std.r#test.TempDir.close(move temp)?
         let library = temp.path()
@@ -34,7 +34,7 @@ test "staged acquisition accepts only the reviewed query options and URL" {
 }
 
 test "staged acquisition confines companion outputs to the allocated directory" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-acquisition")?
         defer std.r#test.TempDir.close(move temp)?
         let root = std.sys.Fs.resolve(temp.path())?

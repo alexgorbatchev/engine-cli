@@ -122,12 +122,12 @@ priv fn database_exclusions(exclusions: Vec<Exclusion>, database: str) -> Vec<Ex
 
 /// Copies one database of the library as it is now into the session.
 priv fn live_image(library: str, work: str, path: str, known: SavedDatabase, sqlite: str, signals: std.sys.SignalWatcher) -> SavedDatabase
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let source = std.path.join(library, path)
     if stat_if_present(source)?.is_none() { return SavedDatabase {} }
     let copy = std.path.join(work, "live-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path)[..]))}.db")
-    engine_library.snapshot(engine_library.open_database(source, false, sqlite)?, copy)?
+    snapshot_database(source, copy)?
     let same = !known.snapshot.is_empty() && same_bytes(image_path(library, known), copy)?
     let hash = if same { known.hash.clone() } else { database_fingerprint(copy, sqlite, signals)? }
     SavedDatabase { snapshot: move copy, hash: move hash }
@@ -137,7 +137,7 @@ priv fn live_image(library: str, work: str, path: str, known: SavedDatabase, sql
 /// recovered from the library as it is now, so its changes run up to this
 /// moment.
 priv fn open_undo_session(library: str, history: str, work: str, entries: Vec<HistoryEntry>, selected: Vec<HistoryEntry>, signals: std.sys.SignalWatcher) -> UndoSession
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let sqlite = sqlite_program()
     let live = Map<str, SavedDatabase>.new()
@@ -169,7 +169,7 @@ priv fn open_undo_session(library: str, history: str, work: str, entries: Vec<Hi
 }
 
 priv fn target_database(library: str, entry: HistoryEntry, path: str, after: HistorySnapshot, sqlite: str, signals: std.sys.SignalWatcher) -> TargetDatabase
-    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let was = entry.before.databases.get_cloned(path) ?? SavedDatabase {}
     let now = after.databases.get_cloned(path) ?? SavedDatabase {}
@@ -183,7 +183,7 @@ priv fn target_database(library: str, entry: HistoryEntry, path: str, after: His
 /// Plans the undo of every record, newest first, each against the images the
 /// newer ones leave. A review plans conflicts nothing can keep as if forced.
 priv fn plan_undo(session: UndoSession, name: str, exclude: Vec<str>, later: LaterChanges, review: bool, signals: std.sys.SignalWatcher) -> UndoPlan
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let exclusions = parse_exclusions(exclude)?
     let plan = UndoPlan {}
@@ -233,10 +233,10 @@ priv fn plan_undo(session: UndoSession, name: str, exclude: Vec<str>, later: Lat
 /// Plans one database row by row and writes the image it leads to.
 priv fn plan_rows(session: UndoSession, record: str, changes: DatabaseDiff, source: str, image: str, database: TargetDatabase, exclusions: Vec<Exclusion>,
         later: LaterChanges, found: UndoConflict, mut provenance: Option<Provenance>, mut conflicts: Vec<UndoConflict>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
-    let live = engine_library.open_database(source, false, session.sqlite)?
-    let recorded = engine_library.open_database(database.after, false, session.sqlite)?
+    let live = open_database(source, false)?
+    let recorded = open_database(database.after, false)?
     if std.json.encode(database_undo_schema(live)?) != std.json.encode(database_undo_schema(recorded)?) {
         fail OperationError { message: "database schema changed since this operation; restore a compatible snapshot first" }
     }
@@ -272,7 +272,7 @@ priv fn plan_rows(session: UndoSession, record: str, changes: DatabaseDiff, sour
             if restored is .Some(row) { plan.push(row.clone()) }
         }
     }
-    engine_library.snapshot(live, image)?
+    snapshot_database(live.path, image)?
     restore_rows(session.sqlite, image, database.before, changes.tables, plan)?
 }
 

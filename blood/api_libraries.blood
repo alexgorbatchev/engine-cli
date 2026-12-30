@@ -65,7 +65,7 @@ priv fn discovery_result(report: DiscoveryReport) -> str needs { std.sys.Fs, std
 
 /// Validates an existing collection and answers its canonical path.
 priv fn existing_library(path: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Fs } fails { OperationError } {
     if path.trim().is_empty() { fail OperationError { message: "library path must not be empty" } }
     try {
         let canonical = std.sys.Fs.resolve(discovery_absolute(path)?)?
@@ -73,8 +73,8 @@ priv fn existing_library(path: str) -> str
         if discovery_stat(database)?.kind != .File {
             fail OperationError { message: "library database must be a regular file" }
         }
-        let db = engine_library.open_database(database, false, sqlite_program())?
-        let _ = engine_library.query_json(db, "SELECT json_array((SELECT count(*) FROM (SELECT id FROM Track LIMIT 0)),
+        let db = open_database(database, false)?
+        let _ = query_json(db, "SELECT json_array((SELECT count(*) FROM (SELECT id FROM Track LIMIT 0)),
             (SELECT count(*) FROM (SELECT id FROM Playlist LIMIT 0)));")?
         move canonical
     } catch {
@@ -91,7 +91,7 @@ priv fn existing_library(path: str) -> str
 /// Opens every path or none, remembers new ones, and answers the opened entries
 /// in request order.
 priv fn open_api_libraries(paths: Vec<str>) -> Vec<ApiLibrary>
-    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
     let config = ApiState.config()
     let default_path = std.sys.Fs.resolve(config.library) ?? ""
     let entries = Vec<ApiLibrary>.new()
@@ -123,10 +123,10 @@ priv fn open_api_libraries(paths: Vec<str>) -> Vec<ApiLibrary>
 @derive(Copy, std.Json)
 priv struct TrackTotal { total: i64 }
 
-priv fn library_track_count(path: str) -> Option<i64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn library_track_count(path: str) -> Option<i64> needs { Store, std.sys.Fs } {
     try {
-        let db = engine_library.open_database(std.path.join(path, "Database2/m.db"), false, sqlite_program())?
-        let rows = engine_library.query_json(db, "SELECT count(*) AS total FROM Track;")?
+        let db = open_database(std.path.join(path, "Database2/m.db"), false)?
+        let rows = query_json(db, "SELECT count(*) AS total FROM Track;")?
         std.json.decode<Vec<TrackTotal>>(rows)?.get_cloned(0).map({ move row => row.total })
     } catch {
         std.sys.IoError { .. } | std.json.Bad { .. } | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
@@ -137,7 +137,7 @@ priv fn library_track_count(path: str) -> Option<i64> needs { std.sys.Env, std.s
 /// JSON listings of opened libraries. Identities are judged across every known
 /// library so opened and known listings agree about conflicts.
 priv fn library_listings(opened: Vec<ApiLibrary>) -> str
-    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let extra = Vec<str>.new()
     for entry in opened { extra.push(entry.path.clone()) }
@@ -166,7 +166,7 @@ priv fn identity_fields(details: KnownLibraryPreference) -> str {
 
 /// JSON listings of every remembered library, after an optional preference edit.
 priv fn preference_listings(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let items = Vec<str>.new()
     for entry in known_libraries(state, path, name, hidden, [])? {
@@ -175,13 +175,13 @@ priv fn preference_listings(state: str, path: Option<str>, name: Option<str>, hi
     "[${std.text.join(items, ",")}]"
 }
 
-priv fn libraries_response() -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn libraries_response() -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let opened = ApiState.libraries()
     opened.sort_by(|left, right| left.path.cmp(right.path))
     listed_response(opened)
 }
 
-priv fn listed_response(opened: Vec<ApiLibrary>) -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn listed_response(opened: Vec<ApiLibrary>) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
     try { api_json(200, library_listings(opened)?) } catch {
         OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } =>
             api_error(500, "state_unavailable", "Library identities could not be read."),
@@ -195,7 +195,7 @@ priv fn request_fields(req: http.Request) -> Option<Map<str, str>> {
     match move decoded { .Ok(document) => object_fields(document), .Err(_) => .None }
 }
 
-priv fn open_libraries_response(req: http.Request) -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn open_libraries_response(req: http.Request) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
     let fields = request_fields(req) ?? Map.new()
     let paths = Vec<str>.new()
@@ -213,14 +213,14 @@ priv fn open_libraries_response(req: http.Request) -> http.Response needs { ApiS
     }
 }
 
-priv fn preferences_response() -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn preferences_response() -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
     try { api_json(200, preference_listings(ApiState.config().state_path, .None, .None, .None)?) } catch {
         OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } =>
             api_error(500, "state_unavailable", "Library preferences could not be read."),
     }
 }
 
-priv fn update_preferences_response(req: http.Request) -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn update_preferences_response(req: http.Request) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
     let invalid = api_error(400, "invalid_parameters", "The library preference could not be saved.")
     let .Some(fields) = request_fields(req) else { return move invalid }

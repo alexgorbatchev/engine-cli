@@ -76,7 +76,7 @@ priv fn tally_fields(mut tally: ChangeTally, table: StoredTable, change: RowChan
 /// The JSON a history entry keeps. `images` hold the collection after and
 /// before the operation, to name what it changed.
 priv fn tally_summary(tally: ChangeTally, sqlite: str, images: Vec<str>, files: u64, moves: u64) -> str
-    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let tracks = known_ids(tally.tracks)
     let playlists = known_ids(tally.playlists)
     let parts = ["\"tracks\":${tracks.len()}", "\"playlists\":${playlists.len() + tally.smartlists.len()}"].to_vec()

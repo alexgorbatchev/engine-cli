@@ -62,8 +62,8 @@ priv fn cue_edit_request(matches: cli.Matches, leaf: cli.CmdId, clear: bool) -> 
 
 priv struct CueTarget { id: i64, guard: str }
 
-priv fn cue_target(db: engine_library.Database, library: str, selector: str) -> CueTarget
-    needs { std.sys.Fs, std.sys.Process }
+priv fn cue_target(db: Database, library: str, selector: str) -> CueTarget
+    needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let selections = membership_track_selectors(db, library, [selector.clone()].to_vec())?
     let selection = selections[0].clone()
@@ -75,7 +75,7 @@ priv fn cue_target(db: engine_library.Database, library: str, selector: str) -> 
         return CueTarget { id, guard: move guard }
     }
     let path = engine_library.sql_text(selection.path ?? "")
-    let rows = std.json.decode<Vec<DataRow>>(engine_library.query_json(db,
+    let rows = std.json.decode<Vec<DataRow>>(query_json(db,
         "SELECT CAST(id AS TEXT) AS data FROM Track WHERE path=$path LIMIT 2;")?)?
     if rows.len() != 1 { fail OperationError { message: "The exact stored track path is missing or ambiguous." } }
     CueTarget { id: id_from(rows[0].data)?, guard: "t.path=$path AND (SELECT COUNT(*) FROM Track WHERE path=$path)=1" }
@@ -101,9 +101,9 @@ priv fn cue_other_columns() -> str {
         p.thirdPartySourceId, p.activeOnLoadLoops)"
 }
 
-priv fn cue_read_for_write(db: engine_library.Database, id: i64) -> CueStorage
-    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
-    if !has_performance_table(db)? || engine_library.query_json(db, "SELECT 1 AS ok WHERE ${cue_schema()};")? == "[]" {
+priv fn cue_read_for_write(db: Database, id: i64) -> CueStorage
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if !has_performance_table(db)? || query_json(db, "SELECT 1 AS ok WHERE ${cue_schema()};")? == "[]" {
         fail OperationError { message: "saved_performance_storage_unavailable: A supported native PerformanceData table is required." }
     }
     let row = cue_storage(db, id, true, true)?
@@ -138,9 +138,9 @@ priv fn cue_conflict(reverse: bool) -> OperationError {
         else { "cue_revision_stale: The track or saved performance changed. Run track cue inspect and retry." } }
 }
 
-priv fn cue_matches(db: engine_library.Database, guard: str) -> bool
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    engine_library.query_json(db, "SELECT 1 AS matches WHERE $guard;")? != "[]"
+priv fn cue_matches(db: Database, guard: str) -> bool
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    query_json(db, "SELECT 1 AS matches WHERE $guard;")? != "[]"
 }
 
 priv fn track_timestamp_trigger(table: str, name: str, where: str) -> str {
@@ -156,16 +156,16 @@ priv fn performance_timestamp_trigger() -> str {
     track_timestamp_trigger("PerformanceData", "trigger_PerformanceData_after_update_Track_timestamp", "id=new.trackid")
 }
 
-priv fn guarded_cue_write(db: engine_library.Database, uuid: str, target: CueTarget, row: CueStorage,
+priv fn guarded_cue_write(db: Database, uuid: str, target: CueTarget, row: CueStorage,
         desired: Option<str>, reverse: bool)
-    needs { std.sys.Process, DesktopProbe }
+    needs { Store, std.sys.Process, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let before = performance_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
     let next_cues = cue_blob_sql(desired)?
     let after = performance_guard(uuid, target, row, next_cues)?
     require_desktop_closed(DesktopProbe.status())?
     try {
-        engine_library.transaction(db, "
+        transaction(db, "
             CREATE TEMP TABLE blood_cue_check (ok INTEGER NOT NULL CHECK(ok = 1));
             INSERT INTO blood_cue_check VALUES (($before));
             CREATE TEMP TABLE blood_cue_changes AS SELECT total_changes() AS before_write;
@@ -193,9 +193,9 @@ priv fn cue_result(result: CueResult, json: bool) -> str {
     "$summary${undo_hint(result.undo_id ?? "")}"
 }
 
-priv fn edit_cue(db: engine_library.Database, library: str, target: CueTarget, edit: CueEdit,
+priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     let row = cue_read_for_write(db, target.id)?
     let revision = cue_revision(target.id, row)?
@@ -272,8 +272,8 @@ priv fn read_cue_receipt(path: str, token: str) -> CueReceipt
     move receipt
 }
 
-priv fn cue_receipt_state(db: engine_library.Database, history: str, edit: CueReceipt) -> str
-    needs { std.sys.Process, std.sys.Fs }
+priv fn cue_receipt_state(db: Database, history: str, edit: CueReceipt) -> str
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if database_identity(db)? != edit.library_uuid { return "conflict" }
     let row = try { cue_read_for_write(db, edit.track_id)? } catch { OperationError { .. } => return "conflict", error => fail error }
@@ -289,9 +289,9 @@ priv fn cue_receipt_state(db: engine_library.Database, history: str, edit: CueRe
     "conflict"
 }
 
-priv fn undo_cue(db: engine_library.Database, library: str, history: str, edit: CueReceipt,
+priv fn undo_cue(db: Database, library: str, history: str, edit: CueReceipt,
         dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let token = edit.history_id
     if dry_run {

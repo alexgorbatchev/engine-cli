@@ -2,7 +2,7 @@ namespace engine_cli
 
 /// Undoes records and returns the entry that records doing so.
 priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_backup: bool) -> HistoryEntry
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let missing = OperationError { message: "operation ${std.json.encode(request.ids.get_cloned(0) ?? "")} not found in library history" }
     let _ = parse_exclusions(request.exclude)?
@@ -62,7 +62,7 @@ priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_ba
 /// Keeps the library as an interrupted operation left it, as that operation's
 /// result.
 priv fn capture_interrupted(library: str, history: str, entry: HistoryEntry, signals: std.sys.SignalWatcher) -> HistorySnapshot
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let after = HistorySnapshot {}
     if entry.scope != "files" {
@@ -77,7 +77,7 @@ priv fn capture_interrupted(library: str, history: str, entry: HistoryEntry, sig
 
 /// Carries out a plan inside its own history entry.
 priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntry, signals: std.sys.SignalWatcher)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let objects = std.path.join(session.history, "objects")
     let _ = real_directory(objects, true)?
@@ -144,7 +144,7 @@ priv fn restore_files(session: UndoSession, plan: UndoPlan, entry: HistoryEntry,
 }
 
 priv fn restore_databases(session: UndoSession, plan: UndoPlan)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let paths = plan.images.keys()
     paths.sort()
@@ -156,7 +156,7 @@ priv fn restore_databases(session: UndoSession, plan: UndoPlan)
         if image.is_empty() {
             remove_database(database)?
         } else if live.is_empty() {
-            engine_library.snapshot(engine_library.open_database(image, false, session.sqlite)?, database)?
+            snapshot_database(image, database)?
         } else {
             let changes = diff_databases(session.sqlite, live, image)?
             if changes.wide { replace_database(session.sqlite, database, image)? } else { replace_rows(session.sqlite, database, DatabaseImages { current: move live, restored: move image }, changes)? }

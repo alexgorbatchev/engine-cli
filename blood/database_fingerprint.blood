@@ -152,12 +152,12 @@ priv fn fingerprint_read_tables(sqlite: str, path: str, sql: str, widths: Vec<u6
 
 // All queries must see the same state. The caller supplies a private online backup.
 priv fn database_fingerprint(path: str, sqlite: str, signals: std.sys.SignalWatcher) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
     check_publication_signal(signals)?
-    let db = engine_library.open_database(path, false, sqlite)?
+    let db = open_database(path, false)?
     let schema = std.json.decode<FingerprintSchema>(
-        std.json.decode<Vec<FingerprintSchemaRow>>(engine_library.query_json(db, FINGERPRINT_SCHEMA)?)?[0].value)?
+        std.json.decode<Vec<FingerprintSchemaRow>>(query_json(db, FINGERPRINT_SCHEMA)?)?[0].value)?
     if schema.encoding != "UTF-8" {
         fail OperationError { message: "Cannot fingerprint a collection with non-UTF-8 encoding." }
     }
@@ -183,7 +183,7 @@ priv fn database_fingerprint(path: str, sqlite: str, signals: std.sys.SignalWatc
         widths.push(values.len())
     }
     if !statements.is_empty() {
-        fingerprint_read_tables(sqlite, db.path(), std.text.join(statements, "\n"), widths, signals, mut digest)?
+        fingerprint_read_tables(sqlite, db.path, std.text.join(statements, "\n"), widths, signals, mut digest)?
     }
     std.enc.hex_32(std.crypto.Sha256.finish(mut digest))
 }

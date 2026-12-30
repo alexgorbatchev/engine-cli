@@ -10,10 +10,10 @@ priv fn staged_import_track_state() -> str {
         typeof(lastEditTime),lastEditTime)"
 }
 
-priv fn staged_import_existing_row(db: engine_library.Database, path: str) -> Option<StagedImportExistingTrack>
-    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+priv fn staged_import_existing_row(db: Database, path: str) -> Option<StagedImportExistingTrack>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let stored_path = engine_library.sql_text(path.trim())
-    let rows = std.json.decode<Vec<StagedImportExistingTrack>>(engine_library.query_json(db,
+    let rows = std.json.decode<Vec<StagedImportExistingTrack>>(query_json(db,
         "SELECT id,${staged_import_track_state()} AS state FROM Track WHERE path=$stored_path;")?)?
     rows.get_cloned(0)
 }
@@ -116,11 +116,11 @@ priv fn staged_import_sql(uuid: str, track: StagedImportTrack, existing: Option<
 }
 
 // Native fixtures exercise the same statements against the collection as main.
-priv fn write_staged_import_track(db: engine_library.Database, uuid: str, track: StagedImportTrack,
+priv fn write_staged_import_track(db: Database, uuid: str, track: StagedImportTrack,
         existing: Option<StagedImportExistingTrack>, playlist: Option<MembershipState>)
-    needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, OperationError } {
+    needs { Store, std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
-    engine_library.transaction(db, staged_import_sql(uuid, track, existing, playlist)?)?
+    transaction(db, staged_import_sql(uuid, track, existing, playlist)?)?
 }
 
 priv fn staging_writable_attach(path: str, alias: str) -> str {
@@ -156,7 +156,7 @@ priv fn staging_admission_sql(history: str, root: str, entry: HistoryEntry) -> s
 "
 }
 
-priv fn publish_staged_import_track(db: engine_library.Database, history: str, root: str, entry: HistoryEntry,
+priv fn publish_staged_import_track(db: Database, history: str, root: str, entry: HistoryEntry,
         sql: str, signals: std.sys.SignalWatcher)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
@@ -170,7 +170,7 @@ priv fn publish_staged_import_track(db: engine_library.Database, history: str, r
     let command = std.sys.command(sqlite_program())
     command.timeout_ns = 120_000_000_000
     command.args = ["-noinit", "-batch", "-bail", "-json", "-ifexists", "-nofollow", "-cmd", ".timeout 5000",
-        "--", db.path()]
+        "--", db.path.clone()]
     check_publication_signal(signals)?
     require_desktop_closed(DesktopProbe.status())?
     let child = std.sys.spawn_stdin(command)?

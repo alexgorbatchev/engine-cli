@@ -33,7 +33,7 @@ priv fn require_tag_name(raw: str) -> (str, str) fails { OperationError } {
 
 /// The store a request was made for, at the revision it names.
 priv fn expected_tag_store(library: str, bound: BoundOperation) -> TagStore
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { Store, std.sys.Fs } fails { OperationError } {
     let store = read_tag_store(library)?
     if text_parameter(bound, "revision") != tag_revision(store.state) { fail tag_stale() }
     move store
@@ -42,7 +42,7 @@ priv fn expected_tag_store(library: str, bound: BoundOperation) -> TagStore
 /// Checks a tag write against the library as it is now. `fresh` names what a
 /// create adds.
 priv fn plan_tag_edit(library: str, bound: BoundOperation, fresh: str = "") -> TagPlan
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let category = bound.name.starts_with("tag.category.")
     match bound.name {
@@ -82,7 +82,7 @@ priv fn plan_tag_edit(library: str, bound: BoundOperation, fresh: str = "") -> T
 
 /// A plan the caller may apply: anything that removes was reviewed first.
 priv fn reviewed_tag_plan(library: str, bound: BoundOperation, fresh: str = "") -> TagPlan
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let plan = plan_tag_edit(library, bound, fresh)?
     if plan.token != text_parameter(bound, "plan_token") && !plan.token.is_empty() { fail read_refusal("tag_plan_stale", plan.review) }
@@ -94,7 +94,7 @@ priv fn reviewed_tag_plan(library: str, bound: BoundOperation, fresh: str = "") 
 
 /// Applies one tag write and brings the playlists that follow tags up to date.
 priv fn apply_tag_edit(library: str, bound: BoundOperation) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let plan = reviewed_tag_plan(library, bound, edit_id()?)?
     write_tag_store(library, plan.store, plan.sql)?
