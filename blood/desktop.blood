@@ -99,9 +99,19 @@ priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
-    if matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "discover" {
-        return discovery_command(cli.texts(matches, command, "paths"), value(matches, command, "state-db"),
-            mode, enabled(matches, command, "json"))?
+    if matches.spec.command_name(group) == "library" {
+        match matches.spec.command_name(command) {
+            "discover" => return discovery_command(cli.texts(matches, command, "paths"), value(matches, command, "state-db"),
+                mode, enabled(matches, command, "json"))?,
+            "preferences" => {
+                let leaf = cli.chosen(matches, command)
+                return library_preferences(value(matches, leaf, "state-db"), cli.texts(matches, leaf, "path").get_cloned(0),
+                    cli.texts(matches, leaf, "name").get_cloned(0),
+                    cli.texts(matches, leaf, "hidden").get_cloned(0).map({ move value => value == "true" }),
+                    enabled(matches, leaf, "json"))?
+            },
+            _ => (),
+        }
     }
     provide { DesktopProbe.Live } { run(matches, mode)? }
 }

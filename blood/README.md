@@ -45,6 +45,8 @@ just build
 | `track grid update ID\|REF\|PATH` | Edits native saved beat timing and updates the track BPM. Use `--dry-run --json` to preview the edited grid. |
 | `library verify` | Read-only checks for missing files, size mismatches, missing album art records, unresolved origins and empty playlists. |
 | `library discover [PATH...]` | Finds libraries at the supplied roots and their `Engine Library` and `Music/Engine Library` paths. With no roots, checks Music and the attached local drives on macOS and Windows. Elsewhere, pass paths to check attached drives. Reads database headers and registration metadata. Remembers found paths in the local state database, selectable with `--state-db`. Supports `--json`. |
+| `library preferences list` | Lists known paths, sidebar names, visibility, retirement, and registration status. Supports `--json` and `--state-db`. |
+| `library preferences update <path>` | Changes the local sidebar name or visibility. Use `--name NAME`, `--hidden`, or `--hidden=false`. Supports `--json` and `--state-db`. |
 | `library register [--new-copy]` | Register the collection for stable references. On a copied collection, use `--new-copy` to assign a distinct instance ID and retain playlist lineage. Changes are backed up by default and can be undone. |
 | `library entity list` | List stable track and playlist references from a registered collection. Supports `--json` and does not change the collection. |
 | `library backup [PATH]` | Save the standard Engine databases and flat artwork cache. Choose a parent directory with the optional path or `-o, --out-dir PATH`. Lists available snapshots with `--list` without writing. |
@@ -149,7 +151,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `api` | `serve` |
 | `completion` | `powershell` |
 | `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
-| `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `preferences list`, `preferences update`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
+| `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |

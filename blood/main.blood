@@ -134,6 +134,17 @@ priv fn spec() -> cli.Spec {
     operands(mut tree, discover, "paths", "path", .Many)
     option(mut tree, discover, "state-db", "", "Persistent known-library and sidebar preferences database")
     flag(mut tree, discover, "json", "Print discovered libraries and warnings as JSON")
+    let preferences = cli.sub(mut tree, library, "preferences", "Manage cosmetic sidebar names and hidden library entries")
+    let _ = cli.default_sub(mut tree, preferences, "")
+    let list_preferences = cli.sub(mut tree, preferences, "list", "List all known library paths and UI preferences")
+    let update_preferences = cli.sub(mut tree, preferences, "update", "Change a sidebar name or visibility without changing Engine data")
+    operands(mut tree, update_preferences, "path", "path", .One)
+    option(mut tree, update_preferences, "name", "", "Cosmetic sidebar name")
+    flag(mut tree, update_preferences, "hidden", "Hide this entry from the UI; false restores it")
+    for leaf in [list_preferences, update_preferences] {
+        option(mut tree, leaf, "state-db", "", "Persistent known-library and sidebar preferences database")
+        flag(mut tree, leaf, "json", "Print compact structured results")
+    }
     let register = cli.sub(mut tree, library, "register", "Register a library for stable references and syncing")
     flag(mut tree, register, "new-copy", "Assign this copied library a separate instance identity")
     flag(mut tree, register, "json", "Return registration as JSON")
@@ -395,6 +406,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
                 matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "entity" &&
                     matches.spec.command_name(cli.chosen(matches, command)).is_empty()
             } => cli_command_kit.parse(app, ["library", "entity", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "preferences" &&
+                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
+            } => cli_command_kit.parse(app, ["library", "preferences", "--help"].to_vec(), mode, help),
             other => move other,
         }
         match move routed {

@@ -1332,3 +1332,36 @@ test "reviewed session import preserves first plays and refuses stale history be
         assert std.sys.Fs.read(path)? == history_before
     }
 }
+
+test "library preferences preserve omitted values and reactivate entries without touching Engine data" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-library-preferences")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let state = std.path.join(root, "state.db")
+        let path = std.path.join(root, "Detached Disk")
+        let hidden = std.json.decode<Vec<KnownLibraryPreference>>(
+            library_preferences(state, .Some(path.clone()), .Some("Evening sets"), .Some(true), true)?)?
+        assert hidden.len() == 1
+        assert hidden[0].name == "Evening sets"
+        assert hidden[0].hidden && !hidden[0].retired
+        assert hidden[0].registration == "unavailable"
+        assert !std.sys.Fs.exists(path)?
+        let retire = ["UPDATE libraries SET retired=1;"].to_vec()
+        let _ = local_state_transaction(state, retire)?
+        let listed = std.json.decode<Vec<KnownLibraryPreference>>(
+            library_preferences(state, .None, .None, .None, true)?)?
+        assert listed[0].retired
+        let visible = std.json.decode<Vec<KnownLibraryPreference>>(
+            library_preferences(state, .Some(path.clone()), .None, .Some(false), true)?)?
+        assert visible[0].name == "Evening sets"
+        assert !visible[0].hidden && !visible[0].retired
+        assert try {
+            let _ = library_preferences(state, .Some(path.clone()), .Some("\u{00a0}\u{2003}"), .None, true)?
+            false
+        } catch {
+            OperationError { message } => message.contains("name must contain"),
+            error => fail error,
+        }
+    }
+}

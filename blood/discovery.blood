@@ -128,7 +128,7 @@ priv fn discovery_inspect(candidate: str) -> (str, std.sys.Stat)
     (std.sys.Fs.resolve(path)?, info)
 }
 
-priv fn discovery_identity(path: str) -> Option<str>
+priv fn read_discovery_identity(path: str) -> Option<DiscoveryIdentity>
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     if !real_directory(std.path.join(path, ".engine-cli"), false)? { return .None }
     let identity = try { identity_source(identity_path(path))? } catch {
@@ -142,7 +142,7 @@ priv fn discovery_identity(path: str) -> Option<str>
     if saved.version != 1 || saved.id.is_empty() || saved.engine_uuid.is_empty() || saved.playlists.is_none() {
         fail OperationError { message: "unsupported or damaged library identity" }
     }
-    .Some(saved.id)
+    .Some(move saved)
 }
 
 priv fn discovery_report(paths: Vec<str>) -> DiscoveryReport
@@ -183,7 +183,7 @@ priv fn discovery_report(paths: Vec<str>) -> DiscoveryReport
             }
 
             let registration = "unregistered"
-            let id = try { discovery_identity(path)? } catch {
+            let id = try { read_discovery_identity(path)?.map({ move saved => saved.id }) } catch {
                 OperationError { message } => {
                     registration = "invalid_identity"
                     warnings.push(DiscoveryWarning { path: path.clone(), message })

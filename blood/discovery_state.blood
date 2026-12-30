@@ -1,6 +1,6 @@
 namespace engine_cli
 
-priv fn discovery_state_path(selected: str) -> str
+priv fn local_state_path(selected: str) -> str
     needs { std.sys.Env, std.sys.Fs } fails { OperationError, std.sys.IoError } {
     if !selected.is_empty() { return discovery_absolute(selected)? }
     let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
@@ -32,9 +32,9 @@ priv fn create_state_directory(path: str) needs { std.sys.Fs } fails { std.sys.I
     }
 }
 
-priv fn remember_discovered_libraries(selected: str, libraries: Vec<DiscoveredLibrary>)
+priv fn local_state_transaction(selected: str, statements: Vec<str>) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
-    let path = discovery_state_path(selected)?
+    let path = local_state_path(selected)?
     let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound =>
         fail OperationError { message: "State database requires a file path" }
     }
@@ -55,8 +55,7 @@ priv fn remember_discovered_libraries(selected: str, libraries: Vec<DiscoveredLi
             fail OperationError { message: "Expected a regular state database at $path" }
         }
     }
-    let statements = Vec<str>.new()
-    statements.push("BEGIN IMMEDIATE;
+    let setup = "BEGIN IMMEDIATE;
         CREATE TEMP TABLE check_state(valid INTEGER CONSTRAINT supported_engine_state CHECK(valid=1));
         INSERT INTO check_state SELECT
             (application_id = 0 AND user_version = 0 AND
@@ -70,17 +69,13 @@ priv fn remember_discovered_libraries(selected: str, libraries: Vec<DiscoveredLi
             retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1))
         ) STRICT;
         PRAGMA application_id=1162757971;
-        PRAGMA user_version=1;")
-    for lib in libraries {
-        statements.push("INSERT INTO libraries(path) VALUES(${engine_library.sql_text(lib.path)})
-            ON CONFLICT(path) DO UPDATE SET retired=0;")
-    }
-    statements.push("COMMIT;")
+        PRAGMA user_version=1;"
+    let body = std.text.join(statements, "\n")
     let cmd = std.sys.command(sqlite_program())
     cmd.args = ["-noinit", "-batch", "-bail", "-safe", "-nofollow",
-        "-cmd", ".timeout 5000", path, std.text.join(statements, "\n")].to_vec()
+        "-cmd", ".timeout 5000", path, "$setup\n$body\nCOMMIT;"].to_vec()
     cmd.timeout_ns = 10000000000
-    let response = std.sys.run_bytes(cmd, 65536)?
+    let response = std.sys.run_bytes(cmd, 16777216)?
     if !(response.status is .Code { code: 0 }) {
         let diagnostic = std.text.from_utf8_lossy(response.stderr[..]).trim()
         if diagnostic.contains("CHECK constraint failed: supported_engine_state") {
@@ -88,4 +83,15 @@ priv fn remember_discovered_libraries(selected: str, libraries: Vec<DiscoveredLi
         }
         fail OperationError { message: "Could not update the Engine state database: $diagnostic" }
     }
+    std.text.from_utf8_lossy(response.stdout[..])
+}
+
+priv fn remember_discovered_libraries(selected: str, libraries: Vec<DiscoveredLibrary>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let statements = Vec<str>.new()
+    for lib in libraries {
+        statements.push("INSERT INTO libraries(path) VALUES(${engine_library.sql_text(lib.path)})
+            ON CONFLICT(path) DO UPDATE SET retired=0;")
+    }
+    let _ = local_state_transaction(selected, statements)?
 }

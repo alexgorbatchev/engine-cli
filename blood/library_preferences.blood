@@ -1,0 +1,115 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SavedLibraryPreference { path: str, name: str, hidden: bool, retired: bool }
+
+@derive(std.Json)
+priv struct KnownLibraryPreference {
+    path: str
+    name: str
+    hidden: bool
+    retired: bool
+    @std.Json(omit_empty)
+    instance: Option<str>
+    @std.Json(omit_empty)
+    engine_uuid: Option<str>
+    registration: str
+}
+
+priv fn describe_known_library(move saved: SavedLibraryPreference) -> KnownLibraryPreference
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let output = KnownLibraryPreference {
+        path: saved.path, name: saved.name, hidden: saved.hidden, retired: saved.retired,
+        instance: .None, engine_uuid: .None, registration: "unavailable",
+    }
+    let rows = try {
+        let directory = std.path.join(output.path, "Database2")
+        if std.sys.Fs.lstat(directory)?.kind != .Dir { return move output }
+        let db = engine_library.open_database(std.path.join(directory, "m.db"), false, sqlite_program())?
+        std.json.decode<Vec<LibraryIdentity>>(engine_library.query_json(db, "SELECT uuid FROM Information LIMIT 1;")?)?
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. }
+        | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+        | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => return move output,
+    }
+    if rows.is_empty() || rows[0].uuid.is_empty() { return move output }
+    let uuid = rows[0].uuid.clone()
+    output.engine_uuid = .Some(uuid.clone())
+    output.registration = "invalid_identity"
+    let registry = try { read_discovery_identity(output.path)? } catch {
+        OperationError { .. } | std.sys.IoError { .. } => return move output,
+    }
+    if registry is .Some(saved_identity) {
+        if saved_identity.engine_uuid == uuid {
+            output.instance = .Some(saved_identity.id)
+            output.registration = "registered"
+        }
+    } else {
+        output.instance = .Some(uuid)
+        output.registration = "unregistered"
+    }
+    move output
+}
+
+priv fn has_preference_name(name: str) -> bool {
+    for char in name.chars() {
+        if !std.text.is_whitespace(char) { return true }
+    }
+    false
+}
+
+priv fn library_preferences(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let statements = Vec<str>.new()
+    if path is .Some(input) {
+        let flavor = std.path.host_flavor()
+        if !std.path.OsPath.from_str(input).is_absolute_in(flavor) || (name.is_none() && hidden.is_none()) {
+            fail OperationError { message: "provide an absolute path and a name or hidden preference" }
+        }
+        let path_sql = engine_library.sql_text(std.path.normalize_in(flavor, input))
+        let name_sql = "NULL"
+        if name is .Some(provided) {
+            if !has_preference_name(provided) || provided.len() > 200 {
+                fail OperationError { message: "invalid library preference: name must contain 1 to 200 characters" }
+            }
+            name_sql = engine_library.sql_text(provided)
+        }
+        let hidden_sql = match hidden { .Some(true) => "1", .Some(false) => "0", .None => "NULL" }
+        statements.push("INSERT INTO libraries(path,name,hidden) VALUES($path_sql,COALESCE($name_sql,''),COALESCE($hidden_sql,0))
+            ON CONFLICT(path) DO UPDATE SET name=COALESCE($name_sql,name), hidden=COALESCE($hidden_sql,hidden), retired=0;")
+    }
+    statements.push("SELECT json_group_array(json_object('path',path,'name',name,
+        'hidden',json(CASE hidden WHEN 1 THEN 'true' ELSE 'false' END),
+        'retired',json(CASE retired WHEN 1 THEN 'true' ELSE 'false' END)))
+        FROM (SELECT path,name,hidden,retired FROM libraries ORDER BY path);")
+    let raw = local_state_transaction(state, statements)?
+    let saved = std.json.decode<Vec<SavedLibraryPreference>>(raw)?
+    let entries = Vec<KnownLibraryPreference>.new()
+    let counts = Map<str, u64>.new()
+    for row in move saved {
+        let entry = describe_known_library(move row)
+        if entry.instance is .Some(instance) {
+            counts.insert(instance.clone(), (counts.get_cloned(instance) ?? 0) + 1)
+        }
+        entries.push(move entry)
+    }
+    let home = std.sys.home_dir() ?? ""
+    let display = Vec<KnownLibraryPreference>.new()
+    for entry in move entries {
+        if entry.instance is .Some(instance) {
+            if (counts.get_cloned(instance) ?? 0) > 1 { entry.registration = "identity_conflict" }
+        }
+        entry.path = discovery_display_path(entry.path, home)
+        display.push(move entry)
+    }
+    let encoded = if json { std.json.encode(display) } else { std.json.encode_pretty(display) }
+    // Match the released CLI's Go JSON encoder for names embedded in HTML.
+    for (char, escaped) in [
+        ("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"),
+        ("\u{2028}", "\\u2028"), ("\u{2029}", "\\u2029"),
+    ] {
+        encoded = std.text.replace(encoded, char, escaped)
+    }
+    move encoded
+}
