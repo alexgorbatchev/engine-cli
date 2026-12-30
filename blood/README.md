@@ -40,6 +40,7 @@ just build
 | `staging list` | Lists staged tracks and mixes in creation order, oldest first. Supports `--json`. |
 | `staging inspect ID` | Reads a staged track or mix, including the ordered children of a mix. Supports `--json`. |
 | `staging rm ID...` | Removes the selected staged tracks and mixes. Removing a mix also removes its staged children. A queue-owned item blocks the whole request. Use `library history` to find the undo receipt. |
+| `mix inspect QUERY` | Previews a mix and its tracklist through an installed Blood `fetch-mix` build. Accepts a search query or URL and supports `--json`. The preview neither downloads tracks nor stages them in the Engine library. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track duplicate list` | Lists possible duplicates by artist and title, filename and duration, or both. Select a rule with `--type metadata` or `--type filename-len`. Overlapping matches share one group. Use `--json` for structured results. |
 | `track duplicate inspect ID\|REF...` | Compares track format, bitrate, duration, file size, saved cues, loops, play status and direct playlist memberships in request order. Stable references require a registered collection. |

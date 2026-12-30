@@ -1,0 +1,24 @@
+namespace engine_cli
+
+test "mix inspection preserves the released projection and normalizes companion failures" {
+    let result = decode_mix_inspection("""
+        {"status":"partial","title":"Example mix","source_url":"https://example.test/mix",
+         "error":"incomplete","error_code":"ignored",
+         "tracks":[{"index":1,"artist":"Ada","title":"First","status":"failed","error":"not found",
+                    "timestamp":"00:00","error_code":"ignored"},
+                   {"index":2,"artist":"Lin","title":"Second","status":"planned","error_code":"ignored"}],
+         "skipped":[{"rawText":"Intro","reason":"speech"}],"candidates":[]}
+        """)?
+    assert std.json.encode(result) == """
+        {"status":"partial","error":"incomplete","error_code":"tool_failed","title":"Example mix","source_url":"https://example.test/mix","tracks":[{"index":1,"artist":"Ada","title":"First","status":"failed","error":"not found","error_code":"tool_failed"},{"index":2,"artist":"Lin","title":"Second","status":"planned"}],"skipped":[{"rawText":"Intro","reason":"speech"}]}
+        """.trim()
+}
+
+test "mix inspection distinguishes missing or null arrays from empty arrays" {
+    let missing = decode_mix_inspection("{}")?
+    let nullable = decode_mix_inspection("{\"tracks\":null,\"skipped\":null,\"candidates\":null}")?
+    let empty = decode_mix_inspection("{\"tracks\":[],\"skipped\":[]}")?
+    assert std.json.encode(missing) == "{\"status\":\"\",\"title\":\"\",\"source_url\":\"\",\"tracks\":null,\"skipped\":null}"
+    assert std.json.encode(nullable) == std.json.encode(missing)
+    assert std.json.encode(empty) == "{\"status\":\"\",\"title\":\"\",\"source_url\":\"\",\"tracks\":[],\"skipped\":[]}"
+}

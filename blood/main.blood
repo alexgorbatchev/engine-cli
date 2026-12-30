@@ -19,6 +19,19 @@ priv fn commands() -> Commands {
     for leaf in [inspect_provider, list_providers] {
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
+    let mix = subcommand(mut tree, cli.ROOT_CMD, "mix", "Extract tracklists and acquire ordered mixes")
+    let _ = cli.default_sub(mut tree.spec, mix, "")
+    let inspect_mix = subcommand(mut tree, mix, "inspect", "Inspect a mix tracklist without downloading audio")
+    operands(mut tree, inspect_mix, "query", "query", .One)
+    option(mut tree, inspect_mix, "extractor", "", "Tracklist extractor: auto or youtube-comments")
+    option(mut tree, inspect_mix, "llm-provider", "", "AI provider used to extract tracklists")
+    option(mut tree, inspect_mix, "llm-model", "", "AI model used to extract tracklists")
+    option(mut tree, inspect_mix, "sources", "", "Comma-separated audio sources")
+    flag(mut tree, inspect_mix, "skip-verify", "Skip audio quality verification")
+    flag(mut tree, inspect_mix, "skip-metadata", "Skip online metadata lookup")
+    flag(mut tree, inspect_mix, "no-cache", "Bypass cached results")
+    flag(mut tree, inspect_mix, "auto-install", "Install missing upstream dependencies")
+    flag(mut tree, inspect_mix, "json", "Print compact structured results")
     let tool = subcommand(mut tree, cli.ROOT_CMD, "tool", "Manage tools and their dependencies")
     let _ = cli.default_sub(mut tree.spec, tool, "")
     let inspect_tool = subcommand(mut tree, tool, "inspect", "Inspect a managed tool and its native dependency interface")
@@ -661,7 +674,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             } => cli_command_kit.parse(app, ["tool", "dependencies", "--help"].to_vec(), mode, help),
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
-                (matches.spec.command_name(group) is "session" | "staging") &&
+                (matches.spec.command_name(group) is "session" | "staging" | "mix") &&
                     matches.spec.command_name(cli.chosen(matches, group)).is_empty()
             } => {
                 let name = matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD))
@@ -734,6 +747,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     tool_command(matches, domain, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
                     provide { std.tasks.PoolTasks } { track_analysis_live(matches, command, mode)? }
+                } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
+                    inspect_mix_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
                     verify_media_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {

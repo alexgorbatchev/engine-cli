@@ -182,6 +182,24 @@ priv fn capture_media_process(command: std.sys.Command,
     }
 }
 
+priv fn capture_companion(name: str, executable: str, move args: Vec<str>, timeout_ns: u64,
+        signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { cli_deps.Error, std.sys.IoError, MediaCancelled } {
+    let bin = cli_deps.managed_bin_dir(name)?
+    let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
+    let command = std.sys.command(executable)
+    command.args = move args
+    command.env = .Some(provider_environment(bin, .Some(tool_search_path(name, executable, engine_bin))))
+    command.timeout_ns = timeout_ns
+    capture_media_process(command, || -> Result<(), MediaCaptureInterrupt> {
+        try { analysis_signal(signals)?; .Ok(()) } catch {
+            MediaCancelled {} => .Err(.Cancelled),
+            error => .Err(.SignalError { error }),
+        }
+    })?
+}
+
 priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode: cli_command_kit.Mode,
     signals: std.sys.SignalWatcher) -> (Option<VerifiedMedia>, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { MediaCancelled } {
@@ -192,8 +210,6 @@ priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode
     }
     let .Some(executable) = found else { return (.None, "Could not resolve fetch-track") }
     let result = try {
-        let bin = cli_deps.managed_bin_dir("fetch-track")?
-        let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
         let args = ["--json", "verify"].to_vec()
         if !minimum.is_empty() {
             args.push("--min-bandwidth-khz")
@@ -202,16 +218,7 @@ priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode
         if auto_install { args.push("--auto-install") }
         args.push("--")
         args.push(path.clone())
-        let command = std.sys.command(executable)
-        command.args = move args
-        command.env = .Some(provider_environment(bin, .Some(tool_search_path("fetch-track", executable, engine_bin))))
-        command.timeout_ns = 330_000_000_000
-        capture_media_process(command, || -> Result<(), MediaCaptureInterrupt> {
-            try { analysis_signal(signals)?; .Ok(()) } catch {
-                MediaCancelled {} => .Err(.Cancelled),
-                error => .Err(.SignalError { error }),
-            }
-        })?
+        capture_companion("fetch-track", executable, move args, 330_000_000_000, signals)?
     } catch {
         MediaCancelled {} => fail MediaCancelled {},
         std.sys.IoError { kind, .. } => return (.None, "Could not run fetch-track: ${kind.message()}"),
