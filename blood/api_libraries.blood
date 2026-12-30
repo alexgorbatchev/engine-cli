@@ -43,13 +43,24 @@ priv fn free_bytes(path: str) -> Option<u64> needs { std.sys.Process } {
     .None
 }
 
-priv fn volume_fields(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn volume_fields(path: str, removable: bool = false) -> str needs { std.sys.Fs, std.sys.Process } {
     let volume = library_volume(path)
     let out = ""
     if !volume.label.is_empty() { out.push(",\"volume_label\":${api_string(volume.label)}") }
-    if volume.removable { out.push(",\"removable\":true") }
+    if volume.removable || removable { out.push(",\"removable\":true") }
     if volume.free_bytes is .Some(free) { out.push(",\"free_bytes\":$free") }
     move out
+}
+
+/// Found libraries with the drive that holds each one.
+priv fn discovery_result(report: DiscoveryReport) -> str needs { std.sys.Fs, std.sys.Process } {
+    let libraries = Vec<str>.new()
+    for entry in report.libraries {
+        let fields = volume_fields(entry.path, entry.source == "drive")
+        let text = std.json.encode(entry)
+        libraries.push("${text[0..text.len() - 1]}$fields}")
+    }
+    "{\"libraries\":[${std.text.join(libraries, ",")}],\"warnings\":${std.json.encode(report.warnings)}}"
 }
 
 /// Validates an existing collection and answers its canonical path.

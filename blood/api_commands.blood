@@ -27,6 +27,21 @@ priv fn transform_intent(bound: BoundOperation) -> BatchIntent fails { Operation
     BatchIntent { fields: batch_fields(text_parameters(bound, "fields"))?, transform: move transform, by_meaning: false }
 }
 
+/// The complete grid of a request, or nothing when an anchor is malformed.
+priv fn requested_anchors(bound: BoundOperation) -> Option<Vec<djtools.BeatAnchor>> {
+    let anchors = Vec<djtools.BeatAnchor>.new()
+    for item in json_items(raw_parameter(bound, "anchors")) ?? [] {
+        let .Some(fields) = object_fields(item) else { return .None }
+        for name in fields.keys_view() { if !(name is "sample" | "beat" | "beatsUntilNext") { return .None } }
+        let sample = json_number(fields.get_cloned("sample") ?? "0") ?? return .None
+        let beat = json_integer(fields.get_cloned("beat") ?? "0") ?? return .None
+        let beats = json_integer(fields.get_cloned("beatsUntilNext") ?? "0") ?? return .None
+        if beats < 0 || beats > 4_294_967_295 { return .None }
+        anchors.push(djtools.BeatAnchor { sample, beat, beats_until_next: beats.to_u32() })
+    }
+    .Some(move anchors)
+}
+
 priv fn cue_request(bound: BoundOperation) -> CueEdit {
     let slot = integer_parameter(bound, "slot")
     CueEdit { slot, revision: text_parameter(bound, "revision"), cue: if bound.name == "track.cue.clear" { .None } else {
@@ -35,8 +50,8 @@ priv fn cue_request(bound: BoundOperation) -> CueEdit {
     } }
 }
 
-/// Fails with the pin's code when a selector names no track.
-priv fn require_tracks(db: engine_library.Database, library: str, selectors: Vec<str>)
+/// Fails with the operation's own code when a selector names no track.
+priv fn require_tracks(db: engine_library.Database, library: str, selectors: Vec<str>, code: str = "track_not_found")
     needs { std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let requested = membership_track_selectors(db, library, selectors)?
@@ -45,7 +60,7 @@ priv fn require_tracks(db: engine_library.Database, library: str, selectors: Vec
         WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.id=json_extract(s.value,'$.id') OR t.path=json_extract(s.value,'$.path'))
         ORDER BY s.key LIMIT 1;")?)?
     if missing.is_empty() { return }
-    fail OperationError { message: "track_not_found: track ${std.json.encode(selectors[missing[0].highest.to_u64()])} not found in collection" }
+    fail OperationError { message: "$code: track ${std.json.encode(selectors[missing[0].highest.to_u64()])} not found in collection" }
 }
 
 priv fn cue_track(db: engine_library.Database, library: str, bound: BoundOperation) -> CueTarget
@@ -79,13 +94,29 @@ priv fn read_operation(library: str, bound: BoundOperation) -> str
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let token = text_parameter(bound, "plan_token")
     let dry = bound.preview
     match bound.name {
         "system.check" => return system_check(true),
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
+        "library.preferences.update" => {
+            let hidden = raw_parameter(bound, "hidden")
+            let visibility: Option<bool> = if hidden == "null" { .None } else { .Some(hidden == "true") }
+            return preference_listings(state, .Some(text_parameter(bound, "path")), json_text(raw_parameter(bound, "name")), visibility)?
+        },
+        "library.discover" => {
+            let report = discovery_report(text_parameters(bound, "paths"))?
+            if !report.libraries.is_empty() { remember_discovered_libraries(state, report.libraries)? }
+            return discovery_result(report)
+        },
+        "staging.import" => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            let (report, history) = stage_import(library, text_parameters(bound, "ids"), text_parameter(bound, "to_playlist"), no_backup, signals)?
+            return extended_object(escape_go_json(std.json.encode(report)), "\"undo_id\":\"$history\"")
+        },
         "library.undo" => {
             let id = text_parameter(bound, "id")
             // Staged files keep their own history, whose IDs have no dashes.
@@ -159,6 +190,15 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
                 error => fail error,
             }
         },
+        "track.grid.update" => {
+            let selector = text_parameter(bound, "identifier")
+            require_tracks(db, library, [selector.clone()].to_vec(), "not_found")?
+            try { edit_grid(db, library, cue_target(db, library, selector)?, .Replace(requested_anchors(bound) ?? []), false, no_backup, true)? } catch {
+                // The requested grid has its own refusal; only the saved one fails here.
+                djtools.Error.Invalid { message } => fail OperationError { message: "invalid_beatgrid: $message" },
+                error => fail error,
+            }
+        },
         "session.import" => {
             let result = import_session(db, library, SessionImportRequest { id: integer_parameter(bound, "session"), name: text_parameter(bound, "name"),
                 parent: text_parameter(bound, "parent"), skip_missing: flag_parameter(bound, "skip_missing") }, dry, token, no_backup, true)?
@@ -178,9 +218,16 @@ priv fn public_message(message: str) -> str {
 priv fn command_failure(message: str) -> ApiFailure {
     if message.contains("database is locked") { return ApiFailure { code: "library_busy", message: public_message(message) } }
     if message == SESSION_GONE { return ApiFailure { code: "session_not_found", message: SESSION_GONE } }
+    if message.starts_with("staged item ") && message.ends_with(STAGED_IN_QUEUE) {
+        return ApiFailure { code: "staging_queue_owned", message: public_message(message) }
+    }
     match coded_failure(message) {
         .Some(reason) => ApiFailure {
-            code: if reason.code == "playlist_membership_missing" { "track_not_in_playlist" } else { reason.code.clone() },
+            code: match reason.code {
+                "playlist_membership_missing" => "track_not_in_playlist",
+                "beatgrid_edit_invalid" => "beatgrid_invalid",
+                _ => reason.code.clone(),
+            },
             message: public_message(reason.message),
         },
         .None => ApiFailure { code: "operation_failed", message: public_message(message) },
@@ -193,7 +240,7 @@ priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
 }
 
 priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) -> ApiExecution
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
     let answer: Result<str, ApiFailure> = try { .Ok(run_command(library, config.state_path, bound, config.no_backup)?) } catch {
         OperationError { message } => .Err(command_failure(message)),
         PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),

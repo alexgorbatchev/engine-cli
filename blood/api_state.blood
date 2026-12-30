@@ -187,19 +187,20 @@ priv fn drop_epochs(move epochs: std.sync.Mutex<str>) { let _ = std.sync.Mutex.i
 priv fn drop_libraries(move opened: std.sync.Mutex<Vec<ApiLibrary>>) { let _ = std.sync.Mutex.into_inner(move opened) }
 
 /// Lets commands written for the terminal observe a job's cancellation where
-/// they would otherwise see an interrupt. The base layer owns every watcher, so
-/// a command closes the watcher it opened.
-priv layer JobSignals(job: str): std.sys.Signals needs { ApiState, std.sys.Signals } {
+/// they would otherwise see an interrupt. Without a job nothing interrupts the
+/// command, and an empty ID follows the server alone. The base layer owns every
+/// watcher, so a command closes the watcher it opened.
+priv layer JobSignals(job: Option<str>): std.sys.Signals needs { ApiState, std.sys.Signals } {
     fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
         std.sys.Signals.open(signals)?
     }
     fn poll_fd(_w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { .None }
     fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
-        if ApiState.cancelled(job) { .Some(.Int) } else { .None }
+        if job is .Some(id) && ApiState.cancelled(id) { .Some(.Int) } else { .None }
     }
     fn wait(_w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
         let _ = timeout_ns
-        if ApiState.cancelled(job) { .Some(.Int) } else { .None }
+        if job is .Some(id) && ApiState.cancelled(id) { .Some(.Int) } else { .None }
     }
     fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
         std.sys.Signals.close(move w)?

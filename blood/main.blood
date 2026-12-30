@@ -782,7 +782,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 } else if matches.spec.command_name(domain) == "ai" {
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "api" {
-                    provide { std.tasks.PoolTasks } { api_serve_command(matches, command)? }
+                    provide { std.tasks.PoolTasks, NativeDiscovery } { api_serve_command(matches, command)? }
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {

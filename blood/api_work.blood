@@ -6,7 +6,7 @@ priv layer ApiWork: http.WorkerHandler
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let response = match api_target(req, meta.route_id) {
             .Err(refusal) => move refusal,
-            .Ok(target) => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, std.sys.Signals.Test, JobSignals("") } { answer_blocking(req, target) },
+            .Ok(target) => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, std.sys.Signals.Test, JobSignals(.Some("")) } { answer_blocking(req, target) },
         }
         .Reply(finish_response(req, response))
     }
@@ -82,14 +82,17 @@ priv fn operation_problem(bound: BoundOperation) -> Option<ApiFailure> {
 priv fn api_catalog() -> str { std.text.from_utf8_lossy(compact_json(std.bytes.of_str(API_CATALOG)[..])[..]) }
 
 priv fn run_job(run: ApiRun) -> ApiExecution
-    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery } {
     let config = ApiState.config()
-    provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, std.sys.Signals.Test, JobSignals(run.id) } {
+    // A started write always finishes: stopping one after it opened its
+    // receipt would block every later write until somebody recovers it.
+    let observed: Option<str> = if run.operation.writes { .None } else { .Some(run.id.clone()) }
+    provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, std.sys.Signals.Test, JobSignals(observed) } {
         run_operation(run.library, config, run.operation)
     }
 }
 
-priv fn job_task() needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn job_task() needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery } {
     loop {
         match ApiState.take() {
             .Run { run } => {
@@ -108,7 +111,7 @@ priv struct ApiOptions { config: ApiConfig, port: u16, libraries: Vec<str> }
 
 /// Serves until SIGINT or SIGTERM, then cancels jobs and joins every task.
 priv fn serve_api(options: ApiOptions)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, NativeDiscovery }
     fails { OperationError, std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
@@ -170,7 +173,7 @@ priv fn api_port(text: str) -> u16 fails { OperationError } {
 
 /// `api serve`: runs until interrupted, printing only the server's address.
 priv fn api_serve_command(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, NativeDiscovery }
     fails { OperationError, std.sys.IoError } {
     let port = api_port(value(matches, command, "port"))?
     let libraries = cli.texts(matches, command, "library")

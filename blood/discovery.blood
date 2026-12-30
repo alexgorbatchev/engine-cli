@@ -1,6 +1,7 @@
 namespace engine_cli
 
-priv extern service NativeDiscovery {
+// Each call uses only its own buffers and per-thread system calls, so API jobs can share it.
+priv shareable extern service NativeDiscovery {
     fn locations(mut buffer: [u8]) -> i64 = "engine_discovery_locations"
 }
 

@@ -143,7 +143,7 @@ Apply checks the Blood preview token against the current source and destination.
 
 ## HTTP API
 
-`api serve` prints its address and runs until SIGINT or SIGTERM. Stopping it cancels jobs, waits for running work to reach a safe point and exits with status 0. Job status is kept in memory only.
+`api serve` prints its address and runs until SIGINT or SIGTERM. Stopping it cancels queued jobs and reads, waits for started writes to finish and exits with status 0. Job status is kept in memory only.
 
 | Option | Behavior |
 | --- | --- |
@@ -176,11 +176,11 @@ Operations take the parameter names that the target revision documents. Review o
 
 | Area | Operations |
 | --- | --- |
-| Library | `library.entity.list`, `library.preferences.list`, `library.register`, `library.undo`, `system.check` |
+| Library | `library.discover`, `library.entity.list`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.undo`, `system.check` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
 | Tracks | `track.list`, `track.inspect`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
-| Cues and colors | `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
-| Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.rm` |
+| Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
+| Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
 
 Collection writes run one at a time across all open libraries, in the order they arrive. Reads that arrive after a waiting write run after it.
 
@@ -188,8 +188,8 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` reports `track_upload: false` because track uploads are unavailable.
-- Some commands have no operation yet. Custom tags are missing because the target revision saves them in a newer format than this build reads. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.backup`, `library.restore`, `library.history`, `library.verify`, `track.duplicate.inspect`, `track.grid.update` and the acquisition, analysis and import commands are not offered yet.
-- These parameters are refused as unknown fields: `tracks` for `playlist.create`; `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path`, `clear_artwork` and `expected_revision` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork`, `expected_revisions` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and every parameter except `id` for `library.undo`.
+- Some commands have no operation yet. Custom tags are missing because the target revision saves them in a newer format than this build reads. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.backup`, `library.restore`, `library.history`, `library.verify`, `track.duplicate.inspect` and the acquisition, analysis and tag inspection commands are not offered yet.
+- These parameters are refused as unknown fields: `tracks` for `playlist.create`; `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path`, `clear_artwork` and `expected_revision` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork`, `expected_revisions` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; `analyze` and `bpm_range` for `staging.import`; and every parameter except `id` for `library.undo`.
 - `library.undo` reverts Blood edits, staging removals and completed staging imports. It cannot revert other edits recorded by the Go server, and the Go server cannot revert Blood collection edits. Its result has only `id`, `operation`, `state` and `undo_of`, and its job has no `history_id`.
 - `group_id` and `history_source` are accepted but not recorded.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.

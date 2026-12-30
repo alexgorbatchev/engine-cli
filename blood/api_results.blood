@@ -294,6 +294,15 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if bound.preview && reviewed { .Some("review without a plan token, then apply with it") } else { .None }
         },
         "track.batch.find-replace" => transform_problem(bound),
+        "library.preferences.update" => {
+            let absolute = std.path.OsPath.from_str(text_parameter(bound, "path")).is_absolute_in(std.path.host_flavor())
+            if absolute && (raw_parameter(bound, "name") != "null" || raw_parameter(bound, "hidden") != "null") { return .None }
+            .Some("provide an absolute path and a name or hidden preference")
+        },
+        "track.grid.update" => {
+            let .Some(anchors) = requested_anchors(bound) else { return .Some("anchors must be a list of objects with sample, beat and beatsUntilNext") }
+            if anchors.is_empty() { .Some("anchors are required") } else { .None }
+        },
         "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() { .Some("identifier or identifiers is required") } else { .None },
         _ => .None,
     }

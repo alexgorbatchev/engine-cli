@@ -158,7 +158,7 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
                 continue
             },
             std.sys.IoError { kind, path } => {
-                let code = if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
+                let code = if kind == .NotFound && path == "ffprobe" { "tool_unavailable" } else if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
                 plans.push(.Failure { failure: StagedImportFailure { id: item.id.clone(), error: "$path: ${kind.message()}", error_code: code } })
                 continue
             },

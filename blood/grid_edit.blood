@@ -11,6 +11,8 @@ priv enum GridEdit {
     RemoveMarker(i64)
     Tap(Vec<f64>)
     Reset
+    // Takes a complete grid; every other edit derives one from the saved grid.
+    Replace(Vec<djtools.BeatAnchor>)
 }
 
 @derive(Copy, std.Json)
@@ -259,13 +261,20 @@ priv fn grid_tap(mut anchors: Vec<djtools.BeatAnchor>, rate: f64, taps: [f64], f
 
 priv fn compute_grid(data: djtools.BeatData, edit: GridEdit, fused: bool) -> Vec<djtools.BeatAnchor>
     fails { OperationError, djtools.Error } {
+    if edit is .Replace(complete) {
+        try { validate_edit_grid(data.sample_rate, complete[..])? } catch {
+            djtools.Error.Invalid { message } => fail grid_invalid(message),
+            error => fail error,
+        }
+        return complete.clone()
+    }
     let anchors = if edit is .Reset { data.default_grid.clone() } else { data.adjusted_grid.clone() }
     normalize_grid_end(mut anchors)
     let rate = data.sample_rate
     validate_edit_grid(rate, anchors[..])?
     let limit = std.num.max(data.sample_limit, anchors[anchors.len() - 1].sample)
     match edit {
-        .Reset => {},
+        .Reset | .Replace(_) => {},
         .Shift(seconds) => {
             if !seconds.is_finite() || seconds == 0.0 || seconds.abs() > 60.0 {
                 fail grid_invalid("Shift the grid by up to 60 seconds.")

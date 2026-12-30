@@ -1,5 +1,7 @@
 namespace engine_cli
 
+priv const STAGED_IN_QUEUE: str = "belongs to the incoming queue"
+
 @derive(std.Json)
 priv struct StagedMedia {
     id: str = ""
@@ -211,7 +213,7 @@ priv fn select_staged_items(root: str, ids: Vec<str>) -> Vec<StagedMedia>
         for candidate in move batch {
             if seen.get_cloned(candidate.id).is_some() { continue }
             if candidate.owner == "intake" {
-                fail OperationError { message: "staged item ${candidate.id} belongs to the incoming queue" }
+                fail OperationError { message: "staged item ${candidate.id} $STAGED_IN_QUEUE" }
             }
             seen.insert(candidate.id.clone(), true)
             selected.push(move candidate)

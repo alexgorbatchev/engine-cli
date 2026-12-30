@@ -278,6 +278,10 @@ test "operations refuse parameters the pin refuses before a job starts" {
         ("track.batch.find-replace", "{\"identifiers\":[\"1\"],\"fields\":[\"title\",\"title\"],\"find\":\"a\",\"replacement\":\"\"}", "choose each supported text field at most once"),
         ("track.batch.find-replace", "{\"identifiers\":[\"1\"],\"fields\":[\"title\"],\"find\":\"a\"}", "supply replacement text, including an empty string to remove matches"),
         ("session.import", "{\"session\":0}", "session must be a positive history session ID"),
+        ("track.grid.update", "{\"identifier\":\"1\",\"anchors\":[]}", "anchors are required"),
+        ("track.grid.update", "{\"identifier\":\"1\",\"anchors\":[{\"beatsUntilNext\":-1}]}", "anchors must be a list of objects with sample, beat and beatsUntilNext"),
+        ("library.preferences.update", "{\"path\":\"/x\"}", "provide an absolute path and a name or hidden preference"),
+        ("library.preferences.update", "{\"path\":\"x\",\"hidden\":true}", "provide an absolute path and a name or hidden preference"),
         ("playlist.rm", "{\"identifier\":\" \"}", "identifier or identifiers is required"),
     ] { assert test_refusal(operation, body)? == message }
     assert test_refusal("track.update", "{\"identifier\":\"1\",\"key\":-1}")?.is_empty()
@@ -306,16 +310,16 @@ test "a result's history record moves to its job and failures keep pinned codes"
 
 /// Runs one operation as a job does and returns its result and history ID, or its failure code.
 priv fn test_run(library: str, operation: str, body: str) -> (str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
     fails { ApiFailure, std.NotFound } {
-    let config = ApiConfig { library: library.clone(), origins: [], state_path: "", no_backup: true, environment: std.sys.Env.snapshot() }
+    let config = ApiConfig { library: library.clone(), origins: [], state_path: std.path.join(library, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
     let ended = run_operation(library, config, test_bound(operation, body)?)
     if ended.failure is .Some(reason) { return (reason.code.clone(), "") }
     (ended.result.clone(), ended.history_id.clone())
 }
 
 test "operations edit a library below a linked folder and one undo restores it" {
-    provide { std.sys.Host, DesktopProbe.Closed } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-operations")?
         defer std.r#test.TempDir.close(move temp)?
         std.sys.Fs.create_dir_mode(temp.join("real")?, 0o700)?
@@ -352,7 +356,7 @@ test "operations edit a library below a linked folder and one undo restores it" 
 }
 
 test "a batch edit writes only changed values and a removal needs its review" {
-    provide { std.sys.Host, DesktopProbe.Closed } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-batch")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
@@ -382,7 +386,7 @@ test "a batch edit writes only changed values and a removal needs its review" {
 }
 
 test "the playlist tree places Smartlists, names the unplaceable ones and protects tag playlists" {
-    provide { std.sys.Host, DesktopProbe.Closed } {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-tree")?
         defer std.r#test.TempDir.close(move temp)?
         let root = temp.path()
@@ -405,5 +409,69 @@ test "the playlist tree places Smartlists, names the unplaceable ones and protec
         assert test_run(root, "playlist.track.add", "{\"playlist\":\"2\",\"tracks\":[\"1\"]}")?.0 == "tag_playlist_read_only"
         assert test_run(root, "playlist.rm", "{\"identifier\":\"2\"}")?.0 == "tag_playlist_unsupported"
         assert test_run(root, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"1\"]}")?.0.contains("\"changed\":1")
+    }
+}
+
+test "a complete beat grid replaces the saved one and one undo restores it" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-grid")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let id = grid_test_track(db)?.id
+        let saved = "SELECT hex(beatData) AS grid,bpm,bpmAnalyzed FROM PerformanceData JOIN Track ON id=trackId;"
+        let before = engine_library.query_json(db, saved)?
+        let grid = "[{\"sample\":10.5,\"beat\":-4,\"beatsUntilNext\":44},{\"sample\":960010.5,\"beat\":40,\"beatsUntilNext\":0}]"
+        let (_, history) = test_run(root, "track.grid.update", "{\"identifier\":\"$id\",\"anchors\":$grid}")?
+        assert !history.is_empty()
+        let blob = json_text(json_member((json_items(engine_library.query_json(db, saved)?) ?? [])[0], "grid")) ?? ""
+        let data = djtools.decode_beat_data(std.enc.hex_decode_vec(blob)?[..])?
+        assert data.is_set && data.adjusted_grid.len() == 2 && data.adjusted_grid[0].beat == -4 && data.adjusted_grid[1].sample == 960010.5
+        let _ = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+        assert engine_library.query_json(db, saved)? == before
+
+        let early = "[{\"sample\":0,\"beat\":0,\"beatsUntilNext\":4},{\"sample\":96000,\"beat\":4,\"beatsUntilNext\":0}]"
+        let backwards = "[{\"sample\":96000,\"beat\":4,\"beatsUntilNext\":4},{\"sample\":0,\"beat\":0,\"beatsUntilNext\":0}]"
+        for (track, anchors, code) in [("$id", early, "beatgrid_invalid"), ("$id", backwards, "beatgrid_invalid"), ("99", grid.clone(), "not_found")] {
+            assert test_run(root, "track.grid.update", "{\"identifier\":\"$track\",\"anchors\":$anchors}")?.0 == code
+        }
+        // A saved grid nobody can read is not the caller's mistake.
+        engine_library.transaction(db, "UPDATE PerformanceData SET beatData=X'0000';")?
+        assert test_run(root, "track.grid.update", "{\"identifier\":\"$id\",\"anchors\":$grid}")?.0 == "invalid_beatgrid"
+    }
+}
+
+test "discovered libraries name their drive and keep a chosen name" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-discover")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let _ = engine_library.create(temp.join("Database2/m.db")?)?
+        let (found, _) = test_run(root, "library.discover", "{\"paths\":[${std.json.encode(root)}]}")?
+        let libraries = json_items(json_member(found, "libraries")) ?? []
+        assert libraries.len() == 1 && json_text(json_member(libraries[0], "path")) == .Some(root.clone())
+        assert std.os.target() != .MacOs || json_member(libraries[0], "free_bytes") != "null"
+        assert test_run(root, "library.discover", "{\"paths\":[\"\"]}")?.0 == "operation_failed"
+        let (named, _) = test_run(root, "library.preferences.update", "{\"path\":${std.json.encode(root)},\"name\":\"Main <1>\",\"hidden\":true}")?
+        assert named.contains("\"name\":${api_string("Main <1>")}") && named.contains("\"hidden\":true")
+    }
+}
+
+test "staged items the import cannot take keep their own codes" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-staged")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let queued = std.text.repeat("a", 32)
+        for folder in [".engine-cli", ".engine-cli/staging", ".engine-cli/staging/$queued"] { std.sys.Fs.create_dir_mode(temp.join(folder)?, 0o700)? }
+        std.sys.write_text(temp.join(".engine-cli/staging/$queued/item.json")?,
+            std.json.encode(StagedMedia { id: queued.clone(), kind: "track", status: "ready", owner: "intake" }))?
+        assert test_run(root, "staging.import", "{\"ids\":[\"$queued\"]}")?.0 == "staging_queue_owned"
+        assert test_run(root, "staging.import", "{\"ids\":[\"x\"]}")?.0 == "operation_failed"
+        assert engine_library.query_json(db, "SELECT id FROM Track;")? == "[]"
     }
 }
