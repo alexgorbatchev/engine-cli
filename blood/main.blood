@@ -297,6 +297,7 @@ priv fn commands() -> Commands {
     operands(mut tree, create, "name", "NAME", .One)
     option(mut tree, create, "parent", "p", "Parent playlist ID or reference")
     flag(mut tree, create, "folder", "Create a folder container")
+    repeat_option(mut tree, create, "tracks", "Track ID, reference or stored path to start the playlist with, in order (repeatable or comma-separated)")
     let relocate = subcommand(mut tree, playlist, "move", "Move a playlist or folder in the saved hierarchy")
     operands(mut tree, relocate, "id", "ID|REF", .One)
     option(mut tree, relocate, "to", "", "Destination parent ID or reference, or 0 for the library root")
@@ -479,7 +480,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         ("track", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, false, json)?,
         ("playlist", "create") => edit_structure(db, library, StructureRequest {
             creating: true, subject: value(matches, command, "name"), parent: value(matches, command, "parent"),
-            before: "", folder: enabled(matches, command, "folder"),
+            before: "", folder: enabled(matches, command, "folder"), tracks: tag_flag_values(cli.texts(matches, command, "tracks"), "tracks")?,
         }, no_backup, json, mode)?,
         ("playlist", "move") => edit_structure(db, library, StructureRequest {
             creating: false, subject: value(matches, command, "id"), parent: value(matches, command, "to"),

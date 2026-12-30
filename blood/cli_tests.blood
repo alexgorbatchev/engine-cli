@@ -556,6 +556,11 @@ test "playlist structure preserves native links, Smartlist paths and undo revisi
         assert try { edit_structure(db, root, test_move_playlist("2", "4", ""), true, true, .Agent)?; false }
             catch { OperationError { message } => message.contains("missing parent path"), error => fail error }
         assert undo(db, root, added.undo_id, false, true, true)?.contains("\"undone\":true")
+        let filling = StructureRequest { creating: true, subject: "Filled", parent: "", before: "", folder: false, tracks: ["$track"].to_vec() }
+        let filled = std.json.decode<StructureOutput>(edit_structure(db, root, filling, true, true, .Agent)?)?
+        assert engine_library.memberships(db, filled.id)?.len() == 1
+        assert undo(db, root, filled.undo_id, false, true, true)?.contains("\"undone\":true")
+        assert engine_library.memberships(db, filled.id)?.is_empty()
         assert engine_library.query_json(db, "SELECT * FROM Smartlist WHERE listUuid='nullable';")? == nullable
     }
 }

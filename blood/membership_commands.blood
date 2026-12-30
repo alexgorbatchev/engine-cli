@@ -39,6 +39,10 @@ priv fn membership_track_selectors(db: engine_library.Database, library: str, ar
     move selectors
 }
 
+/// The highest membership ID that SQLite has given out.
+priv const LAST_MEMBER: str = "max(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='PlaylistEntity'),0),
+        COALESCE((SELECT max(id) FROM PlaylistEntity),0))"
+
 priv fn membership_tracks_sql(selectors: Vec<TrackSelector>) -> str {
     let requested = engine_library.sql_text(std.json.encode(selectors))
     "SELECT t.id,COALESCE(NULLIF(t.title,''),t.filename,'') AS title,
@@ -172,10 +176,8 @@ priv fn edit_playlist_tracks(db: engine_library.Database, library: str, action: 
         if row.uuid != source_read.uuid { fail membership_stale("playlist.track.move") }
         std.json.decode<MembershipState>(row.state.unwrap_or(""))?
     }
-    let highwater = "max(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='PlaylistEntity'),0),
-        COALESCE((SELECT max(id) FROM PlaylistEntity),0))"
     let highest = if action == "rm" { 0 } else {
-        let raw = engine_library.query_json(db, "SELECT $highwater AS highest;")?
+        let raw = engine_library.query_json(db, "SELECT $LAST_MEMBER AS highest;")?
         std.json.decode<Vec<MemberHighwater>>(raw)?[0].highest
     }
     let before = [source.clone()].to_vec()
@@ -197,7 +199,7 @@ priv fn edit_playlist_tracks(db: engine_library.Database, library: str, action: 
     let current_tracks = "(SELECT json_group_array(json_object('id',id,'title',title,'origin_id',origin_id,
         'origin_uuid',origin_uuid)) FROM ($selection))"
     let extra_guard = same_json(current_tracks, expected_tracks)
-    if action != "rm" { extra_guard = "($extra_guard) AND $highwater=$highest" }
+    if action != "rm" { extra_guard = "($extra_guard) AND $LAST_MEMBER=$highest" }
     let token = apply_membership_change(db, library, "playlist.track.$action", source_read.uuid,
         before, after, extra_guard, no_backup)?
     report_membership_change(action, source, destination, tracks, token, json, mode)

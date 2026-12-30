@@ -72,9 +72,13 @@ priv fn create_playlist_operation(db: engine_library.Database, library: str, bou
     if !parent.trim().is_empty() && playlist_title(db, playlist_selector(db, library, parent)?)?.is_none() {
         fail OperationError { message: "playlist_not_found: parent playlist ${std.json.encode(parent)} not found" }
     }
+    let tracks = text_parameters(bound, "tracks")
+    if !tracks.is_empty() && !flag_parameter(bound, "folder") { require_tracks(db, library, tracks)? }
     let made = edit_structure(db, library, StructureRequest { creating: true, subject: text_parameter(bound, "name"), parent: move parent,
-        before: "", folder: flag_parameter(bound, "folder") }, no_backup, true, .Agent)?
-    "{\"id\":${json_member(made, "id")},\"title\":${json_member(made, "title")},\"parentListId\":${json_member(made, "parent_id")},\"isFolder\":${json_member(made, "is_folder")},\"undo_id\":${json_member(made, "undo_id")}}"
+        before: "", folder: flag_parameter(bound, "folder"), tracks: move tracks }, no_backup, true, .Agent)?
+    let added = json_member(made, "track_ids")
+    let filled = if added == "null" { "" } else { ",\"track_ids\":$added" }
+    "{\"id\":${json_member(made, "id")},\"title\":${json_member(made, "title")},\"parentListId\":${json_member(made, "parent_id")},\"isFolder\":${json_member(made, "is_folder")}$filled,\"undo_id\":${json_member(made, "undo_id")}}"
 }
 
 priv fn move_playlist_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str

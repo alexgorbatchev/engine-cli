@@ -341,6 +341,18 @@ test "operations edit a library below a linked folder and one undo restores it" 
         assert undone.contains("\"undo_of\":\"$history\"")
         assert engine_library.query_json(db, "SELECT id FROM PlaylistEntity;")? == "[]"
 
+        // A playlist can start with tracks. A refused one is not created.
+        let other = engine_library.insert_track(db, "../two.wav", "two.wav", .Some("Two"))?
+        for (body, code) in [("\"tracks\":[\"$other\",\"99\"]", "track_not_found"), ("\"folder\":true,\"tracks\":[\"$other\"]", "invalid_request")] {
+            assert test_run(root, "playlist.create", "{\"name\":\"Filled\",$body}")?.0 == code
+        }
+        let (filled, made) = test_run(root, "playlist.create", "{\"name\":\"Filled\",\"tracks\":[\"$other\",\"../one.wav\",\"$other\"]}")?
+        let playlist = json_integer(json_member(filled, "id")) ?? 0
+        assert filled == "{\"id\":$playlist,\"title\":\"Filled\",\"parentListId\":0,\"isFolder\":false,\"track_ids\":[$other,$track]}"
+        assert local_ids(db, playlist)? == [other, track]
+        let _ = test_run(root, "library.undo", "{\"id\":\"$made\"}")?
+        assert playlist_title(db, playlist)?.is_none() && engine_library.query_json(db, "SELECT id FROM PlaylistEntity;")? == "[]"
+
         // A color edit reads the collection again under the publication lock.
         let (colors, _) = test_run(root, "track.color.list", "{}")?
         let revision = json_text(json_member(colors, "revision")) ?? ""

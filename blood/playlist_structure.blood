@@ -283,6 +283,21 @@ priv fn created_structure(state: StructureState, id: i64, parent: i64, title: st
     StructureState { playlists: move nodes, smartlists: state.smartlists.clone(), members: state.members.clone() }
 }
 
+/// Whether an edit adds its new playlist together with tracks.
+priv fn fills_playlist(receipt: StructureReceipt) -> bool {
+    receipt.operation == "playlist.import" || (receipt.operation == "playlist.create" && receipt.after.members != "[]")
+}
+
+/// The members of new playlist `id`: each selected track once, in the given order.
+priv fn created_members(id: i64, tracks: Vec<SelectedTrack>, highest: i64) -> str fails { OperationError } {
+    let empty = MembershipState { id, title: .None, parent: .None, persisted: .None, edited: "", members: [] }
+    let members = Vec<str>.new()
+    for row in append_selected(empty, tracks, [], highest)?.members {
+        members.push("[${row.id},$id,${std.json.encode(row.origin_track_id)},${std.json.encode(row.origin_database_uuid)},${std.json.encode(row.next_id)},${std.json.encode(row.membership_reference)}]")
+    }
+    "[${std.text.join(members, ",")}]"
+}
+
 priv fn structure_revision(receipt: StructureReceipt, expected: StructureState) -> str {
     let uuid = engine_library.sql_text(receipt.library_uuid)
     let schema = if receipt.has_smartlists {
@@ -295,7 +310,7 @@ priv fn structure_revision(receipt: StructureReceipt, expected: StructureState) 
         " AND ${removal_schema(receipt.has_smartlists)} AND NOT ${external_membership_link(ids)}
           AND ${removal_members_reusable(receipt, ids)} AND NOT ${unsupported_removal_values(ids, receipt.has_smartlists)}"
     } else { "" }
-    let import_links = if receipt.operation == "playlist.import" {
+    let import_links = if fills_playlist(receipt) {
         " AND NOT ${external_membership_link("${receipt.id}")}"
     } else { "" }
     let revision = same_json(structure_sql(receipt.has_smartlists, receipt.id, member_filter), engine_library.sql_text(std.json.encode(expected)))
@@ -334,7 +349,7 @@ priv fn structure_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fail
     }
     if receipt.operation == "playlist.create" || receipt.operation == "playlist.import" {
         if reverse {
-            if receipt.operation == "playlist.import" {
+            if fills_playlist(receipt) {
                 statements.push("DELETE FROM PlaylistEntity WHERE listId=$id;")
             }
             statements.push("INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=$id)
@@ -347,6 +362,15 @@ priv fn structure_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fail
             statements.push("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
                 VALUES($id,${engine_library.sql_text(created.title)},${structure_value(created.parent)},1,NULL,
                 ${structure_timestamp(created.edited)},1);")
+            if fills_playlist(receipt) {
+                let members = engine_library.sql_text(after.members)
+                statements.push("INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM json_each($members) m
+                    WHERE json_extract(m.value,'$[0]') <= $LAST_MEMBER OR NOT EXISTS(SELECT 1 FROM Track t
+                        WHERE t.originTrackId=json_extract(m.value,'$[2]') AND t.originDatabaseUuid=json_extract(m.value,'$[3]')));
+                    INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                    SELECT json_extract(value,'$[0]'),$id,json_extract(value,'$[2]'),json_extract(value,'$[3]'),
+                        json_extract(value,'$[4]'),json_extract(value,'$[5]') FROM json_each($members);")
+            }
         }
     } else {
         let target = require_node(new_nodes, id)?
@@ -451,6 +475,8 @@ priv struct StructureRequest {
     parent: str
     before: str
     folder: bool
+    /// IDs, stored paths or references of the tracks a new playlist starts with.
+    tracks: Vec<str> = []
 }
 
 priv fn edit_structure(db: engine_library.Database, library: str, request: StructureRequest,
@@ -462,6 +488,7 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
     let subject = request.subject.trim()
     if request.creating && subject.is_empty() { fail structure_error("Playlist title must not be empty") }
     if !request.creating && request.parent.trim().is_empty() { fail structure_error("Specify the destination with --to <ID|REF|0>") }
+    if request.folder && !request.tracks.is_empty() { fail structure_error("invalid_request: folder playlists cannot be created with tracks") }
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
@@ -490,6 +517,14 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
     } else {
         moved_structure(current, require_node(index, id)?, parent, before_id, read.moved_at)?
     }
+    let added = Vec<i64>.new()
+    if !request.tracks.is_empty() {
+        let selectors = membership_track_selectors(db, library, request.tracks)?
+        let selected = membership_track_rows(db, membership_tracks_sql(selectors), selectors.len())?
+        for track in selected { if !added.contains(track.id) { added.push(track.id) } }
+        let highest = std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "SELECT $LAST_MEMBER AS highest;")?)?[0].highest
+        next.members = created_members(id, selected, highest)?
+    }
     let token = ""
     if std.json.encode(current) != std.json.encode(next) {
         token = edit_id()?
@@ -504,16 +539,19 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
     }
     if json {
         let folder = if request.creating { ",\"is_folder\":${request.folder}" } else { "" }
+        if !added.is_empty() { folder.push(",\"track_ids\":${std.json.encode(added)}") }
         return "{\"id\":$id,\"title\":${std.json.encode(title)},\"parent_id\":$parent$folder,\"undo_id\":${std.json.encode(token)}}"
     }
     if mode == .Agent {
         let folder = if request.creating { "\nis_folder: ${request.folder}" } else { "" }
+        if !added.is_empty() { folder.push("\nadded_tracks: ${added.len()}") }
         let undo = if token.is_empty() { "" } else { "\nundo_id: $token" }
         return "status: ok\nid: $id\ntitle: ${cli_command_kit.display_message(title)}\nparent_id: $parent$folder$undo"
     }
     let kind = if request.folder { "folder" } else { "playlist" }
     let label = std.json.encode(title)
-    let description = if request.creating { "[OK] Created $kind $label [id:$id]" }
+    let filled = if added.is_empty() { "" } else { " tracks:${added.len()}" }
+    let description = if request.creating { "[OK] Created $kind $label [id:$id$filled]" }
         else { "[OK] Moved playlist $label [id:$id] under ${std.json.encode(parent_name)}" }
     "$description${undo_hint(token)}"
 }
