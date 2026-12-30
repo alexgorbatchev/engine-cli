@@ -151,11 +151,14 @@ priv fn epoch_mismatch(epoch: str) -> http.Response {
     api_json(409, "{\"epoch\":\"$epoch\",\"error\":${failure_json(ApiFailure { code: "request_epoch_mismatch", message: "the request ID belongs to another epoch" })}}")
 }
 
+/// Engine UI accepts `track_upload` only as true or absent, and holds every edit on any other value.
+/// Track uploads are not served yet, so the field stays absent.
+priv fn capability_body(epoch: str) -> str { "{\"epoch\":\"$epoch\",\"version\":1}" }
+
 priv fn capability_response() -> http.Response
     needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let epoch = current_epoch("") ?? return store_unavailable()
-    // Track uploads are not served yet, so none can carry a request ID.
-    api_json(200, "{\"epoch\":\"$epoch\",\"track_upload\":false,\"version\":1}")
+    api_json(200, capability_body(epoch))
 }
 
 priv fn keyed_submission(req: http.Request, target: ApiTarget) -> http.Response

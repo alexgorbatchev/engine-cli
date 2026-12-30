@@ -157,6 +157,10 @@ test "browser origins must match exactly" {
     }
 }
 
+test "the request capability omits uploads instead of denying them" {
+    assert capability_body("07975f16713a3d4c") == "{\"epoch\":\"07975f16713a3d4c\",\"version\":1}"
+}
+
 test "requests are decoded strictly and shown without credentials" {
     let spec = std.json.decode<OperationSpec>("{\"name\":\"fake.operation\",\"effect\":\"collection\",\"required\":[\"id\"],\"limits\":{\"ids\":2},
         \"parameters\":{\"id\":\"string\",\"ids\":\"[]int64\",\"dry_run\":\"bool\",\"plan_token\":\"string\"},\"history_parameters\":[\"note\"]}")?
