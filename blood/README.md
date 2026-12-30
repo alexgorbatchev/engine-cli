@@ -29,7 +29,8 @@ just build
 | `playlist rm ID\|REF [--force] [--dry-run]` | Deletes the selected playlist or folder and its memberships. Use `--force` (or `-f`) when it contains child playlists or saved Smartlists. The preview reports how many playlists, Smartlists and memberships would be deleted. |
 | `playlist reorder ID\|REF --rows ROWS --drop GAP` | Preview with `--dry-run` and repeat the same move with `--plan-token` to apply. Rows and gaps are zero-based. Repeat `--rows` and `--view` or pass comma-separated lists. A supplied `--view` lists local track IDs in saved order (or reverse order with `--descending`). Filtered views retain hidden and unresolved native memberships. The preview token is specific to this build and the selected library. |
 | `playlist export ID\|REF --path PATH` | Reviews and creates an M3U or M3U8 using saved direct membership order and native track origins. Use `--dry-run` first, then repeat the options with `--plan-token`. |
-| `playlist import PATH --name NAME` | Reviews local M3U/M3U8 entries against existing tracks. Repeat the options with `--plan-token` to create the playlist. Unresolved entries require a review with `--skip-missing`. Apply returns an undo ID. |
+| `playlist export --folder PATH --identifiers ID,...` | Writes one file for each playlist into a folder. `--tracks ID,... --name NAME` writes one file with the given tracks instead. See [Playlist files](#playlist-files). |
+| `playlist import PATH --name NAME` | Reviews local M3U/M3U8 entries against existing tracks. Repeat the options with `--plan-token` to create the playlist. `--unique-name` adds a number when the name is taken. Unresolved entries require a review with `--skip-missing`. Apply returns an undo ID. |
 | `playlist track add ID\|REF TRACK...` | Append tracks in request order. Existing members stay where they are. |
 | `playlist track rm ID\|REF TRACK...` | Remove direct memberships and retain the tracks in the collection. |
 | `playlist track move SOURCE DESTINATION TRACK...` | Remove from the source and append to the destination. If the destination already contains a track, keep its existing position. |
@@ -94,6 +95,7 @@ just build
 | `library undo [HISTORY-ID...]` | Undoes the latest change or the given ones. Several IDs undo together as one change. Review with `--dry-run`, then apply with `--plan-token`. Later edits of the same values stop the undo unless you add `--keep-later` or `--force`. |
 | `api serve` | Starts the [HTTP API](#http-api) on 127.0.0.1. |
 | `ai list`, `ai inspect PROVIDER` | Reads provider information from fetch-mix 2.1.4 or newer. Use `--json` for compact output. Requires no selected Engine library. |
+| `system volumes` | Lists the mounted volumes with their format, size and free space. `--json` adds what each volume can hold. |
 | `system check` | Desktop status requires no library. macOS and Windows read the process list from the kernel without a time limit, so a busy computer still gets an answer. The Windows path is untested. Linux reports Desktop absent. Unavailable status fails closed. |
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Help wraps to `COLUMNS` when it is set, otherwise to the terminal's width. Help that goes to a file or a pipe is not wrapped. Completion supports Bash, Zsh, Fish and PowerShell. The skill links to this reference for the Blood build. |
 
@@ -133,19 +135,23 @@ Import keeps the first play of each resolved track in play order. Review with `-
 
 ## Playlist files
 
-Import accepts UTF-8, Windows-1252 and ISO-8859-1, local paths and local file URIs.
-It preserves first-occurrence order and uses the exact stored track identity. It requires
-an unambiguous destination sibling chain and persisted ancestors, and refuses collections
-with saved Smartlists. An import review also binds the observed playlist structure.
-The native write rechecks reviewed destination rows and exact stored track rows under the
-SQLite lock. Media presence and normalized path aliases are checked immediately before the
-write, outside that lock. Close Desktop before apply or undo.
+Import accepts UTF-8, Windows-1252 and ISO-8859-1, local paths and local file URIs. It keeps the order of first occurrence and uses the exact stored track identity. The destination needs an unambiguous chain of siblings and saved ancestors. Saved Smartlists stay as they are.
 
-An interrupted import blocks later writes until you recover it, as [History and undo](#history-and-undo) describes. Review tokens are specific to this implementation.
+Apply compares the destination and the exact stored track rows with the review inside the transaction that saves the playlist. Other playlists may change between review and apply. Media presence and path aliases are checked immediately before the write, outside the transaction. `--unique-name` adds a number to a name that is taken, and the result tells the name that was used. Close Desktop before apply or undo.
+
+An import that was interrupted leaves an entry without a result. Later writes stop until you recover it, as [History and undo](#history-and-undo) describes. Review tokens are specific to this implementation.
 
 Export accepts a numeric playlist ID or a stable reference. Review reports unresolved and unavailable media. To omit those entries, include `--skip-unavailable` in both review and apply. Supply `--path-mode relative` for paths relative to the destination directory. M3U and M3U8 use UTF-8 by default. M3U also accepts `--encoding windows-1252` and `--encoding iso-8859-1`.
 
 Apply checks the Blood preview token against the current source and destination. The destination directory must exist and the destination file must be new. A new file may be visible during the write. Export reads the collection and creates only the requested file.
+
+With `--folder`, export writes files into an existing folder. They are M3U8 files unless `--encoding` names a Windows or ISO encoding. `--source PATH` reads the playlists from another Engine library, for example one on a USB drive.
+
+- `--identifiers` takes several playlists and writes one file for each, named after the playlist. Characters that a drive cannot store are replaced, and a number is added to a name that is taken.
+- `--tracks` with `--name` writes one file with the given tracks in the given order.
+- Files on the same volume as the audio use relative paths. Other files use absolute paths.
+- `--dry-run` lists the files, their names and the tracks that are left out. Existing files are never replaced.
+- When an export stops or is cancelled, the files it finished stay, and the result lists them. The API takes their names in `resume_names` to write the remaining files under the names of the first attempt.
 
 ## HTTP API
 
@@ -183,7 +189,7 @@ Operations take the parameter names that the target revision documents. Review o
 
 | Area | Operations |
 | --- | --- |
-| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check` |
+| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
 | Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
@@ -203,7 +209,7 @@ Differences from the target revision:
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` omits `track_upload` because track uploads are unavailable.
 - Some commands have no operation yet. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `track.duplicate.inspect` and the acquisition and tag inspection commands are not offered yet.
-- These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
+- These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.

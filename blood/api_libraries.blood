@@ -1,19 +1,9 @@
 namespace engine_cli
 
-/// The drive that holds a library, as `df` and the mounted volumes report it.
+/// The drive that holds a library, as the system and the mounted volumes report it.
 priv struct LibraryVolume { label: str, removable: bool, free_bytes: Option<u64> }
 
-/// The name Finder shows for the system drive: the `/Volumes` entry linking to `/`.
-priv fn system_volume_name() -> str needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list("/Volumes") ?? []
-    for entry in entries {
-        let target = std.sys.Fs.resolve("/Volumes/${entry.name}") ?? ""
-        if target == "/" { return entry.name.clone() }
-    }
-    "This computer"
-}
-
-priv fn library_volume(path: str) -> LibraryVolume needs { std.sys.Fs, std.sys.Process } {
+priv fn library_volume(path: str) -> LibraryVolume needs { std.sys.Fs, NativeDiscovery } {
     let volume = LibraryVolume { label: "", removable: false, free_bytes: .None }
     if std.os.target() != .MacOs { return move volume }
     if path.starts_with("/Volumes/") {
@@ -28,22 +18,7 @@ priv fn library_volume(path: str) -> LibraryVolume needs { std.sys.Fs, std.sys.P
     move volume
 }
 
-priv fn free_bytes(path: str) -> Option<u64> needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/df")
-    cmd.args = ["-Pk", path.clone()].to_vec()
-    cmd.timeout_ns = 5000000000
-    let response = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => return .None }
-    if !(response.status is .Code { code: 0 }) { return .None }
-    // The device name can contain spaces, so count columns from the percentage.
-    let lines = std.text.from_utf8_lossy(response.stdout[..]).lines()
-    let words = (lines.get_cloned(1) ?? "").split_whitespace()
-    for index in 1..words.len() {
-        if words[index].ends_with("%") { return decimal(words[index - 1]).map({ move blocks => blocks.saturating_mul(1024) }) }
-    }
-    .None
-}
-
-priv fn volume_fields(path: str, removable: bool = false) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn volume_fields(path: str, removable: bool = false) -> str needs { std.sys.Fs, NativeDiscovery } {
     let volume = library_volume(path)
     let out = ""
     if !volume.label.is_empty() { out.push(",\"volume_label\":${api_string(volume.label)}") }
@@ -53,7 +28,7 @@ priv fn volume_fields(path: str, removable: bool = false) -> str needs { std.sys
 }
 
 /// Found libraries with the drive that holds each one.
-priv fn discovery_result(report: DiscoveryReport) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn discovery_result(report: DiscoveryReport) -> str needs { std.sys.Fs, NativeDiscovery } {
     let libraries = Vec<str>.new()
     for entry in report.libraries {
         let fields = volume_fields(entry.path, entry.source == "drive")
@@ -137,7 +112,7 @@ priv fn library_track_count(path: str) -> Option<i64> needs { Store, std.sys.Fs 
 /// JSON listings of opened libraries. Identities are judged across every known
 /// library so opened and known listings agree about conflicts.
 priv fn library_listings(opened: Vec<ApiLibrary>) -> str
-    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, NativeDiscovery }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let extra = Vec<str>.new()
     for entry in opened { extra.push(entry.path.clone()) }
@@ -166,7 +141,7 @@ priv fn identity_fields(details: KnownLibraryPreference) -> str {
 
 /// JSON listings of every remembered library, after an optional preference edit.
 priv fn preference_listings(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, NativeDiscovery }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let items = Vec<str>.new()
     for entry in known_libraries(state, path, name, hidden, [])? {
@@ -175,13 +150,13 @@ priv fn preference_listings(state: str, path: Option<str>, name: Option<str>, hi
     "[${std.text.join(items, ",")}]"
 }
 
-priv fn libraries_response() -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn libraries_response() -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, NativeDiscovery } {
     let opened = ApiState.libraries()
     opened.sort_by(|left, right| left.path.cmp(right.path))
     listed_response(opened)
 }
 
-priv fn listed_response(opened: Vec<ApiLibrary>) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn listed_response(opened: Vec<ApiLibrary>) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, NativeDiscovery } {
     try { api_json(200, library_listings(opened)?) } catch {
         OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } =>
             api_error(500, "state_unavailable", "Library identities could not be read."),
@@ -195,7 +170,7 @@ priv fn request_fields(req: http.Request) -> Option<Map<str, str>> {
     match move decoded { .Ok(document) => object_fields(document), .Err(_) => .None }
 }
 
-priv fn open_libraries_response(req: http.Request) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn open_libraries_response(req: http.Request) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, NativeDiscovery } {
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
     let fields = request_fields(req) ?? Map.new()
     let paths = Vec<str>.new()
@@ -213,14 +188,14 @@ priv fn open_libraries_response(req: http.Request) -> http.Response needs { Stor
     }
 }
 
-priv fn preferences_response() -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn preferences_response() -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, NativeDiscovery } {
     try { api_json(200, preference_listings(ApiState.config().state_path, .None, .None, .None)?) } catch {
         OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } =>
             api_error(500, "state_unavailable", "Library preferences could not be read."),
     }
 }
 
-priv fn update_preferences_response(req: http.Request) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn update_preferences_response(req: http.Request) -> http.Response needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, NativeDiscovery } {
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
     let invalid = api_error(400, "invalid_parameters", "The library preference could not be saved.")
     let .Some(fields) = request_fields(req) else { return move invalid }

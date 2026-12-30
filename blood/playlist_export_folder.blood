@@ -1,0 +1,367 @@
+namespace engine_cli
+
+/// Writes one file per playlist, or one file for a track list, into a folder.
+priv struct FolderExportRequest {
+    folder: str
+    /// Another library's folder to read, or empty for this library.
+    source: str
+    identifiers: Vec<str>
+    tracks: Vec<str>
+    /// The file name of a track list.
+    name: str
+    encoding: str
+    path_mode: str
+    skip_unavailable: bool
+    /// The file names a stopped export still had to write.
+    resume_names: Vec<str>
+}
+
+/// One database observation: every playlist, and the members the export asks for.
+@derive(std.Json)
+priv struct FolderSource { uuid: str, playlists: Vec<FolderPlaylist>, members: Vec<FolderMember> }
+
+@derive(std.Json)
+priv struct FolderPlaylist { id: i64, title: str, parent: i64, next: Option<i64>, total: i64 }
+
+@derive(std.Json)
+priv struct FolderMember { list: i64, member: ExportMember }
+
+priv struct FolderTarget { id: i64, title: str, members: Vec<ExportMember> }
+
+priv struct FolderFile {
+    id: i64, title: str, name: str, requested: str, path: str,
+    entries: Vec<ExportEntry>, exported: i64, unavailable: i64, output: Vec<u8>,
+}
+
+priv struct FolderReview {
+    source: str, folder: str, encoding: str, path_mode: str, skip_unavailable: bool,
+    files: Vec<FolderFile>, plan: str, token: str, can_apply: bool, directory: std.sys.Stat,
+}
+
+/// An operation that ended early and keeps what it finished. An empty reason
+/// means that it was cancelled.
+priv struct StoppedOperation { result: str, reason: str }
+
+/// The chosen playlists of a hierarchy in saved order, and its plan nodes.
+priv struct FolderTree {
+    nodes: Vec<PlaylistNode>, totals: Map<i64, i64>, parents: Set<i64>,
+    /// The chosen playlists. Otherwise the export takes every playlist with tracks.
+    listed: bool, wanted: Set<i64>,
+}
+
+priv const FOLDER_PLAYLISTS: str = "json((SELECT json_group_array(json_object('id',id,'title',COALESCE(title,''),'parent',COALESCE(parentListId,0),
+    'next',nextListId,'total',(SELECT count(*) FROM PlaylistEntity e WHERE e.listId=p.id))) FROM (SELECT * FROM Playlist ORDER BY id) p))"
+
+priv fn read_folder_source(db: Database, request: FolderExportRequest, tracks: Vec<i64>) -> FolderSource
+    needs { Store } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let members = if tracks.is_empty() {
+        let chosen = if request.identifiers.is_empty() { "" }
+            else { "WHERE e.listId IN (SELECT CAST(value AS INTEGER) FROM json_each(${engine_library.sql_text(std.json.encode(request.identifiers))}))" }
+        "SELECT json_object('list',e.listId,'member',json_object('entity_id',e.id,'next_id',e.nextEntityId,'origin_id',e.trackId,
+            'origin_uuid',e.databaseUuid,'track_id',t.id,'path',t.path,'title',t.title,'artist',t.artist,'duration',t.length,
+            'available',t.isAvailable)) AS item
+            FROM PlaylistEntity e LEFT JOIN Track t ON t.originTrackId=e.trackId AND t.originDatabaseUuid=e.databaseUuid
+            $chosen ORDER BY e.listId,e.id,t.id"
+    } else {
+        "SELECT json_object('list',0,'member',json_object('entity_id',s.key+1,'next_id',NULL,'origin_id',NULL,'origin_uuid',NULL,
+            'track_id',t.id,'path',t.path,'title',t.title,'artist',t.artist,'duration',t.length,'available',t.isAvailable)) AS item
+            FROM json_each(${engine_library.sql_text(std.json.encode(tracks))}) s JOIN Track t ON t.id=s.value ORDER BY s.key"
+    }
+    let raw = query_json(db, "SELECT ''||json_object('uuid',COALESCE(uuid,''),'playlists',$FOLDER_PLAYLISTS,
+        'members',json((SELECT json_group_array(json(item)) FROM ($members)))) AS data FROM Information WHERE id=1;")?
+    let .Some(row) = std.json.decode<Vec<ExportRow>>(raw)?.get_cloned(0) else {
+        fail export_error("target", "Choose a valid Engine library.")
+    }
+    std.json.decode<FolderSource>(row.data)?
+}
+
+/// Plan nodes below one playlist. Adds the playlists to export to `chosen`.
+priv fn folder_nodes(tree: FolderTree, parent: i64, depth: u64, mut chosen: Vec<i64>) -> str fails { OperationError } {
+    if depth > 128 { fail OperationError { message: "Playlist hierarchy exceeds 128 levels" } }
+    if !tree.parents.contains(parent) { return "[]" }
+    let titles = Map<i64, str>.new()
+    for node in tree.nodes { if node.parent == .Some(parent) { titles.insert(node.id, node.title.clone()) } }
+    let nodes = Vec<str>.new()
+    for id in sibling_ids(tree.nodes, parent)? {
+        let total = tree.totals.get_cloned(id) ?? 0
+        let included = if tree.listed { tree.wanted.contains(id) } else { total > 0 }
+        if included { chosen.push(id) }
+        let children = folder_nodes(tree, id, depth + 1, mut chosen)?
+        nodes.push("{\"id\":$id,\"title\":${std.json.encode(titles.get_cloned(id) ?? "")},\"track_count\":$total,\"included\":$included,\"children\":$children}")
+    }
+    "[${std.text.join(nodes, ",")}]"
+}
+
+/// The files to write in playlist order, and the reviewed playlist tree.
+priv fn folder_targets(source: FolderSource, request: FolderExportRequest) -> (Vec<FolderTarget>, str) fails { OperationError } {
+    let nodes = Vec<PlaylistNode>.new()
+    let totals = Map<i64, i64>.new()
+    let titles = Map<i64, str>.new()
+    let parents = Set<i64>.new()
+    for row in source.playlists {
+        nodes.push(PlaylistNode { id: row.id, title: row.title.clone(), parent: .Some(row.parent), next: row.next, persisted: .None, edited: "", exported: .None })
+        totals.insert(row.id, row.total)
+        titles.insert(row.id, row.title.clone())
+        let _ = parents.insert(row.parent)
+    }
+    let wanted = Set<i64>.new()
+    for value in request.identifiers {
+        let .Some(id) = decimal_id(value) else { fail export_error("target", "Choose existing playlists.") }
+        let _ = wanted.insert(id)
+    }
+    let listed = !request.identifiers.is_empty() || !request.tracks.is_empty()
+    let count = wanted.len()
+    let chosen = Vec<i64>.new()
+    let tree = folder_nodes(FolderTree { nodes: move nodes, totals: move totals, parents: move parents,
+        listed, wanted: move wanted }, 0, 0, mut chosen)?
+    if listed && chosen.len() != count { fail export_error("target", "Choose existing playlists.") }
+    let members = Map<i64, Vec<ExportMember>>.new()
+    for row in source.members {
+        let held = members.remove(row.list) ?? []
+        held.push(row.member.clone())
+        members.insert(row.list, move held)
+    }
+    let targets = Vec<FolderTarget>.new()
+    if !request.tracks.is_empty() {
+        targets.push(FolderTarget { id: 0, title: request.name.trim(), members: members.remove(0) ?? [] })
+    }
+    for id in chosen {
+        targets.push(FolderTarget { id, title: titles.get_cloned(id) ?? "", members: ordered_export_members(members.remove(id) ?? [])? })
+    }
+    (move targets, tree)
+}
+
+/// Relative paths keep working when the drive moves, so they are the choice when
+/// every available track is on the folder's own drive.
+priv fn folder_path_mode(library: str, directory: std.sys.Stat, targets: Vec<FolderTarget>) -> (str, str) needs { std.sys.Fs } {
+    for target in targets {
+        for member in target.members {
+            let saved = member.path.clone().unwrap_or("")
+            if saved.is_empty() { continue }
+            let .Some(path) = export_media_path(library, saved) else { continue }
+            let info = discovery_stat(path) catch { std.sys.IoError { .. } => continue }
+            if info.dev != directory.dev { return ("absolute", "other_volume") }
+        }
+    }
+    ("relative", "same_volume")
+}
+
+/// A playlist title as a file name that every drive accepts.
+priv fn export_file_base(title: str) -> str {
+    let safe = std.text.Builder.new()
+    for c in std.text.chars(title.trim()) {
+        let letter = std.text.Builder.new()
+        letter.push_char(c)
+        if export_control(c) || "/\\:*?\"<>|".contains(letter.finish()) { safe.push_str("-") } else { safe.push_char(c) }
+    }
+    let base = std.text.trim_bytes(safe.finish(), { byte => byte == 46 || byte == 32 })
+    if base.is_empty() { return "Playlist" }
+    let short = std.text.Builder.new()
+    let count = 0u64
+    for c in std.text.chars(base) {
+        if count == 200 { break }
+        short.push_char(c)
+        count += 1
+    }
+    short.finish()
+}
+
+/// The first of "BASE.ext", "BASE (2).ext", ... that neither the folder nor this
+/// export uses yet.
+priv fn free_export_name(folder: str, base: str, ext: str, mut used: Set<str>) -> str needs { std.sys.Fs } fails { OperationError } {
+    let name = "$base.$ext"
+    let number = 2u64
+    loop {
+        let present = try { std.sys.Fs.lstat(std.path.join(folder, name))?; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            std.sys.IoError { kind, .. } => fail export_error("target", "The destination folder cannot be read: ${kind.message()}"),
+        }
+        if !present && used.insert(std.text.lower(name)) { return move name }
+        name = "$base ($number).$ext"
+        number += 1
+    }
+}
+
+priv fn folder_export_mixed() -> OperationError {
+    export_error("target", "A folder export takes playlists or tracks, not one playlist and a file.")
+}
+
+priv fn folder_tracks(tracks: Vec<str>) -> Vec<i64> fails { OperationError } {
+    let ids = Vec<i64>.new()
+    let seen = Set<i64>.new()
+    for value in tracks {
+        let id = decimal_id(value) ?? 0
+        if id <= 0 { fail export_error("target", "Choose existing tracks.") }
+        if seen.insert(id) { ids.push(id) }
+    }
+    move ids
+}
+
+/// The folder an export writes to and the extension of its files.
+priv fn normalize_folder_export(request: FolderExportRequest) -> (str, std.sys.Stat, str) needs { std.sys.Fs } fails { OperationError } {
+    if !request.identifiers.is_empty() && !request.tracks.is_empty() { fail export_error("target", "Choose playlists or tracks, not both.") }
+    let named = !request.name.trim().is_empty()
+    if !request.tracks.is_empty() && !named { fail export_error("target", "Name the playlist file a track export creates.") }
+    if request.tracks.is_empty() && !request.name.is_empty() { fail export_error("target", "A name applies only to a track export.") }
+    if !safe_export_path(request.folder) { fail export_error("format", "Destination path cannot be represented safely.") }
+    let (folder, info) = try {
+        let folder = std.sys.Fs.resolve(discovery_absolute(request.folder)?)?
+        let info = std.sys.Fs.lstat(folder)?
+        (folder, info)
+    } catch {
+        std.sys.IoError { .. } => fail export_error("target", "Destination folder must already exist and be accessible."),
+    }
+    if info.kind != .Dir { fail export_error("target", "Destination folder must already exist and be accessible.") }
+    let ext = if request.encoding.is_empty() || request.encoding == "utf-8" { "m3u8" } else { "m3u" }
+    (folder, info, ext)
+}
+
+/// The library an export reads. Another library is only ever opened for reading.
+priv fn folder_source(db: Database, library: str, source: str) -> (Database, str)
+    needs { Store, std.sys.Fs } fails { OperationError } {
+    if source.is_empty() { return (db.clone(), library.clone()) }
+    try {
+        let folder = discovery_absolute(source)?
+        (open_database(std.path.join(folder, "Database2/m.db"), false)?, folder)
+    } catch {
+        std.sys.IoError { .. } | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+        | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } =>
+            fail export_error("source", "The source library cannot be read."),
+    }
+}
+
+priv fn review_folder_export(current: Database, library: str, request: FolderExportRequest) -> FolderReview
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let (folder, directory, ext) = normalize_folder_export(request)?
+    let encoding = export_encoding(request.encoding, ext)?
+    let requested_mode = export_path_mode(request.path_mode)?
+    let (db, root) = folder_source(current, library, request.source)?
+    let tracks = folder_tracks(request.tracks)?
+    let source = read_folder_source(db, request, tracks)?
+    if source.members.len() < tracks.len() { fail export_error("target", "Choose existing tracks.") }
+    let (targets, tree) = folder_targets(source, request)?
+    let resuming = !request.resume_names.is_empty()
+    let changed = export_error("resume_changed", "The remaining playlist file names changed since the export stopped.")
+    if resuming && (request.resume_names.len() != targets.len() || (request.identifiers.is_empty() && request.tracks.is_empty())) { fail move changed }
+    let (path_mode, reason) = if request.path_mode.is_empty() { folder_path_mode(root, directory, targets) } else { (requested_mode, "") }
+    let files = Vec<FolderFile>.new()
+    let used = Set<str>.new()
+    let exported = 0i64
+    let unavailable = 0i64
+    for index in 0..targets.len() {
+        let target = targets[index].clone()
+        let base = export_file_base(target.title)
+        let name = free_export_name(folder, base, ext, mut used)?
+        if resuming && name != request.resume_names[index] { fail move changed }
+        let path = std.path.join(folder, name)
+        let options = ExportRequest { path: path.clone(), encoding: encoding.clone(), path_mode: path_mode.clone(), skip_unavailable: request.skip_unavailable }
+        let entries = Vec<ExportEntry>.new()
+        let ready = 0i64
+        for member in target.members {
+            let entry = prepare_export_entry(root, options, member)?
+            if entry.status == "ready" { ready += 1 }
+            entries.push(move entry)
+        }
+        let missing = entries.len().to_i64() - ready
+        exported += ready
+        unavailable += missing
+        files.push(FolderFile { id: target.id, title: target.title.clone(), name, requested: "$base.$ext", path,
+            output: encode_export(export_file_text(entries), encoding)?, entries: move entries, exported: ready, unavailable: missing })
+    }
+    let can_apply = exported > 0 && (unavailable == 0 || request.skip_unavailable)
+    let shown = Vec<str>.new()
+    for file in files {
+        shown.push("{${folder_playlist(file)}\"title\":${std.json.encode(file.title)},\"name\":${std.json.encode(file.name)},\"requested_name\":${std.json.encode(file.requested)},\"path\":${std.json.encode(file.path)},\"entries\":${export_entries_json(file.entries)},\"exported_count\":${file.exported},\"unavailable_count\":${file.unavailable}}")
+    }
+    let explained = if reason.is_empty() { "" } else { ",\"path_mode_reason\":\"$reason\"" }
+    let plan = "\"source\":${std.json.encode(root)},\"folder\":${std.json.encode(folder)},\"encoding\":\"$encoding\",\"path_mode\":\"$path_mode\"$explained,\"skip_unavailable\":${request.skip_unavailable},\"playlists\":$tree,\"files\":[${std.text.join(shown, ",")}],\"file_count\":${files.len()},\"exported_count\":$exported,\"unavailable_count\":$unavailable,\"can_apply\":$can_apply"
+    let canonical = std.sys.Fs.resolve(root)?
+    let fingerprint = "playlist-export-folder-v1\0$canonical\0${directory.dev}:${directory.inode_hi}:${directory.inode}\0$plan\0${source.uuid}\0${std.json.encode(source.members)}"
+    let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
+    FolderReview { source: root, folder, encoding, path_mode, skip_unavailable: request.skip_unavailable, files: move files, can_apply, directory,
+        plan: "{$plan,\"plan_token\":\"$token\",${undo_coverage("", 0, "")}}", token }
+}
+
+/// A track list has no playlist ID.
+priv fn folder_playlist(file: FolderFile) -> str { if file.id == 0 { "" } else { "\"playlist_id\":${file.id}," } }
+
+/// The result of the first `written` files. `stopped` also names the others.
+priv fn folder_result(review: FolderReview, written: u64, stopped: bool) -> str {
+    let files = Vec<ExportResult>.new()
+    let exported = 0i64
+    let skipped = 0i64
+    let playlists = Vec<i64>.new()
+    let names = Vec<str>.new()
+    let track_list = false
+    for index in 0..review.files.len() {
+        let file = review.files[index].clone()
+        if index < written {
+            files.push(ExportResult { playlist_id: file.id, path: file.path.clone(), encoding: review.encoding.clone(), path_mode: review.path_mode.clone(),
+                exported_count: file.exported, skipped_count: file.unavailable })
+            exported += file.exported
+            skipped += file.unavailable
+        } else {
+            names.push(file.name.clone())
+            if file.id == 0 { track_list = true } else { playlists.push(file.id) }
+        }
+    }
+    let remaining = if !stopped { "" } else {
+        let rest = if track_list { ",\"remaining_track_list\":true" } else { ",\"remaining_playlists\":${std.json.encode(playlists)}" }
+        "$rest,\"remaining_names\":${std.json.encode(names)}"
+    }
+    "{\"folder\":${std.json.encode(review.folder)},\"source\":${std.json.encode(review.source)},\"encoding\":\"${review.encoding}\",\"path_mode\":\"${review.path_mode}\",\"skip_unavailable\":${review.skip_unavailable},\"files\":${std.json.encode(files)},\"file_count\":$written,\"exported_count\":$exported,\"skipped_count\":$skipped$remaining}"
+}
+
+/// Reviews a folder export, or creates every reviewed file. An export that stops
+/// keeps the files it wrote.
+priv fn export_folder(db: Database, library: str, request: FolderExportRequest, dry_run: bool, token: str) -> str
+    needs { Store, Progress, std.sys.Fs }
+    fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let review = review_folder_export(db, library, request)?
+    if dry_run { return escape_go_json(review.plan) }
+    if token.is_empty() || token != review.token { fail export_error("stale", "Review the current export before saving.") }
+    if !review.can_apply { fail export_error("unavailable", "Resolve unavailable media or explicitly review skipping it.") }
+    let total = review.files.len()
+    for index in 0..total {
+        if Progress.cancelled() { fail StoppedOperation { result: escape_go_json(folder_result(review, index, true)), reason: "" } }
+        let file = review.files[index].clone()
+        try { publish_playlist_export(file.path, file.output, review.directory)? } catch {
+            OperationError { message } => fail StoppedOperation { result: escape_go_json(folder_result(review, index, false)), reason: message.clone() },
+            std.sys.IoError { kind, path } =>
+                fail StoppedOperation { result: escape_go_json(folder_result(review, index, false)), reason: export_error("write", "$path: ${kind.message()}").message },
+        }
+        progress_item("playlist.export", index + 1, total)
+    }
+    escape_go_json(folder_result(review, total, false))
+}
+
+priv fn folder_export_command(db: Database, library: str, matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode) -> str
+    needs { Store, std.sys.Fs, std.sys.Stdio }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if !value(matches, command, "id").is_empty() || !value(matches, command, "path").is_empty() { fail folder_export_mixed() }
+    let json = enabled(matches, command, "json")
+    let request = FolderExportRequest { folder: value(matches, command, "folder"), source: value(matches, command, "source"),
+        identifiers: tag_flag_values(cli.texts(matches, command, "identifiers"), "identifiers")?,
+        tracks: tag_flag_values(cli.texts(matches, command, "tracks"), "tracks")?, name: value(matches, command, "name"),
+        encoding: value(matches, command, "encoding"), path_mode: value(matches, command, "path-mode"),
+        skip_unavailable: enabled(matches, command, "skip-unavailable"), resume_names: [] }
+    try {
+        let result = provide { TextProgress(mode) } {
+            export_folder(db, library, request, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"))?
+        }
+        structured_text(result, json)?
+    } catch {
+        StoppedOperation { result, reason } => {
+            // The files already written stay, so the command names them before it fails.
+            std.sys.Stdio.write_out("${structured_text(result, json)?}\n")?
+            fail OperationError { message: reason.clone() }
+        },
+        error => fail error,
+    }
+}
+
+/// A structured result as the terminal shows it: indented unless JSON was asked for.
+priv fn structured_text(result: str, json: bool) -> str fails { std.json.Bad } {
+    if json { result.clone() } else { std.json.format_pretty(result)? }
+}

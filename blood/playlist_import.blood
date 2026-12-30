@@ -1,13 +1,20 @@
 namespace engine_cli
 
-priv struct ImportRequest { path: str, name: str, parent: str, encoding: str, skip_missing: bool }
+priv struct ImportRequest {
+    path: str, name: str, parent: str, encoding: str, skip_missing: bool,
+    /// Numbers a name that is taken in the destination instead of refusing it.
+    unique_name: bool = false,
+    /// The library folder as the command named it. A playlist file can lead
+    /// through the same link.
+    given_library: str = "",
+}
 
 @derive(std.Json)
 priv struct ImportEntry { line: u64, path: str, track_id: Option<i64>, status: str }
 
 @derive(std.Json)
 priv struct ImportPlan {
-    path: str, name: str, parent_id: i64, encoding: str, skip_missing: bool,
+    path: str, name: str, requested_name: str, parent_id: i64, encoding: str, skip_missing: bool,
     entries: Vec<ImportEntry>, track_ids: Vec<i64>, duplicate_count: u64, unresolved_count: u64,
     can_apply: bool, plan_token: str,
 }
@@ -15,28 +22,11 @@ priv struct ImportPlan {
 priv struct ImportReview {
     plan: ImportPlan,
     destination: ReviewedImportDestination,
-    tracks: Vec<engine_library.PlaylistImportTrack>,
+    tracks: Vec<ImportTrackRow>,
 }
 
-priv struct ReviewedImportDestination {
-    target: engine_library.PlaylistImportTarget,
-    revision: StructureRead,
-    has_smartlists: bool,
-}
-
-priv struct ImportPublication { history: str, id: str, snapshot: Option<str> }
-
-@derive(std.Json)
-priv struct ImportStart {
-    version: i64,
-    library_uuid: str,
-    created_at: str,
-    plan: std.json.Value,
-    target: engine_library.PlaylistImportTarget,
-    tracks: Vec<engine_library.PlaylistImportTrack>,
-    before: StructureState,
-    snapshot: Option<str>,
-}
+/// Where a reviewed import creates its playlist, and the playlist structure it saw.
+priv struct ReviewedImportDestination { name: str, parent: i64, revision: StructureRead, has_smartlists: bool }
 
 @derive(std.Json)
 priv struct ImportTrackRow {
@@ -68,30 +58,51 @@ priv fn import_regular(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn import_revision(db: Database, smartlists: bool) -> StructureRead
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let rows = std.json.decode<Vec<StructureRead>>(query_json(db,
-        "SELECT uuid,${structure_sql(smartlists, 0)} AS state,0 AS last_id,'' AS moved_at FROM Information WHERE id=1;")?)?
-    let .Some(row) = rows.get_cloned(0) else { fail import_error("target", "The collection has no Engine UUID.") }
-    if row.uuid.is_empty() { fail import_error("target", "The collection has no Engine UUID.") }
-    move row
-}
-
 priv fn review_import_destination(db: Database, library: str, name: str, parent: i64)
-    -> ReviewedImportDestination needs { Store, std.sys.Fs, std.sys.Process }
+    -> ReviewedImportDestination needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     require_repair_clear(library)?
     let has_smartlists = smartlist_schema(db)?
-    let revision = import_revision(db, has_smartlists)?
-    let state = std.json.decode<StructureState>(revision.state)?
-    if !state.smartlists.is_empty() {
-        fail import_error("target", "This collection has saved Smartlists. Use the released CLI to import.")
+    let rows = std.json.decode<Vec<StructureRead>>(query_json(db,
+        "SELECT uuid,${structure_sql(has_smartlists, 0)} AS state,$LAST_PLAYLIST AS last_id,'' AS moved_at FROM Information WHERE id=1;")?)?
+    let .Some(revision) = rows.get_cloned(0) else { fail import_error("target", "The collection has no Engine UUID.") }
+    if revision.uuid.is_empty() { fail import_error("target", "The collection has no Engine UUID.") }
+    ReviewedImportDestination { name: name.clone(), parent, revision, has_smartlists }
+}
+
+@derive(std.Json)
+priv struct SiblingTitle { title: Option<str> }
+
+/// `name` when no playlist under `parent` uses it, or the first "name (N)" past
+/// the highest number in use.
+priv fn free_playlist_name(db: Database, parent: i64, name: str) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let taken = false
+    let highest = 1i64
+    for row in std.json.decode<Vec<SiblingTitle>>(query_json(db, "SELECT title FROM Playlist WHERE parentListId=$parent;")?)? {
+        let .Some(title) = row.title else { continue }
+        if title == name { taken = true }
+        let numbered = std.text.strip_prefix(title, "$name (") ?? ""
+        if !numbered.ends_with(")") { continue }
+        let number = try { std.text.parse_i64(numbered[0..numbered.len() - 1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        if number > highest && number < std.i64.MAX { highest = number }
     }
-    let target = try { engine_library.review_playlist_import_target(library_handle(db)?, name, parent)? } catch {
-        engine_library.Error.Invalid { message } => fail import_error("target", message),
-        error => fail error,
+    if taken { "$name (${highest + 1})" } else { name.clone() }
+}
+
+priv fn import_parent(db: Database, library: str, selector: str) -> i64
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if selector.is_empty() || selector == "0" { return 0 }
+    let parent = if selector.starts_with("eng:") { playlist_selector(db, library, selector)? } else { decimal_id(selector) ?? 0 }
+    if parent <= 0 { fail import_error("target", "Invalid parent playlist.") }
+    if query_json(db, "SELECT 1 AS present FROM Playlist WHERE id=$parent;")? == "[]" {
+        fail import_error("target", "Parent playlist no longer exists.")
     }
-    ReviewedImportDestination { target, revision, has_smartlists }
+    parent
+}
+
+priv fn decimal_id(text: str) -> Option<i64> {
+    try { Option<i64>.Some(std.text.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
 priv fn import_track_rows(db: Database) -> Vec<ImportTrackRow>
@@ -101,7 +112,7 @@ priv fn import_track_rows(db: Database) -> Vec<ImportTrackRow>
 }
 
 priv fn review_import(db: Database, library: str, request: ImportRequest) -> ImportReview
-    needs { Store, std.sys.Fs, std.sys.Process }
+    needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     let flavor = std.path.host_flavor()
     let path = std.path.normalize_in(flavor, std.path.join_in(flavor, std.sys.Fs.resolve(".")?, request.path))
@@ -114,22 +125,29 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
     }
     let content = decode_import(raw.view_of(), encoding)?
     let name = request.name.trim()
-    let parent = if request.parent.is_empty() || request.parent == "0" { 0 }
-        else { playlist_selector(db, library, request.parent)? }
-    let destination = review_import_destination(db, library, name, parent)?
-    let by_path = Map<str, Option<engine_library.PlaylistImportTrack>>.new()
+    if name.is_empty() { fail import_error("target", "Choose a name for the new playlist.") }
+    let parent = import_parent(db, library, request.parent)?
+    let free = free_playlist_name(db, parent, name)?
+    if free != name && !request.unique_name {
+        fail import_error("target", "A playlist with this name already exists in the destination.")
+    }
+    let destination = review_import_destination(db, library, free, parent)?
+    let by_path = Map<str, Option<ImportTrackRow>>.new()
     for row in import_track_rows(db)? {
         let .Some(stored) = row.path else { continue }
         if stored.is_empty() { continue }
-        let key = std.path.normalize_in(flavor, std.path.join_in(flavor, library, stored))
-        let candidate: Option<engine_library.PlaylistImportTrack> = if by_path.contains(key) { .None } else {
-            .Some(engine_library.PlaylistImportTrack { id: row.id, path: stored.clone(),
-                origin_track_id: row.origin_track_id, origin_database_uuid: row.origin_database_uuid.clone() })
+        let keys = [std.path.normalize_in(flavor, std.path.join_in(flavor, library, stored))].to_vec()
+        if !request.given_library.is_empty() {
+            let given = std.path.normalize_in(flavor, std.path.join_in(flavor, request.given_library, stored))
+            if given != keys[0] { keys.push(move given) }
         }
-        by_path.insert(key, move candidate)
+        for key in move keys {
+            let candidate: Option<ImportTrackRow> = if by_path.contains(key) { .None } else { .Some(row.clone()) }
+            by_path.insert(key, move candidate)
+        }
     }
     let entries = Vec<ImportEntry>.new()
-    let tracks = Vec<engine_library.PlaylistImportTrack>.new()
+    let tracks = Vec<ImportTrackRow>.new()
     let ids = Vec<i64>.new()
     let seen = Set<i64>.new()
     let duplicates = 0u64
@@ -168,12 +186,12 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
         entries.push(ImportEntry { line, path: move media, track_id: id, status })
     }
     if entries.is_empty() { fail import_error("empty", "Playlist contains no music paths.") }
-    let plan = ImportPlan { path, name, parent_id: parent, encoding, skip_missing: request.skip_missing,
+    let plan = ImportPlan { path, name: free, requested_name: name, parent_id: parent, encoding, skip_missing: request.skip_missing,
         entries, track_ids: ids, duplicate_count: duplicates, unresolved_count: unresolved,
         can_apply: !tracks.is_empty() && (unresolved == 0 || request.skip_missing), plan_token: "" }
     let digest = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
-    let fingerprint = std.json.encode([library.clone(), digest, std.json.encode(plan), std.json.encode(destination.target),
-        std.json.encode(tracks), destination.revision.uuid.clone(), destination.revision.state.clone()].to_vec())
+    let fingerprint = std.json.encode([library.clone(), digest, std.json.encode(plan), std.json.encode(tracks),
+        destination.revision.uuid.clone()].to_vec())
     plan.plan_token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
     ImportReview { plan, destination, tracks }
 }
@@ -185,7 +203,7 @@ priv fn import_preview(plan: ImportPlan, json: bool) -> str needs { std.sys.Env 
             let track = if entry.track_id is .Some(id) { ",\"track_id\":$id" } else { "" }
             rows.push("{\"line\":${entry.line},\"path\":${std.json.encode(entry.path)},\"status\":${std.json.encode(entry.status)}$track}")
         }
-        return "{\"path\":${std.json.encode(plan.path)},\"name\":${std.json.encode(plan.name)},\"parent_id\":${plan.parent_id},\"encoding\":${std.json.encode(plan.encoding)},\"skip_missing\":${plan.skip_missing},\"entries\":[${std.text.join(rows, ",")}],\"track_ids\":${std.json.encode(plan.track_ids)},\"duplicate_count\":${plan.duplicate_count},\"unresolved_count\":${plan.unresolved_count},\"can_apply\":${plan.can_apply},\"plan_token\":${std.json.encode(plan.plan_token)}}"
+        return "{\"path\":${std.json.encode(plan.path)},\"name\":${std.json.encode(plan.name)},\"requested_name\":${std.json.encode(plan.requested_name)},\"parent_id\":${plan.parent_id},\"encoding\":${std.json.encode(plan.encoding)},\"skip_missing\":${plan.skip_missing},\"entries\":[${std.text.join(rows, ",")}],\"track_ids\":${std.json.encode(plan.track_ids)},\"duplicate_count\":${plan.duplicate_count},\"unresolved_count\":${plan.unresolved_count},\"can_apply\":${plan.can_apply},\"plan_token\":${std.json.encode(plan.plan_token)},${undo_coverage("removes_added", 1, "playlist")}}"
     }
     let out = std.text.Builder.new()
     out.push_str("New playlist: ${cli_command_kit.display_message(plan.name)}\nSource: ${cli_command_kit.display_message(plan.path)}\nEncoding: ${plan.encoding}\nMatched tracks: ${plan.track_ids.len()}\nRepeated entries omitted: ${plan.duplicate_count}\nUnresolved entries: ${plan.unresolved_count}")
@@ -193,42 +211,11 @@ priv fn import_preview(plan: ImportPlan, json: bool) -> str needs { std.sys.Env 
         out.push_str("\n  line ${row.line}: ${row.status} — ${cli_command_kit.display_message(row.path)}")
     }
     if plan.can_apply {
-        out.push_str("\nPlan token: ${plan.plan_token}\nApply using the same path, name, parent, encoding and skip policy with --plan-token.")
+        out.push_str("\nPlan token: ${plan.plan_token}\nApply using the same path, name, parent, encoding, skip and name policies with --plan-token.")
     } else {
-        out.push_str("\nResolve unmatched entries or review with --skip-missing. At least one matched track is required.")
+        out.push_str("\nNot applicable: resolve unmatched entries or explicitly review with --skip-missing; at least one matched track is required.")
     }
     out.finish()
-}
-
-priv fn import_start_path(history: str, token: str) -> str { std.path.join(history, "$token.import-start") }
-
-priv fn require_import_clear(history: str) needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
-    for entry in std.sys.Fs.list(history)? {
-        if !entry.name.ends_with(".import-start") { continue }
-        let token = entry.name[0..entry.name.len - 13].clone()
-        if entry.kind == .File && stat_if_present(structure_receipt_path(history, token))? is .Some(info) && info.kind == .File {
-            continue
-        }
-        fail import_error("recovery_required", "Inspect the unfinished import before writing. Receipt: ${import_start_path(history, token)}")
-    }
-}
-
-priv fn imported_structure(before: StructureState, applied: engine_library.PlaylistImportResult) -> StructureState {
-    let nodes = Vec<PlaylistNode>.new()
-    let id = applied.playlist.id
-    let tail = if applied.previous_tail is .Some(last) { last.id } else { 0 }
-    for row in before.playlists {
-        let node = row.clone()
-        if node.id == tail { node.next = .Some(id) }
-        nodes.push(move node)
-    }
-    nodes.push(PlaylistNode { id, title: applied.playlist.title.clone().unwrap_or(""), parent: .Some(applied.playlist.parent_id),
-        next: applied.playlist.next_id, persisted: .Some(1), edited: std.json.encode(applied.last_edit_time), exported: .Some(1) })
-    let members = Vec<str>.new()
-    for row in applied.memberships {
-        members.push("[${row.id},$id,${std.json.encode(row.origin_track_id)},${std.json.encode(row.origin_database_uuid)},${std.json.encode(row.next_id)},${std.json.encode(row.membership_reference)}]")
-    }
-    StructureState { playlists: move nodes, smartlists: before.smartlists.clone(), members: "[${std.text.join(members, ",")}]" }
 }
 
 priv fn import_m3u(db: Database, library: str, request: ImportRequest,
@@ -248,37 +235,41 @@ priv fn import_m3u(db: Database, library: str, request: ImportRequest,
     let review = review_import(db, library, request)?
     check_import_plan(review.plan, token)?
     require_desktop_closed(DesktopProbe.status())?
-    let snapshot: Option<str> = if no_backup { .None } else { .Some(std.path.join(library, ".engine-cli/backups/blood-$id")) }
-    let publication = ImportPublication { history, id: id.clone(), snapshot }
-    let playlist = commit_reviewed_import(writer, publication, std.json.encode(review.plan), review.destination, review.tracks)?
+    let playlist = commit_reviewed_import(writer, history, id, review.destination, review.tracks)?
     let plan = review.plan
     if json {
-        return "{\"playlist_id\":$playlist,\"track_ids\":${std.json.encode(plan.track_ids)},\"imported_count\":${plan.track_ids.len()},\"duplicate_count\":${plan.duplicate_count},\"skipped_count\":${plan.unresolved_count},\"undo_id\":${std.json.encode(id)}}"
+        return "{\"playlist_id\":$playlist,\"name\":${std.json.encode(plan.name)},\"track_ids\":${std.json.encode(plan.track_ids)},\"imported_count\":${plan.track_ids.len()},\"duplicate_count\":${plan.duplicate_count},\"skipped_count\":${plan.unresolved_count},\"undo_id\":${std.json.encode(id)}}"
     }
     "Imported ${plan.track_ids.len()} tracks into ${std.json.encode(plan.name)} [id:$playlist]\nRepeated entries omitted: ${plan.duplicate_count}\nUnresolved entries skipped: ${plan.unresolved_count}${undo_hint(id)}"
 }
 
-priv fn commit_reviewed_import(writer: Database, publication: ImportPublication,
-    plan: str, destination: ReviewedImportDestination, tracks: Vec<engine_library.PlaylistImportTrack>)
-    -> i64 needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock }
-    fails { std.sys.IoError, std.json.Bad, OperationError } {
-    let at = std.time.format_rfc3339(std.sys.Clock.wall())
-    let before = std.json.decode<StructureState>(destination.revision.state)?
-    let start = import_start_path(publication.history, publication.id)
-    write_history_file(start, std.json.encode(ImportStart { version: 1, library_uuid: destination.revision.uuid.clone(),
-        created_at: at.clone(), plan: std.json.decode<std.json.Value>(plan)?, target: destination.target.clone(),
-        tracks: tracks.clone(), before: before.clone(), snapshot: publication.snapshot.clone(),
-    }))?
-    Store.release(writer.path)
-    let applied = try { engine_library.import_playlist(library_handle(writer)?, destination.target, tracks)? } catch {
-        _ => fail import_error("recovery_required", "Import did not report a commit. Inspect the collection and safety snapshot before retrying. Receipt: $start"),
-    }
-    let after = imported_structure(before, applied)
-    let playlist = applied.playlist.id
-    write_history_file(structure_receipt_path(publication.history, publication.id), std.json.encode(StructureReceipt {
-        version: 1, history_id: publication.id.clone(), library_uuid: destination.revision.uuid.clone(), created_at: at,
-        operation: "playlist.import", id: playlist, has_smartlists: destination.has_smartlists, before, after,
-    }))?
+/// Creates the reviewed playlist with its tracks in one transaction. Playlists
+/// or tracks that changed after the review make it save nothing.
+priv fn commit_reviewed_import(writer: Database, history: str, id: str,
+    destination: ReviewedImportDestination, tracks: Vec<ImportTrackRow>) -> i64
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let revision = destination.revision
+    if revision.last_id == std.i64.MAX { fail structure_error("No unused playlist ID is available") }
+    let playlist = revision.last_id + 1
+    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let before = std.json.decode<StructureState>(revision.state)?
+    let after = created_structure(before, playlist, destination.parent, destination.name, created_at)?
+    let selectors = Vec<TrackSelector>.new()
+    for track in tracks { selectors.push(TrackSelector { id: .Some(track.id), path: .None }) }
+    let selected = membership_track_rows(writer, membership_tracks_sql(selectors), selectors.len())?
+    let highest = std.json.decode<Vec<MemberHighwater>>(query_json(writer, "SELECT $LAST_MEMBER AS highest;")?)?[0].highest
+    after.members = created_members(playlist, selected, highest)?
+    let receipt = StructureReceipt { version: 1, history_id: id.clone(), library_uuid: revision.uuid.clone(), created_at,
+        operation: "playlist.import", id: playlist, has_smartlists: destination.has_smartlists, before: move before, after: move after }
+    let reviewed = engine_library.sql_text(std.json.encode(tracks))
+    let sql = "${structure_edit_sql(receipt, false)?}
+        INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM json_each($reviewed) r
+            WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.id=json_extract(r.value,'$.id') AND t.path IS json_extract(r.value,'$.path')
+                AND t.originTrackId IS json_extract(r.value,'$.origin_track_id')
+                AND t.originDatabaseUuid IS json_extract(r.value,'$.origin_database_uuid')));"
+    write_history_file(structure_receipt_path(history, id), std.json.encode(receipt))?
+    transaction(writer, sql)?
     playlist
 }
 

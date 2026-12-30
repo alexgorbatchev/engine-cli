@@ -138,16 +138,25 @@ priv fn analysis_operation(db: Database, library: str, bound: BoundOperation, no
     }
 }
 
+priv fn folder_export_request(bound: BoundOperation) -> FolderExportRequest fails { OperationError } {
+    if !text_parameter(bound, "identifier").is_empty() || !text_parameter(bound, "path").is_empty() { fail folder_export_mixed() }
+    FolderExportRequest { folder: text_parameter(bound, "folder"), source: text_parameter(bound, "source"),
+        identifiers: text_parameters(bound, "identifiers"), tracks: text_parameters(bound, "tracks"), name: text_parameter(bound, "name"),
+        encoding: text_parameter(bound, "encoding"), path_mode: text_parameter(bound, "path_mode"),
+        skip_unavailable: flag_parameter(bound, "skip_unavailable"), resume_names: text_parameters(bound, "resume_names") }
+}
+
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let token = text_parameter(bound, "plan_token")
     let dry = bound.preview
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
     match bound.name {
         "system.check" => return system_check(true),
+        "system.volumes" => return volumes_json()?,
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
         "library.preferences.update" => {
             let hidden = raw_parameter(bound, "hidden")
@@ -220,18 +229,13 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             if !dry { return move result }
             extended_object(result, undo_coverage("restores_values", if json_member(result, "can_apply") == "true" { 1 } else { 0 }, "playlist"))
         },
-        "playlist.import" => {
-            let result = import_m3u(db, library, ImportRequest { path: text_parameter(bound, "path"), name: text_parameter(bound, "name"), parent: text_parameter(bound, "parent"),
-                encoding: text_parameter(bound, "encoding"), skip_missing: flag_parameter(bound, "skip_missing") }, dry, token, no_backup, true)?
-            if dry { return extended_object(result, "\"requested_name\":${json_member(result, "name")},${undo_coverage("removes_added", 1, "playlist")}") }
-            let made = json_integer(json_member(result, "playlist_id")) ?? 0
-            extended_object(result, "\"name\":${json_member(playlist_record(db, made)?, "title")}")
-        },
-        "playlist.export" => {
-            let result = export_playlist(db, library, text_parameter(bound, "identifier"), ExportRequest { path: text_parameter(bound, "path"), encoding: text_parameter(bound, "encoding"),
+        "playlist.import" => import_m3u(db, library, ImportRequest { path: text_parameter(bound, "path"), name: text_parameter(bound, "name"),
+            parent: text_parameter(bound, "parent"), encoding: text_parameter(bound, "encoding"), skip_missing: flag_parameter(bound, "skip_missing"),
+            unique_name: flag_parameter(bound, "unique_name") }, dry, token, no_backup, true)?,
+        "playlist.export" => if text_parameter(bound, "folder").is_empty() {
+            export_playlist(db, library, text_parameter(bound, "identifier"), ExportRequest { path: text_parameter(bound, "path"), encoding: text_parameter(bound, "encoding"),
                 path_mode: text_parameter(bound, "path_mode"), skip_unavailable: flag_parameter(bound, "skip_unavailable") }, dry, token, true)?
-            if dry { extended_object(result, undo_coverage("", 0, "")) } else { move result }
-        },
+        } else { export_folder(db, library, folder_export_request(bound)?, dry, token)? },
         "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" => membership_operation(db, library, bound, no_backup)?,
         "track.update" => {
             let selector = text_parameter(bound, "identifier")
@@ -326,7 +330,7 @@ priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) ->
         else if recorded { record_write(library, origin) { attempt_operation(library, config, bound, true) } }
         else { RecordedWrite { outcome: attempt_operation(library, config, bound, config.no_backup), history_id: "" } }
     match move write.outcome {
-        .Err(reason) => ApiExecution { result: "", history_id: write.history_id.clone(), failure: .Some(move reason) },
+        .Err(reason) => ApiExecution { result: reason.result.clone(), history_id: write.history_id.clone(), failure: .Some(move reason) },
         .Ok(result) => {
             if bound.name == "library.undo" && !bound.preview {
                 // The undo is itself an entry, and its result.
@@ -367,6 +371,11 @@ priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation
         .Ok(run_command(library, config.state_path, bound, no_backup)?)
     } catch {
         OperationError { message } => .Err(command_failure(message)),
+        StoppedOperation { result, reason } => {
+            let failure = if reason.is_empty() { ApiFailure { code: "cancelled", message: "context canceled" } } else { command_failure(reason) }
+            failure.result = result.clone()
+            .Err(move failure)
+        },
         PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
         std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
         engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Err(command_failure(message)),

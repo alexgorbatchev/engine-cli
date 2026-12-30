@@ -1,0 +1,96 @@
+namespace engine_cli
+
+/// A mounted drive that can hold an export.
+@derive(std.Json)
+priv struct AttachedVolume { path: str, name: str, removable: bool, free_bytes: Option<u64> }
+
+priv const VOLUME_LIST_BYTES: u64 = 524288
+
+/// Bytes a drive can still take, or nothing when the system does not tell.
+priv fn free_bytes(path: str) -> Option<u64> needs { NativeDiscovery } {
+    let free = NativeDiscovery.free_bytes(std.bytes.of_str("$path\0")[..])
+    if free < 0 { .None } else { .Some(free.to_u64()) }
+}
+
+/// The name Finder shows for the system drive: the `/Volumes` entry linking to `/`.
+priv fn system_volume_name() -> str needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list("/Volumes") ?? [] {
+        let target = std.sys.Fs.resolve("/Volumes/${entry.name}") ?? ""
+        if target == "/" { return entry.name.clone() }
+    }
+    "This computer"
+}
+
+/// The root and the drives a Linux desktop attached, from a mount table.
+priv fn linux_volumes(table: str) -> Vec<AttachedVolume> {
+    let volumes = Vec<AttachedVolume>.new()
+    let seen = Set<str>.new()
+    for line in table.lines() {
+        let .Some(field) = line.split_whitespace().get_cloned(1) else { continue }
+        let path = unescaped_mount(field)
+        let attached = path.starts_with("/media/") || path.starts_with("/run/media/") || path.starts_with("/mnt/")
+        if (path != "/" && !attached) || !seen.insert(path.clone()) { continue }
+        let name = if attached { discovery_name(path) } else { "This computer" }
+        volumes.push(AttachedVolume { path, name, removable: attached, free_bytes: .None })
+    }
+    move volumes
+}
+
+/// Decodes the octal escapes a mount table uses for spaces and tabs.
+priv fn unescaped_mount(field: str) -> str {
+    let bytes = std.bytes.of_str(field)
+    let out = Vec<u8>.new()
+    let index = 0u64
+    while index < bytes.len() {
+        if bytes[index] == 92 && index + 3 < bytes.len() {
+            let code = 0u32
+            let octal = for digit in bytes[index + 1..index + 4] {
+                if digit < 48 || digit > 55 { break false }
+                code = code * 8 + (digit - 48).to_u32()
+            } else { true }
+            if octal && code < 256 {
+                out.push(code.to_u8())
+                index += 4
+                continue
+            }
+        }
+        out.push(bytes[index])
+        index += 1
+    }
+    std.text.from_utf8_lossy(out[..])
+}
+
+/// Drives with attached ones first, by name, then the system drive.
+priv fn attached_volumes() -> Vec<AttachedVolume>
+    needs { NativeDiscovery, std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let volumes = Vec<AttachedVolume>.new()
+    if std.os.target() is .Linux {
+        volumes = linux_volumes(std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/mounts")?[..]))
+    } else {
+        let buffer = Vec<u8>.filled(VOLUME_LIST_BYTES, 0)
+        let size = NativeDiscovery.volumes(mut buffer[..])
+        if size < 0 { fail OperationError { message: "mounted drive list changed; list drives again" } }
+        // Each drive is a removable mark, its path and its label.
+        let parts = std.text.from_utf8_lossy(buffer[..size.to_u64()]).split("\0")
+        let index = 0u64
+        while index + 2 < parts.len() {
+            let path = parts[index + 1].clone()
+            let label = parts[index + 2].clone()
+            let name = if std.os.target() == .Windows {
+                let letter = path[0..2]
+                if label.is_empty() { letter.clone() } else { "$label ($letter)" }
+            } else if path == "/" { system_volume_name() } else { discovery_name(path) }
+            volumes.push(AttachedVolume { path, name, removable: parts[index] == "1", free_bytes: .None })
+            index += 3
+        }
+    }
+    for index in 0..volumes.len() { volumes[index].free_bytes = free_bytes(volumes[index].path) }
+    volumes.sort_by(|left, right| if left.removable != right.removable {
+        if left.removable { .Less } else { .Greater }
+    } else { left.name.cmp(right.name) })
+    move volumes
+}
+
+priv fn volumes_json() -> str needs { NativeDiscovery, std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    escape_go_json("{\"volumes\":${std.json.encode(attached_volumes()?)}}")
+}

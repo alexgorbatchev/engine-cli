@@ -5,7 +5,7 @@ Package {
     entry: "engine_cli.main"
     caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio, .Tty, .Scheduler, .Net]
     ffi: Ffi {
-        symbols: ["engine_discovery_locations", "engine_processes"]
+        symbols: ["engine_discovery_locations", "engine_volumes", "engine_free_bytes", "engine_processes"]
         common: Link { c_sources: ["native/discovery.c", "native/processes.c"] }
         windows: Link { libs: ["shell32", "ole32"] }
     }

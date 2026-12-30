@@ -12,7 +12,7 @@ priv struct SessionImportPlan {
 priv struct SessionImportReview {
     plan: SessionImportPlan,
     destination: ReviewedImportDestination,
-    tracks: Vec<engine_library.PlaylistImportTrack>,
+    tracks: Vec<ImportTrackRow>,
 }
 
 @derive(std.Json)
@@ -25,9 +25,6 @@ priv fn session_import_error(code: str, message: str) -> OperationError {
     OperationError { message: "session_import_$code: $message" }
 }
 
-@derive(std.Json)
-priv struct SessionSibling { title: Option<str> }
-
 priv fn session_import_name(db: Database, parent: i64, name: str, title: str) -> str
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let explicit = name.trim()
@@ -35,7 +32,7 @@ priv fn session_import_name(db: Database, parent: i64, name: str, title: str) ->
     if base.is_empty() {
         fail session_import_error("target", "choose a name for a playlist from an untitled, undated session")
     }
-    let rows = std.json.decode<Vec<SessionSibling>>(query_json(db,
+    let rows = std.json.decode<Vec<SiblingTitle>>(query_json(db,
         "SELECT title FROM Playlist WHERE parentListId=$parent;")?)?
     let taken = false
     let last = 1i64
@@ -60,7 +57,7 @@ priv fn session_import_name(db: Database, parent: i64, name: str, title: str) ->
 }
 
 priv fn review_session_import(db: Database, library: str, request: SessionImportRequest)
-    -> SessionImportReview needs { Store, std.sys.Fs, std.sys.Process, std.sys.Env }
+    -> SessionImportReview needs { Store, std.sys.Fs, std.sys.Env }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     require_repair_clear(library)?
     let .Some(history) = history_database(library)? else {
@@ -88,7 +85,7 @@ priv fn review_session_import(db: Database, library: str, request: SessionImport
         }
     }
     let entries = Vec<SessionPlay>.new()
-    let tracks = Vec<engine_library.PlaylistImportTrack>.new()
+    let tracks = Vec<ImportTrackRow>.new()
     let ids = Vec<i64>.new()
     let seen = Set<i64>.new()
     let duplicates = 0u64
@@ -97,7 +94,7 @@ priv fn review_session_import(db: Database, library: str, request: SessionImport
         let play = entry.clone()
         if play.track_id is .Some(id) && identities.get_cloned(id) is .Some(track) {
             if seen.insert(id) {
-                let path = track.path.unwrap_or("")
+                let path = track.path.clone().unwrap_or("")
                 let raw_id = track.origin_track_id
                 let resolved_id = raw_id.unwrap_or(id)
                 let uuid = track.origin_database_uuid.clone().unwrap_or(destination.revision.uuid.clone())
@@ -107,8 +104,7 @@ priv fn review_session_import(db: Database, library: str, request: SessionImport
                     (origins.get_cloned("$resolved_id:$uuid") ?? 0) != expected {
                     fail session_import_error("target", "track $id has an ambiguous saved path or origin")
                 }
-                tracks.push(engine_library.PlaylistImportTrack { id, path,
-                    origin_track_id: track.origin_track_id, origin_database_uuid: track.origin_database_uuid.clone() })
+                tracks.push(track.clone())
                 ids.push(id)
             } else {
                 play.status = "duplicate"
@@ -126,8 +122,8 @@ priv fn review_session_import(db: Database, library: str, request: SessionImport
         duplicate_count: duplicates, missing_count: missing,
         can_apply: !tracks.is_empty() && (missing == 0 || request.skip_missing), plan_token: "" }
     let fingerprint = std.json.encode(["session.import", library.clone(), snapshot.summary.clone(),
-        snapshot.plays.clone(), std.json.encode(plan), std.json.encode(destination.target), std.json.encode(tracks),
-        destination.revision.uuid.clone(), destination.revision.state.clone()].to_vec())
+        snapshot.plays.clone(), std.json.encode(plan), std.json.encode(tracks),
+        destination.revision.uuid.clone()].to_vec())
     plan.plan_token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
     require_repair_clear(library)?
     SessionImportReview { plan, destination, tracks }
@@ -175,9 +171,7 @@ priv fn import_session(db: Database, library: str, request: SessionImportRequest
     check_session_import_plan(review.plan, token)?
     require_desktop_closed(DesktopProbe.status())?
     let plan = review.plan
-    let snapshot: Option<str> = if no_backup { .None } else { .Some(std.path.join(library, ".engine-cli/backups/blood-$id")) }
-    let publication = ImportPublication { history, id: id.clone(), snapshot }
-    let playlist = commit_reviewed_import(writer, publication, std.json.encode(plan), review.destination, review.tracks)?
+    let playlist = commit_reviewed_import(writer, history, id, review.destination, review.tracks)?
     if json {
         return std.json.encode(SessionImportResult { playlist_id: playlist, name: plan.name.clone(),
             track_ids: plan.track_ids.clone(), imported_count: plan.track_ids.len(), duplicate_count: plan.duplicate_count,

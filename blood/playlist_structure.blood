@@ -48,6 +48,10 @@ priv struct StructureRead {
     moved_at: str
 }
 
+/// The highest playlist ID that SQLite has given out.
+priv const LAST_PLAYLIST: str = "MAX(COALESCE((SELECT max(id) FROM Playlist),0),
+        COALESCE((SELECT seq FROM sqlite_sequence WHERE name='Playlist'),0))"
+
 priv fn structure_members(condition: str) -> str {
     "(SELECT ''||json_group_array(json(item)) FROM (
         SELECT json_array(id,listId,trackId,databaseUuid,nextEntityId,membershipReference) AS item
@@ -497,9 +501,7 @@ priv fn edit_structure(db: Database, library: str, request: StructureRequest,
     let before_id = if request.before.trim().is_empty() { 0 } else { playlist_selector(db, library, request.before)? }
     let target = if request.creating { 0 } else { playlist_selector(db, library, subject)? }
     let has_smartlists = smartlist_schema(db)?
-    let last_id = if request.creating {
-        "MAX(COALESCE((SELECT max(id) FROM Playlist),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='Playlist'),0))"
-    } else { "0" }
+    let last_id = if request.creating { LAST_PLAYLIST } else { "0" }
     let rows = std.json.decode<Vec<StructureRead>>(query_json(db,
         "SELECT uuid,${structure_sql(has_smartlists, target)} AS state,$last_id AS last_id,
             CURRENT_TIMESTAMP AS moved_at FROM Information WHERE id=1;")?)?

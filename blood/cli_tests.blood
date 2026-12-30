@@ -1117,12 +1117,12 @@ test "playlist export exclusively creates the reviewed file and refuses a replac
         let request = ExportRequest { path: path.clone(), encoding: "", path_mode: "", skip_unavailable: false }
         let review = review_export(db, temp.path(), "$playlist", request)?
         std.sys.write_text(path, "existing data")?
-        assert try { publish_playlist_export(review)?; false }
+        assert try { publish_playlist_export(path, review.output, review.parent)?; false }
             catch { OperationError { message } => message.contains("playlist_export_exists"), error => fail error }
         assert std.sys.Fs.read_text(path)? == "existing data"
         std.sys.Fs.rename(directory, temp.join("original")?)?
         std.sys.Fs.create_dir(directory)?
-        assert try { publish_playlist_export(review)?; false }
+        assert try { publish_playlist_export(path, review.output, review.parent)?; false }
             catch { OperationError { message } => message.contains("playlist_export_stale"), error => fail error }
         assert !std.sys.Fs.exists(path)?
     }

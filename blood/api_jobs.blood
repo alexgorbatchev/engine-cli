@@ -23,7 +23,11 @@ pub fn ApiJobState.is_terminal(state: ApiJobState) -> bool { state != .Queued &&
 
 priv struct ApiEvent { sequence: u64, json: str }
 
-priv struct ApiFailure { code: str, message: str }
+priv struct ApiFailure {
+    code: str, message: str,
+    /// What the operation finished before it failed, as JSON, or an empty string.
+    result: str = "",
+}
 
 /// The outcome of running an operation: public result JSON plus its undo ID.
 priv struct ApiExecution { result: str, history_id: str, failure: Option<ApiFailure> }

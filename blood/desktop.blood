@@ -100,6 +100,9 @@ priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
+    if matches.spec.command_name(group) == "system" && matches.spec.command_name(command) == "volumes" {
+        return structured_text(volumes_json()?, enabled(matches, command, "json"))?
+    }
     if matches.spec.command_name(group) == "library" {
         match matches.spec.command_name(command) {
             "discover" => return discovery_command(cli.texts(matches, command, "paths"), value(matches, command, "state-db"),

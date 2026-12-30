@@ -162,7 +162,6 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
         fail OperationError { message: "Another Engine CLI write is running for this library" }
     }
     try {
-        require_import_clear(history)?
         require_staging_import_clear(history)?
         require_batch_clear(history)?
         require_color_clear(history)?

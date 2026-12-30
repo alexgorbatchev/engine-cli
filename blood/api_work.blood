@@ -2,7 +2,7 @@ namespace engine_cli
 
 /// Blocking routes: file, database and process work runs here, off the reactor.
 priv layer ApiWork: http.WorkerHandler
-    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, NativeProcesses } {
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NativeDiscovery, std.os.Libc, NativeProcesses } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let response = match api_target(req, meta.route_id) {
             .Err(refusal) => move refusal,
@@ -13,7 +13,7 @@ priv layer ApiWork: http.WorkerHandler
 }
 
 priv fn answer_blocking(req: http.Request, target: ApiTarget) -> http.Response
-    needs { Store, ApiState, DesktopProbe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    needs { Store, ApiState, DesktopProbe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, NativeDiscovery } {
     match target.route {
         ROUTE_SYSTEM_CHECK => system_check_response(req),
         ROUTE_REQUESTS => capability_response(),
@@ -32,7 +32,7 @@ priv fn answer_blocking(req: http.Request, target: ApiTarget) -> http.Response
 }
 
 priv fn answer_read(req: http.Request, target: ApiTarget) -> http.Response
-    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, NativeDiscovery } {
     match target.route {
         ROUTE_LIBRARIES => libraries_response(),
         ROUTE_LIBRARIES_OPEN => open_libraries_response(req),
