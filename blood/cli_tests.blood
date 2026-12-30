@@ -1922,6 +1922,15 @@ test "spectral verification uses released JSON number spelling" {
     assert std.json.encode(VerificationNumber { value: 1.5e21 }) == "1.5e+21"
 }
 
+test "candidate decoding omits Go zero values and retains usable candidate order" {
+    let report = track_lookup_result(r#"{"target":"Query","status":"candidates","candidate_count":0,
+        "candidates":[{"webpage_url":"https://example.invalid/b","score":0,"peak_dbfs":-180.0,"rms_dbfs":0.0},
+                      {"webpage_url":"https://example.invalid/a","rms_dbfs":-12.5}],
+        "metadata":{"fingerprint_confirmed":false}}"#)?
+    assert std.json.encode(report) ==
+        r#"{"target":"Query","status":"candidates","candidates":[{"id":"","title":"","duration":0,"source":"","webpage_url":"https://example.invalid/b","peak_dbfs":-180},{"id":"","title":"","duration":0,"source":"","webpage_url":"https://example.invalid/a","rms_dbfs":-12.5}],"metadata":{}}"#
+}
+
 test "staged manifest time sorts by nanoseconds across offsets and supports the full civil-date range" {
     let (seconds, nanos, text) = staged_timestamp("2026-07-12T15:00:00.001000000+03:00")?
     let (other_seconds, other_nanos, _) = staged_timestamp("2026-07-12T12:00:00.000999999Z")?

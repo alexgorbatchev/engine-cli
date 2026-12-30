@@ -45,34 +45,49 @@ priv struct MixInspection {
     candidates: Option<Vec<MixInspectionCandidate>> = .None
 }
 
-priv fn mix_inspection_args(matches: cli.Matches, cmd: cli.CmdId) -> Vec<str> fails { OperationError } {
-    let query = value(matches, cmd, "query")
-    let extractor = value(matches, cmd, "extractor")
-    let sources = value(matches, cmd, "sources")
-    if query.trim().is_empty() { fail OperationError { message: "query must not be empty" } }
-    if !(extractor is "" | "auto" | "youtube-comments") {
+@derive(std.Json)
+priv struct MixLookupOptions {
+    extractor: str
+    llm_provider: str
+    llm_model: str
+    sources: str
+    no_cache: bool
+    auto_install: bool
+    skip_verify: bool
+    skip_metadata: bool
+}
+
+priv fn mix_lookup_options(matches: cli.Matches, cmd: cli.CmdId) -> MixLookupOptions {
+    MixLookupOptions {
+        extractor: value(matches, cmd, "extractor"),
+        llm_provider: value(matches, cmd, "llm-provider"), llm_model: value(matches, cmd, "llm-model"),
+        sources: value(matches, cmd, "sources"), no_cache: enabled(matches, cmd, "no-cache"),
+        auto_install: enabled(matches, cmd, "auto-install"),
+        skip_verify: enabled(matches, cmd, "skip-verify"), skip_metadata: enabled(matches, cmd, "skip-metadata"),
+    }
+}
+
+priv fn mix_inspection_args(query: str, options: MixLookupOptions, candidates: bool = false) -> Vec<str> fails { OperationError } {
+    if query.trim().is_empty() {
+        fail OperationError { message: if candidates { "query is required" } else { "query must not be empty" } }
+    }
+    if !(options.extractor is "" | "auto" | "youtube-comments") {
         fail OperationError { message: "extractor must be auto or youtube-comments" }
     }
-    for source in sources.split(",") {
-        if !(source is "" | "youtube" | "soundcloud" | "bandcamp") {
-            fail OperationError { message: "unsupported search source ${std.json.encode(source)}" }
-        }
-    }
+    validate_lookup_sources(options.sources)?
     let args = ["--json"].to_vec()
-    if extractor == "youtube-comments" { args.push("youtube") }
-    for name in ["llm-provider", "llm-model", "sources"] {
-        let selected = value(matches, cmd, name)
-        if !selected.is_empty() {
-            args.push("--$name")
-            args.push(move selected)
-        }
-    }
-    for name in ["no-cache", "auto-install", "skip-verify", "skip-metadata"] {
-        if enabled(matches, cmd, name) { args.push("--$name") }
-    }
+    if options.extractor == "youtube-comments" { args.push("youtube") }
+    lookup_string_arg(mut args, "llm-provider", options.llm_provider)
+    lookup_string_arg(mut args, "llm-model", options.llm_model)
+    lookup_string_arg(mut args, "sources", options.sources)
+    if options.no_cache { args.push("--no-cache") }
+    if options.auto_install { args.push("--auto-install") }
+    if options.skip_verify { args.push("--skip-verify") }
+    if options.skip_metadata { args.push("--skip-metadata") }
     args.push("--dry-run")
+    if candidates { args.push("--list-candidates") }
     args.push("--")
-    args.push(move query)
+    args.push(query.clone())
     move args
 }
 
@@ -130,7 +145,10 @@ priv fn inspect_mix_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_comm
     -> cli_command_kit.Response
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
-    let args = try { mix_inspection_args(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
+    let options = mix_lookup_options(matches, cmd)
+    let args = try { mix_inspection_args(value(matches, cmd, "query"), options)? } catch {
+        OperationError { message } => return tool_failure(mode, message),
+    }
     media_phase(mode, "mix.inspect", "phase_start")?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?

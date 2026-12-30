@@ -1,0 +1,328 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct TrackLookupOptions {
+    sources: str
+    skip_verify: bool
+    skip_metadata: bool
+    no_cache: bool
+    auto_install: bool
+    min_bandwidth_khz: VerificationNumber
+    confirm_fingerprint: Option<bool>
+    js_runtime: str
+}
+
+@derive(std.Json)
+priv struct TrackLookupCandidate {
+    id: str = ""
+    title: str = ""
+    duration: VerificationNumber = VerificationNumber { value: 0.0 }
+    source: str = ""
+    @std.Json(omit_empty)
+    uploader: str = ""
+    @std.Json(omit_empty)
+    channel: str = ""
+    webpage_url: str = ""
+    @std.Json(omit_empty)
+    score: Option<i64> = .None
+    @std.Json(omit_empty)
+    score_reason: str = ""
+    @std.Json(omit_empty)
+    bandwidth_hz: Option<i64> = .None
+    @std.Json(omit_empty)
+    peak_dbfs: Option<VerificationNumber> = .None
+    @std.Json(omit_empty)
+    rms_dbfs: Option<VerificationNumber> = .None
+    @std.Json(omit_empty)
+    quality_score: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct TrackLookupMetadata {
+    @std.Json(omit_empty)
+    title: str = ""
+    @std.Json(omit_empty)
+    artist: str = ""
+    @std.Json(omit_empty)
+    album: str = ""
+    @std.Json(omit_empty)
+    year: str = ""
+    @std.Json(omit_empty)
+    source: str = ""
+    @std.Json(omit_empty)
+    cover_art_url: str = ""
+    @std.Json(omit_empty)
+    fingerprint_confirmed: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct TrackLookup {
+    target: str = ""
+    status: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    candidate_count: Option<i64> = .None
+    @std.Json(omit_empty)
+    selected_candidate: Option<TrackLookupCandidate> = .None
+    @std.Json(omit_empty)
+    candidates: Option<Vec<TrackLookupCandidate>> = .None
+    @std.Json(omit_empty)
+    output_file: str = ""
+    @std.Json(omit_empty)
+    verification: Option<SpectralVerification> = .None
+    @std.Json(omit_empty)
+    metadata: Option<TrackLookupMetadata> = .None
+}
+
+@derive(std.Json)
+priv struct CandidateReply {
+    @std.Json(raw)
+    parameters: str
+    @std.Json(raw)
+    result: str
+    selection_token: str
+}
+
+@derive(std.Json)
+priv struct CandidateSelection {
+    kind: str
+    @std.Json(raw)
+    request: str
+    urls: Option<Vec<str>>
+}
+
+priv fn validate_lookup_sources(sources: str) fails { OperationError } {
+    for source in sources.split(",") {
+        if !(source is "" | "youtube" | "soundcloud" | "bandcamp") {
+            fail OperationError { message: "unsupported search source ${std.json.encode(source)}" }
+        }
+    }
+}
+
+priv fn lookup_string_arg(mut args: Vec<str>, name: str, selected: str) {
+    if selected.is_empty() { return () }
+    args.push("--$name")
+    args.push(selected.clone())
+}
+
+priv fn track_lookup_options(matches: cli.Matches, cmd: cli.CmdId) -> TrackLookupOptions
+    fails { OperationError } {
+    let bandwidth = value(matches, cmd, "min-bandwidth-khz")
+    let minimum = if bandwidth.is_empty() { 0.0 } else {
+        try { std.num.parse_f64(bandwidth)? } catch { std.Malformed {} => -1.0 }
+    }
+    if !std.f64.is_finite(minimum) || minimum < 0.0 || minimum > 100.0 {
+        fail OperationError { message: "min_bandwidth_khz must be between 0 and 100" }
+    }
+    let runtime = value(matches, cmd, "js-runtime")
+    if !(runtime is "" | "auto" | "deno" | "node" | "bun" | "quickjs" | "none") {
+        fail OperationError { message: "unsupported JavaScript runtime ${std.json.encode(runtime)}" }
+    }
+    let sources = value(matches, cmd, "sources")
+    validate_lookup_sources(sources)?
+    let confirm: Option<bool> = match value(matches, cmd, "confirm-fingerprint") {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+    TrackLookupOptions {
+        sources: move sources, skip_verify: enabled(matches, cmd, "skip-verify"),
+        skip_metadata: enabled(matches, cmd, "skip-metadata"), no_cache: enabled(matches, cmd, "no-cache"),
+        auto_install: enabled(matches, cmd, "auto-install"), min_bandwidth_khz: VerificationNumber { value: minimum },
+        confirm_fingerprint: move confirm, js_runtime: move runtime,
+    }
+}
+
+priv fn track_lookup_args(query: str, options: TrackLookupOptions) -> Vec<str> {
+    let args = ["--json", "--list-candidates"].to_vec()
+    lookup_string_arg(mut args, "sources", options.sources)
+    if options.skip_verify { args.push("--skip-verify") }
+    if options.skip_metadata { args.push("--skip-metadata") }
+    if options.no_cache { args.push("--no-cache") }
+    if options.auto_install { args.push("--auto-install") }
+    if options.min_bandwidth_khz.value != 0.0 {
+        lookup_string_arg(mut args, "min-bandwidth-khz", verification_decimal(options.min_bandwidth_khz.value, true))
+    }
+    if options.confirm_fingerprint is .Some(confirm) { args.push("--confirm-fingerprint=$confirm") }
+    lookup_string_arg(mut args, "js-runtime", options.js_runtime)
+    args.push("--")
+    args.push(query.clone())
+    move args
+}
+
+priv fn track_lookup_result(text: str) -> TrackLookup fails { std.json.Bad } {
+    let result = std.json.decode<Option<TrackLookup>>(text)? ?? TrackLookup {}
+    result.error_code = if result.error.is_empty() { "" } else { "tool_failed" }
+    if result.candidate_count == .Some(0) { result.candidate_count = .None }
+    if result.selected_candidate.take() is .Some(selected) {
+        result.selected_candidate = .Some(normalize_track_candidate(selected))
+    }
+    if result.candidates.take() is .Some(candidates) {
+        if !candidates.is_empty() {
+            let normalized = Vec<TrackLookupCandidate>.new()
+            for candidate in candidates { normalized.push(normalize_track_candidate(candidate)) }
+            result.candidates = .Some(move normalized)
+        }
+    }
+    if result.metadata.take() is .Some(metadata) {
+        if metadata.fingerprint_confirmed == .Some(false) { metadata.fingerprint_confirmed = .None }
+        result.metadata = .Some(move metadata)
+    }
+    move result
+}
+
+priv fn normalize_track_candidate(candidate: TrackLookupCandidate) -> TrackLookupCandidate {
+    let result = candidate.clone()
+    if result.score == .Some(0) { result.score = .None }
+    if result.bandwidth_hz == .Some(0) { result.bandwidth_hz = .None }
+    if result.peak_dbfs is .Some(peak) && peak.value == 0.0 { result.peak_dbfs = .None }
+    if result.rms_dbfs is .Some(rms) && rms.value == 0.0 { result.rms_dbfs = .None }
+    if result.quality_score == .Some(0) { result.quality_score = .None }
+    move result
+}
+
+priv fn run_track_lookup(move args: Vec<str>, auto_install: bool, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> TrackLookup
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { MediaCancelled, OperationError } {
+    let (tool, found) = inspect_tool_requirement("fetch-track", mode)
+    if !tool.satisfied {
+        let message = if auto_install { "Install a Blood fetch-track build before searching for tracks" }
+            else { tool.error.clone() }
+        fail OperationError { message: move message }
+    }
+    let .Some(executable) = found else { fail OperationError { message: "Could not resolve fetch-track" } }
+    let child = try { capture_companion("fetch-track", executable, move args, 0, signals)? } catch {
+        MediaCancelled {} => fail MediaCancelled {},
+        std.sys.IoError { kind, .. } => fail OperationError { message: "Could not run fetch-track: ${kind.message()}" },
+        error => fail OperationError { message: "Could not resolve managed fetch-track directories: $error" },
+    }
+    if child.truncated { fail OperationError { message: "fetch-track candidate output exceeded 1 MiB" } }
+    if !(child.status is .Code { code: 0 }) {
+        let stderr = tool_diagnostic(std.text.from_utf8_lossy(child.stderr.view_of()))
+        fail OperationError { message: "fetch-track failed: fetch-track: ${analysis_process_status(child.status)}; $stderr" }
+    }
+    let result = try { track_lookup_result(std.text.from_utf8_lossy(child.stdout.view_of()))? } catch {
+        std.json.Bad { .. } => fail OperationError {
+            message: "fetch-track did not return its machine JSON result; install a version supporting --json",
+        },
+    }
+    let diagnostic = media_status_error(result.status, result.error)
+    if !diagnostic.is_empty() { fail OperationError { message: move diagnostic } }
+    move result
+}
+
+priv fn save_candidate_selection(library: str, operation: str, record: CandidateSelection, signals: std.sys.SignalWatcher)
+    -> (str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    check_publication_signal(signals)?
+    create_state_directory(library)?
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let operations = staging_operations(history)?
+    for entry in operations {
+        if entry.scope == "files" && entry.state == "pending" && entry.after.is_none() {
+            fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before selecting more candidates." }
+        }
+    }
+    let .Some(root) = storage(library, "acquisition-selections", true)? else {
+        fail OperationError { message: "Cannot open the library acquisition selections directory." }
+    }
+    let random = try { std.sys.Random.bytes(32)? } catch {
+        _ => fail OperationError { message: "Could not allocate a candidate selection token." },
+    }
+    let token = std.enc.hex_str(random[..])
+    let path = std.path.join(root, "$token.json")
+    if stat_if_present(path)?.is_some() { fail std.sys.io(.Exists, path) }
+    let relative = ".engine-cli/acquisition-selections/$token.json"
+    let entry = new_staging_operation(operations, operation, "")?
+    entry.before.files.insert(relative.clone(), StagingFile {})
+    let receipt = std.path.join(history, "${entry.id}.json")
+    let content = escape_go_json(std.json.encode(record))
+    check_publication_signal(signals)?
+    write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    write_history_file(path, content)?
+    let after = StagingSnapshot {}
+    after.files.insert(relative.clone(), StagingFile {
+        hash: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)[..])), mode: 0o600,
+    })
+    entry.after = .Some(move after)
+    entry.state = "complete"
+    write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+    release_publication_lock(mut publisher)?
+    (move token, move entry.id)
+}
+
+priv fn candidate_lookup(library: str, matches: cli.Matches, cmd: cli.CmdId, kind: str, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> (CandidateReply, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { MediaCancelled, OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let query = value(matches, cmd, "query")
+    let urls = Vec<str>.new()
+    let (encoded_options, result) = if kind == "track" {
+        let options = track_lookup_options(matches, cmd)?
+        let args = track_lookup_args(query, options)
+        let report = run_track_lookup(move args, options.auto_install, mode, signals)?
+        if report.candidates is .Some(candidates) {
+            for item in candidates { urls.push(item.webpage_url.clone()) }
+        }
+        (std.json.encode(options), if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) })
+    } else {
+        let options = mix_lookup_options(matches, cmd)
+        let args = mix_inspection_args(query, options, true)?
+        let (report, diagnostic) = run_mix_inspection(move args, options.auto_install, mode, signals)?
+        if !diagnostic.is_empty() { fail OperationError { message: move diagnostic } }
+        if report.candidates is .Some(candidates) {
+            for item in candidates { urls.push(item.url.clone()) }
+        }
+        (std.json.encode(options), if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) })
+    }
+    // The token is consumed by a byte-for-byte comparison against Go's serialized request.
+    let fields = encoded_options[1..encoded_options.len() - 1]
+    let quoted_query = std.json.encode(query)
+    let prefix = if kind == "track" { "\"candidate_url\":\"\"," } else { "" }
+    let record = CandidateSelection {
+        kind: kind.clone(), request: "{\"query\":$quoted_query,\"options\":{$prefix$fields}}",
+        urls: if urls.is_empty() { .None } else { .Some(move urls) },
+    }
+    let (token, receipt) = save_candidate_selection(library, "$kind.candidates", record, signals)?
+    (CandidateReply { parameters: "{\"query\":$quoted_query,$fields}", result: move result, selection_token: move token }, move receipt)
+}
+
+priv fn candidates_command(matches: cli.Matches, cmd: cli.CmdId, kind: str, mode: cli_command_kit.Mode)
+    -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let library = library_path(matches)?
+    let operation = "$kind.candidates"
+    if kind == "track" { media_phase(mode, operation, "phase_start")? }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let (result, receipt) = try { candidate_lookup(library, matches, cmd, kind, mode, signals)? } catch {
+        MediaCancelled {} | PublicationWaitCancelled {} => {
+            if kind == "track" { media_phase(mode, operation, "cancelled")? }
+            return tool_failure(mode, "context canceled")
+        },
+        OperationError { message } => {
+            if kind == "track" { media_phase(mode, operation, "error")? }
+            return tool_failure(mode, message)
+        },
+        error => {
+            if kind == "track" { media_phase(mode, operation, "error")? }
+            fail error
+        },
+    }
+    let output = if enabled(matches, cmd, "json") { std.json.encode(result) } else { std.json.encode_pretty(result) }
+    if kind == "track" { media_phase(mode, operation, "complete")? }
+    std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")?
+    std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+    cli_command_kit.success("")
+}

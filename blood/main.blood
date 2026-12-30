@@ -22,16 +22,13 @@ priv fn commands() -> Commands {
     let mix = subcommand(mut tree, cli.ROOT_CMD, "mix", "Extract tracklists and acquire ordered mixes")
     let _ = cli.default_sub(mut tree.spec, mix, "")
     let inspect_mix = subcommand(mut tree, mix, "inspect", "Inspect a mix tracklist without downloading audio")
-    operands(mut tree, inspect_mix, "query", "query", .One)
-    option(mut tree, inspect_mix, "extractor", "", "Tracklist extractor: auto or youtube-comments")
-    option(mut tree, inspect_mix, "llm-provider", "", "AI provider used to extract tracklists")
-    option(mut tree, inspect_mix, "llm-model", "", "AI model used to extract tracklists")
-    option(mut tree, inspect_mix, "sources", "", "Comma-separated audio sources")
-    flag(mut tree, inspect_mix, "skip-verify", "Skip audio quality verification")
-    flag(mut tree, inspect_mix, "skip-metadata", "Skip online metadata lookup")
-    flag(mut tree, inspect_mix, "no-cache", "Bypass cached results")
-    flag(mut tree, inspect_mix, "auto-install", "Install missing upstream dependencies")
-    flag(mut tree, inspect_mix, "json", "Print compact structured results")
+    let mix_candidates = subcommand(mut tree, mix, "candidates", "Find mixes and save the candidate selection")
+    for leaf in [inspect_mix, mix_candidates] {
+        option(mut tree, leaf, "extractor", "", "Tracklist extractor: auto or youtube-comments")
+        option(mut tree, leaf, "llm-provider", "", "AI provider used to extract tracklists")
+        option(mut tree, leaf, "llm-model", "", "AI model used to extract tracklists")
+        lookup_options(mut tree, leaf)
+    }
     let tool = subcommand(mut tree, cli.ROOT_CMD, "tool", "Manage tools and their dependencies")
     let _ = cli.default_sub(mut tree.spec, tool, "")
     let inspect_tool = subcommand(mut tree, tool, "inspect", "Inspect a managed tool and its native dependency interface")
@@ -144,6 +141,11 @@ priv fn commands() -> Commands {
     option(mut tree, reconcile_tags, "plan-token", "", "Exact reconciliation review token; required without --dry-run")
     flag(mut tree, reconcile_tags, "json", "Print structured results")
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
+    let track_candidates = subcommand(mut tree, track, "candidates", "Find tracks and save the candidate selection")
+    lookup_options(mut tree, track_candidates)
+    option(mut tree, track_candidates, "min-bandwidth-khz", "", "Minimum verified audio bandwidth in kHz")
+    flag(mut tree, track_candidates, "confirm-fingerprint", "Confirm the online audio fingerprint match")
+    option(mut tree, track_candidates, "js-runtime", "", "JavaScript runtime for the downloader")
     let duplicate = subcommand(mut tree, track, "duplicate", "Find and compare possible duplicate tracks")
     let _ = cli.default_sub(mut tree.spec, duplicate, "")
     let list_duplicates = subcommand(mut tree, duplicate, "list", "List possible duplicates without changing the library")
@@ -336,6 +338,16 @@ priv fn option(mut tree: Commands, cmd: cli.CmdId, name: str, short: str, help: 
         help: help.clone(),
     })
     completion_option(mut tree, cmd, name, short, help, .Option)
+}
+
+priv fn lookup_options(mut tree: Commands, cmd: cli.CmdId) {
+    operands(mut tree, cmd, "query", "query", .One)
+    option(mut tree, cmd, "sources", "", "Comma-separated audio sources")
+    flag(mut tree, cmd, "skip-verify", "Skip audio quality verification")
+    flag(mut tree, cmd, "skip-metadata", "Skip online metadata lookup")
+    flag(mut tree, cmd, "no-cache", "Bypass cached results")
+    flag(mut tree, cmd, "auto-install", "Install missing upstream dependencies")
+    flag(mut tree, cmd, "json", "Print compact structured results")
 }
 
 priv fn repeat_option(mut tree: Commands, cmd: cli.CmdId, name: str, help: str) {
@@ -749,6 +761,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     provide { std.tasks.PoolTasks } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
                     inspect_mix_command(matches, command, mode)?
+                } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
+                    candidates_command(matches, command, matches.spec.command_name(domain), mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
                     verify_media_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
