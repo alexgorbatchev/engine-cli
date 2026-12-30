@@ -92,6 +92,12 @@ priv fn commands() -> Commands {
     for leaf in [list_sessions, inspect_session, import_session] {
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
+    let staging = subcommand(mut tree, cli.ROOT_CMD, "staging", "Review downloaded music before importing it")
+    let _ = cli.default_sub(mut tree.spec, staging, "")
+    let list_staged = subcommand(mut tree, staging, "list", "List staged tracks and mixes")
+    let inspect_staged = subcommand(mut tree, staging, "inspect", "Inspect a staged track or mix")
+    operands(mut tree, inspect_staged, "id", "id", .One)
+    for leaf in [list_staged, inspect_staged] { flag(mut tree, leaf, "json", "Print structured results") }
     let tag = subcommand(mut tree, cli.ROOT_CMD, "tag", "Browse library-local custom categories and named values")
     let _ = cli.default_sub(mut tree.spec, tag, "")
     let category = subcommand(mut tree, tag, "category", "Browse custom tag categories")
@@ -411,6 +417,9 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
         return read_with_history(library, .Sessions { id }, json)?
     }
+    if domain == "staging" {
+        return staging_read(library, action == "inspect", value(matches, command, "id"), json)?
+    }
     if domain == "tag" {
         let leaf = if action == "reconcile" { command } else { cli.chosen(matches, command) }
         if action == "reconcile" || matches.spec.command_name(leaf) == "delete" {
@@ -630,9 +639,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             } => cli_command_kit.parse(app, ["tool", "dependencies", "--help"].to_vec(), mode, help),
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
-                matches.spec.command_name(group) == "session" &&
+                (matches.spec.command_name(group) is "session" | "staging") &&
                     matches.spec.command_name(cli.chosen(matches, group)).is_empty()
-            } => cli_command_kit.parse(app, ["session", "--help"].to_vec(), mode, help),
+            } => {
+                let name = matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD))
+                cli_command_kit.parse(app, [name.to_owned(), "--help"].to_vec(), mode, help)
+            },
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)

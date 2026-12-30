@@ -1,0 +1,157 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct StagedMedia {
+    id: str = ""
+    kind: str = ""
+    @std.Json(omit_empty)
+    parent_id: str = ""
+    title: str = ""
+    @std.Json(omit_empty)
+    artist: str = ""
+    @std.Json(omit_empty)
+    album: str = ""
+    @std.Json(omit_empty)
+    source_url: str = ""
+    @std.Json(omit_empty)
+    query: str = ""
+    status: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    audio_path: str = ""
+    @std.Json(omit_empty)
+    content_hash: str = ""
+    @std.Json(omit_empty)
+    owner: str = ""
+    @std.Json(omit_empty)
+    artwork_path: str = ""
+    created_at: str = "0001-01-01T00:00:00Z"
+    @std.Json(omit_empty)
+    index: Option<i64> = .None
+    @std.Json(raw, omit_empty)
+    request: str = ""
+    @std.Json(omit_empty)
+    items: Vec<StagedMedia> = Vec<StagedMedia>.new()
+}
+
+priv fn valid_staged_id(id: str) -> bool {
+    if id.len != 32 { return false }
+    for char in id.chars() { if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') { return false } }
+    true
+}
+
+priv fn staged_relative_path(id: str, path: str) -> bool {
+    if !path.starts_with("$id/") { return false }
+    for component in path.split("/") { if component == ".." { return false } }
+    true
+}
+
+priv fn read_staged_item(root: str, id: str) -> StagedMedia
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    let directory = std.path.join(root, id)
+    if !real_directory(directory, false)? { fail std.sys.io(.NotFound, directory) }
+    let manifest = std.path.join(directory, "item.json")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest, 4_194_304)?
+    let item = std.json.decode<StagedMedia>(std.text.from_utf8_lossy(bytes.view_of()))?
+    if !valid_staged_id(item.id) { fail OperationError { message: "invalid staged item ID" } }
+    if !(item.kind is "track" | "mix") { fail OperationError { message: "staged item must be a track or mix" } }
+    if !item.parent_id.is_empty() && (!valid_staged_id(item.parent_id) || item.parent_id == item.id || item.kind != "track") {
+        fail OperationError { message: "invalid staged mix parent" }
+    }
+    if !(item.status is "pending" | "ready" | "failed") { fail OperationError { message: "invalid staged item status" } }
+    for path in [item.audio_path.clone(), item.artwork_path.clone()] {
+        if !path.is_empty() && !staged_relative_path(item.id, path) {
+            fail OperationError { message: "staged media path must be inside its item directory" }
+        }
+    }
+    if item.id != id { fail OperationError { message: "staged item identity does not match its directory" } }
+    move item
+}
+
+priv fn staged_timestamp(source: str) -> (i64, i64, str) fails { std.Malformed } {
+    if source.len < 19 || !std.text.is_ascii(source) || source.byte(10) != 84 { fail std.Malformed { at: 0 } }
+    let date = std.time.parse_date(source[..10])?
+    // Parse the clock on a surrogate day so the signed nanosecond limit
+    // does not rule out valid manifest dates such as the Go zero value.
+    let padded = if source.byte(12) == 58 { "${source[..11]}0${source[11..]}" } else { source }
+    let text = std.text.replace(padded, ",", ".")
+    let zone_start = for at in 19u64..text.len {
+        if text.byte(at) is 90 | 43 | 45 { break at }
+    } else { fail std.Malformed { at: 19 } }
+    let zone = text[zone_start..]
+    let clock = text[10..zone_start]
+    let local = std.time.parse_rfc3339("2000-01-01${clock}Z")?
+    let utc = std.time.parse_rfc3339("2000-01-01${clock}$zone")?
+    let normalized = std.time.format_rfc3339(local)
+    let suffix = if local.ns == utc.ns { "Z" } else { zone.clone() }
+    let seconds = std.time.days_from_civil(date) * 86400 + (utc.ns / 1000000000) - 946684800
+    (seconds, utc.ns % 1000000000, "${text[..10]}${normalized[10..normalized.len - 1]}$suffix")
+}
+
+priv fn staged_order(move item: StagedMedia) -> (i64, i64, str, StagedMedia) fails { OperationError, std.json.Bad } {
+    let (seconds, nanos, timestamp) = try { staged_timestamp(item.created_at)? } catch {
+        std.Malformed { .. } => fail OperationError { message: "invalid staged item creation time" },
+    }
+    item.created_at = move timestamp
+    if item.index == .Some(0) { item.index = .None }
+    if !item.request.is_empty() { item.request = std.json.Doc.parse(item.request)?.encode() }
+    (seconds, nanos, item.id.clone(), move item)
+}
+
+priv fn list_staged_items(root: str) -> Vec<StagedMedia>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let listing = std.sys.Fs.list_lossless(root)?
+    let items = Vec<(i64, i64, str, StagedMedia)>.new()
+    for entry in listing.entries {
+        if entry.kind != .Dir || !valid_staged_id(entry.name) { continue }
+        let item = try { read_staged_item(root, entry.name)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind == .NotFound { continue }
+                fail std.sys.io(kind, path)
+            },
+            _ => ?,
+        }
+        items.push(staged_order(move item)?)
+    }
+    items.sort_by_key(|item| (item.0, item.1, item.2.clone()))
+    let result = Vec<StagedMedia>.new()
+    for item in move items { result.push(move item.3) }
+    move result
+}
+
+priv fn staged_summary(item: StagedMedia) -> str {
+    "${std.text.escape_term_hazards(item.title)} [id:${item.id} kind:${item.kind} status:${item.status}]"
+}
+
+priv fn staging_read(library: str, inspect: bool, id: str, json: bool) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if inspect && !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    let .Some(root) = storage(library, "staging", false)? else {
+        if inspect { fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging")) }
+        return if json { "[]" } else { "" }
+    }
+    if inspect {
+        let staged = read_staged_item(root, id)?
+        let (_, _, _, item) = staged_order(move staged)?
+        if item.kind == "mix" {
+            let children = Vec<(i64, u64, StagedMedia)>.new()
+            let index = 0u64
+            for candidate in move list_staged_items(root)? {
+                if candidate.parent_id == id { children.push((candidate.index ?? 0, index, move candidate)) }
+                index += 1
+            }
+            children.sort_by_key(|child| (child.0, child.1))
+            for child in move children { item.items.push(move child.2) }
+        }
+        return if json { escape_go_json(std.json.encode(item)) } else { staged_summary(item) }
+    }
+    let items = list_staged_items(root)?
+    if json { return escape_go_json(std.json.encode(items)) }
+    let lines = Vec<str>.new()
+    for item in items { lines.push(staged_summary(item)) }
+    std.text.join(lines, "\n")
+}

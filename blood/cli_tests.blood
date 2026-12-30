@@ -1880,3 +1880,16 @@ test "spectral verification uses released JSON number spelling" {
     assert std.json.encode(VerificationNumber { value: 1.5e20 }) == "150000000000000000000"
     assert std.json.encode(VerificationNumber { value: 1.5e21 }) == "1.5e+21"
 }
+
+test "staged manifest time sorts by nanoseconds across offsets and supports the full civil-date range" {
+    let (seconds, nanos, text) = staged_timestamp("2026-07-12T15:00:00.001000000+03:00")?
+    let (other_seconds, other_nanos, _) = staged_timestamp("2026-07-12T12:00:00.000999999Z")?
+    assert seconds == other_seconds && nanos == other_nanos + 1
+    assert text == "2026-07-12T15:00:00.001+03:00"
+    let (zero_seconds, zero_nanos, zero_text) = staged_timestamp("0001-01-01T00:00:00Z")?
+    assert zero_seconds == -62135596800 && zero_nanos == 0 && zero_text == "0001-01-01T00:00:00Z"
+    let (future_seconds, _, future_text) = staged_timestamp("2600-02-28T12:30:20.000123456-07:00")?
+    assert future_seconds > seconds && future_text == "2600-02-28T12:30:20.000123456-07:00"
+    let malformed = try { let _ = staged_timestamp("2026-07-12T😀:00:00Z")?; false } catch { std.Malformed { .. } => true }
+    assert malformed
+}

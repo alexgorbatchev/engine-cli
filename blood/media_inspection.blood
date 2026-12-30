@@ -71,51 +71,13 @@ priv fn collection_media_path(library: str, selection: str) -> str
     else { std.path.normalize_in(flavor, std.path.join(library, row.path)) }
 }
 
-@derive(std.Json)
-priv struct StagedMedia {
-    id: str = ""
-    kind: str = ""
-    parent_id: str = ""
-    status: str = ""
-    audio_path: str = ""
-    artwork_path: str = ""
-}
-
-priv fn valid_staged_id(id: str) -> bool {
-    if id.len != 32 { return false }
-    for char in id.chars() { if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') { return false } }
-    true
-}
-
-priv fn staged_relative_path(id: str, path: str) -> bool {
-    if !path.starts_with("$id/") { return false }
-    for component in path.split("/") { if component == ".." { return false } }
-    true
-}
-
 priv fn staged_media_path(library: str, id: str) -> str
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
     let .Some(root) = storage(library, "staging", false)? else {
         fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
     }
-    let directory = std.path.join(root, id)
-    if !real_directory(directory, false)? { fail std.sys.io(.NotFound, directory) }
-    let manifest = std.path.join(directory, "item.json")
-    let bytes = std.sys.Fs.read_regular_bounded(manifest, 4_194_304)?
-    let item = std.json.decode<StagedMedia>(std.text.from_utf8_lossy(bytes.view_of()))?
-    if !valid_staged_id(item.id) { fail OperationError { message: "invalid staged item ID" } }
-    if !(item.kind is "track" | "mix") { fail OperationError { message: "staged item must be a track or mix" } }
-    if !item.parent_id.is_empty() && (!valid_staged_id(item.parent_id) || item.parent_id == item.id || item.kind != "track") {
-        fail OperationError { message: "invalid staged mix parent" }
-    }
-    if !(item.status is "pending" | "ready" | "failed") { fail OperationError { message: "invalid staged item status" } }
-    for path in [item.audio_path.clone(), item.artwork_path.clone()] {
-        if !path.is_empty() && !staged_relative_path(item.id, path) {
-            fail OperationError { message: "staged media path must be inside its item directory" }
-        }
-    }
-    if item.id != id { fail OperationError { message: "staged item identity does not match its directory" } }
+    let item = read_staged_item(root, id)?
     if item.audio_path.is_empty() { fail OperationError { message: "staged media is unavailable" } }
     let path = root.clone()
     let last = item.audio_path.split("/")
