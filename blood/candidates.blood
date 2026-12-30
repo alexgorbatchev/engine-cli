@@ -136,8 +136,11 @@ priv fn track_lookup_options(matches: cli.Matches, cmd: cli.CmdId) -> TrackLooku
     }
 }
 
-priv fn track_lookup_args(query: str, options: TrackLookupOptions) -> Vec<str> {
-    let args = ["--json", "--list-candidates"].to_vec()
+priv fn track_lookup_args(query: str, options: TrackLookupOptions, work: str = "", candidate_url: str = "") -> Vec<str> {
+    let args = ["--json"].to_vec()
+    if work.is_empty() { args.push("--list-candidates") }
+    else { lookup_string_arg(mut args, "out-dir", work) }
+    lookup_string_arg(mut args, "candidate-url", candidate_url)
     lookup_string_arg(mut args, "sources", options.sources)
     if options.skip_verify { args.push("--skip-verify") }
     if options.skip_metadata { args.push("--skip-metadata") }
@@ -215,6 +218,12 @@ priv fn run_track_lookup(move args: Vec<str>, auto_install: bool, mode: cli_comm
     move result
 }
 
+priv fn acquisition_request_json(kind: str, query: str, encoded_options: str, candidate_url: Option<str> = .None) -> str {
+    let fields = encoded_options[1..encoded_options.len() - 1]
+    let prefix = if kind == "track" { "\"candidate_url\":${std.json.encode(candidate_url ?? "")}," } else { "" }
+    escape_go_json("{\"query\":${std.json.encode(query)},\"options\":{$prefix$fields}}")
+}
+
 priv fn save_candidate_selection(library: str, operation: str, record: CandidateSelection, signals: std.sys.SignalWatcher)
     -> (str, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
@@ -288,9 +297,8 @@ priv fn candidate_lookup(library: str, matches: cli.Matches, cmd: cli.CmdId, kin
     // The token is consumed by a byte-for-byte comparison against Go's serialized request.
     let fields = encoded_options[1..encoded_options.len() - 1]
     let quoted_query = std.json.encode(query)
-    let prefix = if kind == "track" { "\"candidate_url\":\"\"," } else { "" }
     let record = CandidateSelection {
-        kind: kind.clone(), request: "{\"query\":$quoted_query,\"options\":{$prefix$fields}}",
+        kind: kind.clone(), request: acquisition_request_json(kind, query, encoded_options),
         urls: if urls.is_empty() { .None } else { .Some(move urls) },
     }
     let (token, receipt) = save_candidate_selection(library, "$kind.candidates", record, signals)?

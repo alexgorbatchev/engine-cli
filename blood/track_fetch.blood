@@ -1,0 +1,330 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct TrackFetchReport {
+    item: StagedMedia
+    result: TrackLookup
+}
+
+priv struct AcquisitionError {
+    message: str
+    code: str = "operation_failed"
+}
+
+priv struct AcquisitionSelection {
+    token: str
+    url: str
+}
+
+priv struct TrackFetchRequest {
+    query: str
+    options: TrackLookupOptions
+    selection: AcquisitionSelection
+}
+
+@derive(Copy, std.Json)
+priv struct ArtworkDisposition { attached_pic: i64 = 0 }
+
+@derive(Copy, std.Json)
+priv struct ArtworkStream {
+    index: i64 = 0
+    disposition: ArtworkDisposition = ArtworkDisposition {}
+}
+
+@derive(std.Json)
+priv struct ArtworkProbe { streams: Option<Vec<ArtworkStream>> = .None }
+
+priv fn validate_acquisition_selection(library: str, selection: AcquisitionSelection, kind: str, request: str)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let token = selection.token
+    if token.is_empty() && selection.url.is_empty() { return () }
+    if !valid_staging_hex(std.text.ascii_lower_str(token), 64) { fail OperationError { message: "invalid selection_token" } }
+    let .Some(root) = storage(library, "acquisition-selections", false)? else {
+        fail OperationError { message: "selection_token not found" }
+    }
+    let path = std.path.join(root, "$token.json")
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 4_194_304)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail OperationError { message: "selection_token not found" },
+        error => fail error,
+    }
+    let selected = std.json.decode_bytes<CandidateSelection>(bytes.view_of())?
+    if selected.kind != kind || selected.request != request {
+        fail OperationError { message: "selection_token does not match the original request" }
+    }
+    if !selection.url.is_empty() && selected.urls is .Some(allowed) {
+        for candidate in allowed { if candidate == selection.url { return () } }
+    }
+    fail OperationError { message: "candidate_url is not present in the selected candidate set" }
+}
+
+priv fn capture_track_download(query: str, options: TrackLookupOptions, work: str, url: str, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { AcquisitionError, MediaCancelled } {
+    let (tool, found) = inspect_tool_requirement("fetch-track", mode)
+    if !tool.satisfied {
+        let message = if options.auto_install { "Install a Blood fetch-track build before downloading tracks" } else { tool.error.clone() }
+        fail AcquisitionError { message: move message, code: tool.error_code.clone() }
+    }
+    let .Some(executable) = found else {
+        fail AcquisitionError { message: "Could not resolve fetch-track", code: "tool_unavailable" }
+    }
+    let args = track_lookup_args(query, options, work, url)
+    try { capture_companion("fetch-track", executable, move args, 0, signals)? } catch {
+        MediaCancelled {} => fail MediaCancelled {},
+        std.sys.IoError { kind, .. } => fail AcquisitionError { message: "Could not run fetch-track: ${kind.message()}", code: "tool_failed" },
+        error => fail AcquisitionError { message: "Could not resolve managed fetch-track directories: $error" },
+    }
+}
+
+priv fn acquisition_file_path(work: str, output: str) -> str
+    needs { std.sys.Fs } fails { AcquisitionError, std.sys.IoError } {
+    if output.is_empty() { fail AcquisitionError { message: "tool output is not a regular file" } }
+    let absolute = try { std.sys.Fs.resolve(output)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail AcquisitionError { message: "tool output was not found", code: "resource_not_found" },
+        error => fail error,
+    }
+    let prefix = "$work/"
+    if absolute == work { fail AcquisitionError { message: "tool output is not a regular file" } }
+    if !absolute.starts_with(prefix) { fail AcquisitionError { message: "tool output is outside its allocated workspace" } }
+    let relative = absolute[prefix.len()..].clone()
+    for part in relative.split("/") {
+        if part.is_empty() || part is "." | ".." || part.contains("\\") || part.contains("\0") {
+            fail AcquisitionError { message: "tool output is outside its allocated workspace" }
+        }
+    }
+    if stat_if_present(absolute)?.is_none() {
+        fail AcquisitionError { message: "tool output was not found", code: "resource_not_found" }
+    }
+    move relative
+}
+
+priv fn artwork_command(name: str, move args: Vec<str>, signals: std.sys.SignalWatcher) -> Vec<u8>
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { AcquisitionError, MediaCancelled } {
+    let command = std.sys.command(name)
+    command.args = move args
+    let result = try { capture_media_with_signals(command, signals)? } catch {
+        MediaCancelled {} => fail MediaCancelled {},
+        std.sys.IoError { kind, .. } => fail AcquisitionError { message: "$name: ${kind.message()}", code: "tool_failed" },
+    }
+    if result.truncated { fail AcquisitionError { message: "$name output exceeded 1 MiB", code: "tool_failed" } }
+    if !(result.status is .Code { code: 0 }) {
+        let stderr = tool_diagnostic(std.text.from_utf8_lossy(result.stderr.view_of()))
+        fail AcquisitionError { message: "$name: ${analysis_process_status(result.status)}; $stderr", code: "tool_failed" }
+    }
+    move result.stdout
+}
+
+priv fn extract_track_artwork(audio: str, artwork: str, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { AcquisitionError, MediaCancelled, std.sys.IoError } {
+    let bytes = artwork_command("ffprobe", ["-v", "error", "-show_streams", "-of", "json", audio.clone()].to_vec(), signals)?
+    let probe = try { std.json.decode_bytes<ArtworkProbe>(bytes[..])? } catch {
+        std.json.Bad { at, .. } => fail AcquisitionError { message: "inspect attached artwork: invalid JSON at byte $at" },
+    }
+    if probe.streams is .Some(streams) {
+        for stream in streams {
+            if stream.disposition.attached_pic == 0 { continue }
+            let _ = artwork_command("ffmpeg",
+                ["-v", "error", "-nostdin", "-n", "-i", audio.clone(), "-map", "0:${stream.index}",
+                    "-frames:v", "1", "-c:v", "png", artwork.clone()].to_vec(), signals)?
+            if !(stat_if_present(artwork)? is .Some(info) && info.kind == .File) {
+                fail AcquisitionError { message: "Artwork extractor did not write a regular file." }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn prepare_track_media(library: str, work_relative: str, child: std.sys.BytesOutput, parsed: bool,
+        result: TrackLookup, mut item: StagedMedia, mut files: Vec<str>) -> str
+    needs { std.sys.Fs } fails { AcquisitionError, std.sys.IoError } {
+    if child.truncated { fail AcquisitionError { message: "fetch-track download output exceeded 1 MiB" } }
+    if !(child.status is .Code { code: 0 }) {
+        let stderr = tool_diagnostic(std.text.from_utf8_lossy(child.stderr.view_of()))
+        fail AcquisitionError { message: "fetch-track failed: fetch-track: ${analysis_process_status(child.status)}; $stderr", code: "tool_failed" }
+    }
+    if !parsed {
+        fail AcquisitionError { message: "fetch-track did not return its machine JSON result; install a version supporting --json" }
+    }
+    let diagnostic = media_status_error(result.status, result.error)
+    if !diagnostic.is_empty() { fail AcquisitionError { message: move diagnostic, code: "tool_failed" } }
+    let directories = Vec<str>.new()
+    try { staging_inventory(library, work_relative, mut files, mut directories)? } catch {
+        OperationError { message } => {
+            if message == "Staged item contains a symbolic link or other non-regular file." {
+                fail AcquisitionError { message: "tool created a symbolic link in its workspace" }
+            }
+            fail AcquisitionError { message: move message }
+        },
+        error => fail error,
+    }
+    let work = std.path.join(library, work_relative)
+    let relative = acquisition_file_path(work, result.output_file)?
+    let prefix = ".engine-cli/staging/"
+    let audio_relative = "$work_relative/$relative"
+    let audio = std.path.join(library, audio_relative)
+    let found = for file in files {
+        if file == audio_relative { break true }
+    } else { false }
+    if !found { fail AcquisitionError { message: "tool output is not a regular file" } }
+    item.audio_path = audio_relative[prefix.len()..].clone()
+    if result.metadata is .Some(metadata) {
+        item.title = metadata.title.clone()
+        item.artist = metadata.artist.clone()
+        item.album = metadata.album.clone()
+    }
+    if result.selected_candidate is .Some(candidate) { item.source_url = candidate.webpage_url.clone() }
+    move audio
+}
+
+priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
+        mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> (TrackFetchReport, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let query = request.query
+    let encoded_options = std.json.encode(request.options)
+    create_state_directory(library)?
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let operations = staging_operations(history)?
+    for entry in operations {
+        if entry.scope == "files" && entry.state == "pending" && entry.after.is_none() {
+            fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before fetching more tracks." }
+        }
+    }
+    validate_acquisition_selection(library, request.selection, "track", acquisition_request_json("track", query, encoded_options))?
+    let .Some(staging) = storage(library, "staging", true)? else {
+        fail OperationError { message: "Cannot open the library staging directory." }
+    }
+    let stage_lock = hold_publication_lock(staging, signals, false)?
+    defer std.sys.IoChild.abort(move stage_lock)
+    let entry = new_staging_operation(operations, "track.fetch", "")?
+    let id = std.text.replace(edit_id()?, "-", "")
+    let base = ".engine-cli/staging/$id"
+    let path = std.path.join(library, base)
+    let manifest = "$base/item.json"
+    let manifest_path = std.path.join(library, manifest)
+    let work_relative = "$base/download-1"
+    let work = std.path.join(library, work_relative)
+    let artwork_file = "$base/artwork-1/cover.png"
+    let receipt = std.path.join(history, "${entry.id}.json")
+    let item = StagedMedia { id: id.clone(), kind: "track", title: query.clone(), query: query.clone(),
+        status: "pending", created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        request: acquisition_request_json("track", query, encoded_options, .Some(request.selection.url.clone())) }
+    let result = TrackLookup {}
+    let files = [artwork_file.clone()].to_vec()
+    check_publication_signal(signals)?
+    entry.before.files.insert(manifest.clone(), StagingFile {})
+    entry.before.files.insert(artwork_file.clone(), StagingFile {})
+    write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
+    std.sys.Fs.create_dir_mode(work, 0o700)?
+    std.sys.Fs.create_dir_mode(std.path.join(path, "artwork-1"), 0o700)?
+    let after = StagingSnapshot {}
+    try {
+        let child = capture_track_download(query, request.options, work, request.selection.url, mode, signals)?
+        let decoded = try { Option<TrackLookup>.Some(track_lookup_result(std.text.from_utf8_lossy(child.stdout.view_of()))?) }
+            catch { std.json.Bad { .. } => .None }
+        let parsed = decoded.is_some()
+        if decoded.take() is .Some(report) { result = move report }
+        let audio = prepare_track_media(library, work_relative, child, parsed, result, mut item, mut files)?
+        for file in files { entry.before.files.insert(file.clone(), StagingFile {}) }
+        write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+        let artwork = std.path.join(library, artwork_file)
+        if extract_track_artwork(audio, artwork, signals)? {
+            item.artwork_path = artwork_file[".engine-cli/staging/".len()..].clone()
+        }
+        for file in files {
+            let absolute = staged_file_path(library, file, false)?
+            after.files.insert(file.clone(), staging_file(absolute, signals)?)
+        }
+        check_publication_signal(signals)?
+        item.status = "ready"
+    } catch {
+        MediaCancelled {} | PublicationWaitCancelled {} => {
+            item.error = "context canceled"
+            item.error_code = "cancelled"
+        },
+        AcquisitionError { message, code } => {
+            item.error = move message
+            item.error_code = move code
+        },
+        OperationError { message } => {
+            item.error = move message
+            item.error_code = "operation_failed"
+        },
+        std.sys.IoError { kind, path: failed_path } => {
+            item.error = "$failed_path: ${kind.message()}"
+            item.error_code = if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
+        },
+    }
+    if !item.error.is_empty() { item.status = "failed" }
+    let content = escape_go_json(std.json.encode(item))
+    write_edit_status(manifest_path, content)?
+    let receipt_id = if item.status == "ready" {
+        after.files.insert(move manifest, StagingFile {
+            hash: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)[..])), mode: 0o600,
+        })
+        entry.after = .Some(move after)
+        entry.state = "complete"
+        write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+        entry.id.clone()
+    } else {
+        // A completed failure is itself a reviewable staging record.
+        std.sys.Fs.remove(receipt)?
+        sync_directory(history)?
+        ""
+    }
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    (TrackFetchReport { item: move item, result: move result }, receipt_id)
+}
+
+priv fn track_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let query = value(matches, cmd, "query")
+    if query.trim().is_empty() { return tool_failure(mode, "query must not be empty") }
+    let importing = enabled(matches, cmd, "import")
+    if !value(matches, cmd, "to-playlist").is_empty() && !importing { return tool_failure(mode, "to_playlist requires import") }
+    if importing { return tool_failure(mode, "Importing a fetched track into the collection is unavailable in this Blood build") }
+    let request = TrackFetchRequest { query: move query, options: track_lookup_options(matches, cmd)?,
+        selection: AcquisitionSelection { token: value(matches, cmd, "selection-token"), url: value(matches, cmd, "candidate-url") } }
+    let library = library_path(matches)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let operation = "track.fetch"
+    media_phase(mode, operation, "phase_start")?
+    let (report, receipt) = try {
+        stage_track_fetch(library, request, mode, signals)?
+    } catch {
+        PublicationWaitCancelled {} => {
+            media_phase(mode, operation, "cancelled")?
+            return tool_failure(mode, "context canceled")
+        },
+        OperationError { message } => {
+            media_phase(mode, operation, "error")?
+            return tool_failure(mode, message)
+        },
+        error => {
+            media_phase(mode, operation, "error")?
+            fail error
+        },
+    }
+    let phase = if report.item.status == "ready" { "complete" }
+        else if report.item.error_code == "cancelled" { "cancelled" } else { "error" }
+    media_phase(mode, operation, phase)?
+    if !receipt.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")? }
+    let output = if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) }
+    std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+    if report.item.error.is_empty() { cli_command_kit.success("") }
+    else { tool_failure(mode, report.item.error) }
+}

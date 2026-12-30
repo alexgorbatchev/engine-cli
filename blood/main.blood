@@ -142,10 +142,13 @@ priv fn commands() -> Commands {
     flag(mut tree, reconcile_tags, "json", "Print structured results")
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
     let track_candidates = subcommand(mut tree, track, "candidates", "Find tracks and save the candidate selection")
-    lookup_options(mut tree, track_candidates)
-    option(mut tree, track_candidates, "min-bandwidth-khz", "", "Minimum verified audio bandwidth in kHz")
-    flag(mut tree, track_candidates, "confirm-fingerprint", "Confirm the online audio fingerprint match")
-    option(mut tree, track_candidates, "js-runtime", "", "JavaScript runtime for the downloader")
+    track_lookup_arguments(mut tree, track_candidates)
+    let track_fetch = subcommand(mut tree, track, "fetch", "Download a track to library staging")
+    track_lookup_arguments(mut tree, track_fetch)
+    option(mut tree, track_fetch, "selection-token", "", "Use a saved candidate selection")
+    option(mut tree, track_fetch, "candidate-url", "", "Download this URL from the saved candidate selection")
+    flag(mut tree, track_fetch, "import", "Import the staged track into the collection")
+    option(mut tree, track_fetch, "to-playlist", "", "Import into this destination playlist")
     let duplicate = subcommand(mut tree, track, "duplicate", "Find and compare possible duplicate tracks")
     let _ = cli.default_sub(mut tree.spec, duplicate, "")
     let list_duplicates = subcommand(mut tree, duplicate, "list", "List possible duplicates without changing the library")
@@ -348,6 +351,13 @@ priv fn lookup_options(mut tree: Commands, cmd: cli.CmdId) {
     flag(mut tree, cmd, "no-cache", "Bypass cached results")
     flag(mut tree, cmd, "auto-install", "Install missing upstream dependencies")
     flag(mut tree, cmd, "json", "Print compact structured results")
+}
+
+priv fn track_lookup_arguments(mut tree: Commands, cmd: cli.CmdId) {
+    lookup_options(mut tree, cmd)
+    option(mut tree, cmd, "min-bandwidth-khz", "", "Minimum verified audio bandwidth in kHz")
+    flag(mut tree, cmd, "confirm-fingerprint", "Confirm the online audio fingerprint match")
+    option(mut tree, cmd, "js-runtime", "", "JavaScript runtime for the downloader")
 }
 
 priv fn repeat_option(mut tree: Commands, cmd: cli.CmdId, name: str, help: str) {
@@ -763,6 +773,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     inspect_mix_command(matches, command, mode)?
                 } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
                     candidates_command(matches, command, matches.spec.command_name(domain), mode)?
+                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "fetch" {
+                    track_fetch_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
                     verify_media_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {

@@ -1,0 +1,63 @@
+namespace engine_cli
+
+test "staged acquisition accepts only the reviewed query options and URL" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-selection")?
+        defer std.r#test.TempDir.close(move temp)?
+        let library = temp.path()
+        let .Some(root) = storage(library, "acquisition-selections", true)? else { assert false; return () }
+        let token = std.text.repeat("a", 64)
+        let query = " &< record > "
+        let options = "{\"skip_verify\":false}"
+        let request = acquisition_request_json("track", query, options)
+        let url = "https://example.invalid/track"
+        let record = CandidateSelection { kind: "track", request: request.clone(), urls: .Some([url.clone()].to_vec()) }
+        let path = std.path.join(root, "$token.json")
+        write_history_file(path, escape_go_json(std.json.encode(record)))?
+        let selection = AcquisitionSelection { token: token.clone(), url: url.clone() }
+        validate_acquisition_selection(library, selection, "track", request)?
+
+        let wrong_request = acquisition_request_json("track", query.trim(), options)
+        let mismatched = try {
+            validate_acquisition_selection(library, selection, "track", wrong_request)?
+            ""
+        } catch { OperationError { message } => move message, _ => ? }
+        assert mismatched == "selection_token does not match the original request"
+
+        let unknown_url = AcquisitionSelection { token: token.clone(), url: "https://example.invalid/other" }
+        let refused = try {
+            validate_acquisition_selection(library, unknown_url, "track", request)?
+            ""
+        } catch { OperationError { message } => move message, _ => ? }
+        assert refused == "candidate_url is not present in the selected candidate set"
+    }
+}
+
+test "staged acquisition confines companion outputs to the allocated directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-acquisition")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let work = std.path.join(root, "download")
+        std.sys.Fs.create_dir_mode(work, 0o700)?
+        std.sys.Fs.create_dir_mode("$work/nested", 0o700)?
+        std.sys.Fs.create_dir_mode("$work-other", 0o700)?
+        write_history_file("$work/nested/audio.wav", "fixture")?
+        write_history_file("$work-other/audio.wav", "fixture")?
+        write_history_file("$root/outside.wav", "fixture")?
+        assert acquisition_file_path(work, "$work/nested/audio.wav")? == "nested/audio.wav"
+        for outside in ["$work-other/audio.wav", "$work/../outside.wav"] {
+            let refused = try {
+                let _ = acquisition_file_path(work, outside)?
+                ""
+            } catch { AcquisitionError { message, .. } => move message, _ => ? }
+            assert refused == "tool output is outside its allocated workspace"
+        }
+
+        let code = try {
+            let _ = acquisition_file_path(work, "$work/missing.wav")?
+            ""
+        } catch { AcquisitionError { code, .. } => move code, _ => ? }
+        assert code == "resource_not_found"
+    }
+}

@@ -192,6 +192,12 @@ priv fn capture_companion(name: str, executable: str, move args: Vec<str>, timeo
     command.args = move args
     command.env = .Some(provider_environment(bin, .Some(tool_search_path(name, executable, engine_bin))))
     command.timeout_ns = timeout_ns
+    capture_media_with_signals(command, signals)?
+}
+
+priv fn capture_media_with_signals(command: std.sys.Command, signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { std.sys.IoError, MediaCancelled } {
     capture_media_process(command, || -> Result<(), MediaCaptureInterrupt> {
         try { analysis_signal(signals)?; .Ok(()) } catch {
             MediaCancelled {} => .Err(.Cancelled),
