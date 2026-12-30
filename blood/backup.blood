@@ -1,41 +1,67 @@
 namespace engine_cli
 
-@derive(std.Json)
-priv struct SnapshotFile {
-    section: str
-    name: str
+/// One backup as every Engine CLI build lists it. Backups without a record of
+/// their own have an empty kind.
+priv struct BackupInfo {
     path: str
-    size: u64
+    name: str
+    timestamp: str
+    databases: u64 = 0
+    artwork: u64 = 0
+    size: u64 = 0
+    record: BackupRecord = BackupRecord {}
+    /// The history entry an automatic backup was taken before.
+    precedes: str = ""
 }
 
+/// What a backup says about itself, in `backup.json`.
+@derive(std.Json)
+priv struct BackupRecord {
+    version: i64 = 1
+    @std.Json(omit_empty)
+    label: str = ""
+    @std.Json(omit_empty)
+    reason: str = ""
+    kind: str = ""
+    created: str = ""
+    /// The newest history entry when a person's backup was taken.
+    @std.Json(omit_empty)
+    history_head: str = ""
+}
+
+/// Which companion stores a backup holds. Older versions lack the later ones.
 @derive(std.Json, Copy)
 priv struct CompanionPresence {
     version: i64
-    tags: bool
-    imports: bool
-    colors: bool
-    intake: bool
-    watch: bool
+    tags: Option<bool> = .None
+    @std.Json(omit_empty)
+    imports: Option<bool> = .None
+    @std.Json(omit_empty)
+    colors: Option<bool> = .None
+    @std.Json(omit_empty)
+    intake: Option<bool> = .None
+    @std.Json(omit_empty)
+    watch: Option<bool> = .None
 }
 
-@derive(std.Json)
-priv struct RestoreStart {
-    id: str
-    source: str
-    target: str
-    safety_backup: Option<str>
-    destinations: Vec<str>
+priv struct BackupRequest {
+    /// Where to keep it. Empty means beside the library.
+    folder: str = ""
+    label: str = ""
+    reason: str = ""
+    /// Taken by a write, which its artwork cannot change.
+    automatic: bool = false
 }
 
-@derive(std.Json)
-priv struct RestoreResult {
-    status: str
-    completed: Vec<str>
-    failed: Option<str>
-    pending: Vec<str>
-    recovery_directory: Option<str>
-    message: Option<str>
-}
+@derive(Copy)
+priv struct CopiedFiles { count: u64 = 0, bytes: u64 = 0 }
+
+priv const BACKUP_RECORD: str = "backup.json"
+priv const COMPANION_MANIFEST: str = "Companion/presence.json"
+priv const COMPANION_NAMES: [str; 5] = ["tags.db", "imports.db", "colors.db", "intake.db", "watch.db"]
+
+/// An automatic backup's own write records its entry within this time.
+priv const PRECEDES_SECONDS: i64 = 120
 
 priv fn sqlite_program() -> str needs { std.sys.Env } {
     std.sys.Env.var("ENGINE_CLI_SQLITE") ?? "sqlite3"
@@ -53,319 +79,336 @@ priv fn section_path(root: str, section: str, snapshot: bool) -> str {
     if section == "Root" && !snapshot { root.clone() } else { std.path.join(root, section) }
 }
 
-priv fn collection_files(root: str, snapshot: bool) -> Vec<SnapshotFile>
-    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
-    let files = Vec<SnapshotFile>.new()
-    for section in ["Database2", "Root", "Artwork"] {
-        let folder = section_path(root, section, snapshot)
-        if !real_directory(folder, false)? { continue }
-        let listing = std.sys.Fs.list_lossless(folder)?
-        if !listing.invalid.is_empty() {
-            fail OperationError { message: "Non-UTF-8 filenames are unsupported in $folder." }
-        }
-        let entries = listing.entries.clone()
-        entries.sort_by(|left, right| left.name.cmp(right.name))
-        let names = Set<str>.new()
-        for entry in entries {
-            if entry.kind == .Dir || (section != "Artwork" && !entry.name.lower().ends_with(".db")) { continue }
-            let path = std.path.join(folder, entry.name)
-            if entry.kind != .File || !names.insert(entry.name.lower()) {
-                fail OperationError { message: "Expected a unique regular file at $path." }
-            }
-            files.push(SnapshotFile { section: section.clone(), name: entry.name.clone(), size: std.sys.Fs.lstat(path)?.len, path: move path })
-        }
-    }
-    move files
+priv fn absolute_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.is_abs_in(std.path.host_flavor(), path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, path))
 }
 
-priv fn require_standard_collection(root: str)
-    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
-    if !real_directory(root, false)? || !real_directory(std.path.join(root, "Database2"), false)?
-        || !(stat_if_present(std.path.join(root, "Database2/m.db"))? is .Some(info) && info.kind == .File) {
-        fail OperationError { message: "Expected a standard Engine collection with Database2/m.db at $root." }
+/// Why people could not read a label back in a list.
+priv fn label_problem(label: str) -> Option<str> {
+    let length = 0u64
+    for char in label.chars() {
+        let code: u32 = char
+        if code < 0x20 || code == 0x7f { return .Some("label must not contain control characters") }
+        length += 1
     }
+    if length > 120 { .Some("label must be at most 120 characters") } else { .None }
 }
 
-priv fn reject_live_companions(library: str)
-    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+priv fn named_database(name: str) -> bool { std.text.ascii_lower_str(name).ends_with(".db") }
+
+/// Entries of a folder that may not exist, by name.
+priv fn folder_entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let listing = try { std.sys.Fs.list_lossless(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        error => fail error,
+    }
+    if !listing.invalid.is_empty() { fail OperationError { message: "Unsupported file name in $path" } }
+    let entries = listing.entries.clone()
+    entries.sort_by(|a, b| std.text.cmp(a.name, b.name))
+    move entries
+}
+
+/// Companion databases the library enrolled, without following links.
+priv fn enrolled_companions(library: str) -> Vec<str> needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let state = std.path.join(library, ".engine-cli")
-    if !real_directory(state, false)? { return }
-    for entry in std.sys.Fs.list(state)? {
-        for name in ["tags.db", "imports.db", "colors.db", "intake.db", "watch.db"] {
-            if entry.name == name || entry.name.starts_with("$name-") {
-                fail OperationError { message: "This library contains Go CLI companion storage. Use the released Go CLI for backup and restore." }
-            }
+    let found = Vec<str>.new()
+    if !real_directory(state, false)? { return found }
+    for name in COMPANION_NAMES {
+        let .Some(info) = stat_if_present(std.path.join(state, name))? else { continue }
+        if info.kind != .File { fail OperationError { message: "Engine CLI's own databases must be regular files: $name" } }
+        found.push(name.clone())
+    }
+    move found
+}
+
+priv fn copy_database(source: str, destination: str, mut copied: CopiedFiles)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    engine_library.snapshot(engine_library.open_database(source, false, sqlite_program())?, destination)?
+    copied.count += 1
+    copied.bytes += std.sys.Fs.lstat(destination)?.len
+}
+
+/// Copies the committed state of every database directly in a folder.
+priv fn copy_databases(source: str, destination: str, signals: std.sys.SignalWatcher, mut copied: CopiedFiles)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    std.sys.Fs.create_dir_mode(destination, 0o755)?
+    for entry in folder_entries(source)? {
+        if entry.kind == .Dir || !named_database(entry.name) { continue }
+        check_publication_signal(signals)?
+        copy_database(std.path.join(source, entry.name), std.path.join(destination, entry.name), mut copied)?
+    }
+    sync_directory(destination)?
+}
+
+/// Copies the companion stores and records which ones the library has, so that
+/// a restore can tell an absent store from a lost one.
+priv fn copy_companions(library: str, staging: str, signals: std.sys.SignalWatcher, mut copied: CopiedFiles)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let folder = std.path.join(staging, "Companion")
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    let state = std.path.join(library, ".engine-cli")
+    let names = enrolled_companions(library)?
+    // The intake queue and its watched folders change together under this lock.
+    let owner = stat_if_present(std.path.join(state, "intake-state.db"))?
+    if owner.is_some() || names.contains("intake.db") || names.contains("watch.db") {
+        let lock = hold_publication_lock(state, signals, true, "intake-state.db")?
+        defer std.sys.IoChild.abort(move lock)
+        names = enrolled_companions(library)?
+        for name in names { copy_database(std.path.join(state, name), std.path.join(folder, name), mut copied)? }
+        release_publication_lock(mut lock)?
+    } else {
+        for name in names { copy_database(std.path.join(state, name), std.path.join(folder, name), mut copied)? }
+    }
+    let presence = CompanionPresence { version: 5, tags: .Some(names.contains("tags.db")), imports: .Some(names.contains("imports.db")),
+        colors: .Some(names.contains("colors.db")), intake: .Some(names.contains("intake.db")), watch: .Some(names.contains("watch.db")) }
+    let manifest = std.json.encode(presence)
+    write_edit_status(std.path.join(staging, COMPANION_MANIFEST), manifest)?
+    copied.bytes += manifest.len()
+    sync_directory(folder)?
+}
+
+priv fn copy_artwork(source: str, destination: str, signals: std.sys.SignalWatcher, mut copied: CopiedFiles)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    if !real_directory(source, false)? { return }
+    std.sys.Fs.create_dir_mode(destination, 0o755)?
+    for entry in folder_entries(source)? {
+        if entry.kind == .Dir { continue }
+        check_publication_signal(signals)?
+        copied.bytes += std.sys.Fs.copy_file_with(std.path.join(source, entry.name), std.path.join(destination, entry.name),
+            std.sys.CopyOptions { overwrite: .FailIfExists })?
+        copied.count += 1
+    }
+    sync_directory(destination)?
+}
+
+/// Copies the library's databases, companion stores and, for a person's
+/// backup, artwork. The folder appears under its name only when complete. Each
+/// database is copied on its own, committed changes included.
+priv fn create_backup(library: str, request: BackupRequest, signals: std.sys.SignalWatcher) -> BackupInfo
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    if label_problem(request.label.trim()) is .Some(problem) { fail OperationError { message: move problem } }
+    // SQLite refuses any link in a path, and the library may lie below one.
+    let source = std.sys.Fs.resolve(library)?
+    if request.folder.is_empty() { let _ = storage(source, "backups", true)? } else { std.sys.Fs.make_dir_all(request.folder)? }
+    let shown = if request.folder.is_empty() { std.path.join(absolute_path(library)?, ".engine-cli/backups") } else { std.path.normalize(request.folder) }
+    let folder = std.sys.Fs.resolve(shown)?
+    let now = std.sys.Clock.wall()
+    let created = std.time.format_rfc3339(now)
+    let token = edit_id()?[..8].clone()
+    let digits = std.text.replace(std.text.replace(created[..19].clone(), "-", ""), ":", "")
+    let name = "backup_${std.text.replace(digits, "T", "_")}_$token"
+    let staging = std.path.join(folder, ".backup-$token")
+    std.sys.Fs.create_dir_mode(staging, 0o700)?
+    let databases = CopiedFiles {}
+    let artwork = CopiedFiles {}
+    let record = BackupRecord { label: request.label.trim().clone(), reason: request.reason.clone(),
+        kind: if request.automatic { "automatic" } else { "manual" }, created: created.clone() }
+    try {
+        for section in ["Database2", "Root"] {
+            copy_databases(section_path(source, section, false), std.path.join(staging, section), signals, mut databases)?
         }
+        copy_companions(source, staging, signals, mut databases)?
+        if !request.automatic {
+            copy_artwork(std.path.join(source, "Artwork"), std.path.join(staging, "Artwork"), signals, mut artwork)?
+            record.history_head = newest_entry(source)
+        }
+        check_publication_signal(signals)?
+        let described = escape_go_json(std.json.encode(record))
+        write_edit_status(std.path.join(staging, BACKUP_RECORD), described)?
+        databases.bytes += described.len()
+        sync_directory(staging)?
+        std.sys.Fs.rename(staging, std.path.join(folder, name))?
+        sync_directory(folder)?
+    } catch {
+        error => {
+            if real_directory(staging, false)? { std.sys.Fs.remove_tree(staging)? }
+            fail error
+        },
+    }
+    BackupInfo { path: std.path.join(shown, name), name, timestamp: move created, databases: databases.count, artwork: artwork.count,
+        size: databases.bytes + artwork.bytes, record: move record }
+}
+
+/// A backup is worth keeping even when the history cannot be read.
+priv fn newest_entry(library: str) -> str needs { std.sys.Fs } {
+    let entries = try { library_history(library)? } catch {
+        OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => return "",
+    }
+    if entries.is_empty() { "" } else { entries[0].id.clone() }
+}
+
+/// The safety copy a write takes before it changes the collection.
+priv fn automatic_backup(library: str, signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    require_desktop_closed(DesktopProbe.status())?
+    create_backup(library, BackupRequest { automatic: true }, signals)?.path
+}
+
+priv fn read_backup_record(path: str) -> Option<BackupRecord> needs { std.sys.Fs } {
+    try {
+        let record = std.json.decode<BackupRecord>(std.sys.Fs.read_text(std.path.join(path, BACKUP_RECORD))?)?
+        let _ = staged_timestamp(record.created)?
+        if record.created.starts_with("0001-01-01T00:00:00") { Option<BackupRecord>.None } else { .Some(move record) }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+}
+
+/// The time a backup folder's name records, for backups without a record.
+priv fn folder_time(name: str) -> Option<str> {
+    let parts = name.split("_")
+    if parts.len() < 3 || parts[1].len() != 8 || parts[2].len() != 6 { return .None }
+    let (day, clock) = (parts[1].clone(), parts[2].clone())
+    if !std.text.is_ascii(day) || !std.text.is_ascii(clock) { return .None }
+    let text = "${day[..4]}-${day[4..6]}-${day[6..]}T${clock[..2]}:${clock[2..4]}:${clock[4..]}Z"
+    try { let _ = std.time.parse_rfc3339(text)?; Option<str>.Some(move text) } catch { std.Malformed { .. } => .None }
+}
+
+/// Adds up the files below a backup's folder. What cannot be read counts as absent.
+priv fn measure_backup(root: str, folder: str, mut info: BackupInfo) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    for entry in folder_entries(folder)? {
+        let path = std.path.join(folder, entry.name)
+        if entry.kind == .Dir {
+            measure_backup(root, path, mut info)?
+            continue
+        }
+        let .Some(file) = stat_if_present(path)? else { continue }
+        info.size += file.len
+        if named_database(entry.name) { info.databases += 1 }
+        else if path != std.path.join(root, COMPANION_MANIFEST) && path != std.path.join(root, BACKUP_RECORD) { info.artwork += 1 }
     }
 }
 
-priv fn check_snapshot_layout(source: str)
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
-    let listing = std.sys.Fs.list_lossless(source)?
-    if !listing.invalid.is_empty() {
-        fail OperationError { message: "Unsupported filenames in snapshot $source." }
+/// A folder's own record of when it was taken, else its name, else its age.
+priv fn describe_folder(path: str, name: str) -> BackupInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = BackupInfo { path: path.clone(), name: name.clone(), timestamp: "" }
+    if read_backup_record(path) is .Some(record) {
+        info.timestamp = record.created.clone()
+        info.record = move record
+    } else {
+        info.timestamp = folder_time(name) ?? std.time.format_rfc3339(std.sys.Fs.stat(path)?.modified)
     }
-    for entry in listing.entries {
-        if !["Database2", "Root", "Artwork", "Companion"].to_vec().contains(entry.name) || entry.kind != .Dir {
-            fail OperationError { message: "Unsupported snapshot entry: ${std.path.join(source, entry.name)}." }
-        }
-    }
-    let companion = std.path.join(source, "Companion")
-    if !real_directory(companion, false)? { return }
-    let entries = std.sys.Fs.list_lossless(companion)?
-    if !entries.invalid.is_empty() || entries.entries.len() != 1 || entries.entries[0].name != "presence.json"
-        || entries.entries[0].kind != .File {
-        fail OperationError { message: "This snapshot contains unsupported Go CLI companion data. Use the released Go CLI to restore it." }
-    }
-    let manifest = std.path.join(companion, "presence.json")
-    let presence = std.json.decode<CompanionPresence>(std.sys.Fs.read_text(manifest)?)?
-    if presence.version != 5 || presence.tags || presence.imports || presence.colors || presence.intake || presence.watch {
-        fail OperationError { message: "This snapshot contains unsupported Go CLI companion state. Use the released Go CLI to restore it." }
-    }
+    move info
 }
 
-priv fn snapshot_summary(files: Vec<SnapshotFile>) -> (u64, u64, u64) {
-    let size = 0u64
-    let databases = 0u64
-    let artwork = 0u64
-    for file in files {
-        size += file.size
-        if file.section == "Artwork" { artwork += 1 } else { databases += 1 }
+/// Every backup in a folder, newest first.
+priv fn list_backups(library: str, folder: str) -> Vec<BackupInfo> needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    let base = if folder.is_empty() { std.path.join(absolute_path(library)?, ".engine-cli/backups") } else { std.path.normalize(folder) }
+    let dated = Vec<(i64, i64, BackupInfo)>.new()
+    for entry in folder_entries(base)? {
+        if entry.kind != .Dir || !entry.name.starts_with("backup_") { continue }
+        let path = std.path.join(base, entry.name)
+        let info = describe_folder(path, entry.name)?
+        measure_backup(path, path, mut info)?
+        let (seconds, nanos) = moment(info.timestamp)
+        dated.push((-seconds, -nanos, move info))
     }
-    (size, databases, artwork)
+    dated.sort_by_key(|item| (item.0, item.1))
+    let found = Vec<BackupInfo>.new()
+    for item in move dated { found.push(move item.2) }
+    move found
 }
 
-priv fn backup_listing(output: str, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
-    let paths = Vec<str>.new()
-    if real_directory(output, false)? {
-        for entry in std.sys.Fs.list(output)? {
-            if entry.kind == .Dir && entry.name.starts_with("backup_") { paths.push(entry.name.clone()) }
+/// Seconds and nanoseconds of a recorded time. Unreadable ones come first.
+priv fn moment(timestamp: str) -> (i64, i64) {
+    let (seconds, nanos, _) = try { staged_timestamp(timestamp)? } catch { std.Malformed { .. } => return (0, 0) }
+    (seconds, nanos)
+}
+
+priv fn later_than(time: (i64, i64), other: (i64, i64)) -> bool { time.0 > other.0 || (time.0 == other.0 && time.1 > other.1) }
+
+/// The first entry recorded soon after an automatic backup: the write it was
+/// taken for.
+priv fn preceded_entry(entries: Vec<HistoryEntry>, timestamp: str) -> str {
+    let taken = moment(timestamp)
+    let found = ""
+    for entry in entries {
+        let created = moment(entry.created)
+        if !later_than(taken, created) && !later_than(created, (taken.0 + PRECEDES_SECONDS, taken.1)) { found = entry.id.clone() }
+    }
+    move found
+}
+
+/// The audio copies history keeps so that an undo can put them back, each
+/// stored copy once.
+priv fn kept_audio(library: str, entries: Vec<HistoryEntry>) -> CopiedFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept = CopiedFiles {}
+    let seen = Set<str>.new()
+    for entry in entries {
+        for path in entry.before.files.keys() {
+            let hash = (entry.before.files.get_cloned(path) ?? SavedFile {}).hash.clone()
+            if hash.is_empty() || seen.contains(hash) || !playable_name(path) { continue }
+            let .Some(info) = stat_if_present(std.path.join(library, ".engine-cli/history/objects/$hash"))? else { continue }
+            seen.insert(move hash)
+            kept.count += 1
+            kept.bytes += info.len
         }
     }
-    paths.sort()
-    let lines = [if mode == .Agent { "count: ${paths.len()}" } else { "Backup snapshots in $output: ${paths.len()}" }].to_vec()
-    for name in paths {
-        let path = std.path.join(output, name)
-        let (size, _, _) = snapshot_summary(collection_files(path, true)?)
-        let manifest = stat_if_present(std.path.join(path, "Companion/presence.json"))?
-        let total = if manifest is .Some(info) && info.kind == .File { size + info.len } else { size }
-        let timestamp = std.time.format_rfc3339(std.sys.Fs.lstat(path)?.modified)
-        lines.push(if mode == .Agent { "backup: $path | timestamp: $timestamp | size_bytes: $total" }
-            else { "  $path ($timestamp, $total bytes)" })
+    move kept
+}
+
+priv fn playable_name(path: str) -> bool {
+    let parts = std.text.ascii_lower_str(path).split(".")
+    parts[parts.len() - 1] is "aac" | "aif" | "aiff" | "alac" | "flac" | "m4a" | "mp3" | "mp4" | "ogg" | "opus" | "wav" | "wma"
+}
+
+priv fn backup_json(info: BackupInfo) -> str {
+    let parts = ["\"path\":${api_string(info.path)}", "\"name\":${api_string(info.name)}", "\"timestamp\":${api_string(info.timestamp)}",
+        "\"dbFiles\":${info.databases}", "\"artFiles\":${info.artwork}", "\"sizeBytes\":${info.size}"].to_vec()
+    push_text(mut parts, "label", info.record.label)
+    push_text(mut parts, "reason", info.record.reason)
+    push_text(mut parts, "kind", info.record.kind)
+    push_text(mut parts, "history_head", info.record.history_head)
+    push_text(mut parts, "precedes", info.precedes)
+    parts.push("\"readable\":${info.databases > 0}")
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Every backup with the change each automatic one was taken before, and the
+/// audio copies history keeps beside them.
+priv fn backups_report(library: str, folder: str) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let backups = list_backups(library, folder)?
+    let entries = library_history(library)?
+    let rows = Vec<str>.new()
+    for backup in backups {
+        let shown = backup.clone()
+        if backup.record.kind == "automatic" { shown.precedes = preceded_entry(entries, backup.timestamp) }
+        rows.push(backup_json(shown))
+    }
+    let kept = kept_audio(library, entries)?
+    "{\"backups\":[${std.text.join(rows, ",")}],\"kept_audio\":{\"files\":${kept.count},\"bytes\":${kept.bytes}}}"
+}
+
+priv fn backup_listing(library: str, folder: str, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let backups = list_backups(library, folder)?
+    let shown = if folder.is_empty() { std.path.join(library, ".engine-cli/backups") } else { folder.clone() }
+    if backups.is_empty() { return if mode == .Agent { "count: 0" } else { "No backups found in ${cli_command_kit.display_message(shown)}" } }
+    let lines = [if mode == .Agent { "count: ${backups.len()}" } else { "Available Backups in ${cli_command_kit.display_message(shown)}:" }].to_vec()
+    for backup in backups {
+        let time = backup.timestamp[..19].clone()
+        let path = cli_command_kit.display_message(backup.path)
+        let (label, kind) = (cli_command_kit.display_message(backup.record.label), cli_command_kit.display_message(backup.record.kind))
+        lines.push(if mode == .Agent { "backup: $path | timestamp: ${time}Z | size_bytes: ${backup.size} | kind: $kind | label: $label" }
+            else { "  - $path (${std.text.replace(time, "T", " ")}, ${backup.size} bytes) ${if label.is_empty() { kind } else { label }}" })
     }
     std.text.join(lines, "\n")
 }
 
-priv fn save_collection_snapshot(library: str, output: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, DesktopProbe }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
-    require_desktop_closed(DesktopProbe.status())?
-    let path = engine_library.snapshot_library(library, output, sqlite_program())?
-    // Persist the directory entries as well as the standalone library's file syncs.
-    for section in ["Database2", "Root", "Artwork"] {
-        let folder = std.path.join(path, section)
-        if real_directory(folder, false)? { sync_directory(folder)? }
-    }
-    sync_directory(path)?
-    sync_directory(output)?
-    move path
-}
-
-priv fn backup_command(library: str, output_arg: str, listing: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, DesktopProbe }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
-    let base = std.path.join(library, ".engine-cli/backups")
-    let output = if output_arg.is_empty() { base.clone() } else { std.sys.Fs.resolve(output_arg)? }
-    if listing { return backup_listing(output, mode)? }
-    require_desktop_closed(DesktopProbe.status())?
-    require_standard_collection(library)?
-    reject_live_companions(library)?
-    let history = storage(library, "blood-history", true)?.unwrap_or("")
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
-    reject_live_companions(library)?
-    let _ = open_collection(library, false)?
-    if output == base {
-        let _ = storage(library, "backups", true)?
-    } else if !real_directory(output, false)? {
-        std.sys.Fs.make_dir_all(output)?
-    }
-    let path = save_collection_snapshot(library, output)?
-    let (size, databases, artwork) = snapshot_summary(collection_files(path, true)?)
-    if mode == .Agent {
-        return "status: success\npath: $path\nsize_bytes: $size\ndb_files: $databases\nart_files: $artwork"
-    }
-    "Backup created at $path\n  Database files: $databases\n  Artwork files: $artwork\n  Total size: $size bytes"
-}
-
-priv fn check_restore_db(path: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
-    fails { std.sys.IoError, engine_library.Error, std.json.Bad, OperationError } {
-    if std.sys.Fs.lstat(path)?.len < 100 {
-        fail OperationError { message: "Invalid SQLite database at $path." }
-    }
-    let db = engine_library.open_database(path, false, sqlite_program())?
-    let results = std.json.decode<Vec<Map<str, str>>>(engine_library.query_json(db, "PRAGMA quick_check;")?)?
-    if results.len() != 1 || results[0].get_cloned("quick_check") != .Some("ok") {
-        fail OperationError { message: "SQLite integrity check failed at $path." }
-    }
-}
-
-priv fn check_restore_sidecars(path: str, exists: bool)
-    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
-    if stat_if_present("$path-journal")? is .Some(_) {
-        fail OperationError { message: "Recover the SQLite rollback journal before restoring $path." }
-    }
-    for suffix in ["-wal", "-shm"] {
-        if stat_if_present("$path$suffix")? is .Some(info) {
-            if !exists || info.kind != .File || info.nlink > 1 {
-                fail OperationError { message: "Unexpected SQLite sidecar at $path$suffix." }
-            }
-        }
-    }
-}
-
-priv fn plan_restore(source: str, library: str, validate_db: bool) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
-    fails { std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, OperationError } {
-    if source == library || library.starts_with("$source/") {
-        fail OperationError { message: "Choose a restore target outside the snapshot directory." }
-    }
-    require_standard_collection(source)?
-    require_standard_collection(library)?
-    check_snapshot_layout(source)?
-    reject_live_companions(library)?
-    let destinations = Vec<str>.new()
-    for file in collection_files(source, true)? {
-        let directory = section_path(library, file.section, false)
-        let _ = real_directory(directory, false)?
-        let path = std.path.join(directory, file.name)
-        let target = stat_if_present(path)?
-        let source_id = std.sys.Fs.lstat(file.path)?.file_id()
-        if target is .Some(info) && (info.kind != .File || info.nlink > 1 || (source_id.is_some() && source_id == info.file_id())) {
-            fail OperationError { message: "Restore requires a distinct regular destination: $path." }
-        }
-        if file.section != "Artwork" {
-            check_restore_sidecars(file.path, true)?
-            check_restore_sidecars(path, target.is_some())?
-            if validate_db {
-                check_restore_db(file.path)?
-                if target.is_some() { check_restore_db(path)? }
-            }
-        } else if validate_db {
-            let fd = std.sys.Fs.open(file.path, .Read)?
-            std.sys.Fs.close_quiet(move fd)
-        }
-        destinations.push(move path)
-    }
-    if validate_db {
-        let _ = open_collection(source, false)?
-        let _ = open_collection(library, false)?
-    }
-    move destinations
-}
-
-priv fn restore_preview(source: str, library: str, files: Vec<str>, json: bool, mode: cli_command_kit.Mode) -> str {
-    if json {
-        return "{\"dry_run\":true,\"restored_from\":${std.json.encode(source)},\"target_dir\":${std.json.encode(library)},\"destinations\":${std.json.encode(files)}}"
-    }
-    if mode == .Agent {
-        return "dry_run: true\nrestored_from: $source\ntarget_dir: $library\ndestination: ${std.text.join(files, "\ndestination: ")}"
-    }
-    "Restore preview. No files replaced.\n  Snapshot: $source\n  Target: $library\n  Files to restore:\n    ${std.text.join(files, "\n    ")}"
-}
-
-priv fn restore_command(library: str, source_arg: str, dry_run: bool, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, DesktopProbe }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
-    let source = std.sys.Fs.resolve(source_arg)?
-    if dry_run {
-        if storage(library, "blood-history", false)? is .Some(history) { require_restore_clear(history)? }
-        return restore_preview(source, library, plan_restore(source, library, true)?, json, mode)
-    }
-    require_desktop_closed(DesktopProbe.status())?
-    // Refuse unsupported state before creating a lock directory or safety copy.
-    let _ = plan_restore(source, library, false)?
-    let history = storage(library, "blood-history", true)?.unwrap_or("")
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
-    let files = plan_restore(source, library, true)?
-    let safety: Option<str> = if no_backup { .None } else {
-        let output = storage(library, "backups", true)?.unwrap_or("")
-        .Some(save_collection_snapshot(library, output)?)
-    }
-    let id = edit_id()?
-    let receipt = std.path.join(history, "$id.restore-start")
-    require_desktop_closed(DesktopProbe.status())?
-    write_history_file(receipt, std.json.encode(RestoreStart {
-        id: id.clone(), source: source.clone(), target: library.clone(), safety_backup: safety.clone(), destinations: files.clone(),
-    }))?
-    sync_directory(std.path.join(library, ".engine-cli"))?
-    sync_directory(library)?
-    let result = try {
-        require_desktop_closed(DesktopProbe.status())?
-        engine_library.restore_library(source, library, sqlite_program())?
-        RestoreResult { status: "restored", completed: files, failed: .None, pending: [], recovery_directory: .None, message: .None }
-    } catch {
-        engine_library.RestoreError.Interrupted { completed, failed, pending, recovery_directory, message } =>
-            RestoreResult { status: "interrupted", completed: move completed, failed: .Some(move failed),
-                pending: move pending, recovery_directory: .Some(move recovery_directory), message: .Some(move message) },
-        engine_library.Error.Cleanup { path, published, operation, cleanup } =>
-            RestoreResult { status: "needs_inspection", completed: if published { files } else { Vec<str>.new() },
-                failed: .None, pending: [], recovery_directory: .Some(path), message: .Some("$operation: $cleanup") },
-        error => {
-            write_history_file(std.path.join(history, "$id.restore-result"), std.json.encode(RestoreResult {
-                status: "refused", completed: [], failed: .None, pending: files, recovery_directory: .None, message: .None,
-            }))?
-            fail error
-        },
-    }
-    let recorded = try {
-        if result.status == "restored" {
-            for section in ["Database2", "Artwork"] {
-                let path = std.path.join(library, section)
-                if real_directory(path, false)? { sync_directory(path)? }
-            }
-            sync_directory(library)?
-        }
-        write_history_file(std.path.join(history, "$id.restore-result"), std.json.encode(result))?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !recorded || result.status != "restored" {
-        let recovery = result.recovery_directory.clone().unwrap_or("see restore receipt")
-        let failed = result.failed.clone().unwrap_or("unknown")
-        let reason = result.message.clone().unwrap_or("Could not sync the restored files or record the result")
-        let status = if result.status == "restored" { "needs_inspection" } else { result.status.clone() }
-        let completed = if result.completed.is_empty() { "none" } else { std.text.join(result.completed, ", ") }
-        let pending = if result.pending.is_empty() { "none" } else { std.text.join(result.pending, ", ") }
-        fail OperationError { message: "restore_$status: $reason\nCompleted: $completed\nFailed or uncertain: $failed\nPending: $pending\nRecovery: $recovery\nRestore receipt: $receipt" }
-    }
-    if json {
-        return "{\"status\":\"success\",\"restored_from\":${std.json.encode(source)},\"target_dir\":${std.json.encode(library)},\"operation_id\":\"$id\",\"safety_backup\":${std.json.encode(safety)}}"
-    }
-    let safety_path = safety.unwrap_or("")
-    if mode == .Agent {
-        let backup = if safety_path.is_empty() { "" } else { "\nsafety_backup: $safety_path" }
-        return "status: success\nrestored_from: $source\ntarget_dir: $library\noperation_id: $id$backup"
-    }
-    let backup = if safety_path.is_empty() { "" } else { "\n  Safety backup: $safety_path" }
-    "Restored standard Engine files.\n  Snapshot: $source\n  Target: $library$backup\n  Restore receipt: $receipt"
-}
-
-priv fn require_restore_clear(history: str)
-    needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
-    for entry in std.sys.Fs.list(history)? {
-        if !entry.name.ends_with(".restore-start") { continue }
-        let receipt = std.path.join(history, entry.name)
-        let result = std.path.join(history, "${entry.name[0..entry.name.len - 6]}-result")
-        if std.sys.Fs.lstat(receipt)?.kind == .File && stat_if_present(result)? is .Some(info) && info.kind == .File {
-            let safe = try {
-                let data = std.json.decode<RestoreResult>(std.sys.Fs.read_text(result)?)?
-                data.status == "restored" || data.status == "refused"
-            } catch { std.Malformed { .. } | std.json.Bad { .. } => false, error => fail error }
-            if safe { continue }
-        }
-        fail OperationError { message: "restore_recovery_required: Inspect the unfinished restore before writing. Receipt: $receipt" }
-    }
+/// `library backup`: lists the backups of a folder with `--list`, or adds one.
+priv fn backup_command(library: str, request: BackupRequest, listing: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    if listing { return backup_listing(library, request.folder, mode)? }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let made = create_backup(library, request, signals)?
+    let path = cli_command_kit.display_message(made.path)
+    if mode == .Agent { return "status: success\npath: $path\nsize_bytes: ${made.size}\ndb_files: ${made.databases}\nart_files: ${made.artwork}" }
+    "Backup Created Successfully!\n  Snapshot Location: $path\n  Total Size:        ${made.size} bytes\n  Database Files:    ${made.databases}\n  Artwork Files:     ${made.artwork}"
 }

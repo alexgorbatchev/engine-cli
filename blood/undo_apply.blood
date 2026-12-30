@@ -30,16 +30,17 @@ priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_ba
     if !request.plan_token.is_empty() && undo_plan_token(folder, session, request.exclude, plan) != request.plan_token {
         fail OperationError { message: "undo_plan_stale: the library or its history changed after this undo was reviewed; review it again" }
     }
+    let scope = undo_scope(session, plan)
+    if scope == "collection" {
+        require_desktop_closed(DesktopProbe.status())?
+        if !no_backup { let _ = automatic_backup(folder, signals)? }
+    }
     let entry = new_history_entry(entries, "library.undo", selected[0].id)?
-    entry.scope = undo_scope(session, plan)
+    entry.scope = move scope
     entry.source = origin.source.clone()
     entry.group_id = origin.group.clone()
     entry.plan_token = request.plan_token.clone()
     if selected.len() > 1 { for target in selected { entry.undo_of_ids.push(target.id.clone()) } }
-    if entry.scope == "collection" {
-        require_desktop_closed(DesktopProbe.status())?
-        if !no_backup { snapshot_staging_undo(library, entry.id)? }
-    }
     let staged = plan.files.keys().any({ path => path.starts_with(".engine-cli/staging/") })
     let staging = storage(library, "staging", staged)?
     if staged && staging is .Some(root) {
@@ -90,6 +91,8 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
         entry.before.databases = capture_databases(session.library, entry.id, "before", signals, session.live)?
         for path in plan.expected_databases.keys() {
             if (entry.before.databases.get_cloned(path) ?? SavedDatabase {}).hash != (plan.expected_databases.get_cloned(path) ?? "") { fail stale }
+            // A database the undo brings back is recorded as missing before it.
+            if !entry.before.databases.contains(path) { entry.before.databases.insert(path.clone(), SavedDatabase {}) }
         }
     }
     write_history_entry(session.history, entry)?
@@ -151,7 +154,7 @@ priv fn restore_databases(session: UndoSession, plan: UndoPlan)
         let database = std.path.join(session.library, path)
         require_desktop_closed(DesktopProbe.status())?
         if image.is_empty() {
-            for suffix in ["", "-wal", "-shm", "-journal"] { if stat_if_present("$database$suffix")?.is_some() { std.sys.Fs.remove("$database$suffix")? } }
+            remove_database(database)?
         } else if live.is_empty() {
             engine_library.snapshot(engine_library.open_database(image, false, session.sqlite)?, database)?
         } else {
@@ -176,9 +179,7 @@ priv fn replace_database(sqlite: str, path: str, image: str) needs { std.sys.Fs,
 }
 
 /// Drops what an interrupted writer left behind to stop later writes. Its
-/// recovery put the library back. A restore keeps its own.
+/// recovery put the library back.
 priv fn clear_interrupted_receipts(library: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let kept = Vec<str>.new()
-    for name in writer_receipts(library)? { if name.contains(".restore") { kept.push(name.clone()) } }
-    let _ = remove_writer_receipts(library, kept)?
+    let _ = remove_writer_receipts(library, [])?
 }

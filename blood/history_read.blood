@@ -86,12 +86,12 @@ priv fn read_with_history(library: str, request: HistoryRead, json: bool) -> str
     result
 }
 
-priv fn hold_publication_lock(history: str, signals: std.sys.SignalWatcher, wait: bool = true) -> std.sys.IoChild
+priv fn hold_publication_lock(history: str, signals: std.sys.SignalWatcher, wait: bool = true, name: str = "lock.db") -> std.sys.IoChild
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     // SQLite's no-follow mode refuses every linked folder in the path, and a
     // library may live below one. Only the lock file itself must not be a link.
-    let path = std.path.join(std.sys.Fs.resolve(history)?, "lock.db")
+    let path = std.path.join(std.sys.Fs.resolve(history)?, name)
     let existing = stat_if_present(path)?
     let info = if existing is .Some(file) { file } else {
         // SQLite's no-follow mode needs an existing file on macOS.

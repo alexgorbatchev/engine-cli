@@ -7,6 +7,9 @@ priv struct WriteOrigin {
     source: str = ""
     /// Ties together the writes of one run.
     group: str = ""
+    /// Files other than databases the write can change, relative to the library.
+    files: Vec<str> = []
+    no_backup: bool = false
 }
 
 /// A write's own outcome and the entry that can undo it. The ID is empty when
@@ -16,6 +19,8 @@ priv struct RecordedWrite {
     history_id: str
     /// The ID the writer gave its own receipt.
     receipt: str = ""
+    /// The automatic backup taken before the write.
+    backup: str = ""
 }
 
 /// Whether an operation's writes run inside a history entry of the whole
@@ -36,7 +41,10 @@ priv fn records_itself(operation: str) -> bool {
     operation is "staging.import" | "staging.rm" | "staging.retry" | "track.fetch" | "mix.fetch" | "track.candidates" | "mix.candidates"
 }
 
-/// Files other than databases an operation can change.
+/// What a write answers when it changed only some of the files it had to.
+priv const HALFWAY: str = "history_recovery_required"
+
+/// Files other than databases an operation always changes.
 priv fn recorded_files(operation: str) -> Vec<str> {
     if operation == "library.register" { [".engine-cli/identity.json"].to_vec() } else { [] }
 }
@@ -78,16 +86,19 @@ priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Re
     require_history_recovered(entries)?
     require_desktop_closed(DesktopProbe.status())?
     collect_history(history, entries)?
+    let backup = if origin.no_backup { "" } else { automatic_backup(folder, signals)? }
     let entry = begin_entry(library, history, entries, origin, signals)?
     let receipts = writer_receipts(library)?
     let outcome = run()
     // The write is over. Record what it did even if it was told to stop.
     let quiet = std.sys.Signals.open([])?
     defer std.sys.Signals.close(move quiet)?
-    let kept = finish_entry(library, history, mut entry, outcome, quiet)?
+    // The entry of a write that stopped halfway stays open for its recovery.
+    let halfway = outcome is .Err(reason) && reason.code == HALFWAY
+    let kept = halfway || finish_entry(library, history, mut entry, outcome, quiet)?
     let receipt = remove_writer_receipts(library, receipts)?
     release_publication_lock(mut publisher)?
-    RecordedWrite { outcome: move outcome, history_id: if kept { entry.id.clone() } else { "" }, receipt: move receipt }
+    RecordedWrite { outcome: move outcome, history_id: if kept { entry.id.clone() } else { "" }, receipt: move receipt, backup: move backup }
 }
 
 priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, origin: WriteOrigin, signals: std.sys.SignalWatcher) -> HistoryEntry
@@ -98,6 +109,7 @@ priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, orig
     entry.source = origin.source.clone()
     entry.group_id = origin.group.clone()
     let files = recorded_files(origin.operation)
+    for path in origin.files { files.push(path.clone()) }
     if !files.is_empty() {
         let objects = std.path.join(history, "objects")
         let _ = real_directory(objects, true)?

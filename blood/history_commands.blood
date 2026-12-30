@@ -16,14 +16,14 @@ priv fn selected_operation(matches: cli.Matches) -> (str, cli.CmdId) {
 /// Runs one command. A write that can change the collection runs inside a
 /// history entry, which its output names.
 priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let (operation, command) = selected_operation(matches)
     if !records_collection(operation) || enabled(matches, command, "dry-run") { return run(matches, mode)? }
     let library = library_path(matches)?
     let refusal = ""
-    let write = record_write(library, WriteOrigin { operation: move operation }) {
-        let message = try { return .Ok(run(matches, mode)?) } catch {
+    let write = record_write(library, WriteOrigin { operation: operation.clone(), no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
+        let message = try { return .Ok(run(matches, mode, true)?) } catch {
             OperationError { message } => message.clone(),
             PublicationWaitCancelled {} => return .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
             std.sys.IoError { kind, path } => cli_command_kit.display_message("$path: ${kind.message()}"),
@@ -41,7 +41,11 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     }
     match write.outcome {
         // The entry replaces the receipt its writer named.
-        .Ok(output) => if write.receipt.is_empty() { output.clone() } else { std.text.replace(output, write.receipt, write.history_id) },
+        .Ok(output) => {
+            let shown = if write.receipt.is_empty() { output.clone() } else { std.text.replace(output, write.receipt, write.history_id) }
+            let named = mode == .Agent && !write.backup.is_empty() && operation is "playlist.create" | "playlist.rm" | "playlist.move"
+            if named && !enabled(matches, command, "json") { "backup_snapshot: ${cli_command_kit.display_message(write.backup)}\n$shown" } else { move shown }
+        },
         .Err(reason) => {
             if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
             fail OperationError { message: if !refusal.is_empty() { move refusal } else if reason.code == "operation_failed" { reason.message.clone() }

@@ -491,16 +491,12 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
         moved_structure(current, require_node(index, id)?, parent, before_id, read.moved_at)?
     }
     let token = ""
-    let snapshot_path = ""
     if std.json.encode(current) != std.json.encode(next) {
         token = edit_id()?
         let receipt = StructureReceipt { version: 1, history_id: token.clone(), library_uuid: read.uuid.clone(),
             created_at, operation, id, has_smartlists, before: move current, after: move next }
         let sql = structure_edit_sql(receipt, false)?
-        if !no_backup {
-            snapshot_edit(db, library, token)?
-            snapshot_path = std.path.join(library, ".engine-cli/backups/blood-$token")
-        }
+        if !no_backup { snapshot_edit(db, library, token)? }
         let writer = open_collection(library, true)?
         require_desktop_closed(DesktopProbe.status())?
         write_history_file(structure_receipt_path(history, token), std.json.encode(receipt))?
@@ -511,10 +507,9 @@ priv fn edit_structure(db: engine_library.Database, library: str, request: Struc
         return "{\"id\":$id,\"title\":${std.json.encode(title)},\"parent_id\":$parent$folder,\"undo_id\":${std.json.encode(token)}}"
     }
     if mode == .Agent {
-        let snapshot_line = if snapshot_path.is_empty() { "" } else { "backup_snapshot: ${cli_command_kit.display_message(snapshot_path)}\n" }
         let folder = if request.creating { "\nis_folder: ${request.folder}" } else { "" }
         let undo = if token.is_empty() { "" } else { "\nundo_id: $token" }
-        return "${snapshot_line}status: ok\nid: $id\ntitle: ${cli_command_kit.display_message(title)}\nparent_id: $parent$folder$undo"
+        return "status: ok\nid: $id\ntitle: ${cli_command_kit.display_message(title)}\nparent_id: $parent$folder$undo"
     }
     let kind = if request.folder { "folder" } else { "playlist" }
     let label = std.json.encode(title)

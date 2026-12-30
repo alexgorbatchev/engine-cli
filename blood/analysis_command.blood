@@ -121,9 +121,9 @@ priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: c
     let reports = Vec<Option<TrackAnalysisReport>>.new()
     let refusal = ""
     let cancelled = false
-    let write = record_write(library, WriteOrigin { operation: "track.analyze" }) {
+    let write = record_write(library, WriteOrigin { operation: "track.analyze", no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
         let message = try {
-            cancelled = analyze_tracks(library, db, targets, selection, mut reports, enabled(matches, cli.ROOT_CMD, "no-backup"), mode)?
+            cancelled = analyze_tracks(library, db, targets, selection, mut reports, true, mode)?
             return if cancelled { .Err(ApiFailure { code: "cancelled", message: "context canceled" }) } else { .Ok("") }
         } catch {
             OperationError { message } => message.clone(),

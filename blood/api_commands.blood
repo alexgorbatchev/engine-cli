@@ -138,6 +138,14 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             return extended_object(escape_go_json(std.json.encode(report)), "\"undo_id\":\"$history\"")
         },
         "library.history" => return history_listing(named_library(library, bound)?, true)?,
+        "library.backup" => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            return backup_json(create_backup(library, BackupRequest { folder: text_parameter(bound, "out_dir"),
+                label: text_parameter(bound, "label"), reason: text_parameter(bound, "reason") }, signals)?)
+        },
+        "library.backups" => return backups_report(library, text_parameter(bound, "out_dir"))?,
+        "library.restore" => return restore_review_json(review_restore(library, text_parameter(bound, "path"))?),
         "library.undo.status" => return undo_status(named_library(library, bound)?, token)?,
         "library.undo" => {
             let target = named_library(library, bound)?
@@ -269,10 +277,12 @@ priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
 /// history entry, whose ID belongs on the job.
 priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) -> ApiExecution
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
-    let recorded = !bound.preview && records_collection(bound.name)
-    let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
-    let write = if recorded { record_write(library, origin) { attempt_operation(library, config, bound) } }
-        else { RecordedWrite { outcome: attempt_operation(library, config, bound), history_id: "" } }
+    let restoring = !bound.preview && bound.name == "library.restore"
+    let recorded = restoring || (!bound.preview && records_collection(bound.name))
+    let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
+    let write = if restoring { attempt_restore(library, bound, origin) }
+        else if recorded { record_write(library, origin) { attempt_operation(library, config, bound, true) } }
+        else { RecordedWrite { outcome: attempt_operation(library, config, bound, config.no_backup), history_id: "" } }
     match move write.outcome {
         .Err(reason) => ApiExecution { result: "", history_id: write.history_id.clone(), failure: .Some(move reason) },
         .Ok(result) => {
@@ -287,9 +297,20 @@ priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) ->
     }
 }
 
-priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation) -> Result<str, ApiFailure>
+/// A restore names the artwork it replaces before its entry begins.
+priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin) -> RecordedWrite
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
+    let reason = try { return restore_backup(library, text_parameter(bound, "path"), text_parameter(bound, "plan_token"), origin)? } catch {
+        OperationError { message } => command_failure(message),
+        std.sys.IoError { kind, path } => file_failure(kind, path),
+        std.json.Bad { .. } => command_failure("saved library data could not be read"),
+    }
+    RecordedWrite { outcome: .Err(move reason), history_id: "" }
+}
+
+priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation, no_backup: bool) -> Result<str, ApiFailure>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
-    let answer: Result<str, ApiFailure> = try { .Ok(run_command(library, config.state_path, bound, config.no_backup)?) } catch {
+    let answer: Result<str, ApiFailure> = try { .Ok(run_command(library, config.state_path, bound, no_backup)?) } catch {
         OperationError { message } => .Err(command_failure(message)),
         PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
         std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),

@@ -301,6 +301,8 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if bound.preview && reviewed { return .Some("plan_token applies a reviewed undo; a dry run returns a new one") }
             exclusion_problem(text_parameters(bound, "exclude"))
         },
+        "library.backup" => label_problem(text_parameter(bound, "label")),
+        "library.restore" => if bound.preview && reviewed { .Some("plan_token applies a reviewed restore; a dry run returns a new one") } else { .None },
         "library.preferences.update" => {
             let absolute = std.path.OsPath.from_str(text_parameter(bound, "path")).is_absolute_in(std.path.host_flavor())
             if absolute && (raw_parameter(bound, "name") != "null" || raw_parameter(bound, "hidden") != "null") { return .None }

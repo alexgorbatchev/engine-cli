@@ -387,8 +387,7 @@ priv fn remove_playlist(db: engine_library.Database, library: str, subject: str,
     }
     if json { return "{\"deleted_id\":$id,\"deleted_title\":$title,\"undo_id\":\"$token\"}" }
     if mode == .Agent {
-        let backup = if no_backup { "" } else { "backup_snapshot: ${cli_command_kit.display_message(std.path.join(library, ".engine-cli/backups/blood-$token"))}\n" }
-        return "${backup}status: ok\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(plan.target.title)}\nundo_id: $token"
+        return "status: ok\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(plan.target.title)}\nundo_id: $token"
     }
     "[OK] Deleted playlist $title [id:$id]${undo_hint(token)}"
 }

@@ -1,0 +1,320 @@
+namespace engine_cli
+
+/// One folder of a backup and where its files go.
+priv struct RestoreSection { folder: str, destination: str, databases: bool, entries: Vec<std.sys.DirEntry> }
+
+/// A companion store and its copy in the backup. An empty copy means the
+/// library had none, so a restore removes it.
+priv struct RestoreStore { name: str, source: str }
+
+priv struct RestorePlan {
+    /// The backup as an absolute path.
+    source: str
+    sections: Vec<RestoreSection>
+    stores: Vec<RestoreStore>
+    enrolled: Vec<str>
+}
+
+priv struct RestoreReview {
+    backup: BackupInfo
+    databases: u64 = 0
+    artwork: u64 = 0
+    stores: Vec<str> = []
+    rolls_back: Vec<HistoryEntry> = []
+    keeps_artwork: u64 = 0
+    removes_stores: Vec<str> = []
+    plan_token: str = ""
+}
+
+priv fn backup_unavailable(message: str) -> OperationError { OperationError { message: "backup_unavailable: $message" } }
+
+/// Reads everything a restore will copy, so that a folder that cannot be read
+/// stops it before any change.
+priv fn plan_restore(library: str, path: str) -> RestorePlan needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let source = absolute_path(path)?
+    let info = try { std.sys.Fs.stat(source)? } catch {
+        std.sys.IoError { kind, .. } => fail backup_unavailable("reading backup $source: ${kind.message()}"),
+    }
+    if info.kind != .Dir { fail backup_unavailable("reading backup $source: not a directory") }
+    let sections = Vec<RestoreSection>.new()
+    let readable = false
+    for folder in ["Database2", "Root", "Artwork"] {
+        let entries = try { folder_entries(std.path.join(source, folder))? } catch {
+            std.sys.IoError { kind, .. } => fail backup_unavailable("reading backup $folder: ${kind.message()}"),
+            error => fail error,
+        }
+        let databases = folder != "Artwork"
+        readable = readable || (databases && entries.any({ entry => entry.kind != .Dir && named_database(entry.name) }))
+        sections.push(RestoreSection { folder: folder.clone(), destination: section_path(library, folder, false), databases, entries: move entries })
+    }
+    if !readable { fail backup_unavailable("backup contains no databases") }
+    let stores = plan_stores(source)?
+    let enrolled = try { enrolled_companions(library)? } catch {
+        OperationError { message } => fail backup_unavailable(message),
+        error => fail error,
+    }
+    RestorePlan { source: move source, sections: move sections, stores: move stores, enrolled: move enrolled }
+}
+
+/// Which copies replace the companion stores. A backup older than its manifest
+/// holds none. A manifest that disagrees with the folder is damage.
+priv fn plan_stores(source: str) -> Vec<RestoreStore> needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let folder = std.path.join(source, "Companion")
+    let stores = Vec<RestoreStore>.new()
+    let .Some(info) = stat_if_present(folder)? else {
+        for name in COMPANION_NAMES { stores.push(RestoreStore { name: name.clone(), source: "" }) }
+        return stores
+    }
+    if info.kind != .Dir { fail backup_unavailable("companion snapshot must be a directory") }
+    let presence = try { std.json.decode<CompanionPresence>(std.sys.Fs.read_text(std.path.join(source, COMPANION_MANIFEST))?)? } catch {
+        std.sys.IoError { kind, .. } => fail backup_unavailable("reading companion presence: ${kind.message()}"),
+        std.Malformed { .. } | std.json.Bad { .. } => fail backup_unavailable("invalid companion presence manifest"),
+    }
+    let recorded = [presence.tags, presence.imports, presence.colors, presence.intake, presence.watch].to_vec()
+    let since = [1i64, 2, 3, 4, 5].to_vec()
+    if presence.version < 1 || presence.version > 5 { fail backup_unavailable("invalid companion presence manifest") }
+    for i in 0..recorded.len() {
+        if recorded[i].is_some() != (presence.version >= since[i]) { fail backup_unavailable("invalid companion presence manifest") }
+    }
+    for i in 0..COMPANION_NAMES.len() {
+        let name = COMPANION_NAMES[i].clone()
+        let copy = std.path.join(folder, name)
+        let file = stat_if_present(copy)?
+        if !(recorded[i] ?? false) {
+            if file.is_some() { fail backup_unavailable("companion presence disagrees with snapshot contents") }
+            stores.push(RestoreStore { name: move name, source: "" })
+            continue
+        }
+        if !(file is .Some(found) && found.kind == .File) { fail backup_unavailable("required companion database is missing or unreadable") }
+        stores.push(RestoreStore { name: move name, source: move copy })
+    }
+    move stores
+}
+
+/// What a restore would do. It reads the backup, the history and the companion
+/// stores and changes nothing.
+priv fn review_restore(library: str, path: str) -> RestoreReview
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let plan = plan_restore(library, path)?
+    let entries = library_history(library)?
+    let review = RestoreReview { backup: describe_backup(library, plan.source)?, plan_token: restore_plan_token(plan, entries)? }
+    let held = Set<str>.new()
+    for section in plan.sections {
+        for entry in section.entries {
+            if entry.kind == .Dir { continue }
+            if !section.databases {
+                review.artwork += 1
+                held.insert(entry.name.clone())
+            } else if named_database(entry.name) { review.databases += 1 }
+        }
+    }
+    for entry in try { folder_entries(std.path.join(library, "Artwork"))? } catch { std.sys.IoError { .. } => [], error => fail error } {
+        if entry.kind != .Dir && !held.contains(entry.name) { review.keeps_artwork += 1 }
+    }
+    for store in plan.stores {
+        if !store.source.is_empty() { review.stores.push(store_name(store.name)) }
+        else if plan.enrolled.contains(store.name) { review.removes_stores.push(store_name(store.name)) }
+    }
+    let taken = moment(review.backup.timestamp)
+    for entry in entries { if later_than(moment(entry.created), taken) { review.rolls_back.push(entry.clone()) } }
+    move review
+}
+
+/// One backup as the listing shows it. A folder under another name works too.
+priv fn describe_backup(library: str, path: str) -> BackupInfo needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let folder = std.path.parent(path) catch { std.NotFound { .. } => fail std.sys.io(.NotFound, path) }
+    for info in list_backups(library, folder)? { if info.path == path { return info.clone() } }
+    describe_folder(path, discovery_name(path))?
+}
+
+/// Binds an apply to the backup's files, the history and the companion stores
+/// its review saw. Every build derives the same token.
+priv fn restore_plan_token(plan: RestorePlan, entries: Vec<HistoryEntry>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = Vec<str>.new()
+    for section in plan.sections {
+        for entry in section.entries {
+            let info = std.sys.Fs.lstat(std.path.join(std.path.join(plan.source, section.folder), entry.name))?
+            files.push(api_string("${section.folder}/${entry.name}:${info.len}:${info.modified.ns}"))
+        }
+    }
+    files.sort()
+    let history = Vec<str>.new()
+    for entry in entries { history.push(api_string("${entry.id}:${entry.state}")) }
+    let stores = Vec<str>.new()
+    for name in plan.enrolled { stores.push(api_string(name)) }
+    stores.sort()
+    let bound = "{\"backup\":${api_string(plan.source)},\"files\":[${std.text.join(files, ",")}],\"history\":[${std.text.join(history, ",")}],\"stores\":[${std.text.join(stores, ",")}]}"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(bound)[..]))
+}
+
+priv fn restore_review_json(review: RestoreReview) -> str {
+    let rolls_back = Vec<str>.new()
+    for entry in review.rolls_back { rolls_back.push(review_record_json(entry)) }
+    let effects = ["{\"kind\":\"restores_values\",\"count\":1,\"unit\":\"library\"}"].to_vec()
+    if review.artwork > 0 { effects.push("{\"kind\":\"restores_file_contents\",\"count\":${review.artwork},\"unit\":\"file\"}") }
+    let scope = if review.artwork > 0 { "both" } else { "collection" }
+    "{\"backup\":${backup_json(review.backup)},\"contents\":{\"databases\":${review.databases},\"artwork_files\":${review.artwork},\"stores\":${std.json.encode(review.stores)}},\"rolls_back\":[${std.text.join(rolls_back, ",")}],\"keeps_artwork\":${review.keeps_artwork},\"removes_stores\":${std.json.encode(review.removes_stores)},\"audio_unchanged\":true,\"undoable\":true,\"plan_token\":\"${review.plan_token}\",\"undo_coverage\":{\"scope\":\"$scope\",\"single_record\":true,\"effects\":[${std.text.join(effects, ",")}]}}"
+}
+
+priv fn restore_review_text(review: RestoreReview) -> str needs { std.sys.Env } {
+    "backup: ${cli_command_kit.display_message(review.backup.path)}\nlabel: ${cli_command_kit.display_message(review.backup.record.label)}\ndatabases: ${review.databases}\nartwork_files: ${review.artwork}\nrolls_back: ${review.rolls_back.len()}\nkeeps_artwork: ${review.keeps_artwork}\nremoves_stores: ${std.text.join(review.removes_stores, ",")}\naudio_unchanged: true\nplan_token: ${review.plan_token}\ndry_run: true"
+}
+
+priv fn restore_plan_stale() -> OperationError {
+    OperationError { message: "restore_plan_stale: the backup or the library changed after this restore was reviewed; review it again" }
+}
+
+/// Restores a backup inside one history entry, so that an undo puts back every
+/// database, companion store and artwork file as it was. A token from a review
+/// refuses anything that changed since, before the automatic backup.
+priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) -> RecordedWrite
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let library = std.sys.Fs.resolve(folder)?
+    let plan = plan_restore(library, path)?
+    if !token.is_empty() && restore_plan_token(plan, library_history(library)?)? != token { fail restore_plan_stale() }
+    if plan.enrolled.contains("intake.db") || plan.enrolled.contains("watch.db") || plan.stores.any({ store => store.name is "intake.db" | "watch.db" && !store.source.is_empty() }) {
+        fail OperationError { message: "This library or backup holds an intake queue or watched folders. Restore it with the released Engine CLI." }
+    }
+    let recorded = origin.clone()
+    for section in plan.sections {
+        if section.databases { continue }
+        for entry in section.entries { if entry.kind != .Dir { recorded.files.push("Artwork/${entry.name}") } }
+    }
+    record_write(folder, recorded) {
+        try {
+            check_restore_sources(plan)?
+            // The library may have changed before the history lock was taken.
+            // Only this restore's own entry is newer.
+            let entries = library_history(library)?
+            if !token.is_empty() && restore_plan_token(plan_restore(library, path)?, entries[1..].to_vec())? != token { fail restore_plan_stale() }
+            require_desktop_closed(DesktopProbe.status())?
+        } catch {
+            OperationError { message } => return .Err(command_failure(message)),
+            std.sys.IoError { kind, path: at } => return .Err(file_failure(kind, at)),
+            std.json.Bad { .. } => return .Err(command_failure("saved library data could not be read")),
+        }
+        let reason = try {
+            install_backup(library, plan)?
+            return .Ok("null")
+        } catch {
+            OperationError { message } => message.clone(),
+            PublicationWaitCancelled {} => "context canceled",
+            std.sys.IoError { kind, path: at } => "$at: ${kind.message()}",
+            std.json.Bad { .. } => "saved library data could not be read",
+            engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => message.clone(),
+            engine_library.Error.Collision { path: at } => "$at already exists",
+            engine_library.Error.Cleanup { operation, .. } => operation.clone(),
+        }
+        .Err(ApiFailure { code: HALFWAY, message: "the restore stopped after it changed some files; inspect it and use library undo --force to recover: $reason" })
+    }
+}
+
+/// Reads every database of the backup through before one replaces a live file.
+priv fn check_restore_sources(plan: RestorePlan)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let copies = Vec<str>.new()
+    for section in plan.sections {
+        for entry in section.entries {
+            let destination = std.path.join(section.destination, entry.name)
+            if entry.kind == .Dir || (section.databases && !named_database(entry.name)) { continue }
+            if entry.kind != .File || (stat_if_present(destination)? is .Some(info) && (info.kind != .File || info.nlink > 1)) {
+                fail OperationError { message: "Restore replaces ordinary files only: $destination" }
+            }
+            if stat_if_present("$destination-journal")?.is_some() {
+                fail OperationError { message: "restore destination has a rollback journal; recover it before restoring" }
+            }
+            if section.databases { copies.push(std.path.join(std.path.join(plan.source, section.folder), entry.name)) }
+        }
+    }
+    for store in plan.stores { if !store.source.is_empty() { copies.push(store.source.clone()) } }
+    for copy in copies {
+        let sound = try {
+            let db = engine_library.open_database(copy, false, sqlite_program())?
+            let results = std.json.decode<Vec<Map<str, str>>>(engine_library.query_json(db, "PRAGMA quick_check;")?)?
+            results.len() == 1 && results[0].get_cloned("quick_check") == .Some("ok")
+        } catch { engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => false, error => fail error }
+        if !sound { fail backup_unavailable("$copy is damaged") }
+    }
+}
+
+priv fn install_backup(library: str, plan: RestorePlan)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    // Once files change, stopping early would leave a mix of two libraries.
+    let quiet = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move quiet)?
+    for section in plan.sections {
+        let changed = false
+        for entry in section.entries {
+            if entry.kind == .Dir || (section.databases && !named_database(entry.name)) { continue }
+            if !changed { let _ = real_directory(section.destination, true)? }
+            changed = true
+            let source = std.path.join(std.path.join(plan.source, section.folder), entry.name)
+            let destination = std.path.join(section.destination, entry.name)
+            if section.databases { install_database(source, destination)? } else { install_artwork(source, destination, quiet)? }
+        }
+        if changed { sync_directory(section.destination)? }
+    }
+    let state = std.path.join(library, ".engine-cli")
+    for store in plan.stores {
+        let path = std.path.join(state, store.name)
+        if store.source.is_empty() { remove_database(path)? } else { install_database(store.source, path)? }
+    }
+    sync_directory(state)?
+}
+
+priv fn install_database(source: str, destination: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    require_desktop_closed(DesktopProbe.status())?
+    let sqlite = sqlite_program()
+    if stat_if_present(destination)?.is_some() { replace_database(sqlite, destination, source)? }
+    else { engine_library.snapshot(engine_library.open_database(source, false, sqlite)?, destination)? }
+}
+
+priv fn remove_database(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for suffix in ["", "-wal", "-shm", "-journal"] { if stat_if_present("$path$suffix")?.is_some() { std.sys.Fs.remove("$path$suffix")? } }
+}
+
+/// Replaces an artwork file in one step and keeps its permissions.
+priv fn install_artwork(source: str, destination: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let existing = stat_if_present(destination)?
+    let wanted = file_state(source, signals)?
+    wanted.mode = if existing is .Some(info) { info.mode & 0o777 } else { 0o644 }
+    let scratch = "$destination.restore-${edit_id()?[..8]}"
+    restore_staging_file(destination, source, wanted, existing.is_none(), scratch, signals)?
+}
+
+/// `library restore`: reviews a restore with `--dry-run`, or applies one.
+priv fn restore_command(library: str, matches: cli.Matches, command: cli.CmdId, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, std.sys.Stdio, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let path = value(matches, command, "path")
+    let token = value(matches, command, "plan-token")
+    if enabled(matches, command, "dry-run") {
+        if !token.is_empty() { fail OperationError { message: "--plan-token applies a reviewed restore; --dry-run returns a new one" } }
+        let review = review_restore(library, path)?
+        return if json { restore_review_json(review) } else { restore_review_text(review) }
+    }
+    let write = restore_backup(library, path, token, WriteOrigin { operation: "library.restore", no_backup })?
+    if write.outcome is .Err(reason) {
+        if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
+        let recovery = if reason.code == HALFWAY { "\noperation_id: ${write.history_id}" } else { "" }
+        fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}$recovery" } }
+    }
+    if json {
+        let parts = ["\"status\":\"success\"", "\"restored_from\":${api_string(path)}", "\"target_dir\":${api_string(library)}", "\"operation_id\":\"${write.history_id}\""].to_vec()
+        push_text(mut parts, "safety_backup", write.backup)
+        return "{${std.text.join(parts, ",")}}"
+    }
+    let (from, to) = (cli_command_kit.display_message(path), cli_command_kit.display_message(library))
+    if !write.backup.is_empty() {
+        let saved = cli_command_kit.display_message(write.backup)
+        std.sys.Stdio.eprintln(if mode == .Agent { "safety_backup: $saved" } else { "Saved pre-restore safety backup to $saved" })
+    }
+    if mode == .Agent { return "status: success\nrestored_from: $from\ntarget_dir: $to\noperation_id: ${write.history_id}" }
+    "Library Restored Successfully!\n  Restored From: $from\n  Target Library: $to\noperation_id: ${write.history_id}"
+}

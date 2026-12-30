@@ -172,31 +172,3 @@ priv fn restore_staging_file(path: str, object: str, expected: SavedFile, absent
         std.sys.Fs.rename(scratch, path)?
     }
 }
-
-priv fn snapshot_staging_undo(library: str, token: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
-    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
-    let .Some(output) = storage(library, "backups", true)? else {
-        fail OperationError { message: "Cannot open the library backup directory." }
-    }
-    let scratch = std.path.join(output, ".backup-$token")
-    std.sys.Fs.create_dir_mode(scratch, 0o700)?
-    try {
-        for section in ["Database2", "Root"] {
-            let source = section_path(library, section, false)
-            let destination = std.path.join(scratch, section)
-            std.sys.Fs.create_dir_mode(destination, 0o700)?
-            if real_directory(source, false)? { snapshot_side_databases(source, destination, false)? }
-        }
-        require_desktop_closed(DesktopProbe.status())?
-        sync_directory(scratch)?
-        std.sys.Fs.rename(scratch, std.path.join(output, "backup_$token"))?
-        sync_directory(output)?
-    } catch {
-        error => {
-            if real_directory(scratch, false)? { std.sys.Fs.remove_tree(scratch)? }
-            fail error
-        },
-    }
-}
-

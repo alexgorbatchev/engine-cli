@@ -59,6 +59,7 @@ priv fn begin_staging_import_history(library: str, history: str, operations: Vec
             fail OperationError { message: "Operation ${operation.id} was interrupted. Recover it before importing staged media." }
         }
     }
+    if !no_backup { let _ = automatic_backup(library, signals)? }
     let entry = new_history_entry(operations, origin.operation, "")?
     entry.source = origin.source.clone()
     entry.group_id = origin.group.clone()
@@ -73,7 +74,6 @@ priv fn begin_staging_import_history(library: str, history: str, operations: Vec
     }
     let databases = capture_databases(library, entry.id, "before", signals)?
     entry.before.databases = move databases
-    if !no_backup { snapshot_staging_undo(library, entry.id)? }
     // After this point an uncertain outcome must leave the pending receipt intact.
     write_pending_staging_collection(library, history, entry)?
     move entry

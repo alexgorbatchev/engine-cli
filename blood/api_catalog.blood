@@ -2,12 +2,15 @@ namespace engine_cli
 
 /// Operations of the pinned server that this build can run, with the parameters it supports.
 priv const API_CATALOG: str = r#"[
+{"name":"library.backup","mutates":false,"effect":"read","parameters":{"label":"string","out_dir":"string","reason":"string"},"required":null},
+{"name":"library.backups","mutates":false,"effect":"read","parameters":{"out_dir":"string"},"required":null},
 {"name":"library.discover","mutates":false,"effect":"read","parameters":{"paths":"[]string"},"required":null},
 {"name":"library.entity.list","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"library.history","mutates":false,"effect":"read","parameters":{"library":"string"},"required":null},
 {"name":"library.preferences.list","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"library.preferences.update","mutates":true,"effect":"state","parameters":{"hidden":"*bool","name":"*string","path":"string"},"required":["path"]},
 {"name":"library.register","mutates":true,"effect":"collection","parameters":{"new_copy":"bool"},"required":null,"history_parameters":["group_id","history_source"]},
+{"name":"library.restore","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","path":"string","plan_token":"string"},"required":["path"],"history_parameters":["group_id","history_source"]},
 {"name":"library.undo","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","exclude":"[]string","force":"bool","id":"string","ids":"[]string","keep_later":"bool","library":"string","plan_token":"string"},"required":null,"history_parameters":["group_id","history_source"]},
 {"name":"library.undo.status","mutates":false,"effect":"read","parameters":{"library":"string","plan_token":"string"},"required":["plan_token"]},
 {"name":"playlist.create","mutates":true,"effect":"collection","parameters":{"folder":"bool","name":"string","parent":"string"},"required":["name"],"history_parameters":["group_id","history_source"]},

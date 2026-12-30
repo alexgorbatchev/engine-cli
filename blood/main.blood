@@ -326,9 +326,12 @@ priv fn commands() -> Commands {
     operands(mut tree, backup, "path", "PATH", .Maybe)
     option(mut tree, backup, "out-dir", "o", "Parent directory for backup snapshots")
     flag(mut tree, backup, "list", "List existing snapshots without creating a backup")
-    let restore = subcommand(mut tree, library, "restore", "Restore standard Engine database and artwork files")
+    option(mut tree, backup, "label", "", "Name for this backup, such as \"Before cleanup\"")
+    option(mut tree, backup, "reason", "", "Why this backup was made")
+    let restore = subcommand(mut tree, library, "restore", "Restore databases and artwork from a backup snapshot")
     operands(mut tree, restore, "path", "PATH", .One)
-    flag(mut tree, restore, "dry-run", "Check and list the files to restore without replacing them")
+    flag(mut tree, restore, "dry-run", "Review what the restore rolls back, keeps and removes without changing the library")
+    option(mut tree, restore, "plan-token", "", "Restore only if the backup and library still match the dry run that returned this token")
     let changes = subcommand(mut tree, library, "history", "List reversible library operations and changed entity IDs")
     let undo = subcommand(mut tree, library, "undo", "Undo a library operation, preserving unrelated later edits")
     operands(mut tree, undo, "history-ids", "HISTORY-ID", .Many)
@@ -449,8 +452,9 @@ priv fn open_collection(root: str, writable: bool) -> engine_library.Database
     engine_library.open(std.path.join(directory, "m.db"), writable, sqlite_program())?
 }
 
-priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+/// Runs one command. A recorded write has its automatic backup already.
+priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = false) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
@@ -468,18 +472,17 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         fail OperationError { message: "Choose a command with --help" }
     }
     let library = library_path(matches)?
-    let no_backup = enabled(matches, cli.ROOT_CMD, "no-backup")
+    let no_backup = recorded || enabled(matches, cli.ROOT_CMD, "no-backup")
     if domain == "library" && action == "backup" {
         let path = value(matches, command, "path")
-        let output = if path.is_empty() { value(matches, command, "out-dir") } else { path }
-        return backup_command(library, output, enabled(matches, command, "list"), mode)?
+        return backup_command(library, BackupRequest { folder: if path.is_empty() { value(matches, command, "out-dir") } else { path },
+            label: value(matches, command, "label"), reason: value(matches, command, "reason") }, enabled(matches, command, "list"), mode)?
     }
     if domain == "library" && action == "restore" {
         if value(matches, cli.ROOT_CMD, "lib-dir").trim().is_empty() {
             fail OperationError { message: "Select the existing restore target with --lib-dir." }
         }
-        return restore_command(library, value(matches, command, "path"),
-            enabled(matches, command, "dry-run"), no_backup, json, mode)?
+        return restore_command(library, matches, command, no_backup, json, mode)?
     }
     if domain == "library" && action == "undo" { return undo_command(library, matches, command, no_backup, json)? }
     if domain == "library" && action == "history" { return history_listing(library, json)? }

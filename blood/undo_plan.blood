@@ -106,7 +106,8 @@ priv fn require_supported_undo(entry: HistoryEntry) fails { OperationError } {
     if !what.is_empty() { fail OperationError { message: "operation ${entry.id} $what; undo it with the released Engine CLI" } }
     for state in [entry.before.clone(), entry.after.clone() ?? HistorySnapshot {}].to_vec() {
         for path in state.databases.keys() {
-            if discovery_name(path) is "intake.db" | "watch.db" { fail OperationError { message: "operation ${entry.id} replaced the intake queue; undo it with the released Engine CLI" } }
+            // A restore names both even when the library never had them.
+            if discovery_name(path) is "intake.db" | "watch.db" && !(state.databases.get_cloned(path) ?? SavedDatabase {}).hash.is_empty() { fail OperationError { message: "operation ${entry.id} replaced the intake queue; undo it with the released Engine CLI" } }
         }
         for path in state.files.keys() {
             if path.starts_with("/") { fail OperationError { message: "operation ${entry.id} changed a file outside the library; undo it with the released Engine CLI" } }

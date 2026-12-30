@@ -162,7 +162,6 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
         fail OperationError { message: "Another Engine CLI write is running for this library" }
     }
     try {
-        require_restore_clear(history)?
         require_import_clear(history)?
         require_staging_import_clear(history)?
         require_batch_clear(history)?
@@ -343,7 +342,7 @@ priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id
     let token = edit_id()?
     // Keep the native edit timestamp in the same compare-and-swap as the fields.
     let timestamp_expression = if playlist {
-        "json_quote(strftime('%Y-%m-%d %H:%M:%f','now'))"
+        "json_quote(strftime('%Y-%m-%d %H:%M:%S','now'))"
     } else {
         "json_quote(CAST(strftime('%s','now') AS INTEGER))"
     }
@@ -578,9 +577,6 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
         fail OperationError { message: "No recorded Blood edits for this library" }
     }
     validate_history_id(token)?
-    if stat_if_present(std.path.join(history, "$token.restore-start"))? is .Some(_) {
-        fail OperationError { message: "Restore receipts do not support automatic undo. Inspect the restore receipt and its safety backup." }
-    }
     let registration = registration_receipt_path(history, token)
     if stat_if_present(registration)? is .Some(_) {
         let receipt = read_registration_receipt(registration, token)?
