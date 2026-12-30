@@ -3,27 +3,30 @@ namespace engine_cli
 @derive(Show)
 priv struct OperationError { message: str }
 
-priv fn spec() -> cli.Spec {
-    let tree = cli.with_version(cli.root("engine-cli", "Inspect and maintain an Engine DJ collection"), "0.1.0-blood")
-    let _ = cli.default_sub(mut tree, cli.ROOT_CMD, "")
+priv fn commands() -> Commands {
+    let tree = Commands {
+        spec: cli.with_version(cli.root("engine-cli", "Inspect and maintain an Engine DJ collection"), "0.1.0-blood"),
+    }
+    let _ = tree.routes.insert(cli.ROOT_CMD, CompletionRoute { path: "" })
+    let _ = cli.default_sub(mut tree.spec, cli.ROOT_CMD, "")
     option(mut tree, cli.ROOT_CMD, "lib-dir", "l", "Engine Library directory")
     flag(mut tree, cli.ROOT_CMD, "no-backup", "Skip the automatic snapshot before an edit")
-    let ai = cli.sub(mut tree, cli.ROOT_CMD, "ai", "Inspect tracklist AI providers")
-    let _ = cli.default_sub(mut tree, ai, "")
-    let inspect_provider = cli.sub(mut tree, ai, "inspect", "Inspect an AI provider")
+    let ai = subcommand(mut tree, cli.ROOT_CMD, "ai", "Inspect tracklist AI providers")
+    let _ = cli.default_sub(mut tree.spec, ai, "")
+    let inspect_provider = subcommand(mut tree, ai, "inspect", "Inspect an AI provider")
     operands(mut tree, inspect_provider, "provider", "provider", .One)
-    let list_providers = cli.sub(mut tree, ai, "list", "List available AI providers")
+    let list_providers = subcommand(mut tree, ai, "list", "List available AI providers")
     for leaf in [inspect_provider, list_providers] {
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
-    let playlist = cli.sub(mut tree, cli.ROOT_CMD, "playlist", "Browse and edit playlists")
-    let _ = cli.sub(mut tree, playlist, "list", "Show the saved playlist hierarchy and track counts")
-    let inspect_playlist = cli.sub(mut tree, playlist, "inspect", "Read playlists and tracks in saved order")
+    let playlist = subcommand(mut tree, cli.ROOT_CMD, "playlist", "Browse and edit playlists")
+    let _ = subcommand(mut tree, playlist, "list", "Show the saved playlist hierarchy and track counts")
+    let inspect_playlist = subcommand(mut tree, playlist, "inspect", "Read playlists and tracks in saved order")
     operands(mut tree, inspect_playlist, "id", "ID", .Many)
-    let rename = cli.sub(mut tree, playlist, "rename", "Rename a playlist or folder")
+    let rename = subcommand(mut tree, playlist, "rename", "Rename a playlist or folder")
     operands(mut tree, rename, "id", "ID", .One)
     operands(mut tree, rename, "title", "NAME", .One)
-    let reorder = cli.sub(mut tree, playlist, "reorder", "Review and change the saved track order within a playlist")
+    let reorder = subcommand(mut tree, playlist, "reorder", "Review and change the saved track order within a playlist")
     operands(mut tree, reorder, "id", "ID|REF", .One)
     repeat_option(mut tree, reorder, "rows", "Selected zero-based row indexes; repeat or separate with commas")
     repeat_option(mut tree, reorder, "view", "Displayed track IDs in saved order; omit for the full playlist")
@@ -31,7 +34,7 @@ priv fn spec() -> cli.Spec {
     option(mut tree, reorder, "plan-token", "", "Apply the exact reviewed plan")
     flag(mut tree, reorder, "descending", "The displayed view reverses the saved order")
     flag(mut tree, reorder, "dry-run", "Review the resulting order without writing")
-    let intake = cli.sub(mut tree, playlist, "import", "Review and import an M3U playlist using existing collection tracks")
+    let intake = subcommand(mut tree, playlist, "import", "Review and import an M3U playlist using existing collection tracks")
     operands(mut tree, intake, "path", "PATH", .One)
     option(mut tree, intake, "name", "", "Name for the new playlist")
     option(mut tree, intake, "parent", "", "Destination parent playlist ID or reference")
@@ -40,7 +43,7 @@ priv fn spec() -> cli.Spec {
     flag(mut tree, intake, "skip-missing", "Explicitly omit unresolved entries in the review")
     flag(mut tree, intake, "dry-run", "Review ordered entries without changing the collection")
     flag(mut tree, intake, "json", "Print structured results")
-    let export = cli.sub(mut tree, playlist, "export", "Review and save direct playlist memberships to a new M3U file")
+    let export = subcommand(mut tree, playlist, "export", "Review and save direct playlist memberships to a new M3U file")
     operands(mut tree, export, "id", "ID|REF", .One)
     option(mut tree, export, "path", "", "New M3U or M3U8 destination")
     option(mut tree, export, "encoding", "", "utf-8 (default), windows-1252, or iso-8859-1")
@@ -49,22 +52,22 @@ priv fn spec() -> cli.Spec {
     flag(mut tree, export, "skip-unavailable", "Explicitly omit unavailable memberships")
     flag(mut tree, export, "dry-run", "Review the export without creating a file")
     flag(mut tree, export, "json", "Print structured results")
-    let members = cli.sub(mut tree, playlist, "track", "Manage track memberships inside playlists")
-    let add = cli.sub(mut tree, members, "add", "Append tracks to a playlist")
-    let rm = cli.sub(mut tree, members, "rm", "Remove tracks from a playlist")
-    let move_members = cli.sub(mut tree, members, "move", "Transfer tracks between playlists")
+    let members = subcommand(mut tree, playlist, "track", "Manage track memberships inside playlists")
+    let add = subcommand(mut tree, members, "add", "Append tracks to a playlist")
+    let rm = subcommand(mut tree, members, "rm", "Remove tracks from a playlist")
+    let move_members = subcommand(mut tree, members, "move", "Transfer tracks between playlists")
     for leaf in [add, rm, move_members] {
         operands(mut tree, leaf, "playlist", "ID|REF", .One)
         if leaf == move_members { operands(mut tree, leaf, "destination", "DESTINATION-ID|REF", .One) }
         operands(mut tree, leaf, "tracks", "ID|REF|PATH", .Many)
         flag(mut tree, leaf, "json", "Print structured results")
     }
-    let session = cli.sub(mut tree, cli.ROOT_CMD, "session", "Review played sessions")
-    let _ = cli.default_sub(mut tree, session, "")
-    let list_sessions = cli.sub(mut tree, session, "list", "List played sessions, newest first")
-    let inspect_session = cli.sub(mut tree, session, "inspect", "Show a played session's tracks in play order")
+    let session = subcommand(mut tree, cli.ROOT_CMD, "session", "Review played sessions")
+    let _ = cli.default_sub(mut tree.spec, session, "")
+    let list_sessions = subcommand(mut tree, session, "list", "List played sessions, newest first")
+    let inspect_session = subcommand(mut tree, session, "inspect", "Show a played session's tracks in play order")
     operands(mut tree, inspect_session, "id", "id", .One)
-    let import_session = cli.sub(mut tree, session, "import", "Review and create a playlist from a played session")
+    let import_session = subcommand(mut tree, session, "import", "Review and create a playlist from a played session")
     operands(mut tree, import_session, "id", "id", .One)
     option(mut tree, import_session, "name", "", "Name for the new playlist; defaults to the session title")
     option(mut tree, import_session, "parent", "", "Destination parent playlist ID or reference")
@@ -74,19 +77,19 @@ priv fn spec() -> cli.Spec {
     for leaf in [list_sessions, inspect_session, import_session] {
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
-    let track = cli.sub(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
-    let inspect_track = cli.sub(mut tree, track, "inspect", "Read details for one or more track IDs")
+    let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
+    let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
-    let color = cli.sub(mut tree, track, "color", "Inspect library-local track colors")
-    let _ = cli.default_sub(mut tree, color, "")
-    let list_colors = cli.sub(mut tree, color, "list", "List assigned track colors and current revision")
-    let inspect_color = cli.sub(mut tree, color, "inspect", "Inspect one track's color and current revision")
+    let color = subcommand(mut tree, track, "color", "Inspect library-local track colors")
+    let _ = cli.default_sub(mut tree.spec, color, "")
+    let list_colors = subcommand(mut tree, color, "list", "List assigned track colors and current revision")
+    let inspect_color = subcommand(mut tree, color, "inspect", "Inspect one track's color and current revision")
     operands(mut tree, inspect_color, "track", "ID|REF|PATH", .One)
     for leaf in [list_colors, inspect_color] { flag(mut tree, leaf, "json", "Print structured results") }
-    let cue = cli.sub(mut tree, track, "cue", "Inspect and edit native saved hot cues A–H")
-    let inspect_cue = cli.sub(mut tree, cue, "inspect", "Read saved hot cues and loops")
-    let set_cue = cli.sub(mut tree, cue, "set", "Set a hot cue's exact source position, name and color")
-    let clear_cue = cli.sub(mut tree, cue, "clear", "Clear one saved hot cue without changing other markers")
+    let cue = subcommand(mut tree, track, "cue", "Inspect and edit native saved hot cues A–H")
+    let inspect_cue = subcommand(mut tree, cue, "inspect", "Read saved hot cues and loops")
+    let set_cue = subcommand(mut tree, cue, "set", "Set a hot cue's exact source position, name and color")
+    let clear_cue = subcommand(mut tree, cue, "clear", "Clear one saved hot cue without changing other markers")
     for leaf in [inspect_cue, set_cue, clear_cue] {
         operands(mut tree, leaf, "track", "ID|REF|PATH", .One)
         flag(mut tree, leaf, "json", "Print structured results")
@@ -99,8 +102,8 @@ priv fn spec() -> cli.Spec {
     option(mut tree, set_cue, "position", "", "Exact source position in seconds, independent of playback speed")
     option(mut tree, set_cue, "name", "", "Cue name; an empty name is allowed")
     option(mut tree, set_cue, "color", "", "Cue color as #RRGGBB")
-    let grid = cli.sub(mut tree, track, "grid", "Edit the native saved beat grid")
-    let update_grid = cli.sub(mut tree, grid, "update", "Change the saved beat grid without writing audio")
+    let grid = subcommand(mut tree, track, "grid", "Edit the native saved beat grid")
+    let update_grid = subcommand(mut tree, grid, "update", "Change the saved beat grid without writing audio")
     operands(mut tree, update_grid, "track", "ID|REF|PATH", .One)
     flag(mut tree, update_grid, "json", "Print structured results")
     flag(mut tree, update_grid, "dry-run", "Preview the edited grid without writing")
@@ -116,10 +119,10 @@ priv fn spec() -> cli.Spec {
     option(mut tree, update_grid, "marker-remove", "", "Remove the marker at a zero-based anchor index")
     repeat_option(mut tree, update_grid, "tap", "Tap timestamps in source seconds; repeat or separate with commas")
     flag(mut tree, update_grid, "reset", "Restore the default saved beat grid")
-    let batch = cli.sub(mut tree, track, "batch", "Review and edit selected tracks together")
-    let update_batch = cli.sub(mut tree, batch, "update", "Update selected tracks atomically with one snapshot and undo receipt")
-    let replace_batch = cli.sub(mut tree, batch, "find-replace", "Review and replace matching text in selected tracks")
-    let capitalize_batch = cli.sub(mut tree, batch, "capitalize", "Review casing changes to selected track fields")
+    let batch = subcommand(mut tree, track, "batch", "Review and edit selected tracks together")
+    let update_batch = subcommand(mut tree, batch, "update", "Update selected tracks atomically with one snapshot and undo receipt")
+    let replace_batch = subcommand(mut tree, batch, "find-replace", "Review and replace matching text in selected tracks")
+    let capitalize_batch = subcommand(mut tree, batch, "capitalize", "Review casing changes to selected track fields")
     for leaf in [update_batch, replace_batch, capitalize_batch] {
         operands(mut tree, leaf, "tracks", "ID|REF|PATH", .Many)
         option(mut tree, leaf, "plan-token", "", "Apply the exact reviewed metadata changes")
@@ -138,20 +141,20 @@ priv fn spec() -> cli.Spec {
     for field in track_fields() {
         option(mut tree, update_batch, field, "", "Set $field")
     }
-    let update = cli.sub(mut tree, track, "update", "Update collection metadata without writing audio")
+    let update = subcommand(mut tree, track, "update", "Update collection metadata without writing audio")
     operands(mut tree, update, "id", "ID", .One)
     for field in track_fields() {
         option(mut tree, update, field, "", "Set $field")
     }
-    let library = cli.sub(mut tree, cli.ROOT_CMD, "library", "Check and recover collection data")
-    let discover = cli.sub(mut tree, library, "discover", "Find Engine DJ libraries on this computer and attached drives")
+    let library = subcommand(mut tree, cli.ROOT_CMD, "library", "Check and recover collection data")
+    let discover = subcommand(mut tree, library, "discover", "Find Engine DJ libraries on this computer and attached drives")
     operands(mut tree, discover, "paths", "path", .Many)
     option(mut tree, discover, "state-db", "", "Persistent known-library and sidebar preferences database")
     flag(mut tree, discover, "json", "Print discovered libraries and warnings as JSON")
-    let preferences = cli.sub(mut tree, library, "preferences", "Manage cosmetic sidebar names and hidden library entries")
-    let _ = cli.default_sub(mut tree, preferences, "")
-    let list_preferences = cli.sub(mut tree, preferences, "list", "List all known library paths and UI preferences")
-    let update_preferences = cli.sub(mut tree, preferences, "update", "Change a sidebar name or visibility without changing Engine data")
+    let preferences = subcommand(mut tree, library, "preferences", "Manage cosmetic sidebar names and hidden library entries")
+    let _ = cli.default_sub(mut tree.spec, preferences, "")
+    let list_preferences = subcommand(mut tree, preferences, "list", "List all known library paths and UI preferences")
+    let update_preferences = subcommand(mut tree, preferences, "update", "Change a sidebar name or visibility without changing Engine data")
     operands(mut tree, update_preferences, "path", "path", .One)
     option(mut tree, update_preferences, "name", "", "Cosmetic sidebar name")
     flag(mut tree, update_preferences, "hidden", "Hide this entry from the UI; false restores it")
@@ -159,37 +162,37 @@ priv fn spec() -> cli.Spec {
         option(mut tree, leaf, "state-db", "", "Persistent known-library and sidebar preferences database")
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
-    let register = cli.sub(mut tree, library, "register", "Register a library for stable references and syncing")
+    let register = subcommand(mut tree, library, "register", "Register a library for stable references and syncing")
     flag(mut tree, register, "new-copy", "Assign this copied library a separate instance identity")
     flag(mut tree, register, "json", "Return registration as JSON")
-    let entity = cli.sub(mut tree, library, "entity", "Read stable library entity references")
-    let _ = cli.default_sub(mut tree, entity, "")
-    let entity_list = cli.sub(mut tree, entity, "list", "List stable track and playlist references")
+    let entity = subcommand(mut tree, library, "entity", "Read stable library entity references")
+    let _ = cli.default_sub(mut tree.spec, entity, "")
+    let entity_list = subcommand(mut tree, entity, "list", "List stable track and playlist references")
     flag(mut tree, entity_list, "json", "Return entity references as JSON")
-    let verify = cli.sub(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
-    let backup = cli.sub(mut tree, library, "backup", "Save Engine databases and artwork to a snapshot")
+    let verify = subcommand(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
+    let backup = subcommand(mut tree, library, "backup", "Save Engine databases and artwork to a snapshot")
     operands(mut tree, backup, "path", "PATH", .Maybe)
     option(mut tree, backup, "out-dir", "o", "Parent directory for backup snapshots")
     flag(mut tree, backup, "list", "List existing snapshots without creating a backup")
-    let restore = cli.sub(mut tree, library, "restore", "Restore standard Engine database and artwork files")
+    let restore = subcommand(mut tree, library, "restore", "Restore standard Engine database and artwork files")
     operands(mut tree, restore, "path", "PATH", .One)
     flag(mut tree, restore, "dry-run", "Check and list the files to restore without replacing them")
-    let history = cli.sub(mut tree, library, "history", "List recorded changes")
-    let undo = cli.sub(mut tree, library, "undo", "Revert a recorded metadata, cue, grid or playlist change")
+    let history = subcommand(mut tree, library, "history", "List recorded changes")
+    let undo = subcommand(mut tree, library, "undo", "Revert a recorded metadata, cue, grid or playlist change")
     operands(mut tree, undo, "history-id", "HISTORY-ID", .One)
     flag(mut tree, undo, "dry-run", "Check whether the change can be reverted")
-    let system = cli.sub(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
-    let check = cli.sub(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
+    let system = subcommand(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
+    let check = subcommand(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
     option(mut tree, check, "checks", "", "Runtime check to run (engine_desktop)")
-    let create = cli.sub(mut tree, playlist, "create", "Create a playlist or folder")
+    let create = subcommand(mut tree, playlist, "create", "Create a playlist or folder")
     operands(mut tree, create, "name", "NAME", .One)
     option(mut tree, create, "parent", "p", "Parent playlist ID or reference")
     flag(mut tree, create, "folder", "Create a folder container")
-    let relocate = cli.sub(mut tree, playlist, "move", "Move a playlist or folder in the saved hierarchy")
+    let relocate = subcommand(mut tree, playlist, "move", "Move a playlist or folder in the saved hierarchy")
     operands(mut tree, relocate, "id", "ID|REF", .One)
     option(mut tree, relocate, "to", "", "Destination parent ID or reference, or 0 for the library root")
     option(mut tree, relocate, "before", "", "Destination sibling ID or reference; omitted appends")
-    let remove = cli.sub(mut tree, playlist, "rm", "Delete a playlist or folder and its membership references")
+    let remove = subcommand(mut tree, playlist, "rm", "Delete a playlist or folder and its membership references")
     operands(mut tree, remove, "id", "ID|REF", .One)
     flag(mut tree, remove, "force", "Recursively delete child playlists and saved Smartlists", "f")
     flag(mut tree, remove, "dry-run", "Preview the deletion without changing the collection")
@@ -199,29 +202,32 @@ priv fn spec() -> cli.Spec {
     tree
 }
 
-priv fn option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, short: str, help: str) {
-    let _ = cli.arg(mut tree, cmd, name.clone(), .Maybe, cli.Attrs {
+priv fn option(mut tree: Commands, cmd: cli.CmdId, name: str, short: str, help: str) {
+    let _ = cli.arg(mut tree.spec, cmd, name.clone(), .Maybe, cli.Attrs {
         role: .Option { short: short.clone(), long: name.clone(), value_name: "VALUE", last_wins: true },
         help: help.clone(),
     })
+    completion_option(mut tree, cmd, name, short, help, .Option)
 }
 
-priv fn repeat_option(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str) {
-    let _ = cli.arg(mut tree, cmd, name.clone(), .Many, cli.Attrs {
+priv fn repeat_option(mut tree: Commands, cmd: cli.CmdId, name: str, help: str) {
+    let _ = cli.arg(mut tree.spec, cmd, name.clone(), .Many, cli.Attrs {
         role: .Option { short: "", long: name.clone(), value_name: "VALUE", last_wins: false },
         help: help.clone(),
     })
+    completion_option(mut tree, cmd, name, "", help, .Option)
 }
 
-priv fn flag(mut tree: cli.Spec, cmd: cli.CmdId, name: str, help: str, short: str = "") {
-    let _ = cli.arg(mut tree, cmd, name.clone(), .Toggle, cli.Attrs {
+priv fn flag(mut tree: Commands, cmd: cli.CmdId, name: str, help: str, short: str = "") {
+    let _ = cli.arg(mut tree.spec, cmd, name.clone(), .Toggle, cli.Attrs {
         role: .Flag { short: short.clone(), long: name.clone() },
         help: help.clone(),
     })
+    completion_option(mut tree, cmd, name, short, help, .Flag)
 }
 
-priv fn operands(mut tree: cli.Spec, cmd: cli.CmdId, name: str, label: str, count: cli.Kind) {
-    let _ = cli.arg(mut tree, cmd, name.clone(), count, cli.Attrs {
+priv fn operands(mut tree: Commands, cmd: cli.CmdId, name: str, label: str, count: cli.Kind) {
+    let _ = cli.arg(mut tree.spec, cmd, name.clone(), count, cli.Attrs {
         role: .Positional { value_name: label.clone() },
     })
 }
@@ -406,9 +412,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Si
     let mode = cli_command_kit.mode_from_env()
     let help = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
     let response = try {
-        let app = cli_command_kit.setup(spec(), cli_command_kit.Options {
+        let tree = commands()
+        let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options {
+            completion_command: false,
             skill: .Some(cli_command_kit.SkillSource { repository: "alexgorbatchev/engine-cli", branch: "port/9830-blood-engine-cli" }),
         })?
+        let completion = register_completion(mut app.spec)
         let action = cli_command_kit.parse_env(app, mode, help)
         let routed = match move action {
             .Domain { matches } if matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD)).is_empty() =>
@@ -448,7 +457,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Si
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
                 let domain = cli.chosen(matches, cli.ROOT_CMD)
-                if matches.spec.command_name(domain) == "ai" {
+                if domain == completion {
+                    shell_completion(app, matches, domain, tree.routes, mode, help)
+                } else if matches.spec.command_name(domain) == "ai" {
                     let command = cli.chosen(matches, domain)
                     provider_command(matches, command, mode)?
                 } else {

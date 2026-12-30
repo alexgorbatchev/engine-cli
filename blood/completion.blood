@@ -1,0 +1,194 @@
+namespace engine_cli
+
+@derive(Copy)
+priv enum CompletionKind { Command, Flag, Option, Value }
+
+priv struct CompletionItem {
+    word: str,
+    description: str,
+    kind: CompletionKind,
+}
+
+priv struct CompletionRoute {
+    path: str,
+    items: Vec<CompletionItem> = [],
+}
+
+priv struct Commands {
+    spec: cli.Spec,
+    routes: Map<cli.CmdId, CompletionRoute> = Map.new(),
+}
+
+priv fn subcommand(mut tree: Commands, parent: cli.CmdId, name: str, description: str) -> cli.CmdId {
+    let id = cli.sub(mut tree.spec, parent, name.clone(), description.clone())
+    let stored = tree.routes.get_cloned(parent)
+    assert stored.is_some()
+    let route = stored ?? CompletionRoute { path: "" }
+    let path = "${route.path};$name"
+    let _ = tree.routes.insert(id, CompletionRoute { path })
+    completion_item(mut tree, parent, name, description, .Command)
+    id
+}
+
+priv fn completion_item(mut tree: Commands, id: cli.CmdId, word: str, description: str, kind: CompletionKind) {
+    let stored = tree.routes.get_cloned(id)
+    assert stored.is_some()
+    let route = stored ?? CompletionRoute { path: "" }
+    route.items.push(CompletionItem { word: word.clone(), description: description.clone(), kind })
+    let _ = tree.routes.insert(id, move route)
+}
+
+priv fn completion_option(mut tree: Commands, id: cli.CmdId, name: str, short: str, description: str, kind: CompletionKind) {
+    completion_item(mut tree, id, "--$name", description, kind)
+    if !short.is_empty() { completion_item(mut tree, id, "-$short", description, kind) }
+}
+
+priv fn completion_shells() -> Vec<str> { ["bash", "zsh", "fish", "powershell"] }
+
+priv fn completion_description() -> str { "Generate a shell completion script" }
+
+priv fn register_completion(mut spec: cli.Spec) -> cli.CmdId {
+    let command = cli.sub(mut spec, cli.ROOT_CMD, "completion", completion_description())
+    let _ = cli.arg(mut spec, command, "shell", .One, cli.Attrs {
+        role: .Positional { value_name: "SHELL" },
+        help: "Shell to generate a completion script for",
+        choices: completion_shells(),
+    })
+    command
+}
+
+priv fn shell_completion(app: cli_command_kit.App, matches: cli.Matches, command: cli.CmdId,
+    routes: Map<cli.CmdId, CompletionRoute>, mode: cli_command_kit.Mode, help: cli_command_kit.HelpOptions,
+) -> cli_command_kit.Response {
+    let shell = value(matches, command, "shell")
+    let script = match shell {
+        "bash" => cli.complete(app.spec, .Bash),
+        "zsh" => cli.complete(app.spec, .Zsh),
+        "fish" => cli.complete(app.spec, .Fish),
+        "powershell" => powershell_completion(routes),
+        _ => {
+            let usage = cli.invalid(matches, command, "shell", shell, "bash, zsh, fish, or powershell", "")
+            return cli_command_kit.usage_response(app, usage, mode, help)
+        },
+    }
+    cli_command_kit.success(script)
+}
+
+priv fn powershell_quote(value: str) -> str { "'${std.text.replace(value, "'", "''")}'" }
+
+priv fn powershell_route(mut script: str, route: CompletionRoute) {
+    script.push("        ${powershell_quote("engine-cli${route.path}")} = @(\n")
+    for item in route.items {
+        let word = powershell_quote(item.word)
+        let description = powershell_quote(item.description)
+        let kind = match item.kind {
+            .Command => "command",
+            .Flag => "flag",
+            .Option => "option",
+            .Value => "value",
+        }
+        script.push("            [pscustomobject]@{ Word = $word; Description = $description; Kind = '$kind' }\n")
+    }
+    script.push("        )\n")
+}
+
+priv fn powershell_completion(routes: Map<cli.CmdId, CompletionRoute>) -> str {
+    let script = std.text.join([
+        "using namespace System.Management.Automation",
+        "using namespace System.Management.Automation.Language",
+        "",
+        "Register-ArgumentCompleter -Native -CommandName 'engine-cli', 'engine-cli.exe' -ScriptBlock {",
+        "    param($$wordToComplete, $$commandAst, $$cursorPosition)",
+        "",
+        "    $$routes = [hashtable]::new(@{",
+        "",
+    ], "\n")
+    let root = routes.get_cloned(cli.ROOT_CMD) ?? CompletionRoute { path: "" }
+    root.items.push(CompletionItem { word: "help", description: "Print help for a command", kind: .Command })
+    root.items.push(CompletionItem { word: "skill", description: "Show how to install the agent skill", kind: .Command })
+    root.items.push(CompletionItem { word: "completion", description: completion_description(), kind: .Command })
+    root.items.push(CompletionItem { word: "--version", description: "Print version", kind: .Flag })
+    powershell_route(mut script, root)
+    let shells = CompletionRoute { path: ";completion" }
+    for shell in completion_shells() {
+        shells.items.push(CompletionItem { word: shell.clone(), description: "Generate a completion script for ${shell.clone()}", kind: .Value })
+    }
+    powershell_route(mut script, shells)
+    powershell_route(mut script, CompletionRoute { path: ";skill", items: [
+        CompletionItem { word: "install", description: "Install the agent skill in a target directory", kind: .Command },
+    ] })
+    powershell_route(mut script, CompletionRoute { path: ";skill;install" })
+    let descendants: Vec<CompletionRoute> = []
+    for (id, route) in routes.entries() {
+        if id != cli.ROOT_CMD {
+            descendants.push(route.clone())
+        }
+    }
+    descendants.sort_by(|a, b| a.path.cmp(b.path))
+    for route in descendants {
+        powershell_route(mut script, route)
+    }
+    script.push(std.text.join([
+        "    }, [StringComparer]::Ordinal)",
+        "    $$root = 'engine-cli'",
+        "    $$route = $$root",
+        "    $$helpOnly = $$false",
+        "    $$needsValue = $$false",
+        "    $$usedValue = $$false",
+        "    $$elements = $$commandAst.CommandElements",
+        "    for ($$i = 1; $$i -lt $$elements.Count; $$i++) {",
+        "        $$element = $$elements[$$i]",
+        "        if ($$element.Extent.EndOffset -ge $$cursorPosition) { break }",
+        "        $$word = if ($$element -is [StringConstantExpressionAst]) { $$element.Value } else { $$element.Extent.Text }",
+        "        if ($$needsValue) { $$needsValue = $$false; continue }",
+        "        if ($$word -ceq '--') { return }",
+        "        if ($$word.StartsWith('-')) {",
+        "            $$name, $$inline = $$word -csplit '=', 2",
+        "            foreach ($$item in ($$routes[$$route] + $$routes[$$root])) {",
+        "                if ($$name -ceq $$item.Word -and $$item.Kind -ceq 'option') {",
+        "                    $$needsValue = $$null -eq $$inline",
+        "                    break",
+        "                }",
+        "            }",
+        "            continue",
+        "        }",
+        "        if ($$route -ceq $$root -and $$word -ceq 'help') {",
+        "            $$helpOnly = $$true",
+        "        } elseif ($$routes.ContainsKey(\"$$route;$$word\")) {",
+        "            $$route += \";$$word\"",
+        "        } elseif ($$route -ceq 'engine-cli;completion') {",
+        "            $$usedValue = $$true",
+        "        }",
+        "    }",
+        "    if ($$needsValue) { return }",
+        "",
+        "    $$options = $$wordToComplete.StartsWith('-')",
+        "    $$items = if ($$options) {",
+        "        if (-not $$helpOnly) {",
+        "            if ($$route -cne $$root) { $$routes[$$root] }",
+        "            $$routes[$$route]",
+        "            [pscustomobject]@{ Word = '-h'; Description = 'Print help'; Kind = 'flag' }",
+        "            [pscustomobject]@{ Word = '--help'; Description = 'Print help'; Kind = 'flag' }",
+        "        }",
+        "    } else { $$routes[$$route] }",
+        "    $$results = foreach ($$item in $$items) {",
+        "        $$name = $$item.Word",
+        "        $$kind = $$item.Kind",
+        "        if (-not $$name.StartsWith($$wordToComplete, [StringComparison]::OrdinalIgnoreCase)) { continue }",
+        "        if ($$options) {",
+        "            if ($$kind -cne 'flag' -and $$kind -cne 'option') { continue }",
+        "            if ($$name -ceq '--version' -and $$route -cne $$root) { continue }",
+        "            $$type = [CompletionResultType]::ParameterName",
+        "        } else {",
+        "            if ($$kind -cne 'command' -and ($$kind -cne 'value' -or $$usedValue -or $$helpOnly)) { continue }",
+        "            if ($$helpOnly -and $$name -ceq 'help') { continue }",
+        "            $$type = [CompletionResultType]::ParameterValue",
+        "        }",
+        "        [CompletionResult]::new($$name, $$name, $$type, $$item.Description)",
+        "    }",
+        "    $$results | Sort-Object -Property ListItemText -Unique",
+        "}",
+        "",
+    ], "\n"))
+    script
+}

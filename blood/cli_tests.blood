@@ -1,5 +1,29 @@
 namespace engine_cli
 
+test "completion parses PowerShell and offers only registered routes and options" {
+    let tree = commands()
+    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
+    let command = register_completion(mut app.spec)
+    let help = cli_command_kit.HelpOptions {}
+    let action = cli_command_kit.parse(app, ["completion", "powershell"].to_vec(), .Agent, help)
+    let .Domain { matches } = action else { assert false; return }
+    assert cli.chosen(matches, cli.ROOT_CMD) == command
+    let response = shell_completion(app, matches, command, tree.routes, .Agent, help)
+    assert response.code == 0
+    let script = response.text
+    assert script.contains("Register-ArgumentCompleter -Native")
+    assert script.contains("'engine-cli;track;cue;set' = @(")
+    assert script.contains("Word = '--position'; Description = 'Exact source position in seconds, independent of playback speed'; Kind = 'option'")
+    assert script.contains("Word = '--no-backup'; Description = 'Skip the automatic snapshot before an edit'; Kind = 'flag'")
+    assert script.contains("Word = '--lib-dir'; Description = 'Engine Library directory'; Kind = 'option'")
+    assert script.contains("Word = 'powershell';")
+    assert powershell_quote("Editor's cue") == "'Editor''s cue'"
+    let invalid = cli_command_kit.parse(app, ["completion", "invalid-shell"].to_vec(), .Agent, help)
+    let .Domain { matches } = invalid else { assert false; return }
+    let response = shell_completion(app, matches, command, tree.routes, .Agent, help)
+    assert response.code == 2 && response.text.contains("powershell")
+}
+
 test "discovery checks header bytes without opening the collection and remembers the result" {
     provide { std.sys.Host, NativeDiscovery } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-discover")?
@@ -414,7 +438,8 @@ test "backup and restore guard Desktop and share writer exclusion while preview 
             let args = operands.clone()
             args.push("--lib-dir")
             args.push(target.clone())
-            let app = cli_command_kit.setup(spec(), cli_command_kit.Options { skill: .None })?
+            let tree = commands()
+            let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { skill: .None })?
             let response = cli_command_kit.parse(app, args, .Agent, cli_command_kit.HelpOptions { width: 100 })
             let .Domain { matches } = response else { assert false; return }
             provide { DesktopProbe.Running } {
