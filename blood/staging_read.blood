@@ -53,6 +53,55 @@ priv fn staged_relative_path(id: str, path: str) -> bool {
     true
 }
 
+priv fn write_nullable_staged_item(item: std.json.DocNode, mut output: std.bytes.Bytes) {
+    if !item.is_object() {
+        if item.is_null() { output.push_str("{}") }
+        else { output.push_bytes(item.raw_bytes()) }
+        return
+    }
+    output.push_str("{")
+    let fields = item.fields()
+    let first_field = true
+    while fields.next(item) is .Some(field) {
+        let key = field.key_str()
+        if field.value.is_null() && !(key is "request" | "items") { continue }
+        if !first_field { output.push_str(",") }
+        first_field = false
+        std.json.push_str(mut output, key)
+        output.push_str(":")
+        if key == "items" && field.value.is_array() {
+            output.push_str("[")
+            let entries = field.value.elems()
+            let first_item = true
+            while entries.next(field.value) is .Some(entry) {
+                if !first_item { output.push_str(",") }
+                first_item = false
+                write_nullable_staged_item(entry, mut output)
+            }
+            output.push_str("]")
+        } else if key == "items" && field.value.is_null() {
+            output.push_str("[]")
+        } else {
+            output.push_bytes(field.value.raw_bytes())
+        }
+    }
+    output.push_str("}")
+}
+
+priv fn decode_staged_item(text: str) -> StagedMedia fails { std.json.Bad } {
+    try { std.json.decode<StagedMedia>(text)? } catch {
+        std.json.Bad { found: .Null, .. } => {
+            // The released decoder leaves scalar defaults in place for null.
+            // Preserve the raw request, where null is an explicit payload.
+            let document = std.json.Doc.parse(text)?
+            let normalized = std.bytes.Bytes.new()
+            write_nullable_staged_item(document.root(), mut normalized)
+            std.json.decode_bytes<StagedMedia>(normalized.view_of())?
+        },
+        error => fail error,
+    }
+}
+
 priv fn read_staged_item(root: str, id: str) -> StagedMedia
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
@@ -60,7 +109,7 @@ priv fn read_staged_item(root: str, id: str) -> StagedMedia
     if !real_directory(directory, false)? { fail std.sys.io(.NotFound, directory) }
     let manifest = std.path.join(directory, "item.json")
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest, 4_194_304)?
-    let item = std.json.decode<StagedMedia>(std.text.from_utf8_lossy(bytes.view_of()))?
+    let item = decode_staged_item(std.text.from_utf8_lossy(bytes.view_of()))?
     if !valid_staged_id(item.id) { fail OperationError { message: "invalid staged item ID" } }
     if !(item.kind is "track" | "mix") { fail OperationError { message: "staged item must be a track or mix" } }
     if !item.parent_id.is_empty() && (!valid_staged_id(item.parent_id) || item.parent_id == item.id || item.kind != "track") {

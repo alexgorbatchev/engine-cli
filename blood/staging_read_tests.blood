@@ -1,0 +1,23 @@
+namespace engine_cli
+
+test "staged manifests accept nullable fields and preserve null request payloads" {
+    let track = decode_staged_item("""
+        {"title":null,"artist":null,"created_at":null,"items":null,"request":null}
+        """)?
+    assert track.title.is_empty() && track.artist.is_empty() && track.items.is_empty()
+    assert track.created_at == "0001-01-01T00:00:00Z" && track.request == "null"
+
+    let mix = decode_staged_item("""
+        {"title":"Night Drive","items":[null,{"title":null,"artist":"Fixture"}]}
+        """)?
+    assert mix.title == "Night Drive" && mix.items.len() == 2
+    assert mix.items[0].title.is_empty() && mix.items[1].artist == "Fixture"
+
+    let invalid = try {
+        let _ = decode_staged_item("""
+            {"title":null,"artist":4}
+            """)?
+        false
+    } catch { std.json.Bad { .. } => true }
+    assert invalid
+}

@@ -191,7 +191,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
-| `staging` | `import`, `retry`, `rm` |
+| `staging` | `import`, `retry` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |
 | `track` | `add`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags update`, `upgrade` |
