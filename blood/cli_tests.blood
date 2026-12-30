@@ -24,6 +24,45 @@ test "completion parses PowerShell and offers only registered routes and options
     assert response.code == 2 && response.text.contains("powershell")
 }
 
+test "completion can suppress descriptions without removing candidates or values" {
+    let tree = commands()
+    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
+    let command = register_completion(mut app.spec)
+    let help = cli_command_kit.HelpOptions {}
+    for shell in completion_shells() {
+        let plain = cli_command_kit.parse(app, ["completion", shell.clone()].to_vec(), .Agent, help)
+        let quiet = cli_command_kit.parse(app, ["completion", shell.clone(), "--no-descriptions"].to_vec(), .Agent, help)
+        let .Domain { matches: plain_matches } = plain else { assert false; return }
+        let .Domain { matches: quiet_matches } = quiet else { assert false; return }
+        let plain = shell_completion(app, plain_matches, command, tree.routes, .Agent, help)
+        let quiet = shell_completion(app, quiet_matches, command, tree.routes, .Agent, help)
+        assert plain.code == 0 && quiet.code == 0
+        match shell {
+            "bash" => assert quiet.text == plain.text,
+            "zsh" => {
+                assert plain.text.contains("'track:Inspect and edit collection tracks'")
+                assert quiet.text.contains("'track'") && !quiet.text.contains("Inspect and edit collection tracks")
+                assert quiet.text.contains("'*--lib-dir=:VALUE:_files'") && !quiet.text.contains("[Print help]")
+            },
+            "fish" => {
+                assert plain.text.contains("-d 'Inspect and edit collection tracks'")
+                assert quiet.text.contains("-a 'track' -f") && !quiet.text.contains(" -d '")
+                assert quiet.text.contains("-l 'lib-dir' -r -F")
+            },
+            "powershell" => {
+                assert plain.text.contains("$$type, $$item.Description)")
+                assert quiet.text.contains("$$type, ' ')") && quiet.text.contains("Word = '--no-descriptions';")
+            },
+            _ => { assert false },
+        }
+    }
+    assert fish_without_description("complete -a 'keep -d \\'text' -d 'DJ\\'s set' -F") ==
+        "complete -a 'keep -d \\'text' -F"
+    assert zsh_without_descriptions("    'cue:DJ'\\''s set'", true) == "    'cue'"
+    assert zsh_without_descriptions("    '-l+[DJ'\\''s \\] set]:VALUE:_files' '--help[Help]'", false) ==
+        "    '-l+:VALUE:_files' '--help'"
+}
+
 test "discovery checks header bytes without opening the collection and remembers the result" {
     provide { std.sys.Host, NativeDiscovery } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-discover")?

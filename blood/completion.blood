@@ -47,12 +47,18 @@ priv fn completion_shells() -> Vec<str> { ["bash", "zsh", "fish", "powershell"] 
 
 priv fn completion_description() -> str { "Generate a shell completion script" }
 
+priv fn no_descriptions_help() -> str { "Disable completion descriptions" }
+
 priv fn register_completion(mut spec: cli.Spec) -> cli.CmdId {
     let command = cli.sub(mut spec, cli.ROOT_CMD, "completion", completion_description())
     let _ = cli.arg(mut spec, command, "shell", .One, cli.Attrs {
         role: .Positional { value_name: "SHELL" },
         help: "Shell to generate a completion script for",
         choices: completion_shells(),
+    })
+    let _ = cli.arg(mut spec, command, "no-descriptions", .Toggle, cli.Attrs {
+        role: .Flag { short: "", long: "no-descriptions" },
+        help: no_descriptions_help(),
     })
     command
 }
@@ -61,17 +67,102 @@ priv fn shell_completion(app: cli_command_kit.App, matches: cli.Matches, command
     routes: Map<cli.CmdId, CompletionRoute>, mode: cli_command_kit.Mode, help: cli_command_kit.HelpOptions,
 ) -> cli_command_kit.Response {
     let shell = value(matches, command, "shell")
+    let describe = !enabled(matches, command, "no-descriptions")
     let script = match shell {
         "bash" => cli.complete(app.spec, .Bash),
-        "zsh" => cli.complete(app.spec, .Zsh),
-        "fish" => cli.complete(app.spec, .Fish),
-        "powershell" => powershell_completion(routes),
+        "zsh" => described_completion(app.spec, .Zsh, describe),
+        "fish" => described_completion(app.spec, .Fish, describe),
+        "powershell" => powershell_completion(routes, describe),
         _ => {
             let usage = cli.invalid(matches, command, "shell", shell, "bash, zsh, fish, or powershell", "")
             return cli_command_kit.usage_response(app, usage, mode, help)
         },
     }
     cli_command_kit.success(script)
+}
+
+priv fn completion_segment(line: str, from: u64, to: u64) -> str {
+    if std.text.get_view(line, from, to) is .Some(part) { return part.to_owned() }
+    ""
+}
+
+priv fn unescaped_completion_byte(line: str, from: u64, to: u64, delimiter: u8) -> u64 {
+    let at = from
+    while at < to {
+        let byte = line.byte(at)
+        if byte == delimiter { return at }
+        at += if byte == 92 { 2 } else { 1 }
+    }
+    to
+}
+
+priv fn fish_without_description(line: str) -> str {
+    if !line.starts_with("complete ") { return line.clone() }
+    // Fish uses single-quoted fields with escaped apostrophes and backslashes.
+    let at = 0u64
+    while at < line.len() {
+        if line.byte(at) != 39 {
+            at += 1
+            continue
+        }
+        let end = unescaped_completion_byte(line, at + 1, line.len(), 39)
+        if at >= 4 && end < line.len() && completion_segment(line, at - 4, at) == " -d " {
+            return "${completion_segment(line, 0, at - 4)}${completion_segment(line, end + 1, line.len())}"
+        }
+        at = end + 1
+    }
+    line.clone()
+}
+
+priv fn zsh_without_descriptions(line: str, commands: bool) -> str {
+    if !std.text.trim_start(line).starts_with("'") { return line.clone() }
+    let result = ""
+    let cursor = 0u64
+    let keep = 0u64
+    while cursor < line.len() {
+        let open = std.text.find_byte_in(line, cursor, line.len(), 39)
+        if open == line.len() { break }
+        let close = std.text.find_byte_in(line, open + 1, line.len(), 39)
+        // Zsh shell quoting encodes an apostrophe by closing and reopening the field.
+        while close + 4 <= line.len() && completion_segment(line, close, close + 4) == "'\\''" {
+            close = std.text.find_byte_in(line, close + 4, line.len(), 39)
+        }
+        if close == line.len() { break }
+        cursor = close + 1
+        if commands {
+            let separator = unescaped_completion_byte(line, open + 1, close, 58)
+            return "${completion_segment(line, 0, separator)}${completion_segment(line, close, line.len())}"
+        }
+        let lead = line.byte(open + 1)
+        if lead != 45 && lead != 42 && lead != 40 && lead != 33 { continue }
+        let value = unescaped_completion_byte(line, open + 1, close, 58)
+        let start = unescaped_completion_byte(line, open + 1, value, 91)
+        let end = unescaped_completion_byte(line, start, close, 93)
+        if start < value && end < close {
+            result.push(completion_segment(line, keep, start))
+            keep = end + 1
+        }
+    }
+    result.push(completion_segment(line, keep, line.len()))
+    result
+}
+
+priv fn described_completion(spec: cli.Spec, shell: cli.Shell, describe: bool) -> str {
+    let script = cli.complete(spec, shell)
+    if describe { return script }
+    let commands = false
+    let lines: Vec<str> = []
+    for line in std.text.split(script, "\n") {
+        if shell == .Fish {
+            lines.push(fish_without_description(line))
+        } else {
+            let trimmed = std.text.trim(line)
+            if trimmed == "commands=(" { commands = true }
+            if trimmed == ")" { commands = false }
+            lines.push(zsh_without_descriptions(line, commands))
+        }
+    }
+    std.text.join(lines, "\n")
 }
 
 priv fn powershell_quote(value: str) -> str { "'${std.text.replace(value, "'", "''")}'" }
@@ -92,7 +183,7 @@ priv fn powershell_route(mut script: str, route: CompletionRoute) {
     script.push("        )\n")
 }
 
-priv fn powershell_completion(routes: Map<cli.CmdId, CompletionRoute>) -> str {
+priv fn powershell_completion(routes: Map<cli.CmdId, CompletionRoute>, describe: bool) -> str {
     let script = std.text.join([
         "using namespace System.Management.Automation",
         "using namespace System.Management.Automation.Language",
@@ -110,6 +201,9 @@ priv fn powershell_completion(routes: Map<cli.CmdId, CompletionRoute>) -> str {
     root.items.push(CompletionItem { word: "--version", description: "Print version", kind: .Flag })
     powershell_route(mut script, root)
     let shells = CompletionRoute { path: ";completion" }
+    shells.items.push(CompletionItem {
+        word: "--no-descriptions", description: no_descriptions_help(), kind: .Flag,
+    })
     for shell in completion_shells() {
         shells.items.push(CompletionItem { word: shell.clone(), description: "Generate a completion script for ${shell.clone()}", kind: .Value })
     }
@@ -184,7 +278,8 @@ priv fn powershell_completion(routes: Map<cli.CmdId, CompletionRoute>) -> str {
         "            if ($$helpOnly -and $$name -ceq 'help') { continue }",
         "            $$type = [CompletionResultType]::ParameterValue",
         "        }",
-        "        [CompletionResult]::new($$name, $$name, $$type, $$item.Description)",
+        if describe { "        [CompletionResult]::new($$name, $$name, $$type, $$item.Description)" }
+        else { "        [CompletionResult]::new($$name, $$name, $$type, ' ')" },
         "    }",
         "    $$results | Sort-Object -Property ListItemText -Unique",
         "}",
