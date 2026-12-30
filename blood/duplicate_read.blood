@@ -1,0 +1,363 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct DuplicateTrack {
+    @std.Json(omit_empty)
+    ref: str,
+    id: i64,
+    title: str,
+    color: str,
+    artist: str,
+    album: str,
+    filename: str,
+    path: str,
+    length: i64,
+    bitrate: i64,
+    file_bytes: i64,
+    file_type: str,
+    time_last_played: i64,
+    is_played: bool,
+    has_cues: bool,
+    has_loops: bool,
+    playlists: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct DuplicateGroup { tracks: Vec<DuplicateTrack> }
+
+@derive(std.Json)
+priv struct DuplicateRow { data: str, origin_id: i64, origin_uuid: str }
+
+@derive(std.Json)
+priv struct DuplicateMembership { track_id: i64, title: str }
+
+@derive(std.Json)
+priv struct DuplicateInspection { output: str, error: str }
+
+priv fn duplicate_tracks(db: engine_library.Database) -> (Vec<DuplicateRow>, Vec<DuplicateTrack>)
+    needs { std.sys.Process } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let sql = "SELECT COALESCE(t.originTrackId,0) AS origin_id, COALESCE(t.originDatabaseUuid,'') AS origin_uuid,
+        json_object('id',t.id,'ref','','title',COALESCE(t.title,''),'color','',
+            'artist',COALESCE(t.artist,''),'album',COALESCE(t.album,''),
+            'filename',COALESCE(t.filename,''),'path',COALESCE(t.path,''),'length',COALESCE(t.length,0),
+            'bitrate',COALESCE(t.bitrate,0),'file_bytes',COALESCE(t.fileBytes,0),'file_type',COALESCE(t.fileType,''),
+            'time_last_played',COALESCE(t.timeLastPlayed,0),
+            'is_played',json(CASE WHEN t.isPlayed THEN 'true' ELSE 'false' END),
+            'has_cues',json(CASE WHEN length(p.quickCues)>0 THEN 'true' ELSE 'false' END),
+            'has_loops',json(CASE WHEN length(p.loops)>0 THEN 'true' ELSE 'false' END),
+            'playlists',json('[]')) AS data
+        FROM Track t LEFT JOIN PerformanceData p ON p.trackId=t.id ORDER BY t.id;"
+    let rows = std.json.decode<Vec<DuplicateRow>>(engine_library.query_json(db, sql)?)?
+    let tracks = Vec<DuplicateTrack>.new()
+    for row in rows { tracks.push(std.json.decode<DuplicateTrack>(row.data)?) }
+    (move rows, move tracks)
+}
+
+priv fn duplicate_memberships(db: engine_library.Database, ids: Vec<i64>) -> Map<i64, Vec<str>>
+    needs { std.sys.Process } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let by_track = Map<i64, Vec<str>>.new()
+    if ids.is_empty() { return move by_track }
+    let encoded = std.json.encode(ids)
+    let sql = "SELECT DISTINCT t.id AS track_id, p.id, COALESCE(p.title,'') AS title FROM Track t
+        JOIN PlaylistEntity pe ON pe.trackId=t.originTrackId AND pe.databaseUuid=t.originDatabaseUuid
+        JOIN Playlist p ON p.id=pe.listId
+        WHERE t.id IN (SELECT value FROM json_each('$encoded')) ORDER BY t.id,p.id;"
+    for row in std.json.decode<Vec<DuplicateMembership>>(engine_library.query_json(db, sql)?)? {
+        let names = by_track.remove(row.track_id) ?? Vec<str>.new()
+        names.push(row.title.clone())
+        by_track.insert(row.track_id, move names)
+    }
+    move by_track
+}
+
+priv fn duplicate_normalized(value: str) -> str {
+    let output = std.text.Builder.new()
+    for point in trim_tag_name(value).chars() {
+        output.push_char(std.text.lower_char(std.text.Char(point)))
+    }
+    output.finish()
+}
+
+priv fn duplicate_root(mut parents: Vec<u64>, index: u64) -> u64 {
+    let root = index
+    while parents[root] != root {
+        parents[root] = parents[parents[root]]
+        root = parents[root]
+    }
+    root
+}
+
+priv fn duplicate_connect(mut parents: Vec<u64>, mut seen: Map<str, u64>, key: str, index: u64) {
+    if seen.get_cloned(key) is .Some(previous) {
+        let a = duplicate_root(mut parents, index)
+        let b = duplicate_root(mut parents, previous)
+        // Keep the earliest row at the root so group order is independent of the matching rule.
+        parents[std.num.max(a, b)] = std.num.min(a, b)
+    } else {
+        seen.insert(key.clone(), index)
+    }
+}
+
+priv fn duplicate_groups(tracks: Vec<DuplicateTrack>, kind: str) -> Vec<Vec<u64>> {
+    let members = Map<u64, Vec<u64>>.new()
+    let parents = Vec<u64>.new()
+    let metadata = Map<str, u64>.new()
+    let files = Map<str, u64>.new()
+    for index in 0..tracks.len() { parents.push(index) }
+    for index in 0..tracks.len() {
+        let track = tracks[index]
+        if kind != "filename-len" {
+            let artist = duplicate_normalized(track.artist)
+            let title = duplicate_normalized(track.title)
+            if !artist.is_empty() && !title.is_empty() {
+                duplicate_connect(mut parents, mut metadata, std.json.encode([artist, title].to_vec()), index)
+            }
+        }
+        if kind != "metadata" && track.length > 0 {
+            let filename = duplicate_normalized(track.filename)
+            if !filename.is_empty() {
+                duplicate_connect(mut parents, mut files, "${track.length}:$filename", index)
+            }
+        }
+    }
+    for index in 0..tracks.len() {
+        let root = duplicate_root(mut parents, index)
+        let group = members.remove(root) ?? Vec<u64>.new()
+        group.push(index)
+        members.insert(root, move group)
+    }
+    let groups = Vec<Vec<u64>>.new()
+    for index in 0..tracks.len() {
+        if members.remove(index) is .Some(group) && group.len() > 1 { groups.push(move group) }
+    }
+    move groups
+}
+
+priv fn duplicate_entities(db: engine_library.Database, library: str) -> Vec<StableEntity>
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if read_registration(library)?.is_none() { return Vec<StableEntity>.new() }
+    std.json.decode<Vec<StableEntity>>(list_entities(db, library, true)?)?
+}
+
+priv fn duplicate_nonprintable() -> regex.Pike fails { OperationError } {
+    try { regex.pike_unicode("[^\\p{L}\\p{M}\\p{N}\\p{P}\\p{S} ]")? } catch {
+        regex.Refused { .. } => fail OperationError { message: "Could not format duplicate track names." },
+    }
+}
+
+priv fn duplicate_escape(point: u32) -> str {
+    let width = if point < 0x80 { 2u32 } else if point < 0x10000 { 4u32 } else { 8u32 }
+    let hex = "0123456789abcdef"
+    let output = std.text.Builder.new()
+    output.push_str(if width == 2 { "\\x" } else if width == 4 { "\\u" } else { "\\U" })
+    for digit in 0..width {
+        let offset = ((point >> (4 * (width - digit - 1))) & 15).to_u64()
+        output.push_str(hex[offset..offset + 1])
+    }
+    output.finish()
+}
+
+priv fn duplicate_quote(value: str, nonprintable: regex.Pike) -> str {
+    let escaped = std.text.Builder.new()
+    escaped.push_str("\"")
+    let bytes: [u8] = value
+    let work = nonprintable.work()
+    let cursor = 0u64
+    while cursor < value.len {
+        let .Some(special) = regex.captures_bytes(nonprintable, mut work, bytes, cursor) else {
+            escaped.push_str(value[cursor..].clone().replace("\\", "\\\\").replace("\"", "\\\""))
+            break
+        }
+        let .Some(hit) = special.get(0) else { break }
+        let printable = value[cursor..hit.lo].clone().replace("\\", "\\\\").replace("\"", "\\\"")
+        escaped.push_str(printable)
+        let point = std.text.decode_char(value, hit.lo).c
+        escaped.push_str(match point {
+            '\u{7}' => "\\a",
+            '\u{8}' => "\\b",
+            '\t' => "\\t",
+            '\n' => "\\n",
+            '\u{B}' => "\\v",
+            '\u{C}' => "\\f",
+            '\r' => "\\r",
+            _ => duplicate_escape(point),
+        })
+        cursor = hit.hi
+    }
+    escaped.push_str("\"")
+    escaped.finish()
+}
+
+priv fn duplicate_display(mut text: std.text.Builder, track: DuplicateTrack, mode: cli_command_kit.Mode,
+    home: str, nonprintable: regex.Pike) {
+    let title = duplicate_quote(track.title, nonprintable)
+    let artist = duplicate_quote(track.artist, nonprintable)
+    let path = cli_command_kit.fold_message(track.path, home)
+    if mode == .Agent {
+        text.push_str("id: ${track.id} title: $title artist: $artist\n")
+        text.push_str("format: ${track.file_type} bitrate: ${track.bitrate} length: ${track.length} bytes: ${track.file_bytes}\n")
+        text.push_str("path: $path\n")
+        text.push_str("cues: ${track.has_cues} loops: ${track.has_loops} played: ${track.is_played} last_played: ${track.time_last_played}\n")
+    } else {
+        text.push_str("Track ${track.id}: $title — $artist\n")
+        text.push_str("  Format: ${track.file_type}; bitrate: ${track.bitrate} kbps; duration: ${track.length}; bytes: ${track.file_bytes}\n")
+        text.push_str("  Path: $path\n")
+        text.push_str("  Cues: ${track.has_cues}; loops: ${track.has_loops}; played: ${track.is_played}; last played: ${track.time_last_played}\n")
+    }
+    for playlist in track.playlists {
+        text.push_str("playlist: ${duplicate_quote(playlist, nonprintable)}\n")
+    }
+}
+
+priv fn duplicate_list(library: str, kind: str, mode: cli_command_kit.Mode, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if kind == "audio" {
+        fail OperationError { message: "Indexed audio comparison is unavailable in this build. Use --type metadata or --type filename-len." }
+    }
+    if kind != "all" && kind != "metadata" && kind != "filename-len" {
+        let quoted = duplicate_quote(kind, duplicate_nonprintable()?)
+        fail OperationError { message: "unknown duplicate type $quoted; use all, metadata, or filename-len" }
+    }
+    let db = open_collection(library, false)?
+    let (rows, tracks) = duplicate_tracks(db)?
+    let colors = Map<str, str>.new()
+    for color in read_color_store(library)?.assignments {
+        colors.insert("${color.origin_track_id}:${color.origin_uuid}", color.color.clone())
+    }
+    let references = Map<i64, str>.new()
+    for entity in duplicate_entities(db, library)? {
+        if entity.kind == "track" { references.insert(entity.id, entity.ref.clone()) }
+    }
+    let groups = duplicate_groups(tracks, kind)
+    let ids = Vec<i64>.new()
+    for group in groups {
+        for index in group { ids.push(tracks[index].id) }
+    }
+    let memberships = duplicate_memberships(db, ids)?
+    let output = Vec<DuplicateGroup>.new()
+    for group in groups {
+        let enriched = Vec<DuplicateTrack>.new()
+        for index in group {
+            let track = tracks[index].clone()
+            let row = rows[index]
+            track.ref = references.get_cloned(track.id) ?? ""
+            track.color = colors.get_cloned("${row.origin_id}:${row.origin_uuid}") ?? ""
+            track.playlists = memberships.get_cloned(track.id) ?? Vec<str>.new()
+            enriched.push(move track)
+        }
+        output.push(DuplicateGroup { tracks: move enriched })
+    }
+    if json { return "${escape_go_json(std.json.encode(output))}\n" }
+    let text = std.text.Builder.new()
+    let home = std.sys.home_dir() ?? ""
+    let nonprintable = duplicate_nonprintable()?
+    text.push_str("groups: ${output.len()}\n")
+    for index in 0..output.len() {
+        text.push_str("group: ${index + 1}\n")
+        for track in output[index].tracks {
+            duplicate_display(mut text, track, mode, home, nonprintable)
+        }
+    }
+    text.finish()
+}
+
+priv fn duplicate_numeric_id(selector: str) -> i64 {
+    let digits = if selector.starts_with("+") { selector[1..] } else { selector }
+    for byte in std.bytes.of_str(digits) {
+        if !std.text.is_ascii_digit(byte) { return 0 }
+    }
+    try { std.text.parse_i64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+priv fn duplicate_inspect(library: str, selectors: Vec<str>, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if selectors.is_empty() {
+        fail OperationError { message: "requires at least 1 arg(s), only received 0" }
+    }
+    let db = open_collection(library, false)?
+    let (_, tracks) = duplicate_tracks(db)?
+    let indices = Map<i64, u64>.new()
+    for index in 0..tracks.len() { indices.insert(tracks[index].id, index) }
+
+    let resolved = Vec<i64>.new()
+    let nonprintable = duplicate_nonprintable()?
+    let refs = Map<str, i64>.new()
+    let loaded_refs = false
+    let checked_registration = false
+    let error = ""
+    for selector in selectors {
+        let id = duplicate_numeric_id(selector)
+        if selector.starts_with("eng:") {
+            if !loaded_refs {
+                // The released command treats an invalid registration as a failed opaque selector.
+                refs = try { reference_index(db, library, "track")? } catch {
+                    OperationError { .. } | std.json.Bad { .. } | std.Malformed { .. } => Map<str, i64>.new(),
+                    _ => ?,
+                }
+                loaded_refs = true
+            }
+            id = refs.get_cloned(selector) ?? 0
+        }
+        if id <= 0 {
+            error = "${duplicate_quote(selector, nonprintable)} is not a positive track ID; use track duplicate list to find IDs"
+            break
+        }
+        if !indices.contains(id) {
+            error = "track ID $id not found in collection"
+            break
+        }
+        if !checked_registration {
+            let _ = read_color_store(library)?
+            let _ = duplicate_entities(db, library)?
+            checked_registration = true
+        }
+        resolved.push(id)
+    }
+    let memberships = duplicate_memberships(db, resolved)?
+    let output = std.text.Builder.new()
+    let home = std.sys.home_dir() ?? ""
+    for id in resolved {
+        let .Some(index) = indices.get_cloned(id) else { continue }
+        let track = tracks[index].clone()
+        track.playlists = memberships.get_cloned(id) ?? Vec<str>.new()
+        duplicate_display(mut output, track, mode, home, nonprintable)
+    }
+    std.json.encode(DuplicateInspection { output: output.finish(), error: move error })
+}
+
+priv fn duplicate_command(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let listing = matches.spec.command_name(command) == "list"
+    let selectors = cli.texts(matches, command, "id")
+    if !listing && selectors.is_empty() {
+        return tool_failure(mode, "requires at least 1 arg(s), only received 0")
+    }
+    let operation = if listing { "track.duplicate.list" } else { "track.duplicate.inspect" }
+    let request = if listing {
+        HistoryRead.DuplicateList { kind: cli.texts(matches, command, "type").get_cloned(0) ?? "all", mode }
+    } else {
+        HistoryRead.DuplicateInspection { selectors: move selectors, mode }
+    }
+    media_phase(mode, operation, "phase_start")?
+    let result = try {
+        let library = library_path(matches)?
+        let output = read_with_history(library, request, listing && enabled(matches, command, "json"))?
+        if listing { DuplicateInspection { output: move output, error: "" } }
+        else { std.json.decode<DuplicateInspection>(output)? }
+    } catch {
+        OperationError { message } => {
+            media_phase(mode, operation, "error")?
+            return tool_failure(mode, message)
+        },
+        error => { media_phase(mode, operation, "error")?; fail error },
+    }
+    // Structured results retain real paths.
+    std.sys.Stdio.write_out_no_sigpipe(result.output)?
+    media_phase(mode, operation, if result.error.is_empty() { "complete" } else { "error" })?
+    if !result.error.is_empty() { return tool_failure(mode, result.error) }
+    cli_command_kit.success("")
+}

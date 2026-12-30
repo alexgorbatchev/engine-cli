@@ -2,6 +2,8 @@ namespace engine_cli
 
 priv enum HistoryRead {
     Sessions { id: i64 },
+    DuplicateList { kind: str, mode: cli_command_kit.Mode },
+    DuplicateInspection { selectors: Vec<str>, mode: cli_command_kit.Mode },
     Colors,
     Color { track: str },
     MediaPath { track: str },
@@ -26,6 +28,8 @@ priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     match request {
         .Sessions { id } => session_read(library, id, json)?,
+        .DuplicateList { kind, mode } => duplicate_list(library, kind, mode, json)?,
+        .DuplicateInspection { selectors, mode } => duplicate_inspect(library, selectors, mode)?,
         .Colors => list_track_colors(open_collection(library, false)?, library, json)?,
         .MediaPath { track } => collection_media_path(library, track)?,
         .Color { track } => inspect_track_color(open_collection(library, false)?, library, track, json)?,

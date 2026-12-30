@@ -129,6 +129,13 @@ priv fn commands() -> Commands {
     option(mut tree, reconcile_tags, "plan-token", "", "Exact reconciliation review token; required without --dry-run")
     flag(mut tree, reconcile_tags, "json", "Print structured results")
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
+    let duplicate = subcommand(mut tree, track, "duplicate", "Find and compare possible duplicate tracks")
+    let _ = cli.default_sub(mut tree.spec, duplicate, "")
+    let list_duplicates = subcommand(mut tree, duplicate, "list", "List possible duplicates without changing the library")
+    option(mut tree, list_duplicates, "type", "", "Match by all (default), metadata, or filename-len")
+    flag(mut tree, list_duplicates, "json", "Return structured results as JSON")
+    let inspect_duplicate = subcommand(mut tree, duplicate, "inspect", "Compare track quality, saved cues, and playlists")
+    operands(mut tree, inspect_duplicate, "id", "ID|REF", .Many)
     let custom_tags = subcommand(mut tree, track, "custom-tags", "Inspect and change library-local custom values for selected tracks")
     let _ = cli.default_sub(mut tree.spec, custom_tags, "")
     let list_tags = subcommand(mut tree, custom_tags, "list", "List library taxonomy and current track assignments in one revision")
@@ -676,9 +683,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "track" && matches.spec.command_name(command) == "color" &&
+                let subject = matches.spec.command_name(command)
+                matches.spec.command_name(group) == "track" && (subject == "color" || subject == "duplicate") &&
                     matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["track", "color", "--help"].to_vec(), mode, help),
+            } => {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let subject = matches.spec.command_name(cli.chosen(matches, group))
+                cli_command_kit.parse(app, ["track", subject.to_owned(), "--help"].to_vec(), mode, help)
+            },
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)
@@ -711,6 +723,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     verify_media_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
                     tag_inspection_command(matches, cli.chosen(matches, command), mode)?
+                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "duplicate" {
+                    duplicate_command(matches, cli.chosen(matches, command), mode)?
                 } else {
                     let result = provide { NativeDiscovery } { run_live(matches, mode)? }
                     cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })

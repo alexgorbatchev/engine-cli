@@ -37,7 +37,11 @@ just build
 | `session list` | Lists played sessions newest first. With `--json`, `available:false` indicates missing history or missing native history tables. |
 | `session inspect ID` | Reads every play in order, including repeats and plays with no corresponding collection track. Use `--json` for raw Unix timestamps and track IDs. |
 | `session import ID` | Reviews a new playlist from played tracks. Repeat the preview options with `--plan-token` to apply. |
+| `staging list` | Lists ready and pending staged tracks and mixes, newest first. Supports `--json`. |
+| `staging inspect ID` | Reads a staged track or mix, including the ordered children of a mix. Supports `--json`. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
+| `track duplicate list` | Lists possible duplicates by artist and title, filename and duration, or both. Select a rule with `--type metadata` or `--type filename-len`. Overlapping matches share one group. Use `--json` for structured results. |
+| `track duplicate inspect ID\|REF...` | Compares track format, bitrate, duration, file size, saved cues, loops, play status and direct playlist memberships in request order. Stable references require a registered collection. |
 | `track analyze ID\|REF\|PATH...` | Analyzes BPM, musical key, and beat grids with Blood using FFmpeg and FFprobe on PATH. Accepts `--bpm`, `--key`, `--grid`, `--bpm-range`, `--missing-only`, and `--json`. Analyzes up to four tracks concurrently and reports results in request order. Completed writes survive cancellation and share an undo ID. |
 | `track tags inspect SELECTOR...` | Reads embedded media metadata through managed `tag-track`. Accepts local files, collection IDs and stable references, or `--staging-id`. Batch options retain order and report individual failures. |
 | `track verify SELECTOR` | Reports spectral bandwidth, peak, RMS, and suggested gain through an installed Blood `fetch-track` build. Accepts a path, URL, collection ID or stable reference, or `--staging-id`. Use `--min-bandwidth-khz` to set the cutoff. `--auto-install` allows the installed companion to provision its own dependencies. |
@@ -186,7 +190,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
-| `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
+| `staging` | `import`, `retry`, `rm` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |
-| `track` | `add`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags update`, `upgrade` |
+| `track` | `add`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags update`, `upgrade` |

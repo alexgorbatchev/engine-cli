@@ -1,0 +1,41 @@
+namespace engine_cli
+
+test "duplicate comparison connects both rules and reads playlists by persistent origin" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-duplicates")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        engine_library.transaction(db, "INSERT INTO Track(id,title,artist,filename,path,length,originDatabaseUuid,originTrackId)
+            VALUES (1,'Night Drive','İris','iris.flac','Music/iris.flac',180,'local-origin',11),
+                   (2,' NIGHT DRIVE ','iris','drive.mp3','Music/drive.mp3',180,'local-origin',12),
+                   (3,'Night Loop','Iris','DRIVE.MP3 ','Music/loop.mp3',180,'foreign-origin',12),
+                   (4,'Night Loop','Iris','DRIVE.MP3 ','Music/unknown.mp3',0,NULL,NULL);
+            INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId)
+            VALUES (1,'Late Set',0,1,2),(2,'Warmup',0,1,0);
+            INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId)
+            VALUES (1,1,11,'local-origin',0),(2,2,12,'foreign-origin',0);
+            UPDATE PerformanceData SET quickCues=X'AB',loops=X'01' WHERE trackId=1;
+            UPDATE PerformanceData SET quickCues=X'',loops=X'02' WHERE trackId=3;")?
+        let all = std.json.decode<Vec<DuplicateGroup>>(duplicate_list(root, "all", .Agent, true)?)?
+        assert all.len() == 1 && all[0].tracks.len() == 4
+        assert all[0].tracks[0].has_cues && all[0].tracks[0].has_loops
+        assert all[0].tracks[0].playlists == ["Late Set"].to_vec()
+        assert all[0].tracks[1].playlists.is_empty()
+        assert !all[0].tracks[2].has_cues && all[0].tracks[2].has_loops
+        assert all[0].tracks[2].playlists == ["Warmup"].to_vec()
+        assert all[0].tracks[3].playlists.is_empty()
+
+        let metadata = std.json.decode<Vec<DuplicateGroup>>(duplicate_list(root, "metadata", .Agent, true)?)?
+        assert metadata.len() == 2 && metadata[0].tracks.len() == 2 && metadata[1].tracks.len() == 2
+        let filename = std.json.decode<Vec<DuplicateGroup>>(duplicate_list(root, "filename-len", .Agent, true)?)?
+        assert filename.len() == 1 && filename[0].tracks.len() == 2
+        assert filename[0].tracks[0].id == 2 && filename[0].tracks[1].id == 3
+
+        let result = std.json.decode<DuplicateInspection>(duplicate_inspect(root, ["+3", "2", "unknown"].to_vec(), .Agent)?)?
+        assert result.output.starts_with("id: 3 ") && result.output.contains("playlist: \"Warmup\"\nid: 2 ")
+        assert result.error.starts_with("\"unknown\" is not a positive track ID")
+        assert duplicate_quote("a\u{7}\u{A0}é", duplicate_nonprintable()?) == "\"a\\a\\u00a0é\""
+    }
+}
