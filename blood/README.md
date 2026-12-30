@@ -19,6 +19,9 @@ just build
 
 | Command | Supported behavior and differences from v2.12.2 |
 | --- | --- |
+| `tool inspect TOOL` | Reports the detected version, required version and native JSON availability for a managed tool. |
+| `tool dependencies inspect TOOL` | Reports the tool's dependency checks in its own managed executable context. |
+| `tools inspect` | Reports all four tools and their shared requirements, retaining each tool's observed copy and version. |
 | `playlist list` | Lists the saved hierarchy in sibling order. Agent mode gives an indented plain-text list. |
 | `playlist inspect ID...` | Reads up to 500 positive numeric IDs in request order. JSON preserves unresolved membership entries and saved member order. |
 | `playlist create NAME [--parent ID\|REF] [--folder]` | Creates a playlist at the root or appends it under an existing parent. Engine stores folders and playlists in the same native table. |
@@ -157,7 +160,7 @@ A changed apply creates a safety snapshot by default and returns a Blood undo ID
 
 The default parent for `library backup` is `<lib-dir>/.engine-cli/backups`. It creates a `backup_*` snapshot containing `Database2`, `Root` and `Artwork` sections as applicable. SQLite online backup includes committed WAL data. Each database is captured independently. Only the standard Engine files and the flat artwork cache are covered. Keep the released CLI and other collection writers closed during backup and restore. They use different locks.
 
-`library restore` requires a distinct snapshot and an explicit existing target with `Database2/m.db`. It overwrites files recorded in the snapshot and keeps other target files. Go v2.12.2 snapshots are accepted only when the Go companion section is absent or its supported manifest explicitly records all companion stores absent. Blood refuses backup and restore against live Go companion databases and refuses unsupported snapshot layouts, symbolic-link destinations and aliased restore files. Use the released Go CLI for custom-tag deletion and reconciliation, imports, intake and watched-folder state, and cross-process restore undo.
+`library restore` requires a distinct snapshot and an explicit existing target with `Database2/m.db`. It overwrites files recorded in the snapshot and keeps other target files. Go v2.12.2 snapshots are accepted only when the Go companion section is absent or its supported manifest explicitly records all companion stores absent. Blood refuses backup and restore against live Go companion databases and refuses unsupported snapshot layouts, symbolic-link destinations and aliased restore files. Use the released Go CLI for migration imports, intake and watched-folder state, and cross-process restore undo.
 
 Dry-run reads and checks the proposed inputs and destinations without taking the write lock, writing a receipt, creating a safety backup or replacing collection files. SQLite may use WAL sidecars when opening a database read-only. Apply revalidates under the same per-library lock as other Blood writes and requires Desktop to be closed. The result reports standard files restored. An operation ID identifies the restore receipt and does not enable automatic undo. The default pre-restore safety snapshot includes standard files and artwork. `--no-backup` skips that snapshot and retains the restore receipt and the standalone library's staging behavior.
 
@@ -177,6 +180,6 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
-| `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |
-| `tools` | `dependencies install`, `dependencies update`, `inspect` |
+| `tool` | `dependencies install`, `dependencies update`, `upgrade` |
+| `tools` | `dependencies install`, `dependencies update` |
 | `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |

@@ -18,7 +18,7 @@ priv struct AiProviders {
     providers: Option<Vec<AiProvider>> = .None
 }
 
-priv fn provider_environment(managed_bin: str) -> Vec<str> needs { std.sys.Env } {
+priv fn provider_environment(managed_bin: str, search_path: Option<str> = .None) -> Vec<str> needs { std.sys.Env } {
     let env = Vec<str>.new()
     for entry in std.sys.Env.vars_bytes() {
         let key = try { entry.key.to_str()? } catch { std.Malformed { .. } => continue }
@@ -27,10 +27,18 @@ priv fn provider_environment(managed_bin: str) -> Vec<str> needs { std.sys.Env }
         env.push("$key=$value")
     }
     let separator = if std.os.windows() { ";" } else { ":" }
-    let path = std.sys.Env.var("PATH") ?? ""
+    let path = search_path ?? std.sys.Env.var("PATH") ?? ""
     env.push("PATH=$managed_bin$separator$path")
     env.push("AGENT=1")
     move env
+}
+
+priv fn tool_diagnostic(stderr: str) -> str {
+    let first_line = stderr.split("\n")[0].trim_end()
+    if first_line.contains("panic:") || first_line.contains("Traceback") {
+        return "operation failed; run the dependent tool separately for details"
+    }
+    first_line[0..first_line.floor_char_boundary(std.num.min(first_line.len, 1024))].clone()
 }
 
 priv fn fetch_mix_providers(inspect: bool, name: str) -> (str, str)
@@ -65,12 +73,7 @@ priv fn fetch_mix_providers(inspect: bool, name: str) -> (str, str)
     if child.status is .Code { code: 0 } { return (move stdout, "") }
     if child.status is .Code { code } {
         let stderr = std.text.from_utf8_lossy(child.stderr.view_of())
-        let first_line = stderr.split("\n")[0].trim_end()
-        let detail = if first_line.contains("panic:") || first_line.contains("Traceback") {
-            "operation failed; run the dependent tool separately for details"
-        } else {
-            first_line[0..first_line.floor_char_boundary(std.num.min(first_line.len, 1024))]
-        }
+        let detail = tool_diagnostic(stderr)
         let prefix = "fetch-mix failed: fetch-mix: exit status $code"
         return (move stdout, if detail.is_empty() { prefix } else { "$prefix; $detail" })
     }

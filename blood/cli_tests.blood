@@ -1729,6 +1729,37 @@ test "custom-tag assignment review binds track order and undo preserves unrelate
     }
 }
 
+test "managed inspection normalizes both Blood dependency contracts" {
+    let mix = parse_tool_dependencies("fetch-mix",
+        r#"{"status":"ok","changed":[],"dependencies":[{"name":"ffmpeg","installed":true,"detected_version":"7.0","min_version":"4.0","satisfied":true}]}"#)?
+    let .Some(mix_deps) = mix.dependencies else { assert false; return }
+    assert mix_deps[0].detected_version == "7.0"
+    assert mix_deps[0].minimum_version == "4.0"
+    let tags = parse_tool_dependencies("tag-track",
+        r#"{"status":"success","dependencies":[{"name":"ffmpeg","status":"ready","minimum":"4.0","version":"7.0","path":"/usr/bin/ffmpeg"},{"name":"fpcalc","status":"unreadable","minimum":"1.5","path":"/usr/bin/fpcalc"}]}"#)?
+    let .Some(tag_deps) = tags.dependencies else { assert false; return }
+    assert tags.status == "ok"
+    assert tags.changed.is_some()
+    assert tag_deps[0].installed && tag_deps[0].satisfied
+    assert tag_deps[1].installed && !tag_deps[1].satisfied
+    assert tag_deps[1].error_code == "tool_failed"
+}
+
+test "shared dependency keeps different versions and checks the highest requirement" {
+    let observations: Vec<DependencyObservation> = [
+        DependencyObservation { tool: "fetch-mix", installed: true, detected_version: "7.0", minimum_version: "6.0",
+            satisfied: true, error_code: "" },
+        DependencyObservation { tool: "tag-track", installed: true, detected_version: "5.0", minimum_version: "4.0",
+            satisfied: true, error_code: "" },
+    ]
+    let dep = shared_dependency("ffmpeg", move observations, true)
+    assert dep.minimum_version == "6.0"
+    assert dep.installed_versions[0] == "5.0"
+    assert dep.installed_versions[1] == "7.0"
+    assert dep.verified && !dep.satisfied
+    assert dep.contexts.len() == 2
+}
+
 test "custom-tag deletion review checks live origins and undo restores removed assignments" {
     provide { std.sys.Host, DesktopProbe.Closed } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tag-prune")?

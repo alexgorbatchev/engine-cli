@@ -1,0 +1,446 @@
+namespace engine_cli
+
+priv const MANAGED_TOOLS: [str; 4] = ["agent-ask-cli", "fetch-mix", "fetch-track", "tag-track"]
+priv const CHECK_INCOMPLETE: str = "dependency_check_incomplete"
+
+@derive(std.Json)
+priv struct ToolDependency {
+    name: str = ""
+    installed: bool = false
+    @std.Json(rename: "detectedVersion")
+    detected_version: str = ""
+    @std.Json(rename: "minVersion")
+    minimum_version: str = ""
+    satisfied: bool = false
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+}
+
+@derive(std.Json)
+priv struct ToolDependencies {
+    status: str = ""
+    dependencies: Option<Vec<ToolDependency>> = .None
+    changed: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+}
+
+@derive(std.Json)
+priv struct ToolInspection {
+    name: str
+    version: str = ""
+    minimum_version: str
+    available: bool = false
+    satisfied: bool = false
+    native_json: bool = false
+    @std.Json(omit_empty)
+    dependencies: Option<ToolDependencies> = .None
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+}
+
+@derive(std.Json)
+priv struct MixDependency {
+    name: str
+    installed: bool
+    detected_version: str
+    min_version: str
+    satisfied: bool
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct MixDependencies {
+    dependencies: Vec<MixDependency>
+}
+
+@derive(std.Json)
+priv struct TagDependency {
+    name: str
+    status: str
+    minimum: str
+    version: Option<str> = .None
+    path: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TagDependencies {
+    dependencies: Vec<TagDependency>
+}
+
+priv fn tool_minimum(name: str) -> str {
+    match name {
+        "agent-ask-cli" => "1.0.0",
+        "fetch-mix" => FETCH_MIX_MINIMUM,
+        "fetch-track" => "1.10.1",
+        "tag-track" => "1.1.1",
+        _ => "",
+    }
+}
+
+priv fn tool_repository(name: str) -> str {
+    if name is "fetch-mix" | "fetch-track" | "tag-track" { "$name-cli" } else { name.clone() }
+}
+
+priv fn tool_version(path: str, name: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command(path)
+    command.args = ["--version"]
+    command.timeout_ns = 10_000_000_000
+    let result = try { std.sys.run_bytes(command, 65_536)? } catch { std.sys.IoError { .. } => return "" }
+    if result.timed_out || result.truncated || !(result.status is .Code { code: 0 }) { return "" }
+    cli_deps.version_banner(name, std.text.from_utf8_lossy(result.stdout.view_of()))
+}
+
+priv fn inspect_tool_requirement(name: str, mode: cli_command_kit.Mode) -> (ToolInspection, Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let minimum = tool_minimum(name)
+    let tool = ToolInspection { name: name.clone(), minimum_version: minimum.clone() }
+    let report = try {
+        let bin = cli_deps.managed_bin_dir("engine-cli")?
+        cli_deps.verify(cli_deps.Dependency { name: name.clone(), minimum }, bin)?
+    } catch {
+        error => {
+            tool.error = "Could not check the $name installation: $error"
+            tool.error_code = "tool_unavailable"
+            return (move tool, .None)
+        },
+    }
+    tool.available = report.path.is_some()
+    tool.satisfied = report.satisfied()
+    tool.version = if report.version is .Some(version) {
+        version.clone()
+    } else if report.path is .Some(path) {
+        tool_version(path, name)
+    } else { "" }
+    if tool.version.starts_with("v") { tool.version = tool.version[1..].clone() }
+    if !tool.available {
+        let repository = tool_repository(name)
+        let detail = if mode == .Agent {
+            "$name is missing in $$PATH. Ask user for confirmation to install $name version ${tool.minimum_version} or newer."
+        } else {
+            "$name is missing in $$PATH, please install $name (https://github.com/alexgorbatchev/$repository)"
+        }
+        tool.error = "$name is unavailable ($detail); install it with `engine-cli tool upgrade $name`"
+        tool.error_code = "tool_unavailable"
+    } else if !tool.satisfied {
+        let found = if tool.version.is_empty() { "an unrecognized version" } else { "version ${tool.version}" }
+        tool.error = "$name reports $found but requires ${tool.minimum_version} or newer; update it with `engine-cli tool upgrade $name`"
+        tool.error_code = "tool_outdated"
+    }
+    (move tool, report.path.clone())
+}
+
+priv fn parse_tool_dependencies(name: str, source: str) -> ToolDependencies fails { std.json.Bad } {
+    let report = std.json.decode<ToolDependencies>(source)?
+    if name == "fetch-mix" && report.dependencies.is_some() {
+        let alt: Option<MixDependencies> = try { .Some(std.json.decode<MixDependencies>(source)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if alt is .Some(decoded) {
+            let normalized = Vec<ToolDependency>.new()
+            for dep in decoded.dependencies {
+                normalized.push(ToolDependency {
+                    name: dep.name.clone(), installed: dep.installed, detected_version: dep.detected_version.clone(),
+                    minimum_version: dep.min_version.clone(), satisfied: dep.satisfied, error: dep.error.clone(),
+                })
+            }
+            report.dependencies = .Some(move normalized)
+        }
+    }
+    if name == "tag-track" && report.changed.is_none() &&
+        (report.status == "success" || report.status == "error") {
+        let alt: Option<TagDependencies> = try { .Some(std.json.decode<TagDependencies>(source)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if alt is .Some(decoded) {
+            let normalized = Vec<ToolDependency>.new()
+            for dep in decoded.dependencies {
+                let error = if dep.status == "unreadable" { "could not determine the installed version" } else { "" }
+                normalized.push(ToolDependency {
+                    name: dep.name.clone(), installed: dep.path.is_some(), detected_version: (dep.version ?? "").clone(),
+                    minimum_version: dep.minimum.clone(), satisfied: dep.status == "ready", error,
+                })
+            }
+            report.dependencies = .Some(move normalized)
+            report.changed = .Some([])
+            if report.status == "success" { report.status = "ok" }
+        }
+    }
+    report.error_code = if report.error.is_empty() { "" } else { "tool_failed" }
+    if report.dependencies is .Some(deps) {
+        let updated = Vec<ToolDependency>.new()
+        for dep in deps {
+            let item = dep.clone()
+            item.error_code = if item.error.is_empty() { "" } else { "tool_failed" }
+            updated.push(move item)
+        }
+        report.dependencies = .Some(move updated)
+    }
+    move report
+}
+
+priv fn tool_search_path(name: str, path: str, engine_bin: str) -> str
+    needs { std.sys.Env, std.sys.Fs } {
+    let separator = if std.os.windows() { ";" } else { ":" }
+    let search = std.sys.Env.var("PATH") ?? ""
+    let dirs = Vec<str>.new()
+    let selected_dir = try { std.path.parent(path)? } catch { std.NotFound {} => "." }
+    let package_dir = std.path.join(engine_bin, name)
+    let managed = selected_dir == engine_bin || selected_dir == package_dir
+    let global = std.sys.which(name, .BinaryOnly) ?? ""
+    if managed && !global.is_empty() && global != path { dirs.push(selected_dir.clone()) }
+    for dir in search.split(separator) {
+        if dir != engine_bin && dir != package_dir { dirs.push(dir.clone()) }
+    }
+    if !dirs.contains(engine_bin) { dirs.push(engine_bin.clone()) }
+    if selected_dir == package_dir && !dirs.contains(package_dir) { dirs.push(move package_dir) }
+    std.text.join(dirs, separator)
+}
+
+priv fn inspect_upstream_dependencies(name: str, path: str) -> (ToolDependencies, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (bin, engine_bin) = try { (cli_deps.managed_bin_dir(name)?, cli_deps.managed_bin_dir("engine-cli")?) } catch {
+        error => return (ToolDependencies {}, "Could not resolve the $name dependency directory: $error"),
+    }
+    let search_path = tool_search_path(name, path, engine_bin)
+    let child = try {
+        let command = std.sys.command(path)
+        command.args = ["--json", "dependencies"]
+        command.env = .Some(provider_environment(bin, .Some(search_path.clone())))
+        command.timeout_ns = 30_000_000_000
+        let first = std.sys.run_bytes(command, 1_048_576)?
+        // These Blood companions require an explicit read-only verb. Released
+        // tools accept the bare command, so fall back only on a parser refusal.
+        if name is "fetch-track" | "tag-track" && first.status is .Code { code: 2 } &&
+            !first.timed_out && !first.truncated && first.stdout.is_empty() &&
+            std.text.from_utf8_lossy(first.stderr.view_of()).trim() == "ERR: a subcommand is required" {
+            let check = std.sys.command(path)
+            check.args = ["--json", "dependencies", "check"]
+            check.env = .Some(provider_environment(bin, .Some(search_path)))
+            check.timeout_ns = 30_000_000_000
+            std.sys.run_bytes(check, 1_048_576)?
+        } else { move first }
+    } catch {
+        std.sys.IoError { .. } => return (ToolDependencies {}, "Could not run $name"),
+    }
+    if child.timed_out { return (ToolDependencies {}, "$name dependency inspection timed out") }
+    if child.truncated { return (ToolDependencies {}, "$name dependency output exceeded 1 MiB") }
+    let error = if child.status is .Code { code: 0 } {
+        ""
+    } else if child.status is .Code { code } {
+        let stderr = std.text.from_utf8_lossy(child.stderr.view_of())
+        "$name failed: $name: exit status $code; ${tool_diagnostic(stderr)}"
+    } else {
+        "$name stopped before returning dependency information"
+    }
+    let source = std.text.from_utf8_lossy(child.stdout.view_of())
+    let result = try { parse_tool_dependencies(name, source)? } catch {
+        std.json.Bad { .. } => {
+            let invalid = "$name did not return its machine JSON result; install a version supporting --json"
+            return (ToolDependencies {}, if error.is_empty() { invalid } else { error })
+        },
+    }
+    if error.is_empty() && !(result.status is "success" | "ok" | "quality_warning" | "skipped" |
+        "partial" | "preview" | "candidates" | "current") {
+        error = if result.error.is_empty() {
+            "unexpected result status ${std.json.encode(result.status)}"
+        } else { tool_diagnostic(result.error) }
+    }
+    (move result, move error)
+}
+
+priv fn inspect_managed_tool(name: str, mode: cli_command_kit.Mode) -> ToolInspection
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (tool, path) = inspect_tool_requirement(name, mode)
+    if !tool.satisfied { return move tool }
+    if name == "agent-ask-cli" {
+        tool.native_json = true
+        return move tool
+    }
+    let (details, error) = inspect_upstream_dependencies(name, path ?? "")
+    if (details.status is "ok" | "error") && details.dependencies.is_some() && details.changed.is_some() {
+        tool.native_json = true
+        tool.dependencies = .Some(move details)
+    } else {
+        tool.satisfied = false
+        tool.error_code = "tool_outdated"
+        let message = "$name JSON contract unavailable; update it with `engine-cli tool upgrade $name`"
+        tool.error = if error.is_empty() { message } else { "$message: $error" }
+    }
+    move tool
+}
+
+@derive(std.Json)
+priv struct DependencyObservation {
+    tool: str
+    installed: bool
+    detected_version: str
+    minimum_version: str
+    satisfied: bool
+    @std.Json(omit_empty)
+    error_code: str
+}
+
+@derive(std.Json)
+priv struct SharedDependency {
+    name: str
+    minimum_version: str = ""
+    installed_versions: Vec<str> = []
+    installed: bool = true
+    satisfied: bool = true
+    verified: bool
+    required_by: Vec<str> = []
+    contexts: Vec<DependencyObservation>
+    @std.Json(omit_empty)
+    error_code: str = ""
+}
+
+@derive(std.Json)
+priv struct ToolsInspection {
+    tools: Vec<ToolInspection>
+    dependencies: Vec<SharedDependency>
+    complete: bool
+}
+
+priv fn observation_error(dependency: ToolDependency) -> str {
+    if dependency.error_code == "tool_failed" && dependency.installed && !dependency.satisfied &&
+        cli_deps.meets_minimum(dependency.detected_version, dependency.detected_version) &&
+        cli_deps.meets_minimum(dependency.minimum_version, dependency.minimum_version) &&
+        !cli_deps.meets_minimum(dependency.detected_version, dependency.minimum_version) {
+        return ""
+    }
+    dependency.error_code.clone()
+}
+
+priv fn inspection_error(report: ToolDependencies, dependencies: [ToolDependency]) -> str {
+    if !report.error_code.is_empty() && report.error_code != "tool_failed" { return report.error_code.clone() }
+    if report.status == "ok" && report.error_code.is_empty() { return "" }
+    if report.status == "error" {
+        let explained = false
+        for dependency in dependencies {
+            let code = observation_error(dependency)
+            if !code.is_empty() { return code }
+            explained = explained || !dependency.satisfied
+        }
+        if explained { return "" }
+    }
+    CHECK_INCOMPLETE
+}
+
+priv fn add_observation(mut by_name: Map<str, Vec<DependencyObservation>>, name: str, move observation: DependencyObservation) {
+    let observations = by_name.remove(name).unwrap_or(Vec<DependencyObservation>.new())
+    observations.push(move observation)
+    let _ = by_name.insert(name.clone(), move observations)
+}
+
+priv fn shared_dependency(name: str, move contexts: Vec<DependencyObservation>, complete: bool) -> SharedDependency {
+    let dep = SharedDependency { name: name.clone(), verified: complete, contexts: move contexts }
+    for observation in dep.contexts {
+        let version = observation.detected_version
+        if !version.is_empty() && !dep.installed_versions.contains(version) { dep.installed_versions.push(version.clone()) }
+        if !dep.required_by.contains(observation.tool) { dep.required_by.push(observation.tool.clone()) }
+        let minimum = observation.minimum_version.trim()
+        if cli_deps.meets_minimum(minimum, minimum) &&
+            (dep.minimum_version.is_empty() || !cli_deps.meets_minimum(dep.minimum_version, minimum)) {
+            dep.minimum_version = minimum.clone()
+        }
+    }
+    for observation in dep.contexts {
+        dep.installed = dep.installed && observation.installed
+        dep.satisfied = dep.satisfied && observation.satisfied &&
+            cli_deps.meets_minimum(observation.detected_version, dep.minimum_version)
+        if !observation.error_code.is_empty() ||
+            !cli_deps.meets_minimum(observation.minimum_version, observation.minimum_version) ||
+            (observation.installed && !cli_deps.meets_minimum(observation.detected_version, observation.detected_version)) {
+            dep.verified = false
+        }
+        if !observation.error_code.is_empty() { dep.error_code = observation.error_code.clone() }
+    }
+    dep.satisfied = dep.satisfied && dep.verified
+    if !dep.verified && dep.error_code.is_empty() { dep.error_code = CHECK_INCOMPLETE }
+    dep.required_by.sort()
+    dep.installed_versions.sort()
+    move dep
+}
+
+priv fn aggregate_tools(move tools: Vec<ToolInspection>) -> ToolsInspection {
+    let by_name = Map<str, Vec<DependencyObservation>>.new()
+    let complete = tools.len() == MANAGED_TOOLS.len
+    for tool in tools {
+        add_observation(mut by_name, tool.name, move DependencyObservation {
+            tool: "engine-cli", installed: tool.available, detected_version: tool.version.clone(),
+            minimum_version: tool.minimum_version.clone(), satisfied: tool.satisfied, error_code: tool.error_code.clone(),
+        })
+        if tool.name == "agent-ask-cli" { continue }
+        let .Some(report) = tool.dependencies else { complete = false; continue }
+        let .Some(deps) = report.dependencies else { complete = false; continue }
+        let parent_error = inspection_error(report, deps.view_of())
+        if !parent_error.is_empty() { complete = false }
+        for dep in deps {
+            let code = observation_error(dep)
+            add_observation(mut by_name, dep.name, move DependencyObservation {
+                tool: tool.name.clone(), installed: dep.installed, detected_version: dep.detected_version.clone(),
+                minimum_version: dep.minimum_version.clone(), satisfied: dep.satisfied,
+                error_code: if code.is_empty() { parent_error.clone() } else { code },
+            })
+        }
+    }
+    let keys = Vec<str>.new()
+    for name in by_name.keys_view() { keys.push(name.clone()) }
+    keys.sort()
+    let dependencies = Vec<SharedDependency>.new()
+    for key in keys {
+        let .Some(observations) = by_name.remove(key) else { continue }
+        dependencies.push(shared_dependency(key, move observations, complete))
+    }
+    ToolsInspection { tools: move tools, dependencies: move dependencies, complete }
+}
+
+priv fn tool_failure(mode: cli_command_kit.Mode, message: str) -> cli_command_kit.Response {
+    if mode == .Agent { return cli_command_kit.failure(mode, message) }
+    cli_command_kit.Response { text: "[ERROR] $message\n", code: 1 }
+}
+
+priv fn tool_command(matches: cli.Matches, domain: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let command = cli.chosen(matches, domain)
+    if matches.spec.command_name(domain) == "tools" {
+        let tools = Vec<ToolInspection>.new()
+        for name in MANAGED_TOOLS { tools.push(inspect_managed_tool(name, mode)) }
+        let report = aggregate_tools(move tools)
+        let output = if enabled(matches, command, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) }
+        return cli_command_kit.success("${escape_go_json(output)}\n")
+    }
+    let dependencies = matches.spec.command_name(command) == "dependencies"
+    let leaf = if dependencies { cli.chosen(matches, command) } else { command }
+    let name = value(matches, leaf, "tool")
+    let compact = enabled(matches, leaf, "json")
+    if tool_minimum(name).is_empty() {
+        std.sys.Stdio.write_out_no_sigpipe("null\n")?
+        return tool_failure(mode, "tool must be fetch-track, fetch-mix, tag-track, or agent-ask-cli")
+    }
+    if !dependencies {
+        let tool = inspect_managed_tool(name, mode)
+        let output = if compact { std.json.encode(tool) } else { std.json.encode_pretty(tool) }
+        return cli_command_kit.success("${escape_go_json(output)}\n")
+    }
+    if name == "agent-ask-cli" {
+        std.sys.Stdio.write_out_no_sigpipe("null\n")?
+        return tool_failure(mode, "agent-ask-cli does not expose dependency management; configure Claude Code or Codex directly")
+    }
+    let (tool, path) = inspect_tool_requirement(name, mode)
+    let (report, error) = if tool.satisfied {
+        inspect_upstream_dependencies(name, path ?? "")
+    } else { (ToolDependencies {}, tool.error.clone()) }
+    let output = if compact { std.json.encode(report) } else { std.json.encode_pretty(report) }
+    let text = "${escape_go_json(output)}\n"
+    if error.is_empty() { return cli_command_kit.success(text) }
+    std.sys.Stdio.write_out_no_sigpipe(text)?
+    tool_failure(mode, error)
+}
