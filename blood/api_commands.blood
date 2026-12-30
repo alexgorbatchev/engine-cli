@@ -147,6 +147,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
     match bound.name {
         "system.check" => return system_check(true),
+        "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
         "library.preferences.update" => {
@@ -200,7 +201,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let removed = json_integer(json_member(result, "removed_assignments")) ?? 0
             return extended_object(result, undo_coverage("restores_removed", removed, "value"))
         },
-        _ => if is_checked(bound.name) { return run_checked(library, bound)? },
+        _ => if is_checked(bound.name) { return run_checked(library, state, bound)? },
     }
     let db = open_collection(library, false)?
     match bound.name {
@@ -352,7 +353,7 @@ priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
     let answer: Result<str, ApiFailure> = try {
         if checking {
-            check_operation(library, bound)?
+            check_operation(library, config.state_path, bound)?
             return .Ok("{}")
         }
         .Ok(run_command(library, config.state_path, bound, no_backup)?)

@@ -188,6 +188,7 @@ priv fn read_tag_values(raw: str, mut values: Vec<str>, flag: str) fails { Opera
 /// A result with the history entry that can undo it.
 priv fn undoable_result(result: str, history: str, json: bool) -> str {
     if history.is_empty() { return result.clone() }
+    if json && result.starts_with("[") { return "{\"tracks\":$result,\"undo_id\":\"$history\"}" }
     if json { extended_object(result, "\"undo_id\":\"$history\"") } else { "$result${undo_hint(history)}" }
 }
 

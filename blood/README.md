@@ -59,6 +59,9 @@ just build
 | `track batch find-replace ID\|REF\|PATH...` | Reviews literal or regular-expression replacements in selected text fields. Add `--match-case` for case-sensitive matching. |
 | `track batch capitalize ID\|REF\|PATH...` | Reviews `upper`, `lower`, `title`, `smart_title` or `fix_case` casing in selected text fields, with neutral or language-specific rules. |
 | `track batch transform [ID\|REF\|PATH...] --steps JSON` | Reviews up to 16 ordered cleanup steps on named tracks, a `--playlist` or the whole `--library`. See [Batch track metadata](#batch-track-metadata). |
+| `track rm ID\|REF\|PATH...` | Removes tracks from the collection and its playlists. `--delete-file` also deletes audio that nothing else uses. See [Track files](#track-files). |
+| `track move ID\|REF\|PATH DESTINATION` | Moves or renames a track's audio file and stores its new path. |
+| `track relocate --from PREFIX --to PREFIX`, `track relocate --search-root FOLDER` | Stores new paths for audio that was moved outside this CLI. |
 | `track color list` | Lists color assignments in local track order and counts assignments whose origin is absent. |
 | `track color inspect ID\|REF\|PATH` | Reads one track color and the shared track-color revision. |
 | `track color update ID\|REF\|PATH --color '#RRGGBB' --revision HASH` | Sets a saved color. Use `--color=` to clear it. Get the revision from `track color inspect`. |
@@ -196,9 +199,9 @@ Operations take the parameter names that the target revision documents. Review o
 
 | Area | Operations |
 | --- | --- |
-| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
+| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.files`, `library.folders`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
-| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.duplicate.list` |
+| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.rm`, `track.move`, `track.relocate`, `track.duplicate.list` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.batch-update`, `track.color.reconcile` |
 | Custom tags | `tag.category.list`, `tag.category.create`, `tag.category.update`, `tag.category.move`, `tag.category.mode`, `tag.category.delete`, `tag.value.create`, `tag.value.update`, `tag.value.move`, `tag.value.merge`, `tag.value.delete`, `tag.reconcile`, `tag.playlist.list`, `tag.playlist.create`, `tag.playlist.reconcile`, `tag.playlist.delete`, `track.custom-tags.list`, `track.custom-tags.inspect`, `track.custom-tags.batch-inspect`, `track.custom-tags.update`, `track.custom-tags.batch-update` |
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
@@ -208,6 +211,8 @@ Operations take the parameter names that the target revision documents. Review o
 `track.analyze` finds the BPM, key and beat grid of up to 500 tracks from their audio and needs FFmpeg and FFprobe on PATH. `dry_run` shows what it would write. `dry_run` with `compute` also reads the audio and shows the new values. The server keeps those findings for 30 minutes under `review_id`, so a later review or the final write does not read the same audio again. `exclude` leaves out a track (`5`) or one of its analyses (`5#key`). Each track is saved as soon as it is ready and appears in a `result` event. A cancelled job keeps the tracks it saved, and one undo reverses them.
 
 `track.analysis.status` and `playlist.analysis.status` tell for each track whether a BPM, a key and a usable beat grid are saved, and whether the grid is locked. An unreadable grid counts as missing. A playlist lists its tracks in playlist order and leaves out members that name no track of the library.
+
+`library.folders` and `library.files` list the folders, and the audio or image files, below the library's folder and the home's `Music` folder. Hidden names, and links that lead out of those folders, are left out.
 
 PCM and waveform routes need FFmpeg on PATH and answer 503 without it. The server prepares up to 8 files and runs 2 decoders for them at a time. It forgets a prepared file when the file changes or after 2 minutes without a read. Up to 2 waveforms are measured at once, the newest request first. When more than 8 wait, the oldest is refused as busy.
 
@@ -227,6 +232,9 @@ Differences from the target revision:
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
 - The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved.
+- `track.rm` removes all requested tracks or none, and accepts a track named twice. The target revision keeps the removals that succeed.
+- `track.move` puts the file back when the collection refuses its new path. The target revision leaves it at the new name. `track.move` of a missing file fails with `resource_not_found`, not `operation_failed`.
+- `track.relocate` changes all paths together, also when the old and new prefixes overlap. The target revision fails when one track's new path is another's old one.
 - A failed job has no `result`, except `track.analyze`, which lists the tracks it wrote before it failed or was cancelled.
 - `track.analyze` and `library.verify` report the progress of each track or playlist. Other jobs report only `queued`, `phase_start` and their final event. No job reports the steps of its safety copy.
 - A request for several byte ranges gets the whole file, and `bytes=-0` gets 416. A range over 4 MiB and a file over 256 MiB are sent without `Content-Length`. Media types come from a fixed list instead of the system's.
@@ -270,7 +278,29 @@ An undo restores only the rows and fields the operation changed and keeps unrela
 
 A write that was interrupted, for example by a power loss, leaves an entry without a result. Every other write then stops with `history_recovery_required`. Review the interrupted entry with `--dry-run` and recover it with `library undo ID --force`.
 
-Some entries of the released CLI can only be undone there: moved libraries, moved audio files, embedded tags, and changes to the intake queue or to files outside the library.
+An entry of a file move names the old and the new path and holds no copy of the audio. Its undo moves the file back and stops if the file changed or if another file has its old name. An entry of a deletion holds a copy of the audio, so it takes as much space as the file.
+
+Some entries of the released CLI can only be undone there: moved libraries, embedded tags, and changes to the intake queue.
+
+## Track files
+
+`track rm` leaves audio in place unless you add `--delete-file`. It then deletes a file only if no remaining track and no other known library uses it, also not through a link. The result tells what happened to each file:
+
+| Result | Meaning |
+| --- | --- |
+| `deleted` | The file is gone. Undo brings it back. |
+| `shared` | Another track or library uses the file, so it stays. |
+| `unverified` | A known library or a stored path could not be read, so the file stays. |
+| `missing` | There was no file. |
+| `not_deleted` | The file changed during the removal, is not a regular file or could not be saved for undo, so it stays. |
+
+The custom tags, color, cues and beat grid of a removed track go with it. Undo restores them.
+
+`track move` puts the file into `DESTINATION` if that is a folder or ends with `/`, and otherwise gives the file that name. It creates missing folders. A new name on another drive gets a checked copy before the old file is removed. If a file already has the new name, a move without a review replaces it and keeps it for undo. A reviewed move refuses it, and also refuses a file that another known library uses.
+
+`track relocate --from OLD --to NEW` replaces a path prefix and accepts Windows and Unix paths on either side. `--search-root FOLDER` looks for files that are missing at their stored path, by name and size. Limit both with `--tracks`. A review marks new paths without a file (`not_found`) or with a file of another size (`size_differs`), and applying that review skips them unless you add `--include TRACK`. A search that finds several files which fit equally well marks the track `ambiguous` and always skips it. `--exclude TRACK` leaves out a track. Without a review, a prefix is replaced for every matching track.
+
+Review any of the three with `--dry-run` and apply exactly that review with `--plan-token TOKEN`. The target revision offers these reviews, and searching a folder, only in its API. It can leave the beat grid and cues of a removed track in the performance database, and it cannot undo a change of only upper and lower case in a file name.
 
 ## Track colors
 
@@ -356,4 +386,4 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `migrate` | `export`, `import` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |
-| `track` | `add`, `artwork embed`, `artwork normalize`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `move`, `relocate`, `rm`, `suggest`, `tags update`, `upgrade` |
+| `track` | `add`, `artwork embed`, `artwork normalize`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `suggest`, `tags update`, `upgrade` |

@@ -12,6 +12,12 @@ priv fn entry_json(library: str, entry: HistoryEntry, undone_by: str = "") -> st
     shown.library = library.clone()
     shown.before = located_snapshot(library, entry.before)
     if entry.after is .Some(after) { shown.after = .Some(located_snapshot(library, after)) }
+    let moves = entry_moves(entry) ?? []
+    for index in 0..moves.len() {
+        moves[index].from = located_path(library, moves[index].from)
+        moves[index].to = located_path(library, moves[index].to)
+    }
+    if !moves.is_empty() { shown.moves = std.json.encode(moves) }
     let encoded = escape_go_json(std.json.encode(shown))
     if undone_by.is_empty() { encoded } else { extended_object(encoded, "\"undone_by\":\"$undone_by\"") }
 }
@@ -112,10 +118,12 @@ priv fn review_json(review: UndoReview) -> str {
     for conflict in review.conflicts { conflicts.push(conflict_json(conflict)) }
     let files = Vec<str>.new()
     for file in review.files { files.push("{\"path\":${api_string(file.0)},\"action\":\"${file.1}\"}") }
+    let moves = Vec<str>.new()
+    for (from, to) in review.moves { moves.push("{\"from\":${api_string(from)},\"to\":${api_string(to)}}") }
     let stores = Vec<str>.new()
     for name in review.stores { stores.push(api_string(name)) }
     let wide = if review.database_wide { "\"database_wide\":true," } else { "" }
-    "{\"scope\":\"${review.scope}\",\"records\":[${std.text.join(records, ",")}],\"changes\":[${std.text.join(changes, ",")}],\"conflicts\":[${std.text.join(conflicts, ",")}],\"removes\":${counts_json(review.removes)},\"restores\":${counts_json(review.restores)},\"updates\":${counts_json(review.updates)},\"files\":[${std.text.join(files, ",")}],\"moves\":[],\"stores\":[${std.text.join(stores, ",")}],${wide}\"blocked\":${review.blocked},\"coverage\":{\"redo\":true,\"changes\":${review.changes.len() + review.files.len()}},\"plan_token\":\"${review.plan_token}\"}"
+    "{\"scope\":\"${review.scope}\",\"records\":[${std.text.join(records, ",")}],\"changes\":[${std.text.join(changes, ",")}],\"conflicts\":[${std.text.join(conflicts, ",")}],\"removes\":${counts_json(review.removes)},\"restores\":${counts_json(review.restores)},\"updates\":${counts_json(review.updates)},\"files\":[${std.text.join(files, ",")}],\"moves\":[${std.text.join(moves, ",")}],\"stores\":[${std.text.join(stores, ",")}],${wide}\"blocked\":${review.blocked},\"coverage\":{\"redo\":true,\"changes\":${review.changes.len() + review.files.len() + review.moves.len()}},\"plan_token\":\"${review.plan_token}\"}"
 }
 
 /// A review as compact lines.
@@ -131,6 +139,7 @@ priv fn review_text(review: UndoReview) -> str {
         lines.push("change: ${change.entity} action: ${change.action} title: ${std.json.encode(change.title)} fields: ${std.text.join(names, ",")}")
     }
     for file in review.files { lines.push("file: ${std.text.escape_term_hazards(file.0)} action: ${file.1}") }
+    for (from, to) in review.moves { lines.push("move: ${std.text.escape_term_hazards(from)} to: ${std.text.escape_term_hazards(to)}") }
     for conflict in review.conflicts {
         let later = if conflict.later is .Some(entry) { entry.id.clone() } else { "" }
         lines.push("conflict: ${conflict.entity} kind: ${conflict.kind} title: ${std.json.encode(conflict.title)} later: $later blocking: ${conflict.blocking}")

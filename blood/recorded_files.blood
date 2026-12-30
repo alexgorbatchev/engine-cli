@@ -1,0 +1,177 @@
+namespace engine_cli
+
+/// A file an operation moved. An entry keeps its paths and content hash, not a
+/// copy of it.
+@derive(std.Json)
+priv struct FileMove {
+    from: str
+    to: str
+    state: SavedFile = SavedFile {}
+    done: bool = false
+}
+
+priv fn entry_moves(entry: HistoryEntry) -> Vec<FileMove> fails { std.json.Bad } {
+    if entry.moves is "" | "null" { return [] }
+    std.json.decode<Vec<FileMove>>(entry.moves)?
+}
+
+/// The open history entry of the running write. The entry names every file
+/// before the write touches it, so an interrupted write can be recovered.
+priv struct Recording { library: str, history: str, entry: HistoryEntry }
+
+/// Finds the entry `record_write` opened around the running operation.
+priv fn open_recording(folder: str) -> Recording needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let library = std.sys.Fs.resolve(folder)?
+    if storage(library, "history", false)? is .Some(history) {
+        for entry in history_entries(history)? {
+            if entry.after.is_none() { return Recording { library: move library, history: move history, entry: entry.clone() } }
+        }
+    }
+    fail OperationError { message: "This change has no open history entry." }
+}
+
+/// A file's name in an entry: relative below the library, which can move, and
+/// absolute elsewhere.
+priv fn recorded_name(library: str, path: str) -> str { portable_path(path, "$library/") }
+
+/// Resolves the folder of a file but not the file itself, which may be a link.
+priv fn resolved_entry(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { std.NotFound {} => fail std.sys.io(.NotFound, path) }
+    std.path.join(std.sys.Fs.resolve(parent)?, discovery_name(path))
+}
+
+/// Saves a file, or that there is none, before the write replaces or removes it.
+priv fn preserve_file(mut open: Recording, name: str, signals: std.sys.SignalWatcher) -> SavedFile
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    if open.entry.before.files.get_cloned(name) is .Some(saved) { return move saved }
+    let objects = std.path.join(open.history, "objects")
+    let _ = real_directory(objects, true)?
+    let saved = save_file(located_path(open.library, name), objects, std.path.join(objects, "pending-${open.entry.id}"), signals)?
+    let kept = open.entry.clone()
+    kept.before.files.insert(name.clone(), saved.clone())
+    write_history_entry(open.history, kept)?
+    open.entry = move kept
+    move saved
+}
+
+/// Moves a file and records it. Whatever holds the new name is saved first.
+priv fn move_recorded(mut open: Recording, from: str, to: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let moves = entry_moves(open.entry)?
+    for earlier in moves {
+        if from == earlier.from || from == earlier.to || to == earlier.from || to == earlier.to {
+            fail OperationError { message: "This operation moves the same path twice. Undo the first move before continuing." }
+        }
+    }
+    let (source, target) = (located_path(open.library, from), located_path(open.library, to))
+    let state = file_state(source, signals)?
+    if state.hash.is_empty() { fail std.sys.io(.NotFound, source) }
+    // A name in another case covers nothing but the file itself.
+    if !same_entry(source, target) { let _ = preserve_file(mut open, to, signals)? }
+    moves.push(FileMove { from: from.clone(), to: to.clone(), state: state.clone() })
+    open.entry.moves = std.json.encode(moves)
+    write_history_entry(open.history, open.entry)?
+    move_file(source, target, state, open.entry.id, signals)?
+    moves[moves.len() - 1].done = true
+    open.entry.moves = std.json.encode(moves)
+    write_history_entry(open.history, open.entry)?
+}
+
+/// Takes back the only move of a write that could not finish.
+priv fn revert_move(mut open: Recording, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let moves = entry_moves(open.entry)?
+    if moves.len() != 1 { return }
+    let (source, target) = (located_path(open.library, moves[0].from), located_path(open.library, moves[0].to))
+    move_file(target, source, moves[0].state, open.entry.id, signals)?
+    let covered = open.entry.before.files.get_cloned(moves[0].to) ?? SavedFile {}
+    if !covered.hash.is_empty() { restore_file(open.library, open.history, moves[0].to, covered, true, open.entry.id, signals)? }
+    open.entry.moves = ""
+    write_history_entry(open.history, open.entry)?
+}
+
+/// `EXDEV`: the new name is on another drive.
+priv const OTHER_DRIVE: i32 = 18
+
+/// Unfinished copies carry the ID of the entry that makes them.
+priv const MOVE_COPY: str = ".engine-cli-move-"
+priv const UNDO_COPY: str = ".engine-cli-undo-"
+
+/// Deletes the unfinished copies an interrupted operation left beside its
+/// files. Its recovery does not depend on them.
+priv fn clear_unfinished_copies(library: str, entry: HistoryEntry) needs { std.sys.Fs } fails { std.json.Bad } {
+    let names = entry.before.files.keys()
+    for moved in entry_moves(entry)? { names.push(moved.to.clone()) }
+    for name in names {
+        let parent = std.path.parent(located_path(library, name)) catch { std.NotFound {} => continue }
+        for kind in [MOVE_COPY.clone(), UNDO_COPY.clone()] {
+// A drive that is gone keeps its copy.
+            let _ = remove_copy(std.path.join(parent, "$kind${entry.id}"))
+        }
+    }
+}
+
+/// Deletes a file if it is there. A drive that is gone keeps its copy.
+priv fn remove_copy(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !(stat_if_present(path)? is .Some(info) && info.kind == .File) { return false }
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Gives a file a new name, or copies it to another drive and then removes it.
+priv fn move_file(source: str, target: str, state: SavedFile, id: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    try { std.sys.Fs.rename(source, target)? } catch {
+        std.sys.IoError { kind: .Other { code }, path } => {
+            if code != OTHER_DRIVE { fail std.sys.io(.Other { code }, path) }
+            copy_to_drive(source, target, state, id, signals)?
+        },
+        error => fail error,
+    }
+    for path in [target.clone(), source.clone()] {
+        let parent = std.path.parent(path) catch { std.NotFound {} => continue }
+        sync_directory(parent)?
+    }
+}
+
+priv fn copy_to_drive(source: str, target: str, state: SavedFile, id: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let parent = std.path.parent(target) catch { std.NotFound {} => fail std.sys.io(.NotFound, target) }
+    let scratch = std.path.join(parent, "$MOVE_COPY$id")
+    let _ = std.sys.Fs.copy_file_with(source, scratch, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    defer {
+        if stat_if_present(scratch)?.is_some() { std.sys.Fs.remove(scratch)? }
+    }
+    // Drives without permissions keep only the content.
+    if file_state(scratch, signals)?.hash != state.hash || file_state(source, signals)?.hash != state.hash {
+        fail OperationError { message: "File changed while moving it: $source" }
+    }
+    let copied = std.sys.Fs.open(scratch, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move copied)
+    std.sys.Fs.sync(copied, .Stable)?
+    std.sys.Fs.rename(scratch, target)?
+    sync_directory(parent)?
+    std.sys.Fs.remove(source)?
+}
+
+/// Puts a recorded file back as it was, or removes it if there was none.
+priv fn restore_file(library: str, history: str, name: str, wanted: SavedFile, absent: bool, id: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let file = library_file(library, name, !wanted.hash.is_empty())?
+    let parent = std.path.parent(file) catch { std.NotFound { .. } => fail std.sys.io(.NotFound, file) }
+    if wanted.hash.is_empty() { std.sys.Fs.remove(file)? } else {
+        restore_staging_file(file, std.path.join(std.path.join(history, "objects"), wanted.hash), wanted, absent,
+            std.path.join(parent, "$UNDO_COPY$id"), signals)?
+    }
+    if name.starts_with("/") { return sync_directory(parent)? }
+    // An undo can bring back whole directories. Persist every new name.
+    let folder = library.clone()
+    sync_directory(folder)?
+    let parts = name.split("/")
+    for part in parts[..parts.len() - 1] {
+        folder = std.path.join(folder, part)
+        sync_directory(folder)?
+    }
+}

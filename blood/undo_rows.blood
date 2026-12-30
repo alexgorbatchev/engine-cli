@@ -27,6 +27,8 @@ priv struct UndoConflict {
     recorded: str = ""
     wide: bool = false
     file: str = ""
+    /// The file is one the record moved.
+    moved: bool = false
     table: Option<StoredTable> = .None
     key: Vec<str> = []
     written: Vec<str> = []

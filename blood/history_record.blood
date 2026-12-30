@@ -26,7 +26,7 @@ priv struct RecordedWrite {
 /// Whether an operation's writes run inside a history entry of the whole
 /// collection. The others keep their own entries or change no library.
 priv fn records_collection(operation: str) -> bool {
-    edits_tags(operation) || is_text_edit(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
+    edits_tags(operation) || is_text_edit(operation) || is_file_edit(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
         | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import"
         | "track.update" | "track.batch.update" | "track.analyze"
         | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.batch-update" | "track.color.reconcile"
@@ -97,6 +97,8 @@ priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Re
     defer std.sys.Signals.close(move quiet)?
     // The entry of a write that stopped halfway stays open for its recovery.
     let halfway = outcome is .Err(reason) && reason.code == HALFWAY
+    // The write may have named files it moved or removed.
+    entry = read_history_entry(std.path.join(history, "${entry.id}.json"))?
     let kept = halfway || finish_entry(library, history, mut entry, outcome, quiet)?
     let receipt = remove_writer_receipts(library, receipts)?
     release_publication_lock(mut publisher)?
@@ -141,10 +143,10 @@ priv fn finish_entry(library: str, history: str, mut entry: HistoryEntry, outcom
     let after = HistorySnapshot {}
     if entry.scope == "collection" { after.databases = capture_databases(library, entry.id, "after", signals, entry.before.databases)? }
     for relative in entry.before.files.keys() {
-        after.files.insert(relative.clone(), file_state(std.path.join(library, relative), signals)?)
+        after.files.insert(relative.clone(), file_state(located_path(library, relative), signals)?)
     }
     let refused = outcome.is_err()
-    if (refused || forgets_unchanged(entry.operation)) && same_snapshot(entry.before, after) {
+    if (refused || forgets_unchanged(entry.operation)) && same_snapshot(entry.before, after) && entry_moves(entry)?.is_empty() {
         discard_entry(history, entry.id)?
         return false
     }

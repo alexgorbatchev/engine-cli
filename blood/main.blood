@@ -180,6 +180,7 @@ priv fn commands() -> Commands {
     option(mut tree, inspect_media, "staging-id", "", "Select a staged item")
     repeat_option(mut tree, inspect_media, "staging-ids", "Select staged items; repeat or separate with commas")
     flag(mut tree, inspect_media, "json", "Print compact structured results")
+    file_edit_subcommands(mut tree, track)
     let color = subcommand(mut tree, track, "color", "Inspect and edit library-local track colors")
     let _ = cli.default_sub(mut tree.spec, color, "")
     let list_colors = subcommand(mut tree, color, "list", "List assigned track colors and current revision")

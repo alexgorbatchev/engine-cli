@@ -54,6 +54,7 @@ priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_ba
         recovered.state = "recovered"
         write_history_entry(history, recovered)?
         clear_interrupted_receipts(library)?
+        clear_unfinished_copies(library, selected[0])?
     }
     release_publication_lock(mut publisher)?
     move entry
@@ -82,7 +83,16 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
     let objects = std.path.join(session.history, "objects")
     let _ = real_directory(objects, true)?
     let stale = OperationError { message: "undo_plan_stale: the library changed while this undo was prepared; review it again" }
+    let taken = Set<str>.new()
+    for moved in plan.moves {
+        for name in [moved.from.clone(), moved.to.clone()] {
+            if file_state(library_file(session.library, name, false)?, signals)? != (plan.expected_files.get_cloned(name) ?? SavedFile {}) { fail stale }
+        }
+        let _ = taken.insert(moved.from.clone())
+    }
     for path in plan.files.keys() {
+        // The move takes this file away before anything returns to its name.
+        if taken.contains(path) { continue }
         let saved = save_file(library_file(session.library, path, false)?, objects, std.path.join(objects, "pending-${entry.id}"), signals)?
         if saved != (plan.expected_files.get_cloned(path) ?? SavedFile {}) { fail stale }
         entry.before.files.insert(path.clone(), move saved)
@@ -97,7 +107,7 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
     }
     write_history_entry(session.history, entry)?
     let outcome: Result<str, ApiFailure> = try {
-        restore_files(session, plan, entry, signals)?
+        restore_files(session, plan, mut entry, signals)?
         restore_databases(session, plan)?
         .Ok("")
     } catch {
@@ -118,29 +128,34 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
     }
 }
 
-priv fn restore_files(session: UndoSession, plan: UndoPlan, entry: HistoryEntry, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+/// Puts files back in three steps: what a moved file covered at its old name,
+/// the moved files themselves, then the rest.
+priv fn restore_files(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntry, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     let paths = plan.files.keys()
     paths.sort()
-    for path in paths {
-        let wanted = plan.files.get_cloned(path) ?? SavedFile {}
-        let existing = entry.before.files.get_cloned(path) ?? SavedFile {}
-        if wanted == existing { continue }
-        let file = library_file(session.library, path, !wanted.hash.is_empty())?
-        let parent = std.path.parent(file) catch { std.NotFound { .. } => fail std.sys.io(.NotFound, file) }
-        if wanted.hash.is_empty() { std.sys.Fs.remove(file)? } else {
-            restore_staging_file(file, std.path.join(std.path.join(session.history, "objects"), wanted.hash), wanted, existing.hash.is_empty(),
-                std.path.join(parent, ".engine-cli-undo-${entry.id}"), signals)?
+    let targets = Set<str>.new()
+    for moved in plan.moves { let _ = targets.insert(moved.to.clone()) }
+    for path in paths { if targets.contains(path) { restore_planned(session, plan, entry, path, signals)? } }
+    if !plan.moves.is_empty() {
+        let open = Recording { library: session.library.clone(), history: session.history.clone(), entry: entry.clone() }
+        for moved in plan.moves {
+            let _ = library_file(session.library, moved.to, true)?
+            move_recorded(mut open, moved.from, moved.to, signals)?
+            if plan.files.contains(moved.from) { open.entry.before.files.insert(moved.from.clone(), SavedFile {}) }
         }
-        // An undo can bring back whole directories. Persist every new name.
-        let folder = session.library.clone()
-        sync_directory(folder)?
-        let parts = path.split("/")
-        for part in parts[..parts.len() - 1] {
-            folder = std.path.join(folder, part)
-            sync_directory(folder)?
-        }
+        write_history_entry(session.history, open.entry)?
+        entry = open.entry.clone()
     }
+    for path in paths { if !targets.contains(path) { restore_planned(session, plan, entry, path, signals)? } }
+}
+
+priv fn restore_planned(session: UndoSession, plan: UndoPlan, entry: HistoryEntry, path: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let wanted = plan.files.get_cloned(path) ?? SavedFile {}
+    let existing = entry.before.files.get_cloned(path) ?? SavedFile {}
+    if wanted == existing { return }
+    restore_file(session.library, session.history, path, wanted, existing.hash.is_empty(), entry.id, signals)?
 }
 
 priv fn restore_databases(session: UndoSession, plan: UndoPlan)

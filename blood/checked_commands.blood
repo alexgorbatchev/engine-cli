@@ -3,25 +3,76 @@ namespace engine_cli
 /// Operations whose requests are checked in full before a write takes a backup
 /// or opens a history entry. The CLI and the HTTP API share them.
 priv fn is_checked(operation: str) -> bool {
-    is_tag_operation(operation) || is_text_edit(operation) || operation == "track.color.batch-update"
+    is_tag_operation(operation) || is_text_edit(operation) || is_file_edit(operation) || operation == "track.color.batch-update"
 }
 
+/// Operations that remove tracks or change where their files are.
+priv fn is_file_edit(operation: str) -> bool { operation is "track.rm" | "track.move" | "track.relocate" }
+
 /// Refuses a write before anything is saved for it.
-priv fn check_operation(library: str, bound: BoundOperation)
-    needs { Store, std.sys.Fs }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn check_operation(library: str, state: str, bound: BoundOperation)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, Progress }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if is_tag_operation(bound.name) { return check_tag_operation(library, bound)? }
     let db = open_collection(library, false)?
+    match bound.name {
+        "track.rm" => {
+            let _ = reviewed_removal(db, library, state, bound)?
+            return
+        },
+        "track.move" => {
+            let _ = reviewed_move(db, library, state, bound)?
+            return
+        },
+        "track.relocate" => {
+            let _ = reviewed_relocation(db, library, bound)?
+            return
+        },
+        _ => (),
+    }
     if is_text_edit(bound.name) { let _ = reviewed_text_plan(db, library, text_edit(bound)?, text_parameter(bound, "plan_token"))? }
     else { let _ = reviewed_color_batch(db, library, bound)? }
 }
 
-priv fn run_checked(library: str, bound: BoundOperation) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+priv fn run_checked(library: str, state: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if is_tag_operation(bound.name) { return run_tag_operation(library, bound)? }
     if is_text_edit(bound.name) { return run_text_edit(library, bound)? }
+    if is_file_edit(bound.name) { return run_file_edit(library, state, bound, .None)? }
     run_color_batch(library, bound)?
+}
+
+/// Reviews or applies one of the file edits. A terminal mode asks for text.
+priv fn run_file_edit(library: str, state: str, bound: BoundOperation, text: Option<cli_command_kit.Mode>) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    match bound.name {
+        "track.rm" => {
+            if bound.preview {
+                let review = removal_review_json(plan_track_removal(db, library, state, bound)?)
+                return if text.is_none() { move review } else { labelled(review, [("Files to delete", "file_count"), ("Bytes", "total_bytes"), ("Plan token", "plan_token")]) }
+            }
+            let removals = remove_tracks(db, library, state, bound)?
+            if text is .Some(mode) { removals_text(removals, mode) } else { removals_json(removals) }
+        },
+        "track.move" => {
+            if bound.preview {
+                let review = move_review_json(plan_move(db, library, state, bound, true)?)
+                return if text.is_none() { move review } else {
+                    labelled(review, [("Track", "track_id"), ("From", "source"), ("To", "target"), ("Conflicts", "conflicts"), ("Shared with", "shared_with"),
+                        ("Unavailable", "unavailable"), ("Can apply", "can_apply"), ("Plan token", "plan_token")])
+                }
+            }
+            let moved = move_track(db, library, state, bound)?
+            if text is .Some(mode) { moved_text(moved, mode) } else { moved_json(moved) }
+        },
+        _ => {
+            let result = if bound.preview { relocation_review_json(plan_relocation(db, library, bound)?) } else { relocate_tracks(db, library, bound)? }
+            if text is .Some(mode) { relocated_text(result, bound, mode) } else { move result }
+        },
+    }
 }
 
 priv fn checked_command(library: str, matches: cli.Matches, mode: cli_command_kit.Mode) -> str
@@ -29,11 +80,15 @@ priv fn checked_command(library: str, matches: cli.Matches, mode: cli_command_ki
     fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let (_, command) = selected_operation(matches)
     let bound = command_request(matches)?
-    let result = run_checked(library, bound)?
-    if enabled(matches, command, "json") { return move result }
-    if is_tag_operation(bound.name) { return tag_text(bound.name, result) }
-    if is_text_edit(bound.name) { return text_edit_text(result, bound.preview, mode) }
-    color_batch_text(result)
+    let json = enabled(matches, command, "json")
+    provide { QuietProgress } {
+        if is_file_edit(bound.name) && !json { return run_file_edit(library, value(matches, command, "state-db"), bound, .Some(mode))? }
+        let result = run_checked(library, value(matches, command, "state-db"), bound)?
+        if json { return move result }
+        if is_tag_operation(bound.name) { return tag_text(bound.name, result) }
+        if is_text_edit(bound.name) { return text_edit_text(result, bound.preview, mode) }
+        color_batch_text(result)
+    }
 }
 
 /// The option or argument that gives a parameter its value.
@@ -41,18 +96,19 @@ priv fn command_argument(operation: str, parameter: str) -> str {
     match parameter {
         "identifiers" => "tracks",
         "playlist_id" => "playlist",
+        "identifier" => "track",
         _ => std.text.replace(parameter, "_", "-"),
     }
 }
 
 /// The request a command line makes, checked like one over HTTP.
-priv fn command_request(matches: cli.Matches) -> BoundOperation fails { OperationError } {
+priv fn command_request(matches: cli.Matches) -> BoundOperation needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let (operation, command) = selected_operation(matches)
     let .Some(spec) = operation_specs().get_cloned(operation) else { fail OperationError { message: "Choose a command with --help" } }
     let members = Vec<str>.new()
     for name in spec.parameters.keys_view() {
         // The pin offers these only over HTTP.
-        if name == "with_track_changes" || (name == "exclude" && operation != "track.batch.transform") { continue }
+        if name == "with_track_changes" || (name == "exclude" && !(operation is "track.batch.transform" | "track.relocate")) { continue }
         let argument = command_argument(operation, name)
         let kind = spec.parameters.get_cloned(name) ?? ""
         if kind == "bool" {
@@ -62,8 +118,10 @@ priv fn command_request(matches: cli.Matches) -> BoundOperation fails { Operatio
         let given = cli.texts(matches, command, argument)
         let .Some(first) = given.get_cloned(0) else { continue }
         let encoded = match kind {
+            // A path on a command line starts at the shell's folder.
+            "string" if operation == "track.move" && name == "destination" => std.json.encode(shell_path(first)?),
             "string" | "*string" => std.json.encode(first),
-            "[]string" => std.json.encode(if name == "identifiers" { given } else { tag_flag_values(given, argument)? }),
+            "[]string" => std.json.encode(if argument == "tracks" && (name == "identifiers" || operation == "track.rm") { given } else { tag_flag_values(given, argument)? }),
             "int64" => {
                 if json_integer(first).is_none() { fail OperationError { message: "--$argument must be an integer" } }
                 first.clone()
@@ -80,5 +138,36 @@ priv fn command_request(matches: cli.Matches) -> BoundOperation fails { Operatio
     }
     try { bind_operation(spec, "{${std.text.join(members, ",")}}")? } catch {
         ApiFailure { code, message, .. } => fail OperationError { message: if code == "invalid_parameters" { message.clone() } else { "$code: $message" } },
+    }
+}
+
+/// An absolute path that keeps the final separator, which names a folder.
+priv fn shell_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || path.starts_with("/") { return path.clone() }
+    let absolute = discovery_absolute(path)?
+    if path.ends_with("/") { "$absolute/" } else { move absolute }
+}
+
+/// The commands that remove tracks or change where their files are.
+priv fn file_edit_subcommands(mut tree: Commands, track: cli.CmdId) {
+    let state = "Library preferences database naming the other known libraries (default: XDG state directory)"
+    let remove = subcommand(mut tree, track, "rm", "Remove tracks from the collection and all playlists")
+    operands(mut tree, remove, "tracks", "ID|REF|PATH", .Many)
+    flag(mut tree, remove, "delete-file", "Also delete each audio file that no remaining track or known library uses")
+    let move_file = subcommand(mut tree, track, "move", "Move an audio file on disk and update its collection path")
+    operands(mut tree, move_file, "track", "ID|REF|PATH", .One)
+    operands(mut tree, move_file, "destination", "DEST-PATH", .One)
+    for leaf in [remove, move_file] { option(mut tree, leaf, "state-db", "", state) }
+    let relocate = subcommand(mut tree, track, "relocate", "Replace a folder prefix in stored audio paths without moving files")
+    option(mut tree, relocate, "from", "", "Old directory prefix to replace")
+    option(mut tree, relocate, "to", "", "New directory prefix")
+    option(mut tree, relocate, "search-root", "", "Find missing files by name below this folder instead")
+    repeat_option(mut tree, relocate, "tracks", "Only these tracks; repeat or separate with commas")
+    repeat_option(mut tree, relocate, "exclude", "Leave out these reviewed tracks")
+    repeat_option(mut tree, relocate, "include", "Relocate these tracks although their new file is missing or has another size")
+    for leaf in [remove, move_file, relocate] {
+        flag(mut tree, leaf, "dry-run", "Review the change without writing")
+        option(mut tree, leaf, "plan-token", "", "Apply only the exact reviewed change")
+        flag(mut tree, leaf, "json", "Print structured results")
     }
 }

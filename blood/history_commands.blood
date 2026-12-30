@@ -22,7 +22,7 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     if !records_collection(operation) || enabled(matches, command, "dry-run") { return run(matches, mode)? }
     let library = library_path(matches)?
     let checked = is_checked(operation)
-    if checked { check_operation(library, command_request(matches)?)? }
+    if checked { provide { QuietProgress } { check_operation(library, value(matches, command, "state-db"), command_request(matches)?)? } }
     let refusal = ""
     let write = record_write(library, WriteOrigin { operation: operation.clone(), no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
         let message = try { return .Ok(run(matches, mode, true)?) } catch {

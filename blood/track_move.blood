@@ -1,0 +1,156 @@
+namespace engine_cli
+
+/// Where one track's file is and where it goes, with every reason it cannot
+/// move now.
+priv struct MovePlan {
+    track: AudioTrack
+    source: str
+    target: str
+    /// The new path as the collection stores it.
+    stored: str
+    conflicts: Vec<str>
+    shared_with: Vec<str>
+    unavailable: Vec<str>
+    token: str
+}
+
+/// Where a move puts a file: inside a folder that exists or is written with a
+/// final separator, and otherwise at the destination itself.
+priv fn move_target(library: str, source: str, destination: str) -> str needs { std.sys.Fs } {
+    let folder = destination.ends_with("/") || destination.ends_with("\\")
+    let path = located_path(library, destination)
+    let existing = followed_file(path)
+    if folder || (existing is .Some(info) && info.kind == .Dir) { return std.path.normalize(std.path.join(path, discovery_name(source))) }
+    std.path.normalize(path)
+}
+
+/// Reviews a move. `checked` also asks the other known libraries for the file.
+priv fn plan_move(db: Database, library: str, state: str, bound: BoundOperation, checked: bool) -> MovePlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let destination = text_parameter(bound, "destination")
+    if destination.trim().is_empty() { fail OperationError { message: "destination path cannot be empty" } }
+    let named = named_audio_tracks(db, library, audio_tracks(db)?, [text_parameter(bound, "identifier")].to_vec(), if checked { "not_found: " } else { "" })?
+    let track = named[0].clone()
+    let source = stored_audio(library, track.path)
+    let target = move_target(library, source, destination)
+    let plan = MovePlan { source: source.clone(), stored: stored_name(library, target), target: target.clone(), track: track.clone(),
+        conflicts: [], shared_with: [], unavailable: [], token: "" }
+    let current = try { Option<std.sys.Stat>.Some(discovery_stat(source)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+    if current.is_none() { plan.conflicts.push("move_source_missing") }
+    if source == target { plan.conflicts.push("move_unchanged") } else {
+        let other = try { Option<std.sys.Stat>.Some(discovery_stat(target)?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            error => fail error,
+        }
+        // Another spelling of the file's own name is a rename.
+        if other.is_some() && !same_entry(source, target) { plan.conflicts.push("move_target_exists") }
+    }
+    let observed = if current is .Some(info) { "${info.len}:${info.modified.ns}" } else { "" }
+    if checked && current.is_some() {
+        let peers = peer_audio(library, state)?
+        let real = settled_path(source)
+        for name in peers.libraries.keys_view() {
+            for path in peers.libraries.get_cloned(name) ?? [] {
+                if settled_path(path) == real {
+                    plan.shared_with.push(name.clone())
+                    break
+                }
+            }
+        }
+        plan.unavailable = peers.unavailable.clone()
+        if !plan.shared_with.is_empty() { plan.conflicts.push("move_shared_file") }
+        if !plan.unavailable.is_empty() { plan.conflicts.push("move_shared_unknown") }
+    }
+    plan.token = sha256_hex(std.json.encode(["move.v1", move_plan_members(plan), move observed].to_vec()))
+    move plan
+}
+
+priv fn move_plan_members(plan: MovePlan) -> str {
+    let parts = ["\"track_id\":${plan.track.id}"].to_vec()
+    push_text(mut parts, "title", plan.track.title)
+    for (name, text) in [("from", plan.track.path.clone()), ("to", plan.stored.clone()), ("source", plan.source.clone()), ("target", plan.target.clone())] { parts.push("\"$name\":${api_string(text)}") }
+    for (name, list) in [("conflicts", plan.conflicts.clone()), ("shared_with", plan.shared_with.clone()), ("unavailable", plan.unavailable.clone())] { parts.push("\"$name\":${api_string_list(list)}") }
+    parts.push("\"can_apply\":${plan.conflicts.is_empty()}")
+    std.text.join(parts, ",")
+}
+
+priv fn move_review_json(plan: MovePlan) -> str {
+    "{${move_plan_members(plan)},\"plan_token\":\"${plan.token}\",\"undo_coverage\":${undo_effects([("moves_files_back", 1, "file"), ("restores_values", 1, "path")])}}"
+}
+
+/// The plan of a write. A reviewed one must be unchanged and free of
+/// conflicts; without a review the file moves at once.
+priv fn reviewed_move(db: Database, library: str, state: str, bound: BoundOperation) -> MovePlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let token = text_parameter(bound, "plan_token")
+    let plan = plan_move(db, library, state, bound, !token.is_empty())?
+    if token.is_empty() {
+        if plan.conflicts.contains("move_source_missing") { fail std.sys.io(.NotFound, plan.source) }
+        return move plan
+    }
+    if token != plan.token { fail move_stale() }
+    if !plan.conflicts.is_empty() {
+        fail OperationError { message: "${plan.conflicts[0]}: the reviewed move cannot apply: ${std.text.join(plan.conflicts, ", ")}" }
+    }
+    move plan
+}
+
+priv fn move_stale() -> OperationError {
+    OperationError { message: "move_plan_stale: the track or its files changed since the move was reviewed" }
+}
+
+/// Moves the file, then stores its new path. A path that cannot be stored puts
+/// the file back.
+priv fn move_track(db: Database, library: str, state: str, bound: BoundOperation) -> MovePlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = reviewed_move(db, library, state, bound)?
+    require_desktop_closed(DesktopProbe.status())?
+    let parent = std.path.parent(plan.target) catch { std.NotFound {} => fail std.sys.io(.NotFound, plan.target) }
+    std.sys.Fs.make_dir_all(parent)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(library)?
+    if plan.source != plan.target {
+        move_recorded(mut open, recorded_name(open.library, resolved_entry(plan.source)?), recorded_name(open.library, resolved_entry(plan.target)?), signals)?
+    }
+    let track = plan.track.clone()
+    let bytes = discovery_stat(plan.target)?.len
+    let sql = "CREATE TEMP TABLE blood_move_check(ok INTEGER NOT NULL CHECK(ok=1));
+        UPDATE Track SET path=${engine_library.sql_text(plan.stored)},filename=${engine_library.sql_text(discovery_name(plan.target))},fileBytes=$bytes,
+            lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${track.id} AND path=${engine_library.sql_text(track.path)};
+        INSERT INTO temp.blood_move_check VALUES (changes()=1);"
+    let refused = try {
+        transaction(open_collection(library, true)?, sql)?
+        ""
+    } catch {
+        engine_library.Error.Sqlite { message } => message.clone(),
+        engine_library.Error.Invalid { message } => message.clone(),
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+        error => fail error,
+    }
+    if refused.is_empty() { return move plan }
+    // The caller may already be stopping. The file still goes back.
+    let quiet = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move quiet)?
+    try { revert_move(mut open, quiet)? } catch {
+        OperationError { .. } | PublicationWaitCancelled {} | std.sys.IoError { .. } | std.json.Bad { .. } =>
+            fail OperationError { message: "$HALFWAY: the file moved to ${plan.target} but its new path was not stored: $refused" },
+    }
+    if edit_refused(refused) { fail move_stale() }
+    fail engine_library.Error.Sqlite { message: move refused }
+}
+
+priv fn moved_json(plan: MovePlan) -> str { "{\"track_id\":${plan.track.id},\"path\":${api_string(plan.stored)}}" }
+
+priv fn moved_text(plan: MovePlan, mode: cli_command_kit.Mode) -> str {
+    let title = if plan.track.title.is_empty() { discovery_name(plan.target) } else { plan.track.title.clone() }
+    let path = std.text.escape_term_hazards(plan.stored)
+    if mode == .Agent { "status: ok\ntrack_id: ${plan.track.id}\ntitle: ${std.text.escape_term_hazards(title)}\nnew_path: $path" }
+    else { "[OK] Moved track ${std.json.encode(title)} [id:${plan.track.id}] to $path" }
+}

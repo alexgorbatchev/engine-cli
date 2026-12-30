@@ -28,6 +28,8 @@ priv struct UndoTarget { entry: HistoryEntry, databases: Vec<TargetDatabase>, fi
 priv struct UndoPlan {
     images: Map<str, str> = Map<str, str>.new()
     files: Map<str, SavedFile> = Map<str, SavedFile>.new()
+    /// Moved files going back, each named by where it is now.
+    moves: Vec<FileMove> = []
     expected_databases: Map<str, str> = Map<str, str>.new()
     expected_files: Map<str, SavedFile> = Map<str, SavedFile>.new()
     conflicts: Vec<UndoConflict> = []
@@ -62,7 +64,7 @@ priv fn undone_entries(entries: Vec<HistoryEntry>) -> Map<str, str> {
 }
 
 /// Resolves the records to undo, newest first.
-priv fn select_undo_entries(entries: Vec<HistoryEntry>, ids: Vec<str>) -> Vec<HistoryEntry> fails { OperationError } {
+priv fn select_undo_entries(entries: Vec<HistoryEntry>, ids: Vec<str>) -> Vec<HistoryEntry> fails { OperationError, std.json.Bad } {
     if ids.len() <= 1 { return [select_undo_entry(entries, ids.get_cloned(0) ?? "")?].to_vec() }
     let seen = Set<str>.new()
     for id in ids {
@@ -74,7 +76,11 @@ priv fn select_undo_entries(entries: Vec<HistoryEntry>, ids: Vec<str>) -> Vec<Hi
     let owners = Map<str, str>.new()
     for entry in entries {
         if !seen.contains(entry.id) { continue }
-        for path in changed_files(entry.before, entry.after ?? HistorySnapshot {}) {
+        let paths = changed_files(entry.before, entry.after ?? HistorySnapshot {})
+        for moved in entry_moves(entry)? {
+            for path in [moved.from.clone(), moved.to.clone()] { if !paths.contains(path) { paths.push(path.clone()) } }
+        }
+        for path in paths {
             if owners.get_view(path) is .Some(owner) {
                 fail undo_conflict(": operations $owner and ${entry.id} change the same file; undo them one at a time")
             }
@@ -101,16 +107,13 @@ priv fn select_undo_entry(entries: Vec<HistoryEntry>, id: str) -> HistoryEntry f
 
 /// Refuses records that hold more than this build can put back.
 priv fn require_supported_undo(entry: HistoryEntry) fails { OperationError } {
-    let what = if !entry.relocation_from.is_empty() { "moved the library" } else if !(entry.moves is "" | "[]") { "moved audio files" }
+    let what = if !entry.relocation_from.is_empty() { "moved the library" }
         else if !(entry.tagged_audio is "" | "[]") { "wrote embedded tags" } else { "" }
     if !what.is_empty() { fail OperationError { message: "operation ${entry.id} $what; undo it with the released Engine CLI" } }
     for state in [entry.before.clone(), entry.after.clone() ?? HistorySnapshot {}].to_vec() {
         for path in state.databases.keys() {
             // A restore names both even when the library never had them.
             if discovery_name(path) is "intake.db" | "watch.db" && !(state.databases.get_cloned(path) ?? SavedDatabase {}).hash.is_empty() { fail OperationError { message: "operation ${entry.id} replaced the intake queue; undo it with the released Engine CLI" } }
-        }
-        for path in state.files.keys() {
-            if path.starts_with("/") { fail OperationError { message: "operation ${entry.id} changed a file outside the library; undo it with the released Engine CLI" } }
         }
     }
 }
@@ -193,6 +196,7 @@ priv fn plan_undo(session: UndoSession, name: str, exclude: Vec<str>, later: Lat
     for index in 0..session.targets.len() {
         let target = session.targets[index].clone()
         check_publication_signal(signals)?
+        plan_moves(session, target.entry, later, review, mut plan, signals)?
         for path in target.files { plan_file(session, target.entry, path, later, mut plan, signals)? }
         for database in target.databases {
             let live = session.live.get_cloned(database.path) ?? SavedDatabase {}
@@ -276,6 +280,33 @@ priv fn plan_rows(session: UndoSession, record: str, changes: DatabaseDiff, sour
     restore_rows(session.sqlite, image, database.before, changes.tables, plan)?
 }
 
+/// Plans the way back for every file a record moved.
+priv fn plan_moves(session: UndoSession, entry: HistoryEntry, later: LaterChanges, review: bool, mut plan: UndoPlan, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let after = entry.after ?? HistorySnapshot {}
+    let moves = entry_moves(entry)?
+    for index in 0..moves.len() {
+        let moved = moves[moves.len() - 1 - index].clone()
+        let old = file_state(library_file(session.library, moved.from, false)?, signals)?
+        let now = file_state(library_file(session.library, moved.to, false)?, signals)?
+        // An interrupted move that never happened needs no way back.
+        if !moved.done && old == moved.state { continue }
+        if now.hash.is_empty() { fail OperationError { message: "cannot undo move: destination ${located_path(session.library, moved.to)} is missing" } }
+        let recreated = !old.hash.is_empty() && !same_entry(located_path(session.library, moved.from), located_path(session.library, moved.to)) && old != (after.files.get_cloned(moved.from) ?? SavedFile {})
+        if recreated || now != moved.state {
+            plan.conflicts.push(UndoConflict { record: entry.id.clone(), file: moved.to.clone(), moved: true })
+            // A moved file cannot keep a later edit and still go back.
+            if later != .Overwrite && !review {
+                fail undo_conflict(if recreated { ": move source ${located_path(session.library, moved.from)} has been recreated" }
+                    else { ": moved file ${located_path(session.library, moved.to)} changed" })
+            }
+        }
+        plan.expected_files.insert(moved.from.clone(), move old)
+        plan.expected_files.insert(moved.to.clone(), now.clone())
+        plan.moves.push(FileMove { from: moved.to.clone(), to: moved.from.clone(), state: move now })
+    }
+}
+
 priv fn plan_file(session: UndoSession, entry: HistoryEntry, path: str, later: LaterChanges, mut plan: UndoPlan, signals: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     let file = library_file(session.library, path, false)?
@@ -296,9 +327,15 @@ priv fn plan_file(session: UndoSession, entry: HistoryEntry, path: str, later: L
     plan.files.insert(path.clone(), move before)
 }
 
-/// The absolute path of a recorded file. No component may be a link or leave
-/// the library.
+/// The absolute path of a recorded file. Inside the library no component may be
+/// a link or leave it.
 priv fn library_file(library: str, relative: str, create: bool) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if relative.starts_with("/") {
+        if relative.contains("\0") || std.path.normalize(relative) != relative { fail OperationError { message: "The recorded file path is invalid: ${std.json.encode(relative)}" } }
+        let folder = std.path.parent(relative) catch { std.NotFound {} => fail std.sys.io(.NotFound, relative) }
+        if create { std.sys.Fs.make_dir_all(folder)? }
+        return relative.clone()
+    }
     let parts = relative.split("/")
     let path = library.clone()
     let exists = true
@@ -325,7 +362,7 @@ priv fn undo_plan_token(folder: str, session: UndoSession, exclude: Vec<str>, pl
     let files = Vec<str>.new()
     let names = plan.expected_files.keys()
     names.sort()
-    for path in names { files.push("${api_string(std.path.join(folder, path))}:${std.json.encode(plan.expected_files.get_cloned(path) ?? SavedFile {})}") }
+    for path in names { files.push("${api_string(located_path(folder, path))}:${std.json.encode(plan.expected_files.get_cloned(path) ?? SavedFile {})}") }
     let bound = "{\"ids\":${std.json.encode(ids)},\"exclude\":${if kept.is_empty() { "null" } else { escape_go_json(std.json.encode(kept)) }},\"db\":{${std.text.join(databases, ",")}},\"files\":{${std.text.join(files, ",")}}}"
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(bound)[..]))
 }

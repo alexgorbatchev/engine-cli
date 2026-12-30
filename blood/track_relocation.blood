@@ -1,0 +1,329 @@
+namespace engine_cli
+
+/// One track whose stored path a relocation can replace.
+priv struct RelocationItem {
+    track: AudioTrack
+    path: str = ""
+    filename: str = ""
+    status: str
+    reason: str = ""
+    bytes: u64 = 0
+    excluded: bool = false
+}
+
+priv struct RelocationPlan { mode: str, from: str, to: str, search_root: str, items: Vec<RelocationItem>, token: str }
+
+/// How a path is written: with Windows separators or Unix ones.
+priv fn drive_prefix(path: str) -> bool {
+    path.len() >= 2 && path.byte(1) == ':' && (path.byte(0) >= 'A' && path.byte(0) <= 'Z' || path.byte(0) >= 'a' && path.byte(0) <= 'z')
+}
+
+priv fn windows_path(path: str) -> bool {
+    if drive_prefix(path) || path.starts_with("\\") { return true }
+    !path.starts_with("/") && path.contains("\\") && !path.contains("/")
+}
+
+priv fn forward_slashes(path: str, windows: bool) -> str { if windows { std.text.replace(path, "\\", "/") } else { path.clone() } }
+
+priv fn without_final_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return path.clone() }
+    // `D:/` is a drive's root and `D:` is the current folder on it.
+    if end == 2 && drive_prefix(path) && path.len() > 2 { return "${path[..2]}/" }
+    path[..end].clone()
+}
+
+priv fn trimmed_slash(path: str) -> str { if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() } }
+
+priv fn check_relocation_prefixes(from: str, to: str) fails { OperationError } {
+    if from.is_empty() { fail OperationError { message: "old prefix cannot be empty" } }
+    for prefix in [from.clone(), to.clone()] {
+        if prefix.len() == 2 && drive_prefix(prefix) {
+            fail OperationError { message: "bare drive prefix ${std.json.encode(prefix)} is ambiguous; include a directory separator, such as ${std.json.encode("$prefix\\")}" }
+        }
+    }
+}
+
+/// The new stored path and file name of a path at or below the old prefix.
+priv fn relocated_path(stored: str, from: str, to: str) -> Option<(str, str)> fails { OperationError } {
+    let source_windows = windows_path(from)
+    let target_windows = if to.contains("/") || to.contains("\\") || to.contains(":") { windows_path(to) } else { source_windows }
+    let old = without_final_slashes(forward_slashes(from, source_windows))
+    let new = without_final_slashes(forward_slashes(to, target_windows))
+    let path = forward_slashes(stored, source_windows)
+    let target = new.clone()
+    if path != old {
+        let prefix = "${trimmed_slash(old)}/"
+        if !path.starts_with(prefix) { return .None }
+        let rest = path[prefix.len()..]
+        if target_windows && !source_windows && rest.contains("\\") {
+            fail OperationError { message: "a literal backslash in the source filename cannot become a Windows separator" }
+        }
+        target = "${trimmed_slash(new)}/$rest"
+    }
+    let parts = without_final_slashes(if target_windows && drive_prefix(target) { target[2..].clone() } else { target.clone() }).split("/")
+    let name = parts[parts.len() - 1].clone()
+    if target_windows && !to.contains("/") { target = std.text.replace(target, "/", "\\") }
+    .Some((move target, move name))
+}
+
+/// Works out new paths for tracks by a prefix, or by searching a folder for the
+/// files that are missing. It writes nothing.
+priv fn plan_relocation(db: Database, library: str, bound: BoundOperation) -> RelocationPlan
+    needs { Store, std.sys.Fs, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = RelocationPlan { mode: "prefix", from: text_parameter(bound, "from"), to: text_parameter(bound, "to"),
+        search_root: text_parameter(bound, "search_root").trim().clone(), items: [], token: "" }
+    if plan.search_root.is_empty() { check_relocation_prefixes(plan.from, plan.to)? } else { plan.mode = "search" }
+    let all = audio_tracks(db)?
+    let named = text_parameters(bound, "identifiers")
+    let tracks = if named.is_empty() { all.clone() } else { named_audio_tracks(db, library, all, named, "track_not_found: ")? }
+    let excluded = chosen_ids(db, library, text_parameters(bound, "exclude"))?
+    let included = chosen_ids(db, library, text_parameters(bound, "include"))?
+    if plan.mode == "search" {
+        plan.items = search_relocations(library, plan.search_root, tracks, excluded, included)?
+    } else {
+        for index in 0..tracks.len() {
+            stop_when_cancelled()?
+            progress_item("relocate.plan", index + 1, tracks.len(), "", 10.0, 90.0)
+            let track = tracks[index].clone()
+            if track.path.is_empty() { continue }
+            let .Some((path, filename)) = relocated_path(track.path, plan.from, plan.to)? else { continue }
+            let item = RelocationItem { track: track.clone(), filename: move filename, status: "found", path: path.clone() }
+            match try open_media(stored_audio(library, path)) {
+                .Ok((file, info)) => {
+                    std.sys.Fs.close_quiet(move file)
+                    item.bytes = info.len
+                    if track.bytes > 0 && track.bytes.to_u64() != info.len {
+                        item.status = "size_differs"
+                        item.reason = "size_differs"
+                    }
+                },
+                .Err(problem) => {
+                    item.status = "not_found"
+                    item.reason = if problem.kind == .NotFound { "file_not_found" } else { "audio_unreadable" }
+                },
+            }
+            item.excluded = excluded.contains(track.id) || (item.status != "found" && !included.contains(track.id))
+            plan.items.push(move item)
+        }
+    }
+    let rows = ["relocate.v1", plan.mode.clone(), plan.from.clone(), plan.to.clone(), plan.search_root.clone()].to_vec()
+    for item in plan.items { rows.push(relocation_item_json(item)) }
+    plan.token = sha256_hex(std.json.encode(rows))
+    move plan
+}
+
+/// The tracks a reader marked. Names that match nothing are ignored.
+priv fn chosen_ids(db: Database, library: str, named: Vec<str>) -> Set<i64>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let ids = Set<i64>.new()
+    if named.is_empty() { return move ids }
+    for id in named_track_ids(db, library, named)? { let _ = ids.insert(id) }
+    move ids
+}
+
+priv struct FoundAudio { path: str, bytes: u64 }
+
+priv fn search_relocations(library: str, search_root: str, tracks: Vec<AudioTrack>, excluded: Set<i64>, included: Set<i64>) -> Vec<RelocationItem>
+    needs { std.sys.Fs, Progress } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let root = discovery_absolute(search_root)?
+    if !(followed_file(root) is .Some(info) && info.kind == .Dir) {
+        fail OperationError { message: "search_root_unavailable: search folder ${std.json.encode(search_root)} is not an accessible directory" }
+    }
+    let lost = Vec<AudioTrack>.new()
+    let wanted = Map<str, Vec<FoundAudio>>.new()
+    for track in tracks {
+        if track.path.is_empty() || media_file(stored_audio(library, track.path)).is_some() { continue }
+        wanted.insert(searched_name(track.path), [])
+        lost.push(track.clone())
+    }
+    if !lost.is_empty() { index_audio(root, mut wanted)? }
+    let items = Vec<RelocationItem>.new()
+    for index in 0..lost.len() {
+        progress_item("relocate.search", index + 1, lost.len(), "", 10.0, 90.0)
+        let track = lost[index].clone()
+        let found = wanted.get_cloned(searched_name(track.path)) ?? []
+        let item = RelocationItem { track: track.clone(), status: "not_found", reason: "file_not_found", excluded: true }
+        if found.is_empty() {
+            items.push(move item)
+            continue
+        }
+        found.sort_by { a, b => std.text.cmp(a.path, b.path) }
+        let exact = Vec<FoundAudio>.new()
+        for file in found { if track.bytes > 0 && file.bytes == track.bytes.to_u64() { exact.push(file.clone()) } }
+        let best = if exact.is_empty() { found[0].clone() } else { exact[0].clone() }
+        item.path = stored_name(library, best.path)
+        item.filename = discovery_name(best.path)
+        item.bytes = best.bytes
+        item.status = "found"
+        item.reason = ""
+        item.excluded = excluded.contains(track.id)
+        if exact.len() > 1 || (exact.is_empty() && found.len() > 1) {
+            item.status = "ambiguous"
+            item.reason = "multiple_matches"
+            item.excluded = true
+        } else if exact.is_empty() && track.bytes > 0 {
+            item.status = "size_differs"
+            item.reason = "size_differs"
+            item.excluded = excluded.contains(track.id) || !included.contains(track.id)
+        }
+        items.push(move item)
+    }
+    move items
+}
+
+/// The name a search looks for, in lower case.
+priv fn searched_name(path: str) -> str {
+    let parts = std.text.replace(path, "\\", "/").split("/")
+    lower_text(parts[parts.len() - 1], .Neutral)
+}
+
+/// Collects every file below a folder that has a wanted name. Links and folders
+/// that cannot be read are passed over.
+priv fn index_audio(root: str, mut wanted: Map<str, Vec<FoundAudio>>) needs { std.sys.Fs, Progress } fails { PublicationWaitCancelled } {
+    let folders = [root.clone()].to_vec()
+    while !folders.is_empty() {
+        stop_when_cancelled()?
+        let folder = folders.pop() catch { std.NotFound {} => break }
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                folders.push(move path)
+                continue
+            }
+            if entry.kind != .File { continue }
+            let name = lower_text(entry.name, .Neutral)
+            let .Some(found) = wanted.get_cloned(name) else { continue }
+            let info = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => continue }
+            if info.kind != .File { continue }
+            found.push(FoundAudio { path: move path, bytes: info.len })
+            wanted.insert(move name, move found)
+        }
+    }
+}
+
+priv fn relocation_item_json(item: RelocationItem) -> str {
+    let parts = ["\"track_id\":${item.track.id}"].to_vec()
+    push_text(mut parts, "title", item.track.title)
+    push_text(mut parts, "artist", item.track.artist)
+    parts.push("\"old_path\":${api_string(item.track.path)},\"new_path\":${api_string(item.path)},\"status\":\"${item.status}\"")
+    push_text(mut parts, "reason", item.reason)
+    push_id(mut parts, "expected_bytes", item.track.bytes)
+    push_id(mut parts, "actual_bytes", item.bytes.to_i64())
+    parts.push("\"excluded\":${item.excluded}")
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn applies(item: RelocationItem) -> bool { !item.excluded && !item.path.is_empty() && item.path != item.track.path }
+
+priv fn relocation_review_json(plan: RelocationPlan) -> str {
+    let found = 0i64
+    let differing = 0i64
+    let applicable = 0i64
+    let excluded = 0i64
+    let rows = Vec<str>.new()
+    for item in plan.items {
+        if item.status == "found" { found += 1 } else if item.status == "size_differs" { differing += 1 }
+        if item.excluded { excluded += 1 }
+        if applies(item) { applicable += 1 }
+        rows.push(relocation_item_json(item))
+    }
+    let parts = ["\"mode\":\"${plan.mode}\""].to_vec()
+    push_text(mut parts, "from", plan.from)
+    push_text(mut parts, "to", plan.to)
+    push_text(mut parts, "search_root", plan.search_root)
+    let matched = plan.items.len().to_i64()
+    parts.push("\"matched_count\":$matched,\"found_count\":$found,\"not_found_count\":${matched - found - differing},\"size_differs_count\":$differing")
+    parts.push("\"applicable_count\":$applicable,\"excluded_count\":$excluded,\"items\":[${std.text.join(rows, ",")}],\"plan_token\":\"${plan.token}\"")
+    "{${std.text.join(parts, ",")},${undo_coverage("restores_values", applicable, "path")}}"
+}
+
+/// Whether a request is the plain prefix replacement, which asks nothing about
+/// the files.
+priv fn plain_relocation(bound: BoundOperation) -> bool {
+    text_parameter(bound, "plan_token").is_empty() && text_parameter(bound, "search_root").trim().is_empty() && text_parameters(bound, "identifiers").is_empty()
+        && text_parameters(bound, "exclude").is_empty() && text_parameters(bound, "include").is_empty()
+}
+
+/// The rows a write replaces.
+priv fn reviewed_relocation(db: Database, library: str, bound: BoundOperation) -> Vec<RelocationItem>
+    needs { Store, std.sys.Fs, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let rows = Vec<RelocationItem>.new()
+    if plain_relocation(bound) {
+        let (from, to) = (text_parameter(bound, "from"), text_parameter(bound, "to"))
+        check_relocation_prefixes(from, to)?
+        for track in audio_tracks(db)? {
+            if relocated_path(track.path, from, to)? is .Some((path, filename)) { rows.push(RelocationItem { track: track.clone(), path: move path, filename: move filename, status: "found" }) }
+        }
+        return move rows
+    }
+    let plan = plan_relocation(db, library, bound)?
+    let token = text_parameter(bound, "plan_token")
+    if !token.is_empty() && token != plan.token { fail relocation_stale() }
+    for item in plan.items { if applies(item) { rows.push(item.clone()) } }
+    move rows
+}
+
+priv fn relocation_stale() -> OperationError {
+    OperationError { message: "relocate_plan_stale: tracks or files changed since relocation was reviewed" }
+}
+
+/// Replaces the stored paths together. No file moves.
+priv fn relocate_tracks(db: Database, library: str, bound: BoundOperation) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let rows = reviewed_relocation(db, library, bound)?
+    require_desktop_closed(DesktopProbe.status())?
+    let held = Set<str>.new()
+    for row in rows { let _ = held.insert(row.track.path.clone()) }
+    let sql = ["CREATE TEMP TABLE blood_relocation_check(ok INTEGER NOT NULL CHECK(ok=1));"].to_vec()
+    let last = Vec<str>.new()
+    for row in rows {
+        let id = row.track.id
+        let old = engine_library.sql_text(row.track.path)
+        // A path another selected track still holds becomes free first.
+        let waits = row.path != row.track.path && held.contains(row.path)
+        let path = engine_library.sql_text(row.path)
+        let name = engine_library.sql_text(row.filename)
+        sql.push("UPDATE Track SET path=${if waits { "'.engine-cli-relocation/$id'" } else { path.clone() }},filename=$name,lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=$id AND path=$old;
+            INSERT INTO temp.blood_relocation_check VALUES (changes()=1);")
+        if waits { last.push("UPDATE Track SET path=$path WHERE id=$id;") }
+    }
+    for statement in last { sql.push(statement.clone()) }
+    if !rows.is_empty() {
+        try { transaction(open_collection(library, true)?, std.text.join(sql, "\n"))? } catch {
+            engine_library.Error.Sqlite { message } => {
+                if edit_refused(message) { fail relocation_stale() }
+                fail engine_library.Error.Sqlite { message }
+            },
+            error => fail error,
+        }
+    }
+    if plain_relocation(bound) { return "{\"updated\":${rows.len()}}" }
+    let ids = Vec<i64>.new()
+    let items = Vec<str>.new()
+    for row in rows {
+        ids.push(row.track.id)
+        items.push(relocation_item_json(row))
+    }
+    "{\"updated\":${rows.len()},\"track_ids\":${std.json.encode(ids)}${if rows.is_empty() { ",\"unchanged\":true" } else { ",\"items\":[${std.text.join(items, ",")}]" }}}"
+}
+
+priv fn relocated_text(result: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str {
+    if bound.preview {
+        let lines = [labelled(result, [("Matched", "matched_count"), ("Found", "found_count"), ("Not found", "not_found_count"), ("Different size", "size_differs_count"),
+            ("Applicable", "applicable_count"), ("Excluded", "excluded_count"), ("Plan token", "plan_token")])].to_vec()
+        for item in json_items(json_member(result, "items")) ?? [] {
+            lines.push("Track ${member_text(item, "track_id")}: ${std.text.escape_term_hazards(member_text(item, "old_path"))} -> ${std.text.escape_term_hazards(member_text(item, "new_path"))} (${member_text(item, "status")}${if json_member(item, "excluded") == "true" { ", excluded" } else { "" }})")
+        }
+        return std.text.join(lines, "\n")
+    }
+    let count = member_text(result, "updated")
+    let (from, to) = (text_parameter(bound, "from"), text_parameter(bound, "to"))
+    if mode == .Agent { return "status: ok\nrelocated_count: $count\nfrom_prefix: ${std.text.escape_term_hazards(from)}\nto_prefix: ${std.text.escape_term_hazards(to)}" }
+    if from.is_empty() { "[OK] Relocated $count track(s)" } else { "[OK] Relocated $count track(s) from ${std.json.encode(from)} to ${std.json.encode(to)}" }
+}

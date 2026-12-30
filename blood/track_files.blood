@@ -1,0 +1,103 @@
+namespace engine_cli
+
+/// The audio other known libraries use, by library path, and the known
+/// libraries that could not be read.
+priv struct PeerAudio {
+    libraries: Map<str, Vec<str>>
+    unavailable: Vec<str>
+}
+
+/// Reads every library this machine knows besides this one. Hidden ones count.
+priv fn peer_audio(library: str, state: str) -> PeerAudio
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let rows = local_state_transaction(state, ["SELECT json_group_array(path) FROM (SELECT path FROM libraries WHERE retired=0 ORDER BY path);"].to_vec())?
+    let own = settled_path(library)
+    let seen = Set<str>.new()
+    let _ = seen.insert(own.clone())
+    let own_database = followed_file(std.path.join(own, COLLECTION_DATABASE))
+    let read = Map<str, Vec<str>>.new()
+    let unavailable = Vec<str>.new()
+    for known in std.json.decode<Vec<str>>(rows.trim())? {
+        let path = settled_path(known)
+        if !seen.insert(path.clone()) { continue }
+        // Another folder that holds this library's own database is this library.
+        if own_database is .Some(own_file) && followed_file(std.path.join(path, COLLECTION_DATABASE)) is .Some(other) && same_file(own_file, other) { continue }
+        match peer_paths(path) {
+            .Some(paths) => read.insert(move path, move paths),
+            .None => unavailable.push(move path),
+        }
+    }
+    let names = read.keys()
+    names.sort()
+    let libraries = Map<str, Vec<str>>.new()
+    for name in names { libraries.insert(name.clone(), read.get_cloned(name) ?? []) }
+    unavailable.sort()
+    PeerAudio { libraries: move libraries, unavailable: move unavailable }
+}
+
+priv fn peer_paths(library: str) -> Option<Vec<str>> needs { Store, std.sys.Fs } {
+    try {
+        let db = open_collection(library, false)?
+        defer Store.release(db.path)
+        let paths = Vec<str>.new()
+        for row in std.json.decode<Vec<StoredPath>>(query_json(db, "SELECT DISTINCT path FROM Track WHERE path<>'';")?)? { paths.push(stored_audio(library, row.path)) }
+        Option<Vec<str>>.Some(move paths)
+    } catch {
+        OperationError { .. } | std.sys.IoError { .. } | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+            | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } | std.json.Bad { .. } => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct StoredPath { path: str }
+
+/// Where a stored path points. A relative one starts at the library.
+priv fn stored_audio(library: str, stored: str) -> str { std.path.normalize(located_path(library, stored)) }
+
+/// How a collection stores a path: relative inside the library's folder.
+priv fn stored_name(library: str, path: str) -> str { portable_path(path, "${std.path.normalize(library)}/") }
+
+/// The real path of what exists, and the plain path of what does not.
+priv fn settled_path(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => std.path.normalize(path) }
+}
+
+priv fn followed_file(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { Option<std.sys.Stat>.Some(discovery_stat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn same_file(left: std.sys.Stat, right: std.sys.Stat) -> bool {
+    left.dev == right.dev && left.inode == right.inode && left.inode_hi == right.inode_hi
+}
+
+/// Whether two names are the same entry on disk, spelled in another case. Two
+/// hard links are two entries.
+priv fn same_entry(left: str, right: str) -> bool needs { std.sys.Fs } {
+    if !(followed_file(left) is .Some(first) && followed_file(right) is .Some(second) && same_file(first, second)) { return false }
+    let (first, second) = (std.path.parent(left) ?? "/", std.path.parent(right) ?? "/")
+    if discovery_name(left) == discovery_name(right) {
+        return followed_file(first) is .Some(one) && followed_file(second) is .Some(other) && same_file(one, other)
+    }
+    !(listed_name(left) && listed_name(right))
+}
+
+/// Whether a folder lists a name in exactly this spelling.
+priv fn listed_name(path: str) -> bool needs { std.sys.Fs } {
+    let name = discovery_name(path)
+    let entries = try { std.sys.Fs.list(std.path.parent(path) ?? "/")? } catch { std.sys.IoError { .. } => return true }
+    for entry in entries { if entry.name == name { return true } }
+    false
+}
+
+/// Names a physical file, so links and other spellings of it are equal. A file
+/// that does not exist is named by its path. `None` is a path that cannot be
+/// checked, which might name any file.
+priv fn audio_key(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let info = discovery_stat(std.sys.Fs.resolve(path)?)?
+        Option<str>.Some("file:${info.dev}:${info.inode_hi}:${info.inode}")
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Some("path:${std.path.normalize(path)}"),
+        std.sys.IoError { .. } => .None,
+    }
+}

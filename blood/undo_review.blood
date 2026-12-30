@@ -48,6 +48,7 @@ priv struct UndoReview {
     restores: ReviewCounts = ReviewCounts {}
     updates: ReviewCounts = ReviewCounts {}
     files: Vec<(str, str)> = []
+    moves: Vec<(str, str)> = []
     stores: Vec<str> = []
     database_wide: bool = false
     blocked: bool = false
@@ -120,8 +121,9 @@ priv fn describe_plan(session: UndoSession, plan: UndoPlan, mut review: UndoRevi
     files.sort()
     for path in files {
         let state = plan.files.get_cloned(path) ?? SavedFile {}
-        review.files.push((std.path.join(session.library, path), if state.hash.is_empty() { "remove" } else { "restore" }))
+        review.files.push((located_path(session.library, path), if state.hash.is_empty() { "remove" } else { "restore" }))
     }
+    for moved in plan.moves { review.moves.push((located_path(session.library, moved.from), located_path(session.library, moved.to))) }
 }
 
 priv fn row_id(key: Vec<str>) -> i64 { if key.len() == 1 { integer_cell(key[0]) ?? 0 } else { 0 } }
@@ -196,12 +198,23 @@ priv fn field_deltas(table: StoredTable, change: RowChange) -> Vec<FieldDelta> {
 priv fn describe_conflicts(session: UndoSession, plan: UndoPlan, mut review: UndoReview)
     needs { Store, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
     let seen = Set<str>.new()
+    // A moved file's conflict covers its names.
+    let moved = Set<str>.new()
     for found in plan.conflicts {
+        if !found.moved { continue }
+        for target in session.targets {
+            if target.entry.id != found.record { continue }
+            for item in entry_moves(target.entry)? { for path in [item.from.clone(), item.to.clone()] { let _ = moved.insert("${found.record}\0$path") } }
+        }
+    }
+    for found in plan.conflicts {
+        if !found.moved && !found.file.is_empty() && moved.contains("${found.record}\0${found.file}") { continue }
         let conflict = ReviewConflict { kind: "row", record: found.record.clone() }
         if !found.file.is_empty() {
-            conflict.kind = "file"
-            conflict.path = std.path.join(session.library, found.file)
-            conflict.later = later_file_change(session.entries, found.record, found.file)
+            conflict.kind = if found.moved { "move" } else { "file" }
+            conflict.path = located_path(session.library, found.file)
+            conflict.blocking = found.moved
+            if !found.moved { conflict.later = later_file_change(session.entries, found.record, found.file) }
         } else if found.wide {
             conflict.kind = "database"
             conflict.blocking = true

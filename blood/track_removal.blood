@@ -1,0 +1,305 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct AudioTrack {
+    id: i64
+    path: str
+    title: str
+    artist: str
+    filename: str
+    /// The size the collection holds, or 0.
+    bytes: i64
+}
+
+/// The file a removal may delete, as the review saw it.
+@derive(Copy, std.Eq)
+priv struct AudioSeen { dev: u64, inode: u64, inode_hi: u64, length: u64, modified_ns: i64 }
+
+/// One track a request removes and what happens to its file. `file` is empty
+/// unless the request also deletes audio.
+priv struct TrackRemoval {
+    track: AudioTrack
+    file: str
+    /// The real path of the file, when nothing else uses it.
+    entry: str = ""
+    shared_tracks: Vec<i64> = []
+    shared_with: Vec<str> = []
+    unavailable: Vec<str> = []
+}
+
+priv struct TrackRemovalPlan {
+    removals: Vec<TrackRemoval>
+    files: Map<str, AudioSeen>
+    file_count: i64
+    total_bytes: u64
+    token: str
+    /// Holds while the collection is as the plan read it.
+    guard: str
+}
+
+priv fn audio_tracks(db: Database) -> Vec<AudioTrack> needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.json.decode<Vec<AudioTrack>>(query_json(db, "SELECT id,COALESCE(path,'') AS path,COALESCE(title,'') AS title,COALESCE(artist,'') AS artist,
+        COALESCE(filename,'') AS filename,CAST(COALESCE(fileBytes,0) AS INTEGER) AS bytes FROM Track ORDER BY id;")?)?
+}
+
+/// The named tracks, each once and in request order.
+priv fn named_audio_tracks(db: Database, library: str, tracks: Vec<AudioTrack>, selectors: Vec<str>, code: str) -> Vec<AudioTrack>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let places = Map<i64, u64>.new()
+    for index in 0..tracks.len() { places.insert(tracks[index].id, index) }
+    let ids = named_track_ids(db, library, selectors)?
+    let named = Vec<AudioTrack>.new()
+    let seen = Set<i64>.new()
+    for index in 0..ids.len() {
+        let .Some(place) = places.get_cloned(ids[index]) else {
+            fail OperationError { message: "${code}track ${std.json.encode(selectors[index])} not found in collection" }
+        }
+        if seen.insert(ids[index]) { named.push(tracks[place].clone()) }
+    }
+    move named
+}
+
+/// A regular file as it is now, without following a link at its name.
+priv fn observed_audio(path: str) -> Option<AudioSeen> needs { std.sys.Fs } {
+    let info = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if info.kind != .File { return .None }
+    .Some(AudioSeen { dev: info.dev, inode: info.inode, inode_hi: info.inode_hi, length: info.len, modified_ns: info.modified.ns })
+}
+
+/// Works out what a removal does to each track's file. It writes nothing.
+priv fn plan_track_removal(db: Database, library: str, state: str, bound: BoundOperation) -> TrackRemovalPlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let tracks = audio_tracks(db)?
+    let selected = named_audio_tracks(db, library, tracks, text_parameters(bound, "tracks"), "")?
+    let ids = Vec<i64>.new()
+    let leaving = Set<i64>.new()
+    for track in selected {
+        ids.push(track.id)
+        let _ = leaving.insert(track.id)
+    }
+    let plan = TrackRemovalPlan { removals: [], files: Map<str, AudioSeen>.new(), file_count: 0, total_bytes: 0, token: "",
+        guard: "(SELECT count(*) FROM Track WHERE id IN (SELECT value FROM json_each('${std.json.encode(ids)}')))=${ids.len()}" }
+    if !flag_parameter(bound, "delete_file") {
+        for track in selected { plan.removals.push(TrackRemoval { track: track.clone(), file: "" }) }
+        return move plan
+    }
+    // A track that starts using a file after this read must keep it.
+    let stored = Vec<str>.new()
+    for track in tracks { stored.push("${track.id}:${track.path}") }
+    plan.guard = "(SELECT COALESCE(json_group_array(id||':'||COALESCE(path,'')),'[]') FROM (SELECT id,path FROM Track ORDER BY id))=json(${engine_library.sql_text(std.json.encode(stored))})"
+
+    let peers = peer_audio(library, state)?
+    // The tracks and libraries that keep each file, and whether some path that
+    // stays cannot be checked.
+    let staying = Map<str, Vec<i64>>.new()
+    let users = Map<str, Vec<str>>.new()
+    let unclear = !peers.unavailable.is_empty()
+    for track in tracks {
+        if track.path.is_empty() || leaving.contains(track.id) { continue }
+        match audio_key(stored_audio(library, track.path)) {
+            .Some(key) => {
+                let ids = staying.get_cloned(key) ?? []
+                ids.push(track.id)
+                staying.insert(move key, move ids)
+            },
+            .None => unclear = true,
+        }
+    }
+    for name in peers.libraries.keys_view() {
+        for path in peers.libraries.get_cloned(name) ?? [] {
+            match audio_key(path) {
+                .Some(key) => {
+                    let names = users.get_cloned(key) ?? []
+                    if !names.contains(name) { names.push(name.clone()) }
+                    users.insert(move key, move names)
+                },
+                .None => unclear = true,
+            }
+        }
+    }
+    let counted = Set<str>.new()
+    for track in selected {
+        let removal = TrackRemoval { track: track.clone(), file: "missing" }
+        let path = stored_audio(library, track.path)
+        if track.path.is_empty() {
+            plan.removals.push(move removal)
+            continue
+        }
+        let .Some(key) = audio_key(path) else {
+            removal.file = "unverified"
+            removal.unavailable = peers.unavailable.clone()
+            plan.removals.push(move removal)
+            continue
+        }
+        if key.starts_with("path:") {
+            plan.removals.push(move removal)
+            continue
+        }
+        removal.shared_tracks = staying.get_cloned(key) ?? []
+        removal.shared_with = users.get_cloned(key) ?? []
+        if !removal.shared_tracks.is_empty() || !removal.shared_with.is_empty() || unclear {
+            removal.file = if removal.shared_tracks.is_empty() && removal.shared_with.is_empty() { "unverified" } else { "shared" }
+            removal.unavailable = peers.unavailable.clone()
+            plan.removals.push(move removal)
+            continue
+        }
+        removal.file = "not_deleted"
+        let entry = settled_path(path)
+        if observed_audio(entry) is .Some(seen) {
+            removal.entry = entry.clone()
+            plan.files.insert(move entry, seen)
+            if counted.insert(move key) {
+                plan.file_count += 1
+                plan.total_bytes += seen.length
+            }
+        }
+        plan.removals.push(move removal)
+    }
+    ids.sort()
+    let parts = ["tracks.v1", std.json.encode(ids)].to_vec()
+    let names = plan.files.keys()
+    names.sort()
+    for name in names {
+        if plan.files.get_cloned(name) is .Some(seen) { parts.push("$name\0${seen.dev}:${seen.inode_hi}:${seen.inode}:${seen.length}:${seen.modified_ns}") }
+    }
+    plan.token = sha256_hex(std.json.encode(parts))
+    move plan
+}
+
+priv fn removal_stale() -> OperationError {
+    OperationError { message: "remove_plan_stale: the tracks or their audio files changed since removal was reviewed" }
+}
+
+/// The plan of a write, which must be the reviewed one when there was a review.
+priv fn reviewed_removal(db: Database, library: str, state: str, bound: BoundOperation) -> TrackRemovalPlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = plan_track_removal(db, library, state, bound)?
+    let token = text_parameter(bound, "plan_token")
+    if !token.is_empty() && token != plan.token { fail removal_stale() }
+    move plan
+}
+
+priv fn removal_review_json(plan: TrackRemovalPlan) -> str {
+    "{\"file_count\":${plan.file_count},\"total_bytes\":${plan.total_bytes},\"plan_token\":\"${plan.token}\",\"undo_coverage\":${undo_effects([
+        ("restores_removed", plan.removals.len().to_i64(), "track"), ("restores_deleted_files", plan.file_count, "file")])}}"
+}
+
+/// Removes the tracks together, then deletes the files nothing else uses. A
+/// file that cannot be saved for undo stays.
+priv fn remove_tracks(db: Database, library: str, state: str, bound: BoundOperation) -> Vec<TrackRemoval>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = reviewed_removal(db, library, state, bound)?
+    require_desktop_closed(DesktopProbe.status())?
+    // Stores that cannot be read refuse the removal before it begins.
+    let (tags, colors) = (read_tag_store(library)?, read_color_store(library)?)
+    let leaving = Set<i64>.new()
+    for removal in plan.removals { let _ = leaving.insert(removal.track.id) }
+    let origins = Set<str>.new()
+    for track in color_track_origins(db)? { if leaving.contains(track.id) { let _ = origins.insert(tag_origin_key(track.origin_track_id, track.origin_uuid)) } }
+    let sql = ["CREATE TEMP TABLE blood_removal_check(ok INTEGER NOT NULL CHECK(ok=1));", "INSERT INTO temp.blood_removal_check VALUES (${plan.guard});"].to_vec()
+    for removal in plan.removals {
+        let id = removal.track.id
+        // One track at a time, so Engine's triggers relink each playlist.
+        sql.push("DELETE FROM PlaylistEntity WHERE (trackId,databaseUuid) IN (SELECT originTrackId,originDatabaseUuid FROM Track WHERE id=$id);
+            DELETE FROM Track WHERE id=$id;
+            INSERT INTO temp.blood_removal_check VALUES (NOT EXISTS (SELECT 1 FROM Track WHERE id=$id));")
+    }
+    try { transaction(open_collection(library, true)?, std.text.join(sql, "\n"))? } catch {
+        engine_library.Error.Sqlite { message } => {
+            if edit_refused(message) { fail removal_stale() }
+            fail engine_library.Error.Sqlite { message }
+        },
+        error => fail error,
+    }
+    try { forget_tracks(library, origins, tags, colors)? } catch {
+        OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } =>
+            fail OperationError { message: "$HALFWAY: the tracks were removed but not their custom tags and colors: $message" },
+        error => fail error,
+    }
+    let deleted = Set<str>.new()
+    if !plan.files.is_empty() {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        let open = open_recording(library)?
+        for entry in plan.files.keys() {
+            if plan.files.get_cloned(entry) is .Some(seen) && delete_audio(mut open, entry, seen, signals) { let _ = deleted.insert(entry.clone()) }
+        }
+    }
+    let removals = plan.removals.clone()
+    for index in 0..removals.len() { if deleted.contains(removals[index].entry) { removals[index].file = "deleted" } }
+    move removals
+}
+
+/// Drops the custom tags and colors of tracks that left the collection.
+priv fn forget_tracks(library: str, move origins: Set<str>, tags: TagStore, colors: ColorState)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    for track in color_track_origins(open_collection(library, false)?)? { let _ = origins.remove(tag_origin_key(track.origin_track_id, track.origin_uuid)) }
+    let assigned = Vec<TagAssignment>.new()
+    for row in tags.state.assignments { if origins.contains(assignment_origin(row)) { assigned.push(row.clone()) } }
+    if !assigned.is_empty() { write_tag_store(library, tags, removed_assignments(assigned))? }
+    let kept = Vec<ColorAssignment>.new()
+    for entry in colors.assignments { if !origins.contains(tag_origin_key(entry.origin_track_id, entry.origin_uuid)) { kept.push(entry.clone()) } }
+    if kept.len() != colors.assignments.len() { replace_colors(library, colors, ColorState { present: true, assignments: move kept }, edit_id()?)? }
+}
+
+/// Deletes one name of a file that is still the planned one. The tracks have
+/// left the collection already, so a problem keeps the file and is no failure.
+priv fn delete_audio(mut open: Recording, path: str, seen: AudioSeen, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Signals } {
+    try {
+        if observed_audio(path) != .Some(seen) { return false }
+        let saved = preserve_file(mut open, recorded_name(open.library, path), signals)?
+        if saved.hash.is_empty() || observed_audio(path) != .Some(seen) { return false }
+        std.sys.Fs.remove(path)?
+        sync_directory(std.path.parent(path) ?? "/")?
+        true
+    } catch { OperationError { .. } | PublicationWaitCancelled {} | std.sys.IoError { .. } => (try stat_if_present(path)) is .Ok(.None) }
+}
+
+priv fn removals_json(removals: Vec<TrackRemoval>) -> str {
+    let rows = Vec<str>.new()
+    for removal in removals {
+        let parts = ["\"track_id\":${removal.track.id}"].to_vec()
+        push_text(mut parts, "file", removal.file)
+        if !removal.shared_tracks.is_empty() { parts.push("\"shared_tracks\":${std.json.encode(removal.shared_tracks)}") }
+        if !removal.shared_with.is_empty() { parts.push("\"shared_with\":${api_string_list(removal.shared_with)}") }
+        if !removal.unavailable.is_empty() { parts.push("\"unavailable\":${api_string_list(removal.unavailable)}") }
+        rows.push("{${std.text.join(parts, ",")}}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// The name people know a track by.
+priv fn audio_title(track: AudioTrack) -> str { if track.title.is_empty() { track.filename.clone() } else { track.title.clone() } }
+
+priv fn removals_text(removals: Vec<TrackRemoval>, mode: cli_command_kit.Mode) -> str {
+    let lines = Vec<str>.new()
+    for removal in removals {
+        let title = audio_title(removal.track)
+        if mode == .Agent {
+            lines.push("status: ok\ndeleted_track_id: ${removal.track.id}\ntitle: ${std.text.escape_term_hazards(title)}\ndeleted_file: ${removal.file == "deleted"}")
+            if !removal.file.is_empty() { lines.push("file: ${removal.file}") }
+            for id in removal.shared_tracks { lines.push("shared_track_id: $id") }
+            for path in removal.shared_with { lines.push("shared_with: ${std.text.escape_term_hazards(path)}") }
+            for path in removal.unavailable { lines.push("unavailable: ${std.text.escape_term_hazards(path)}") }
+            continue
+        }
+        lines.push("[OK] Removed track ${std.json.encode(title)} [id:${removal.track.id}] from collection")
+        let outcome = match removal.file {
+            "deleted" => "Deleted audio file from disk",
+            "not_deleted" => "Kept audio file: could not be deleted",
+            "missing" => "Audio file was already missing",
+            "shared" => "Kept audio file: still in use",
+            "unverified" => "Kept audio file: could not check everything that may use it",
+            _ => "",
+        }
+        if !outcome.is_empty() { lines.push("     $outcome") }
+        for id in removal.shared_tracks { lines.push("       Used by track [id:$id]") }
+        for path in removal.shared_with { lines.push("       Used by library ${std.text.escape_term_hazards(path)}") }
+        for path in removal.unavailable { lines.push("       Could not read library ${std.text.escape_term_hazards(path)}") }
+    }
+    std.text.join(lines, "\n")
+}

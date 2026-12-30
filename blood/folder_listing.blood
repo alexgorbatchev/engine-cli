@@ -1,0 +1,126 @@
+namespace engine_cli
+
+/// A listing with every audio file below a broad folder must still end.
+priv const LISTED_FILES: u64 = 2000
+
+/// A folder people may browse, with the name they know it by.
+priv struct BrowseRoot { label: str, path: str }
+
+/// The library's own folder and the computer's Music folder, when they exist.
+priv fn browse_roots(library: str) -> Vec<BrowseRoot> needs { std.sys.Env, std.sys.Fs } {
+    let wanted = [("Library", library.clone())].to_vec()
+    if std.sys.home_dir() is .Some(home) { wanted.push(("Music", std.path.join(home, "Music"))) }
+    let roots = Vec<BrowseRoot>.new()
+    for (label, path) in wanted {
+        let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => continue }
+        if !(followed_file(real) is .Some(info) && info.kind == .Dir) { continue }
+        let known = false
+        for root in roots { if root.path == real { known = true } }
+        if !known { roots.push(BrowseRoot { label: label.clone(), path: move real }) }
+    }
+    move roots
+}
+
+/// The root that holds a real path, or `None` outside all of them.
+priv fn browse_root(roots: Vec<BrowseRoot>, path: str) -> Option<str> {
+    for root in roots { if path == root.path || path.starts_with("${trimmed_slash(root.path)}/") { return .Some(root.path.clone()) } }
+    .None
+}
+
+priv struct ListedFile { name: str, path: str, bytes: u64 }
+
+/// Lists the child folders of a folder inside the roots, and with `kind` its
+/// audio or image files too.
+priv fn list_folder(library: str, bound: BoundOperation) -> str needs { std.sys.Env, std.sys.Fs, Progress } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let with_files = bound.name == "library.files"
+    let kind = if text_parameter(bound, "kind").is_empty() { "audio" } else { text_parameter(bound, "kind") }
+    if with_files && !(kind is "audio" | "image") { fail OperationError { message: "kind must be audio or image" } }
+    let roots = browse_roots(library)
+    let given = text_parameter(bound, "path")
+    if roots.is_empty() { fail OperationError { message: "folder_outside_roots: no folder is available to browse" } }
+    let real = try { std.sys.Fs.resolve(if given.is_empty() { roots[0].path } else { given })? } catch {
+        std.sys.IoError { kind: .NotFound, path } if with_files => fail OperationError { message: "file_not_found: $path does not exist" },
+        error => fail error,
+    }
+    if followed_file(real).is_none() {
+        if with_files { fail OperationError { message: "file_not_found: $real does not exist" } }
+        fail std.sys.io(.NotFound, real)
+    }
+    let .Some(root) = browse_root(roots, real) else { fail OperationError { message: "folder_outside_roots: the folder is outside the library and Music folders" } }
+    if with_files && discovery_stat(real)?.kind != .Dir { fail OperationError { message: "not_a_directory: $given is not a folder" } }
+    let recursive = with_files && flag_parameter(bound, "recursive")
+    let folders = Vec<ListedFile>.new()
+    let files = Vec<ListedFile>.new()
+    for entry in std.sys.Fs.list(real)? {
+        if entry.name.starts_with(".") { continue }
+        let child = std.path.join(real, entry.name)
+        if !with_files {
+            if followed_file(child) is .Some(info) && info.kind == .Dir { folders.push(ListedFile { name: entry.name.clone(), path: move child, bytes: 0 }) }
+            continue
+        }
+        let .Some((path, info)) = browsed_child(roots, child) else { continue }
+        if info.kind == .Dir { folders.push(ListedFile { name: entry.name.clone(), path: move path, bytes: 0 }) }
+        else if !recursive && info.kind == .File && listed_kind(path, kind) { files.push(ListedFile { name: entry.name.clone(), path: move path, bytes: info.len }) }
+    }
+    let truncated = recursive && list_below(roots, real, kind, mut files)?
+    folders.sort_by { a, b => std.text.cmp(lower_text(a.name, .Neutral), lower_text(b.name, .Neutral)) }
+    files.sort_by { a, b => std.text.cmp(lower_text(a.path, .Neutral), lower_text(b.path, .Neutral)) }
+    let shown = Vec<str>.new()
+    for root in roots { shown.push("{\"label\":\"${root.label}\",\"path\":${api_string(root.path)}}") }
+    let parts = ["\"roots\":[${std.text.join(shown, ",")}],\"path\":${api_string(real)}"].to_vec()
+    if real != root { push_text(mut parts, "parent", std.path.parent(real) ?? "") }
+    let rows = Vec<str>.new()
+    for folder in folders { rows.push("{\"name\":${api_string(folder.name)},\"path\":${api_string(folder.path)}}") }
+    parts.push("\"folders\":[${std.text.join(rows, ",")}]")
+    if with_files {
+        let rows = Vec<str>.new()
+        for file in files { rows.push("{\"name\":${api_string(file.name)},\"path\":${api_string(file.path)},\"size\":${file.bytes}}") }
+        parts.push("\"files\":[${std.text.join(rows, ",")}]")
+        if truncated { parts.push("\"truncated\":true") }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// A child's real path, unless a link leads out of the roots.
+priv fn browsed_child(roots: Vec<BrowseRoot>, path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+    if browse_root(roots, real).is_none() { return .None }
+    let .Some(info) = followed_file(real) else { return .None }
+    .Some((move real, info))
+}
+
+/// Collects matching files at every depth. Reports whether it stopped early.
+priv fn list_below(roots: Vec<BrowseRoot>, start: str, kind: str, mut files: Vec<ListedFile>) -> bool
+    needs { std.sys.Fs, Progress } fails { PublicationWaitCancelled } {
+    let visited = Set<str>.new()
+    let waiting = [start.clone()].to_vec()
+    while !waiting.is_empty() {
+        stop_when_cancelled()?
+        let folder = waiting.pop() catch { std.NotFound {} => break }
+        if !visited.insert(folder.clone()) { continue }
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => continue }
+        entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        let inner = Vec<str>.new()
+        for entry in entries {
+            if entry.name.starts_with(".") { continue }
+            let .Some((path, info)) = browsed_child(roots, std.path.join(folder, entry.name)) else { continue }
+            if info.kind == .Dir {
+                inner.push(move path)
+                continue
+            }
+            if info.kind != .File || !listed_kind(path, kind) { continue }
+            if files.len() >= LISTED_FILES { return true }
+            files.push(ListedFile { name: entry.name.clone(), path: move path, bytes: info.len })
+        }
+        for index in 0..inner.len() { waiting.push(inner[inner.len() - 1 - index].clone()) }
+    }
+    false
+}
+
+priv fn listed_kind(path: str, kind: str) -> bool {
+    let name = std.text.ascii_lower_str(discovery_name(path))
+    let endings = if kind == "image" { [".jpg", ".jpeg", ".png", ".gif"].to_vec() }
+        else { [".mp3", ".flac", ".wav", ".aiff", ".aif", ".m4a", ".aac", ".ogg", ".opus", ".alac", ".wma"].to_vec() }
+    for ending in endings { if name.ends_with(ending) { return true } }
+    false
+}

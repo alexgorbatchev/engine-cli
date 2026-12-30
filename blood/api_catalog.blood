@@ -5,6 +5,8 @@ priv const API_CATALOG: str = r#"[{"name":"library.backup","mutates":false,"effe
 {"name":"library.backups","mutates":false,"effect":"read","parameters":{"out_dir":"string"},"required":null},
 {"name":"library.discover","mutates":false,"effect":"read","parameters":{"paths":"[]string"},"required":null},
 {"name":"library.entity.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"library.files","mutates":false,"effect":"read","parameters":{"kind":"string","path":"string","recursive":"bool"},"required":null},
+{"name":"library.folders","mutates":false,"effect":"read","parameters":{"path":"string"},"required":null},
 {"name":"library.history","mutates":false,"effect":"read","parameters":{"library":"string"},"required":null},
 {"name":"library.preferences.list","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"library.preferences.update","mutates":true,"effect":"state","parameters":{"hidden":"*bool","name":"*string","path":"string"},"required":["path"]},
@@ -76,5 +78,8 @@ priv const API_CATALOG: str = r#"[{"name":"library.backup","mutates":false,"effe
 {"name":"track.grid.update","mutates":true,"effect":"collection","parameters":{"anchors":"[]engine.BeatAnchor","identifier":"string"},"required":["identifier","anchors"],"history_parameters":["group_id","history_source"]},
 {"name":"track.inspect","mutates":false,"effect":"read","parameters":{"ids":"[]int64","refs":"[]string"},"required":null,"limits":{"ids":500,"refs":500}},
 {"name":"track.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"track.move","mutates":true,"effect":"collection","parameters":{"destination":"string","dry_run":"bool","identifier":"string","plan_token":"string"},"required":["identifier","destination"],"history_parameters":["group_id","history_source"]},
+{"name":"track.relocate","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","exclude":"[]string","from":"string","identifiers":"[]string","include":"[]string","plan_token":"string","search_root":"string","to":"string"},"required":null,"history_parameters":["group_id","history_source"]},
+{"name":"track.rm","mutates":true,"effect":"collection","parameters":{"delete_file":"bool","dry_run":"bool","plan_token":"string","tracks":"[]string"},"required":["tracks"],"history_parameters":["group_id","history_source"]},
 {"name":"track.update","mutates":true,"effect":"collection","parameters":{"album":"*string","artist":"*string","comment":"*string","composer":"*string","expected_revision":"string","genre":"*string","identifier":"string","key":"*int64","label":"*string","rating_stars":"*int64","remixer":"*string","title":"*string","year":"*int64"},"required":["identifier"],"history_parameters":["group_id","history_source"]}
 ]"#

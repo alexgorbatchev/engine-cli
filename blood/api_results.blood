@@ -29,11 +29,16 @@ priv fn undo_coverage(kind: str, count: i64, unit: str) -> str {
 /// The coverage object for the effects that have something to reverse.
 priv fn undo_effects(effects: [(str, i64, str)]) -> str {
     let shown = Vec<str>.new()
+    let rows = false
+    let files = false
     for (kind, count, unit) in effects {
-        if count > 0 { shown.push("{\"kind\":\"$kind\",\"count\":$count,\"unit\":\"$unit\"}") }
+        if count <= 0 { continue }
+        if kind is "restores_deleted_files" | "moves_files_back" | "deletes_created_files" | "restores_file_contents" { files = true } else { rows = true }
+        shown.push("{\"kind\":\"$kind\",\"count\":$count,\"unit\":\"$unit\"}")
     }
     if shown.is_empty() { return "{\"scope\":\"none\",\"single_record\":false,\"effects\":[]}" }
-    "{\"scope\":\"collection\",\"single_record\":true,\"effects\":[${std.text.join(shown, ",")}]}"
+    let scope = if rows && files { "both" } else if files { "files" } else { "collection" }
+    "{\"scope\":\"$scope\",\"single_record\":true,\"effects\":[${std.text.join(shown, ",")}]}"
 }
 
 priv fn playlist_record(db: Database, id: i64) -> str
@@ -296,6 +301,15 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         },
         "track.batch.find-replace" | "track.batch.capitalize" | "track.batch.transform" | "track.genre.merge" =>
             try { let _ = text_edit(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) },
+        "track.rm" => {
+            if !flag_parameter(bound, "delete_file") && (bound.preview || reviewed) { return .Some("a removal review requires delete_file") }
+            if bound.preview && reviewed { .Some("a removal preview does not take a plan token") } else { .None }
+        },
+        "track.relocate" => {
+            if !text_parameter(bound, "search_root").trim().is_empty() { return .None }
+            if text_parameter(bound, "from").trim().is_empty() { return .Some("from is required unless search_root is set") }
+            if text_parameter(bound, "to").trim().is_empty() { .Some("to is required unless search_root is set") } else { .None }
+        },
         "track.analyze" => {
             if bound.preview && reviewed { return .Some("review without a plan token, then apply with it") }
             if flag_parameter(bound, "compute") && !bound.preview { return .Some("compute requires dry_run") }

@@ -1,0 +1,254 @@
+namespace engine_cli
+
+/// A library with an audio file for each of three tracks. Its state folder is
+/// its own, so no known library of the machine takes part.
+priv fn audio_library(temp: std.r#test.TempDir) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    for folder in ["lib", "lib/Database2", "lib/music", "state"] { std.sys.Fs.create_dir_mode(temp.join(folder)?, 0o700)? }
+    let db = created(temp.join("lib/Database2/m.db")?)?
+    for name in ["one", "two", "three"] {
+        std.sys.write_text(temp.join("lib/music/$name.wav")?, "audio of $name")?
+        let _ = engine_library.insert_track(native(db)?, "music/$name.wav", "$name.wav", .Some(name.clone()))?
+    }
+    std.sys.Fs.resolve(temp.join("lib")?)?
+}
+
+priv fn audio_state(root: str) -> str { "${std.path.parent(root) ?? ""}/state/known.db" }
+
+/// Runs one file edit inside a history entry, as a command does.
+priv fn file_edit(root: str, operation: str, members: str) -> RecordedWrite
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } fails { OperationError } {
+    let bound = text_asked(operation, members)?
+    record_write(root, WriteOrigin { operation: operation.clone(), no_backup: true }) {
+        provide { QuietProgress } {
+            try { .Ok(run_file_edit(root, audio_state(root), bound, .None)?) } catch {
+                OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(command_failure(message)),
+                std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+                error => .Err(ApiFailure { code: "failed", message: "" }),
+            }
+        }
+    }
+}
+
+priv fn file_review(root: str, operation: str, members: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { QuietProgress } { run_file_edit(root, audio_state(root), text_asked(operation, "$members,\"dry_run\":true")?, .None)? }
+}
+
+priv fn undone(root: str, id: str) -> HistoryEntry
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    apply_undo(root, UndoRequest { ids: [id.clone()].to_vec(), exclude: [], keep_later: false, force: false, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
+}
+
+priv fn stored_paths(root: str) -> str
+    needs { Store, std.sys.Fs } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.text.replace(query_json(open_collection(root, false)?, "SELECT id,path FROM Track ORDER BY id;")?, "\n", "")
+}
+
+/// Why a write failed, so a failing test says it.
+priv fn write_problem(write: RecordedWrite) -> str {
+    match write.outcome {
+        .Ok(_) => "",
+        .Err(reason) => "${reason.code}: ${reason.message}",
+    }
+}
+
+priv fn failure_code(write: RecordedWrite) -> str {
+    match write.outcome {
+        .Ok(_) => "",
+        .Err(reason) => reason.code.clone(),
+    }
+}
+
+test "removed tracks delete only files nothing else uses, and undo brings tracks and files back" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-rm")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        // The third track plays the second one's file through a link.
+        std.sys.Fs.remove(std.path.join(root, "music/three.wav"))?
+        std.sys.Fs.symlink("two.wav", std.path.join(root, "music/three.wav"))?
+        let before = stored_paths(root)?
+        let review = file_review(root, "track.rm", "\"tracks\":[\"1\",\"2\"],\"delete_file\":true")?
+        assert review.contains("\"file_count\":1,\"total_bytes\":12")
+        let token = member_text(review, "plan_token")
+        std.sys.write_text(std.path.join(root, "music/one.wav"), "a longer recording")?
+        let stale = file_edit(root, "track.rm", "\"tracks\":[\"1\",\"2\"],\"delete_file\":true,\"plan_token\":\"$token\"")?
+        assert stale.outcome.is_err() && stored_paths(root)? == before
+        let write = file_edit(root, "track.rm", "\"tracks\":[\"1\",\"2\"],\"delete_file\":true")?
+        assert write.outcome is .Ok(result) && result.contains("\"deleted\"") && result.contains("\"shared\"")
+        assert !std.sys.Fs.exists(std.path.join(root, "music/one.wav"))? && std.sys.Fs.exists(std.path.join(root, "music/two.wav"))?
+        assert stored_paths(root)? == "[{\"id\":3,\"path\":\"music/three.wav\"}]"
+        let undo = undone(root, write.history_id)?
+        assert stored_paths(root)? == before
+        assert std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "a longer recording"
+        let _ = undone(root, undo.id)?
+        assert !std.sys.Fs.exists(std.path.join(root, "music/one.wav"))? && stored_paths(root)? == "[{\"id\":3,\"path\":\"music/three.wav\"}]"
+    }
+}
+
+test "a file another known library uses stays, and so does one no library can answer for" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-peer")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        for folder in ["peer", "peer/Database2"] { std.sys.Fs.create_dir_mode(temp.join(folder)?, 0o700)? }
+        let peer = created(temp.join("peer/Database2/m.db")?)?
+        let _ = engine_library.insert_track(native(peer)?, "../lib/music/one.wav", "one.wav", .Some("one"))?
+        let known = "INSERT INTO libraries(path) VALUES(${engine_library.sql_text(temp.join("peer")?)});"
+        let _ = local_state_transaction(audio_state(root), [known].to_vec())?
+        let shared = file_edit(root, "track.rm", "\"tracks\":[\"1\"],\"delete_file\":true")?
+        assert shared.outcome is .Ok(result) && result.contains("\"shared\"") && result.contains("/peer\"")
+        std.sys.write_text(temp.join("peer/Database2/m.db")?, "not a database")?
+        let unknown = file_edit(root, "track.rm", "\"tracks\":[\"2\"],\"delete_file\":true")?
+        assert unknown.outcome is .Ok(result) && result.contains("\"unverified\"")
+        for name in ["one", "two"] { assert std.sys.Fs.exists(std.path.join(root, "music/$name.wav"))? }
+        let refused = file_review(root, "track.move", "\"identifier\":\"3\",\"destination\":\"music/new.wav\"")?
+        assert refused.contains("\"move_shared_unknown\"") && refused.contains("\"can_apply\":false")
+    }
+}
+
+test "a move stores the new path, keeps a covered file and undoes both ways" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-move")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        let before = stored_paths(root)?
+        let write = file_edit(root, "track.move", "\"identifier\":\"1\",\"destination\":\"sets/2026/\"")?
+        assert write.outcome is .Ok(result) && result == "{\"track_id\":1,\"path\":\"sets/2026/one.wav\"}"
+        assert std.sys.Fs.read_text(std.path.join(root, "sets/2026/one.wav"))? == "audio of one" && !std.sys.Fs.exists(std.path.join(root, "music/one.wav"))?
+        let undo = undone(root, write.history_id)?
+        assert stored_paths(root)? == before && std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "audio of one"
+        let redo = undone(root, undo.id)?
+        assert std.sys.Fs.read_text(std.path.join(root, "sets/2026/one.wav"))? == "audio of one"
+        let _ = undone(root, redo.id)?
+        std.sys.write_text(std.path.join(root, "music/loose.wav"), "not in the library")?
+        let covering = file_edit(root, "track.move", "\"identifier\":\"2\",\"destination\":\"music/loose.wav\"")?
+        assert covering.outcome.is_ok() && std.sys.Fs.read_text(std.path.join(root, "music/loose.wav"))? == "audio of two"
+        let _ = undone(root, covering.history_id)?
+        assert std.sys.Fs.read_text(std.path.join(root, "music/loose.wav"))? == "not in the library"
+        assert std.sys.Fs.read_text(std.path.join(root, "music/two.wav"))? == "audio of two" && stored_paths(root)? == before
+    }
+}
+
+test "a move whose path the collection refuses puts both files back" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-taken")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        let before = stored_paths(root)?
+        // Another track already has the new path, and paths are unique.
+        let write = file_edit(root, "track.move", "\"identifier\":\"1\",\"destination\":\"music/two.wav\"")?
+        assert write.outcome.is_err() && failure_code(write) != HALFWAY && stored_paths(root)? == before
+        for name in ["one", "two"] { assert std.sys.Fs.read_text(std.path.join(root, "music/$name.wav"))? == "audio of $name" }
+        // Nothing is left to recover.
+        assert file_edit(root, "track.move", "\"identifier\":\"1\",\"destination\":\"music/four.wav\"")?.outcome.is_ok()
+        assert try { let _ = text_asked("track.move", "\"identifier\":\"1\",\"destination\":\"\"")?; false } catch { OperationError { .. } => true }
+    }
+}
+
+test "an interrupted move blocks later writes until its forced undo" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-half")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        let before = stored_paths(root)?
+        let half = record_write(root, WriteOrigin { operation: "track.move", no_backup: true }) {
+            try {
+                let signals = std.sys.Signals.open([])?
+                defer std.sys.Signals.close(move signals)?
+                let open = open_recording(root)?
+                move_recorded(mut open, "music/one.wav", "music/moved.wav", signals)?
+                std.sys.write_text(std.path.join(root, "music/$MOVE_COPY${open.entry.id}"), "half a copy")?
+            } catch { _ => return .Err(ApiFailure { code: "failed", message: "" }) }
+            .Err(ApiFailure { code: HALFWAY, message: "the power went" })
+        }
+        assert failure_code(half) == HALFWAY && std.sys.Fs.exists(std.path.join(root, "music/moved.wav"))?
+        assert failure_code(file_edit(root, "track.rm", "\"tracks\":[\"2\"]")?) == HALFWAY
+        let id = ""
+        let .Some(history) = storage(root, "history", false)? else { fail OperationError { message: "no history" } }
+        for entry in history_entries(history)? { if entry.after.is_none() { id = entry.id.clone() } }
+        let _ = apply_undo(root, UndoRequest { ids: [id.clone()].to_vec(), exclude: [], keep_later: false, force: true, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
+        assert std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "audio of one" && !std.sys.Fs.exists(std.path.join(root, "music/moved.wav"))?
+        for entry in std.sys.Fs.list(std.path.join(root, "music"))? { assert !entry.name.starts_with(".") }
+        assert stored_paths(root)? == before && file_edit(root, "track.rm", "\"tracks\":[\"2\"]")?.outcome.is_ok()
+    }
+}
+
+test "undo refuses a move whose file changed or whose old name is taken" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-later")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        let write = file_edit(root, "track.move", "\"identifier\":\"1\",\"destination\":\"music/new.wav\"")?
+        std.sys.write_text(std.path.join(root, "music/one.wav"), "someone else")?
+        assert try { let _ = undone(root, write.history_id)?; false } catch { OperationError { .. } => true, error => fail error }
+        assert std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "someone else"
+        std.sys.Fs.remove(std.path.join(root, "music/one.wav"))?
+        std.sys.write_text(std.path.join(root, "music/new.wav"), "edited later")?
+        assert try { let _ = undone(root, write.history_id)?; false } catch { OperationError { .. } => true, error => fail error }
+        assert std.sys.Fs.read_text(std.path.join(root, "music/new.wav"))? == "edited later"
+    }
+}
+
+priv fn relocated(stored: str, from: str, to: str) -> str fails { OperationError } {
+    match relocated_path(stored, from, to)? {
+        .Some((path, name)) => "$path|$name",
+        .None => "",
+    }
+}
+
+test "a relocated path keeps the separators of its new prefix" {
+    assert relocated("/old/a/b.wav", "/old", "/new")? == "/new/a/b.wav|b.wav"
+    assert relocated("/older/b.wav", "/old", "/new")? == "" && relocated("/old/b.wav", "/old/", "/new/")? == "/new/b.wav|b.wav"
+    assert relocated("C:\\Music\\a\\b.wav", "C:\\Music", "/Volumes/M")? == "/Volumes/M/a/b.wav|b.wav"
+    assert relocated("/old/a/b.wav", "/old", "D:\\")? == "D:\\a\\b.wav|b.wav"
+    assert relocated("/old/a/b.wav", "/old", "D:/M")? == "D:/M/a/b.wav|b.wav"
+    assert try { let _ = relocated("/old/a\\b.wav", "/old", "D:\\M")?; false } catch { OperationError { .. } => true }
+    for (from, to) in [("", "/new"), ("D:", "/new"), ("/old", "D:")] {
+        assert try { check_relocation_prefixes(from, to)?; false } catch { OperationError { .. } => true }
+    }
+}
+
+test "relocation by overlapping prefixes and by search changes every path at once and undoes" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-relocate")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        let db = open_collection(root, true)?
+        transaction(db, "UPDATE Track SET path='a/x.wav' WHERE id=1; UPDATE Track SET path='a/a/x.wav' WHERE id=2; UPDATE Track SET path='a/a/a/x.wav' WHERE id=3;")?
+        let before = stored_paths(root)?
+        let write = file_edit(root, "track.relocate", "\"from\":\"a\",\"to\":\"a/a\"")?
+        assert write.outcome.is_ok()
+        assert stored_paths(root)? == "[{\"id\":1,\"path\":\"a/a/x.wav\"},{\"id\":2,\"path\":\"a/a/a/x.wav\"},{\"id\":3,\"path\":\"a/a/a/a/x.wav\"}]"
+        let _ = undone(root, write.history_id)?
+        assert stored_paths(root)? == before
+        transaction(db, "UPDATE Track SET path='gone/'||filename,fileBytes=CASE id WHEN 1 THEN 12 WHEN 2 THEN 99 END;")?
+        let search = "\"search_root\":${api_string(std.path.join(root, "music"))}"
+        let review = file_review(root, "track.relocate", search)?
+        assert review.contains("music/one.wav") && review.contains("\"size_differs\"")
+        let found = file_edit(root, "track.relocate", "$search,\"plan_token\":\"${member_text(review, "plan_token")}\"")?
+        assert found.outcome.is_ok()
+        assert stored_paths(root)?.contains("{\"id\":1,\"path\":\"music/one.wav\"},{\"id\":2,\"path\":\"gone/two.wav\"}")
+    }
+}
+
+test "folder listings stay inside their roots" {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3"), QuietProgress } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-folders")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        std.sys.Fs.symlink(temp.join("state")?, std.path.join(root, "outside"))?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "music/deep"), 0o700)?
+        std.sys.write_text(std.path.join(root, "music/deep/four.wav"), "audio")?
+        std.sys.write_text(std.path.join(root, "music/notes.txt"), "text")?
+        let below = list_folder(root, text_asked("library.files", "\"path\":${api_string(root)},\"recursive\":true")?)?
+        assert below.contains("deep/four.wav") && below.contains("music/one.wav") && !below.contains("notes.txt") && !below.contains("outside")
+        for (path, code) in [(temp.path(), "folder_outside_roots"), (std.path.join(root, "none"), "file_not_found"), (std.path.join(root, "music/one.wav"), "not_a_directory")] {
+            let refused = try { list_folder(root, text_asked("library.files", "\"path\":${api_string(path)}")?)? } catch { OperationError { message } => message.clone(), error => fail error }
+            assert refused.starts_with("$code: ")
+        }
+    }
+}

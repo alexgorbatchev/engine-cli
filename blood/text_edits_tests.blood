@@ -97,9 +97,17 @@ test "a step edit reviews every step, applies only its review and undoes text an
         transaction(db, "UPDATE Track SET comment='meanwhile' WHERE id=3;")?
         assert try { let _ = run_text_edit(root, apply)?; false } catch { OperationError { message } => message.starts_with("metadata_transform_stale: "), error => fail error }
         transaction(db, "UPDATE Track SET comment=NULL WHERE id=3;")?
+        // The track counts as edited even with its old comment back.
+        let latest = member_text(run_text_edit(root, text_asked("track.batch.transform", "$steps,\"dry_run\":true")?)?, "plan_token")
+        let apply = text_asked("track.batch.transform", "$steps,\"plan_token\":\"$latest\"")?
         let write = record_write(root, WriteOrigin { operation: "track.batch.transform", no_backup: true }) {
-            try { .Ok(run_text_edit(root, apply)?) } catch { _ => .Err(ApiFailure { code: "failed", message: "" }) }
+            try { .Ok(run_text_edit(root, apply)?) } catch {
+                OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(command_failure(message)),
+                std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+                error => .Err(ApiFailure { code: "failed", message: "" }),
+            }
         }
+        assert write_problem(write) == ""
         assert write.outcome is .Ok(result) && result.contains("\"fields\":[\"title\",\"artist\"],\"keep_as_written_added\":[\"MAU\"]")
         assert read_kept_spellings(root)? == ["MAU"].to_vec()
         let _ = apply_undo(root, UndoRequest { ids: [write.history_id.clone()].to_vec(), exclude: [], keep_later: false, force: false, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
