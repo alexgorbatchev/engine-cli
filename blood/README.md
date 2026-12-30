@@ -54,8 +54,8 @@ just build
 | `track candidates QUERY` | Returns a candidate list through an installed Blood `fetch-track` build and saves a selection token. |
 | `track fetch QUERY` | Downloads a track into staging through an installed Blood `fetch-track` build. Returns the staged item and companion result. |
 | `track verify SELECTOR` | Reports spectral bandwidth, peak, RMS, and suggested gain through an installed Blood `fetch-track` build. Accepts a path, URL, collection ID or stable reference, or `--staging-id`. Use `--min-bandwidth-khz` to set the cutoff. `--auto-install` allows the installed companion to provision its own dependencies. |
-| `track update ID` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. |
-| `track batch update ID\|REF\|PATH...` | Reviews the exact collection metadata changes and applies them together. Supports the scalar fields from `track update`. |
+| `track update ID\|REF\|PATH` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. `--artwork FILE` sets the cover from a PNG, JPEG or GIF image and `--clear-artwork` removes it. |
+| `track batch update ID\|REF\|PATH...` | Reviews the exact collection metadata changes and applies them together. Supports the fields and cover options from `track update`. |
 | `track batch find-replace ID\|REF\|PATH...` | Reviews literal or regular-expression replacements in selected text fields. Add `--match-case` for case-sensitive matching. |
 | `track batch capitalize ID\|REF\|PATH...` | Reviews `upper`, `lower`, `title`, `smart_title` or `fix_case` casing in selected text fields, with neutral or language-specific rules. |
 | `track batch transform [ID\|REF\|PATH...] --steps JSON` | Reviews up to 16 ordered cleanup steps on named tracks, a `--playlist` or the whole `--library`. See [Batch track metadata](#batch-track-metadata). |
@@ -112,7 +112,7 @@ Adding a value of a single-choice category to several tracks replaces the value 
 
 Tags live in `.engine-cli/tags.db`. This build reads versions 1, 2 and 3 of that store. A read never changes it or creates a missing one. The first edit of an older store upgrades it to version 3 in the same transaction: the categories and values keep the order they were listed in and stay multiple-choice. Undoing that edit restores the older version. A newer store is refused.
 
-A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_none`, `untagged`, `colors`, `rating_min`, `rating_max` and `missing`. Tags are value IDs. Colors are `#RRGGBB`, `none`, or `other` for a color outside Engine's palette. `missing` takes `rating`, `color` and `tags`. Tag edits, `track color update` and `track color batch-update` update these playlists in the same history entry. The CLI's `track update` and `track batch update` do not; run `tag playlist reconcile` after them. `playlist track` commands refuse to edit a tag playlist, and deleting one also forgets its query.
+A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_none`, `untagged`, `colors`, `rating_min`, `rating_max` and `missing`. Tags are value IDs. Colors are `#RRGGBB`, `none`, or `other` for a color outside Engine's palette. `missing` takes `rating`, `color` and `tags`. Tag, color and rating edits update these playlists in the same history entry. `playlist track` commands refuse to edit a tag playlist, and deleting one also forgets its query.
 
 Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments.
 
@@ -169,7 +169,7 @@ With `--folder`, export writes files into an existing folder. They are M3U8 file
 | `--library PATH` | Opens another library at startup. Repeat it for several. `ENGINE_LIBRARY_PATHS` holds a semicolon-separated default. |
 | `--state-db PATH` | Selects the database that keeps library preferences and write request IDs. |
 
-The global `--lib-dir` and `--no-backup` options apply to the server's default library and writes. Every request needs a loopback `Host`, and a browser request needs an allowed `Origin`. Request bodies are limited to 1 MiB.
+The global `--lib-dir` and `--no-backup` options apply to the server's default library and writes. Every request needs a loopback `Host`, and a browser request needs an allowed `Origin`. Request bodies are limited to 1 MiB, except that `track.batch.update` accepts up to 11 MiB and cover uploads up to 9 MiB because they carry an image.
 
 | Route | Purpose |
 | --- | --- |
@@ -184,6 +184,7 @@ The global `--lib-dir` and `--no-backup` options apply to the server's default l
 | `GET /v1/system/check` | Reports whether Engine DJ Desktop is running. |
 | `GET /v1/tracks?ids=\|refs=`, `GET /v1/playlists?ids=\|refs=` | Reads up to 500 tracks or playlists in request order. |
 | `GET /v1/tracks/{id}` | Reads one track by numeric ID or registered reference. |
+| `PUT /v1/tracks/{id}`, `PUT /v1/requests/{request}/tracks/{id}` | Edits a track from a `multipart/form-data` body with one `artwork` image and an optional `metadata` JSON object of `track.update` fields. |
 | `GET /v1/tracks/{id}/performance`, `GET /v1/tracks/{id}/beatgrid` | Reads saved cues and loops, or the saved beat grid and its lock. |
 | `GET /v1/tracks/revision` | Changes with every commit to the collection. |
 | `GET /v1/tracks/overviews?ids=` | Reads the overview waveforms that Engine stored for up to 500 tracks, in request order. A track without one has an `error_code`. Browsers may keep the answer and check it with its `ETag`. |
@@ -221,14 +222,14 @@ Collection writes run one at a time across all open libraries, in the order they
 Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
-- `GET /v1/requests` omits `track_upload` because track uploads are unavailable.
 - Some commands have no operation yet. `track.duplicate.inspect` and the acquisition and tag inspection commands are not offered yet.
-- These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
+- These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `report_id` for `track.batch.update`, because this build saves no suggestion reports; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - A history summary names changed fields in the order of the changed rows' IDs. The target revision uses the order in which SQLite's change log lists the rows.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
-- Reviewing a batch edit fails when a track is missing. The target revision lists it as `unresolved`.
+- Every edit of a rating also updates the playlists kept by tags. The target revision skips this for a rating that belongs to a single track of a batch and for a rating sent with an uploaded cover.
+- Covers are made with FFmpeg, so their bytes and hashes differ from those of the target revision. An unreadable image is reported before a missing track. An upload that is too large is refused before its track is looked up.
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
 - The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved.
@@ -314,9 +315,13 @@ Cue edits require an existing readable performance row and beat blob. Use the re
 
 ## Batch track metadata
 
-Select 1–500 positive local IDs, stable references from a registered library, or exact stored paths. Duplicate selectors resolve to one row in first-seen order. A missing or ambiguous selector, missing native origin, unsupported SQLite value, or unsupported timestamp trigger blocks the batch. Use `--dry-run --json` and then repeat the selection and edit options with the returned `--plan-token`. Blood tokens are specific to this build and library. The released Go `track batch update` applies directly.
+Select 1–500 positive local IDs, stable references from a registered library, or exact stored paths. Duplicate selectors resolve to one row in first-seen order. A missing or ambiguous selector blocks the batch, and a review names it under `unresolved`. Use `--dry-run --json` and then repeat the selection and edit options with the returned `--plan-token`. Blood tokens are specific to this build and library. `update` also applies without a token unless it changes covers. The other commands always need one.
 
-`update` accepts title, artist, album, genre, comment, label, composer, remixer, year, rating and key. A title must contain non-whitespace text. Text is stored exactly as supplied, including empty strings in other text fields. Year is 0–9999, rating is 0–5 stars and `--key none` stores NULL. An update enforces 64 KiB per value, 4 MiB for collected metadata and 4 MiB for proposed output.
+`update` accepts title, artist, album, genre, comment, label, composer, remixer, year, rating and key. A title must contain non-whitespace text. Other text fields can be empty. Year is 0–9999, where 0 clears it, rating is 0–5 stars and `--key none` clears the key. A value that a track already shows is no change.
+
+Covers need FFmpeg on PATH. `--artwork FILE` accepts a PNG, JPEG or GIF image of at most 8 MiB and 40 megapixels. The image is cropped to a square and saved as a 1400×1400 JPEG in the library's `Artwork` folder and a 256×256 copy in the database. Audio files stay unchanged. Undo restores the earlier cover and removes the file that the edit added.
+
+Over the API, `track.batch.update` takes the image as base64 text in `artwork_image`. `tracks` holds values of single tracks, which take precedence over the shared ones, and `exclude` leaves tracks out. A `baseline` in `tracks` states the values that a suggestion was based on, and the review shows which of them have changed since.
 
 The other commands rewrite the text a track already has. Select up to eight text fields with repeated or comma-separated `--fields`. Stored NULLs stay NULL. A value can hold 1 MiB and one edit can read and write 16 MiB.
 

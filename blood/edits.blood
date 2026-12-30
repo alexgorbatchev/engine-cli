@@ -72,34 +72,6 @@ priv fn metadata_number(value: str) -> i64 fails { std.Malformed, std.Overflow }
     std.num.parse_i64_radix(cleaned.finish(), base)?
 }
 
-priv fn track_changes(matches: cli.Matches, cmd: cli.CmdId) -> Vec<Field> fails { OperationError } {
-    let fields = Vec<Field>.new()
-    for name in track_fields() {
-        let .Some(text) = cli.texts(matches, cmd, name).get_cloned(0) else { continue }
-        let encoded = if name == "year" || name == "rating" {
-            let maximum = if name == "rating" { 5 } else { 9999 }
-            let number = try { metadata_number(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1 }
-            if number < 0 || number > maximum {
-                fail OperationError { message: "Set $name to a whole number from 0 to $maximum" }
-            }
-            std.json.encode(if name == "rating" { number * 20 } else { number })
-        } else if name == "key" {
-            let .Some(key) = djtools.parse_key(text) else {
-                fail OperationError { message: "Use a musical key such as Am, 8A, or none" }
-            }
-            if key == djtools.KEY_NONE { "null" } else { std.json.encode(key) }
-        } else {
-            if name == "title" && trim_metadata_space(text).is_empty() {
-                fail OperationError { message: "Track title must not be empty" }
-            }
-            std.json.encode(text)
-        }
-        fields.push(Field { name: name.clone(), encoded })
-    }
-    if fields.is_empty() { fail OperationError { message: "Choose at least one field to update" } }
-    move fields
-}
-
 priv fn table_name(playlist: bool) -> str { if playlist { "Playlist" } else { "Track" } }
 
 priv fn identity_expression(playlist: bool) -> str {
@@ -163,7 +135,6 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
     }
     try {
         require_staging_import_clear(history)?
-        require_batch_clear(history)?
         require_color_clear(history)?
         require_analysis_clear(history)?
     } catch {
@@ -382,14 +353,6 @@ priv fn rename_playlist(db: Database, library: str, id: i64, raw_title: str, no_
     "Renamed playlist to ${std.json.encode(title)}.${undo_hint(token)}"
 }
 
-priv fn update_track(db: Database, library: str, id: i64, fields: Vec<Field>, no_backup: bool, json: bool, expected: str = "") -> str
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
-    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let token = apply_edit(db, library, false, id, fields, no_backup, expected)?
-    if json { return "{\"track_id\":$id,\"undo_id\":${std.json.encode(token)}}" }
-    "Updated track $id.${undo_hint(token)}"
-}
-
 priv fn undo_hint(token: str) -> str {
     if token.is_empty() { "" } else { "\nUndo ID: $token" }
 }
@@ -519,18 +482,6 @@ priv fn history_list(db: Database, library: str, json: bool) -> str
                 lines.push("$id $operation ${edit.track_id} $state")
                 continue
             }
-            if file.ends_with(".batch.json") {
-                let name = file[0..file.len - 11].clone()
-                if batch_apply_status(history, name)? == "rolled back\n" { continue }
-                let edit = batch_read_receipt(std.path.join(history, file), name)?
-                let state = batch_receipt_state(db, history, edit)?
-                let ids = Vec<i64>.new()
-                for row in edit.tracks { ids.push(row.id) }
-                let operation = edit.operation
-                rows.push("{\"id\":\"$name\",\"operation\":\"$operation\",\"track_ids\":${std.json.encode(ids)},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$name $operation ${std.json.encode(ids)} $state")
-                continue
-            }
             let name = file[0..file.len - 5].clone()
             let edit = read_receipt(history, name)?
             let state = receipt_state(db, history, edit)?
@@ -578,10 +529,6 @@ priv fn undo(db: Database, library: str, token: str, dry_run: bool, no_backup: b
     let colors = color_receipt_path(history, token)
     if stat_if_present(colors)?.is_some() {
         return undo_colors(db, library, history, read_color_receipt(colors, token)?, dry_run, no_backup, json)?
-    }
-    let batch = batch_receipt_path(history, token)
-    if std.sys.Fs.exists(batch)? {
-        return undo_batch(db, library, history, batch_read_receipt(batch, token)?, dry_run, no_backup, json)?
     }
     let edit = read_receipt(history, token)?
     if dry_run {

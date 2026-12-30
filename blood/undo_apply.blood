@@ -21,7 +21,7 @@ priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_ba
         if !request.force { fail OperationError { message: "history_recovery_required: operation ${selected[0].id} was interrupted; --force recovers changes since its snapshot" } }
         selected[0].after = .Some(capture_interrupted(library, history, selected[0], signals)?)
     }
-    let work = undo_workspace()?
+    let work = private_workspace("undo")?
     defer std.sys.Fs.remove_tree(work)?
     let session = open_undo_session(library, history, work, entries, selected, signals)?
     // A reviewed undo keeps the later changes its review showed.

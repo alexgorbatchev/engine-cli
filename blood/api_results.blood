@@ -6,9 +6,6 @@ priv struct TrackLabel { id: i64, title: str, artist: str, filename: str }
 @derive(std.Json)
 priv struct RemovalFacts { title: str, parent: i64, path: Option<str>, children: i64, removed: i64 }
 
-@derive(Copy, std.Json)
-priv struct TransformTrack { track_id: i64 }
-
 /// The raw JSON of one member, or `null`.
 priv fn json_member(document: str, name: str) -> str {
     let .Some(fields) = object_fields(document) else { return "null" }
@@ -188,92 +185,6 @@ priv fn membership_operation(db: Database, library: str, bound: BoundOperation, 
     "{$lists,\"changed\":$changed,\"already_present\":$present,\"failed\":0,\"items\":[${std.text.join(items, ",")}],\"undo_id\":${json_member(result, "undo_id")}}"
 }
 
-/// Field changes as a metadata review shows them: stars for a rating and `null`
-/// for every empty value.
-priv fn review_changes(changes: str) -> str {
-    let shown = Vec<str>.new()
-    for change in json_items(changes) ?? [] {
-        let field = json_text(json_member(change, "field")) ?? ""
-        let before = review_value(field, json_member(change, "before"))
-        let after = review_value(field, json_member(change, "after"))
-        shown.push("{\"field\":\"${if field == "rating" { "rating_stars" } else { field }}\",\"before\":$before,\"after\":$after}")
-    }
-    "[${std.text.join(shown, ",")}]"
-}
-
-priv fn review_value(field: str, raw: str) -> str {
-    let .Some(number) = json_integer(raw) else { return if raw == "\"\"" { "null" } else { raw.clone() } }
-    let shown = batch_meaning("i$number", field)
-    if shown.is_empty() { "null" } else { move shown }
-}
-
-/// Names each track of a batch review.
-priv fn named_batch_tracks(db: Database, plan: str) -> Vec<str>
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let raw = json_member(plan, "tracks")
-    let ids = Vec<i64>.new()
-    for row in std.json.decode<Vec<TransformTrack>>(raw)? { ids.push(row.track_id) }
-    let labels = track_labels(db, ids)?
-    let rows = json_items(raw) ?? []
-    let named = Vec<str>.new()
-    for index in 0..rows.len() {
-        let id = ids[index]
-        let label = track_label(labels, id)
-        named.push("{\"track_id\":$id,\"title\":${api_string(review_title(label))},\"changes\":${review_changes(json_member(rows[index], "changes"))}}")
-    }
-    move named
-}
-
-priv fn batch_plan_result(db: Database, plan: str) -> str
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let tracks = named_batch_tracks(db, plan)?
-    let changed = json_integer(json_member(plan, "changed_tracks")) ?? 0
-    let cleared = 0i64
-    for track in tracks {
-        for change in json_items(json_member(track, "changes")) ?? [] {
-            if json_member(change, "before") != "null" && json_member(change, "after") == "null" { cleared += 1 }
-        }
-    }
-    let clearing = if cleared > 0 { "\"cleared_fields\":$cleared," } else { "" }
-    "{\"tracks\":[${std.text.join(tracks, ",")}],\"unresolved\":[],\"selected_tracks\":${json_member(plan, "selected_tracks")},\"changed_tracks\":$changed,\"changed_fields\":${json_member(plan, "changed_fields")},$clearing\"can_apply\":${json_member(plan, "can_apply")},\"plan_token\":${json_member(plan, "plan_token")},${undo_coverage("restores_values", changed, "track")}}"
-}
-
-/// Applies shared fields to the selected tracks. Without a reviewed plan it
-/// applies the current one, which the command still guards against changes.
-priv fn batch_update_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
-    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
-    let selected = text_parameters(bound, "identifiers")
-    let expected = text_map_parameter(bound, "expected_revisions")
-    if expected.is_some() { require_tracks(db, library, selected, "track_changed_since_view")? }
-    let plan = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), by_meaning: true }, true, "", no_backup, true, .Agent, expected)?
-    if bound.preview { return batch_plan_result(db, plan)? }
-    let token = text_parameter(bound, "plan_token")
-    let current = json_text(json_member(plan, "plan_token")) ?? ""
-    if !token.is_empty() && token != current {
-        fail OperationError { message: "metadata_edit_stale: review the current track information before applying the edit" }
-    }
-    if json_member(plan, "can_apply") != "true" {
-        if !token.is_empty() { fail OperationError { message: "metadata_edit_unchanged: the reviewed edit changes nothing" } }
-        return "{\"track_ids\":[],\"changed_fields\":0,\"tracks\":[]}"
-    }
-    let rows = Vec<str>.new()
-    for row in named_batch_tracks(db, plan)? { if json_member(row, "changes") != "[]" { rows.push(row.clone()) } }
-    let applied = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), by_meaning: true }, false, current, no_backup, true, .Agent, expected)?
-    extended_object(applied, "\"tracks\":[${std.text.join(rows, ",")}]")
-}
-
-priv fn metadata_problem(bound: BoundOperation) -> Option<str> {
-    if raw_parameter(bound, "title") != "null" && text_parameter(bound, "title").trim().is_empty() { return .Some("track title must not be empty") }
-    let year = integer_parameter(bound, "year")
-    if year < 0 || year > 9999 { return .Some("year must be between 0 and 9999") }
-    let stars = integer_parameter(bound, "rating_stars")
-    if stars < 0 || stars > 5 { return .Some("rating must be between 0 and 5 stars") }
-    let key = integer_parameter(bound, "key")
-    if key < -1 || key > 23 { return .Some("key must be between 0 and 23, or -1 to clear it") }
-    .None
-}
-
 priv fn batch_selection_problem(identifiers: Vec<str>) -> Option<str> {
     if identifiers.is_empty() || identifiers.len() > 500 { return .Some("choose between 1 and 500 tracks") }
     for id in identifiers { if id.trim().is_empty() { return .Some("choose a track for every identifier") } }
@@ -288,17 +199,8 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         "track.inspect" | "playlist.inspect" => selection_problem(integer_parameters(bound, "ids"), text_parameters(bound, "refs")),
         "session.inspect" | "session.import" =>
             if integer_parameter(bound, "session") <= 0 { .Some("session must be a positive history session ID") } else { .None },
-        "track.update" => {
-            if text_parameter(bound, "identifier").trim().is_empty() { return .Some("choose a track to edit") }
-            if metadata_problem(bound) is .Some(problem) { return .Some(problem) }
-            if metadata_fields(bound).is_empty() { .Some("choose at least one field to update") } else { .None }
-        },
-        "track.batch.update" => {
-            if batch_selection_problem(text_parameters(bound, "identifiers")) is .Some(problem) { return .Some(problem) }
-            if metadata_problem(bound) is .Some(problem) { return .Some(problem) }
-            if metadata_fields(bound).is_empty() { return .Some("choose at least one field to update") }
-            if bound.preview && reviewed { .Some("review without a plan token, then apply with it") } else { .None }
-        },
+        "track.update" => metadata_edit_problem(bound),
+        "track.batch.update" => metadata_batch_problem(bound),
         "track.batch.find-replace" | "track.batch.capitalize" | "track.batch.transform" | "track.genre.merge" =>
             try { let _ = text_edit(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) },
         "track.rm" => {

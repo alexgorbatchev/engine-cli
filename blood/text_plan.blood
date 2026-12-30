@@ -53,17 +53,19 @@ priv fn text_scope_sql(scope: TextScope, ids: Vec<i64>) -> str {
     }
 }
 
-priv fn text_rows_sql(scope: str) -> str {
+/// The rows of a scope as JSON. `more` adds members beside the text fields.
+priv fn text_rows_sql(scope: str, more: str = "") -> str {
     let values = Vec<str>.new()
     for column in batch_text_fields() { values.push("CAST(t.$column AS TEXT)") }
     "(SELECT COALESCE(json_group_array(json_object('id',t.id,'origin',t.originTrackId,'uuid',t.originDatabaseUuid,'path',t.path,'filename',t.filename,
-        'stamp',CAST(t.lastEditTime AS TEXT),'values',json_array(${std.text.join(values, ",")})) ORDER BY s.ordinal),'[]')
+        'stamp',CAST(t.lastEditTime AS TEXT),'values',json_array(${std.text.join(values, ",")})${if more.is_empty() { "" } else { ",$more" }}) ORDER BY s.ordinal),'[]')
         FROM ($scope) s JOIN Track t ON t.id=s.id)"
 }
 
 /// The IDs of named tracks in request order, with 0 for each that is missing.
 priv fn named_track_ids(db: Database, library: str, named: Vec<str>) -> Vec<i64>
     needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if named.is_empty() { return [] }
     let requested = engine_library.sql_text(std.json.encode(membership_track_selectors(db, library, named)?))
     let ids = Vec<i64>.new()
     for row in std.json.decode<Vec<ScopeRow>>(query_json(db, "
@@ -298,6 +300,20 @@ priv fn text_stale() -> OperationError {
     OperationError { message: "metadata_transform_stale: review current metadata before applying replacements" }
 }
 
+/// Runs updates in one transaction. When `guard` no longer holds, or an update
+/// fails its own check, nothing changes and the answer is `stale`.
+priv fn checked_transaction(library: str, guard: str, updates: str, stale: OperationError)
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error } {
+    try { transaction(open_collection(library, true)?, "CREATE TEMP TABLE blood_edit_check(ok INTEGER NOT NULL CHECK(ok=1));
+        INSERT INTO temp.blood_edit_check VALUES ($guard);\n$updates")? } catch {
+        engine_library.Error.Sqlite { message } => {
+            if edit_refused(message) { fail stale.clone() }
+            fail engine_library.Error.Sqlite { message }
+        },
+        error => fail error,
+    }
+}
+
 /// Applies a reviewed edit in one transaction, then saves the kept spellings.
 priv fn apply_text_edit(db: Database, library: str, edit: TextEdit, token: str) -> str
     needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
@@ -315,19 +331,12 @@ priv fn apply_text_edit(db: Database, library: str, edit: TextEdit, token: str) 
         }
         if columns.is_empty() { continue }
         sql.push_str("UPDATE Track SET ${std.text.join(columns, ",")},lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${track.id};
-            INSERT INTO temp.blood_text_check VALUES (changes()=1);\n")
+            INSERT INTO temp.blood_edit_check VALUES (changes()=1);\n")
         ids.push(track.id)
     }
     if !ids.is_empty() {
         require_desktop_closed(DesktopProbe.status())?
-        try { transaction(open_collection(library, true)?, "CREATE TEMP TABLE blood_text_check(ok INTEGER NOT NULL CHECK(ok=1));
-            INSERT INTO temp.blood_text_check VALUES (${plan.guard});\n${sql.finish()}")? } catch {
-            engine_library.Error.Sqlite { message } => {
-                if edit_refused(message) { fail text_stale() }
-                fail engine_library.Error.Sqlite { message }
-            },
-            error => fail error,
-        }
+        checked_transaction(library, plan.guard, sql.finish(), text_stale())?
     }
     let members = ["\"track_ids\":${std.json.encode(ids)}", "\"changed_fields\":${plan.changed_fields}"].to_vec()
     if edit.operation == "track.batch.transform" {

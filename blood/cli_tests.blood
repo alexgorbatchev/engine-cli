@@ -1175,52 +1175,6 @@ test "reviewed playlist import binds source changes, preserves native order, and
     }
 }
 
-test "metadata batch binds exact rows, rolls back later failures and restores the original storage" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let temp = std.r#test.TempDir.with_prefix("engine-cli-batch")?
-        defer std.r#test.TempDir.close(move temp)?
-        let root = temp.path()
-        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
-        let db = created(temp.join("Database2/m.db")?)?
-        let one = engine_library.insert_track(native(db)?, "../Audio/one.wav", "one.wav", .Some("One"))?
-        let two = engine_library.insert_track(native(db)?, "../Audio/two.wav", "two.wav", .Some("Two"))?
-        let other = engine_library.insert_track(native(db)?, "../Audio/other.wav", "other.wav", .Some("Other"))?
-        let args = ["../Audio/two.wav", "$one", "$two"].to_vec()
-        let intent = BatchIntent { fields: [
-            Field { name: "title", encoded: std.json.encode("  Set  ") },
-            Field { name: "artist", encoded: std.json.encode("") },
-        ].to_vec(), by_meaning: false }
-        let review = batch_review(db, root, args, intent)?
-        assert review.tracks.len() == 2 && review.tracks[0].id == two
-        transaction(db, "UPDATE Track SET title='Intervening' WHERE id=$one;")?
-        assert try { edit_batch(db, root, args, intent, false, review.token, false, true, .Human)?; false }
-            catch { OperationError { message } => message.contains("metadata_transform_stale"), error => fail error }
-        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
-        let fresh = batch_review(db, root, args, intent)?
-        transaction(db, "CREATE TRIGGER block_second BEFORE UPDATE OF title ON Track
-            WHEN old.id=$one BEGIN SELECT raise(ABORT,'blocked second row'); END;")?
-        assert try { edit_batch(db, root, args, intent, false, fresh.token, true, true, .Human)?; false }
-            catch { engine_library.Error.Sqlite { message } => message.contains("blocked second row"), error => fail error }
-        assert engine_library.track_json(native(db)?, two)?.contains("Two")
-        assert !history_list(db, root, true)?.contains("track.batch.update")
-        transaction(db, "DROP TRIGGER block_second;")?
-        let applied = edit_batch(db, root, args, intent, false, fresh.token, true, true, .Human)?
-        let token = std.json.decode<MembershipWriteResult>(applied)?.undo_id
-        assert !std.sys.Fs.exists(temp.join(".engine-cli/backups")?)?
-        let no_change = batch_review(db, root, args, intent)?
-        let receipt_count = std.sys.Fs.list(temp.join(".engine-cli/blood-history")?)?.len()
-        assert edit_batch(db, root, args, intent, false, no_change.token, false, true, .Human)?
-            == "{\"track_ids\":[],\"changed_fields\":0}"
-        assert std.sys.Fs.list(temp.join(".engine-cli/blood-history")?)?.len() == receipt_count
-        assert !std.sys.Fs.exists(temp.join(".engine-cli/backups")?)?
-        assert undo(db, root, token, true, true, true)?.contains("\"can_undo\":true")
-        assert undo(db, root, token, false, true, true)?.contains("\"undone\":true")
-        assert engine_library.track_json(native(db)?, one)?.contains("Intervening")
-        assert engine_library.track_json(native(db)?, two)?.contains("Two")
-        assert engine_library.track_json(native(db)?, other)?.contains("Other")
-    }
-}
-
 test "literal batch text uses simple Unicode folding and retains exact replacement text" {
     assert batch_literal("Sſ Kk Σςσ Straße ß İıiI", "s", "$1", false, 1000)? == "$1$1 Kk Σςσ $1traße ß İıiI"
     assert batch_literal("Kk Σςσ", "k", "X", false, 1000)? == "XX Σςσ"

@@ -184,17 +184,22 @@ priv fn picture_number(bytes: [u8], at: u64, width: u64) -> u64 {
     number
 }
 
-priv fn shape_of(width: u64, height: u64) -> PictureShape {
-    if width == 0 || height == 0 { .Unknown } else if width == height { .Square } else { .Oblong }
-}
+/// What the first bytes of a picture say about its size.
+@derive(std.Show, Copy)
+priv enum PictureHeader { Unknown, Truncated, Size { width: u64, height: u64 } }
 
-/// The shape of a PNG or JPEG from its header, without decoding it.
-priv fn picture_shape(bytes: [u8]) -> PictureShape {
+/// The size of a PNG, JPEG or GIF from its header, without decoding it.
+priv fn picture_header(bytes: [u8]) -> PictureHeader {
     if bytes.len < 4 { return .Unknown }
     if picture_number(bytes, 0, 4) == 0x89504E47 {
         if bytes.len < 24 { return .Truncated }
         if picture_number(bytes, 12, 4) != 0x49484452 { return .Unknown }
-        return shape_of(picture_number(bytes, 16, 4), picture_number(bytes, 20, 4))
+        return .Size { width: picture_number(bytes, 16, 4), height: picture_number(bytes, 20, 4) }
+    }
+    if picture_number(bytes, 0, 4) == 0x47494638 {
+        if bytes.len < 10 { return .Truncated }
+        // GIF stores the low byte first.
+        return .Size { width: bytes[7].to_u64() * 256 + bytes[6].to_u64(), height: bytes[9].to_u64() * 256 + bytes[8].to_u64() }
     }
     if picture_number(bytes, 0, 2) != 0xFFD8 { return .Unknown }
     let at = 2u64
@@ -204,10 +209,18 @@ priv fn picture_shape(bytes: [u8]) -> PictureShape {
         if at + 8 > bytes.len { return .Truncated }
         let marker = bytes[at].to_u64()
         if marker >= 0xC0 && marker <= 0xC2 {
-            return shape_of(picture_number(bytes, at + 6, 2), picture_number(bytes, at + 4, 2))
+            return .Size { width: picture_number(bytes, at + 6, 2), height: picture_number(bytes, at + 4, 2) }
         }
         if marker == 0xD9 || marker == 0xDA { return .Unknown }
         at += if marker == 0 || marker == 1 || (marker >= 0xD0 && marker <= 0xD7) { 1 } else { 1 + picture_number(bytes, at + 1, 2) }
+    }
+}
+
+priv fn picture_shape(bytes: [u8]) -> PictureShape {
+    match picture_header(bytes) {
+        .Unknown => .Unknown,
+        .Truncated => .Truncated,
+        .Size { width, height } => if width == 0 || height == 0 { .Unknown } else if width == height { .Square } else { .Oblong },
     }
 }
 

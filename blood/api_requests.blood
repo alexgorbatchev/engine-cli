@@ -151,9 +151,8 @@ priv fn epoch_mismatch(epoch: str) -> http.Response {
     api_json(409, "{\"epoch\":\"$epoch\",\"error\":${failure_json(ApiFailure { code: "request_epoch_mismatch", message: "the request ID belongs to another epoch" })}}")
 }
 
-/// Engine UI accepts `track_upload` only as true or absent, and holds every edit on any other value.
-/// Track uploads are not served yet, so the field stays absent.
-priv fn capability_body(epoch: str) -> str { "{\"epoch\":\"$epoch\",\"version\":1}" }
+/// Engine UI uploads covers through the keyed route only when `track_upload` is true.
+priv fn capability_body(epoch: str) -> str { "{\"epoch\":\"$epoch\",\"track_upload\":true,\"version\":1}" }
 
 priv fn capability_response() -> http.Response
     needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -161,21 +160,45 @@ priv fn capability_response() -> http.Response
     api_json(200, capability_body(epoch))
 }
 
+/// The epoch a new request ID belongs to, or the response that refuses the ID.
+priv fn live_request(id: str) -> Result<str, http.Response>
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !is_request_id(id) { return .Err(invalid_request_id()) }
+    let epoch = current_epoch("") ?? return .Err(store_unavailable())
+    if id[0..16] != epoch { .Err(epoch_mismatch(epoch)) } else { .Ok(move epoch) }
+}
+
+/// SQL that reports the row of a request, if it has one.
+priv fn recorded_request(id: str) -> Vec<str> {
+    ["SELECT json_object('outcome',iif(count(*)>0,'exists','new'),'state',max(state),'job_id',max(job_id),'history_id',max(history_id),
+        'error_code',max(error_code)) FROM requests WHERE id=x'$id';"].to_vec()
+}
+
+priv fn request_conflict(target: ApiTarget, id: str, answer: RequestAnswer) -> http.Response needs { ApiState } {
+    let reason = if answer.state == .Some(2) {
+        ApiFailure { code: "request_closed", message: "the request was already closed" }
+    } else { ApiFailure { code: "request_already_admitted", message: "the request was already admitted" } }
+    api_json(409, "{\"error\":${failure_json(reason)},\"record\":${record_json(id, target.library.path, answer)}}")
+}
+
 priv fn keyed_submission(req: http.Request, target: ApiTarget) -> http.Response
     needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let id = path_param(req, target.offset)
-    if !is_request_id(id) { return invalid_request_id() }
-    let epoch = current_epoch("") ?? return store_unavailable()
-    if id[0..16] != epoch { return epoch_mismatch(epoch) }
-    let operation = match bind_submission(req, path_param(req, target.offset + 1)) {
-        .Ok(bound) => move bound,
-        .Err(refusal) => return move refusal,
+    let epoch = match live_request(id) { .Ok(current) => move current, .Err(refusal) => return move refusal }
+    match bind_submission(req, path_param(req, target.offset + 1)) {
+        .Ok(operation) => admit_request(target, id, epoch, operation),
+        .Err(refusal) => move refusal,
     }
+}
+
+/// Records a request and starts its job, once.
+priv fn admit_request(target: ApiTarget, id: str, epoch: str, move operation: BoundOperation) -> http.Response
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if !operation.writes { return api_error(400, "request_not_a_write", "only scheduled writes accept a request ID") }
     let job = new_job_id() ?? return api_error(503, "unavailable", "could not allocate a job")
     let answer = request_answer(request_step(id, epoch, 1, job, unix_now())) ?? return store_unavailable()
     match answer.outcome {
-        "inserted" => match accept_job(target, job, id, operation) {
+        "inserted" => match accept_job(target, job, id, move operation) {
             .Ok(accepted) => move accepted,
             .Err(reason) => {
                 let _ = request_transaction([
@@ -184,12 +207,7 @@ priv fn keyed_submission(req: http.Request, target: ApiTarget) -> http.Response
                 api_refusal(503, reason)
             },
         },
-        "exists" => {
-            let reason = if answer.state == .Some(2) {
-                ApiFailure { code: "request_closed", message: "the request was already closed" }
-            } else { ApiFailure { code: "request_already_admitted", message: "the request was already admitted" } }
-            api_json(409, "{\"error\":${failure_json(reason)},\"record\":${record_json(id, target.library.path, answer)}}")
-        },
+        "exists" => request_conflict(target, id, answer),
         "sealed" => api_error(503, "unavailable", "server is shutting down"),
         "full" => store_full(),
         "lost" => match current_epoch(epoch) { .Some(fresh) => epoch_mismatch(fresh), .None => store_unavailable() },

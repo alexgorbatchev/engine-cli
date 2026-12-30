@@ -1,18 +1,7 @@
 namespace engine_cli
 
-@derive(std.Json)
-priv struct BatchIntent {
-    fields: Vec<Field>
-    // Leaves a field alone when both values mean the same, such as no text and empty text.
-    by_meaning: bool
-}
-
 priv fn batch_text_fields() -> Vec<str> {
     ["title", "artist", "album", "genre", "comment", "label", "composer", "remixer"].to_vec()
-}
-
-priv fn batch_size_error() -> OperationError {
-    OperationError { message: "metadata_transform_too_large: Use smaller metadata values or a smaller track selection." }
 }
 
 priv struct FoldedMetadata {

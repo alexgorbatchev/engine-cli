@@ -3,6 +3,10 @@ namespace engine_cli
 priv const API_JOB_TASKS: u64 = 16
 priv const API_REQUEST_TASKS: u64 = 32
 priv const API_MAX_BODY: u64 = 1048576
+/// An uploaded cover comes with at most this many bytes of form data.
+priv const API_MAX_UPLOAD: u64 = COVER_BYTES + API_MAX_BODY
+/// A batch edit can carry a cover as base64 text.
+priv const API_MAX_COVER_BODY: u64 = API_MAX_BODY + (COVER_BYTES + 2) / 3 * 4
 priv const API_HEARTBEAT_NS: u64 = 15000000000
 
 // Route IDs. Library-scoped copies add `API_SCOPED`.
@@ -41,6 +45,8 @@ priv const ROUTE_STAGED_PCM: u32 = 31
 priv const ROUTE_PCM: u32 = 32
 priv const ROUTE_PCM_WINDOW: u32 = 33
 priv const ROUTE_PCM_RELEASE: u32 = 34
+priv const ROUTE_UPLOAD: u32 = 35
+priv const ROUTE_REQUEST_UPLOAD: u32 = 36
 
 priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
 
@@ -62,6 +68,8 @@ priv fn api_routes() -> Vec<ApiRoute> {
         ApiRoute { method: .Get, pattern: "/v1/tracks/revision", id: ROUTE_REVISION, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/overviews", id: ROUTE_OVERVIEWS, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}", id: ROUTE_TRACK, worker: true },
+        ApiRoute { method: .Put, pattern: "/v1/tracks/{id}", id: ROUTE_UPLOAD, worker: true },
+        ApiRoute { method: .Put, pattern: "/v1/requests/{id}/tracks/{track}", id: ROUTE_REQUEST_UPLOAD, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/performance", id: ROUTE_PERFORMANCE, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/beatgrid", id: ROUTE_BEATGRID, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/playlists", id: ROUTE_PLAYLISTS, worker: true },
@@ -218,13 +226,27 @@ priv fn unmatched_response(req: http.Request) -> http.Response needs { ApiState 
     http.Response.text(404, "404 page not found\n").with_content_type("text/plain; charset=utf-8")
 }
 
+/// The largest JSON body an operation takes.
+priv fn submission_limit(operation: str) -> u64 { if operation == "track.batch.update" { API_MAX_COVER_BODY } else { API_MAX_BODY } }
+
+/// The largest body a route takes.
+priv fn body_limit(req: http.Request, route: u32) -> u64 {
+    let (id, offset) = if route >= API_SCOPED { (route - API_SCOPED, 1u64) } else { (route, 0u64) }
+    match id {
+        ROUTE_UPLOAD | ROUTE_REQUEST_UPLOAD => API_MAX_UPLOAD,
+        ROUTE_SUBMIT => submission_limit(path_param(req, offset)),
+        ROUTE_REQUEST_SUBMIT => submission_limit(path_param(req, offset + 1)),
+        _ => API_MAX_BODY,
+    }
+}
+
 /// Validates a submission in the pinned order: operation, content type, body.
 priv fn bind_submission(req: http.Request, name: str) -> Result<BoundOperation, http.Response> needs { ApiState } {
     let .Some(spec) = ApiState.specs().get_cloned(name) else {
         return .Err(api_error(404, "unknown_operation", "operation not found"))
     }
     if !media_type_is_json(req) { return .Err(api_error(415, "invalid_content_type", "use application/json")) }
-    if req.body_bytes().len() > API_MAX_BODY { return .Err(api_error(400, "invalid_request", "http: request body too large")) }
+    if req.body_bytes().len() > submission_limit(name) { return .Err(api_error(400, "invalid_request", "http: request body too large")) }
     let decoded: Result<str, ApiFailure> = try decode_request(req.body_bytes())
     match move decoded {
         .Err(reason) => .Err(api_refusal(400, reason)),
@@ -278,7 +300,7 @@ priv layer ApiEdge: http.Exchange needs { ApiState, MediaStreams, std.sys.Clock,
         if refused is .Some(response) { return .Reply(finish_response(req, response)) }
         // Refuse an oversized body before it is buffered.
         let length = decimal(req.header("Content-Length") ?? "0") ?? 0
-        if length > API_MAX_BODY { return .Reply(finish_response(req, oversized_response(req, meta.route_id))) }
+        if length > body_limit(req, meta.route_id) { return .Reply(finish_response(req, oversized_response(req, meta.route_id))) }
         .Proceed
     }
 
@@ -357,6 +379,7 @@ priv fn oversized_response(req: http.Request, route: u32) -> http.Response needs
         let name = path_param(req, target.offset + (if target.route == ROUTE_SUBMIT { 0 } else { 1 }))
         if !ApiState.specs().contains(name) { return api_error(404, "unknown_operation", "operation not found") }
     }
+    if target.route == ROUTE_UPLOAD || target.route == ROUTE_REQUEST_UPLOAD { return api_error(413, "invalid_artwork", "http: request body too large") }
     let prepares = target.route == ROUTE_TRACK_PCM || target.route == ROUTE_STAGED_PCM
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", if prepares { "Use application/json." } else { "use application/json" }) }
     match target.route {

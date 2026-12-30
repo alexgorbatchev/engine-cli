@@ -22,10 +22,13 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     if !records_collection(operation) || enabled(matches, command, "dry-run") { return run(matches, mode)? }
     let library = library_path(matches)?
     let checked = is_checked(operation)
-    if checked { provide { QuietProgress } { check_operation(library, value(matches, command, "state-db"), command_request(matches)?)? } }
+    let request: Option<BoundOperation> = if checked { .Some(command_request(matches)?) } else { .None }
+    if request is .Some(bound) { provide { QuietProgress } { check_operation(library, value(matches, command, "state-db"), bound)? } }
     let refusal = ""
     let write = record_write(library, WriteOrigin { operation: operation.clone(), no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
-        let message = try { return .Ok(run(matches, mode, true)?) } catch {
+        let message = try {
+            return .Ok(if request is .Some(bound) { checked_command(library, matches, bound, mode)? } else { run(matches, mode, true)? })
+        } catch {
             OperationError { message } => message.clone(),
             PublicationWaitCancelled {} => return .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
             std.sys.IoError { kind, path } => cli_command_kit.display_message("$path: ${kind.message()}"),

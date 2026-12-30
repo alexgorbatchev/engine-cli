@@ -1,0 +1,91 @@
+namespace engine_cli
+
+/// The largest image a client may send, and the most pixels it may hold.
+priv const COVER_BYTES: u64 = 8388608
+priv const COVER_PIXELS: u64 = 40000000
+/// A noisy cover can take more than a megabyte as a JPEG.
+priv const COVER_OUTPUT_BYTES: u64 = 16777216
+priv const COVER_TIMEOUT_NS: u64 = 60000000000
+
+/// A cover as Engine DJ keeps it: a square image in the artwork folder, a small
+/// copy in the database and the hash that names both.
+priv struct PreparedCover { image: Vec<u8>, thumbnail: Vec<u8>, hash: str }
+
+/// Reads the image a request names, sends or uploads, and prepares it once for
+/// the checks and the write that follow.
+priv fn prepare_operation(mut bound: BoundOperation)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let batch = bound.name == "track.batch.update"
+    let path = json_text(raw_parameter(bound, "artwork_path"))
+    if bound.name == "track.update" && path is .Some(file) { bound.image = .Some(read_cover(file)?) }
+    let .Some(image) = bound.image.clone() else { return }
+    bound.cover = .Some(try { prepare_cover(image[..])? } catch {
+        OperationError { message } => fail OperationError { message: if batch { "invalid_artwork: $message" } else { move message } },
+        error => fail error,
+    })
+}
+
+/// At most one byte more than a cover may have, which its preparation refuses.
+priv fn read_cover(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move input)
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= COVER_BYTES {
+        if std.sys.Fs.read_some_max(input, mut bytes, 262144)? == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Crops an image to a square without touching a library.
+priv fn prepare_cover(image: [u8]) -> PreparedCover
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    if image.len == 0 || image.len > COVER_BYTES { fail OperationError { message: "choose an image smaller than 8 MB" } }
+    let accepted = picture_header(image) is .Size { width, height } && width > 0 && height > 0 && width <= COVER_PIXELS / height
+    if !accepted { fail OperationError { message: "choose a PNG, JPEG, or GIF image no larger than 40 megapixels" } }
+    let work = private_workspace("cover")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let input = std.path.join(work, "image")
+    std.sys.Fs.write(input, image.to_vec())?
+    let whole = square_cover(input, 1400)?
+    let small = square_cover(input, 256)?
+    PreparedCover { hash: std.enc.hex_str(std.crypto.sha1(whole[..])[..]), image: move whole, thumbnail: move small }
+}
+
+priv fn square_cover(input: str, size: u64) -> Vec<u8> needs { std.sys.Process } fails { OperationError } {
+    let command = std.sys.command("ffmpeg")
+    command.args = ["-v", "error", "-nostdin", "-i", input.clone(), "-frames:v", "1", "-vf", "crop=min(iw\\,ih):min(iw\\,ih),scale=$size:$size",
+        "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2", "pipe:1"]
+    command.timeout_ns = COVER_TIMEOUT_NS
+    let made = try { std.sys.run_bytes(command, COVER_OUTPUT_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => fail OperationError { message: "preparing cover image: ffmpeg: ${kind.message()}" },
+    }
+    if !(made.status is .Code { code: 0 }) {
+        fail OperationError { message: "preparing cover image: ${tool_diagnostic(std.text.from_utf8_lossy(made.stderr.view_of()))}" }
+    }
+    let square = picture_header(made.stdout[..]) is .Size { width, height } && width == size && height == size
+    if !square { fail OperationError { message: "could not prepare a square cover image" } }
+    move made.stdout
+}
+
+/// The library file a cover's hash names.
+priv fn cover_file(hash: str) -> str fails { std.Malformed } {
+    "Artwork/${std.enc.base64_str(std.enc.hex_decode_vec(hash)?[..], .UrlNoPad)}.jpg"
+}
+
+/// Puts the full-size cover into the artwork folder. What the folder held
+/// before is saved first, and returned so a failed write can restore it.
+priv fn publish_cover(mut open: Recording, cover: PreparedCover, signals: std.sys.SignalWatcher) -> SavedFile
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.Malformed } {
+    let name = cover_file(cover.hash)?
+    std.sys.Fs.make_dir_all(std.path.join(open.library, "Artwork"))?
+    let before = preserve_file(mut open, name, signals)?
+    let file = std.sys.AtomicFile.create(std.path.join(open.library, name), 0o600)?
+    try { std.sys.AtomicFile.write_all(file, cover.image[..])? } catch {
+        error => {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+    move before
+}

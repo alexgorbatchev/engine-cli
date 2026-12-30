@@ -3,7 +3,7 @@ namespace engine_cli
 /// Operations whose requests are checked in full before a write takes a backup
 /// or opens a history entry. The CLI and the HTTP API share them.
 priv fn is_checked(operation: str) -> bool {
-    is_tag_operation(operation) || is_text_edit(operation) || is_file_edit(operation) || operation == "track.color.batch-update"
+    is_tag_operation(operation) || is_text_edit(operation) || is_file_edit(operation) || is_metadata_edit(operation) || operation == "track.color.batch-update"
 }
 
 /// Operations that remove tracks or change where their files are.
@@ -28,6 +28,10 @@ priv fn check_operation(library: str, state: str, bound: BoundOperation)
             let _ = reviewed_relocation(db, library, bound)?
             return
         },
+        "track.update" | "track.batch.update" => {
+            let _ = reviewed_metadata_plan(db, library, bound)?
+            return
+        },
         _ => (),
     }
     if is_text_edit(bound.name) { let _ = reviewed_text_plan(db, library, text_edit(bound)?, text_parameter(bound, "plan_token"))? }
@@ -40,6 +44,7 @@ priv fn run_checked(library: str, state: str, bound: BoundOperation) -> str
     if is_tag_operation(bound.name) { return run_tag_operation(library, bound)? }
     if is_text_edit(bound.name) { return run_text_edit(library, bound)? }
     if is_file_edit(bound.name) { return run_file_edit(library, state, bound, .None)? }
+    if is_metadata_edit(bound.name) { return run_metadata_edit(library, bound)? }
     run_color_batch(library, bound)?
 }
 
@@ -75,11 +80,11 @@ priv fn run_file_edit(library: str, state: str, bound: BoundOperation, text: Opt
     }
 }
 
-priv fn checked_command(library: str, matches: cli.Matches, mode: cli_command_kit.Mode) -> str
+/// Runs a request a command line made and prints its result.
+priv fn checked_command(library: str, matches: cli.Matches, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let (_, command) = selected_operation(matches)
-    let bound = command_request(matches)?
     let json = enabled(matches, command, "json")
     provide { QuietProgress } {
         if is_file_edit(bound.name) && !json { return run_file_edit(library, value(matches, command, "state-db"), bound, .Some(mode))? }
@@ -87,6 +92,7 @@ priv fn checked_command(library: str, matches: cli.Matches, mode: cli_command_ki
         if json { return move result }
         if is_tag_operation(bound.name) { return tag_text(bound.name, result) }
         if is_text_edit(bound.name) { return text_edit_text(result, bound.preview, mode) }
+        if is_metadata_edit(bound.name) { return metadata_edit_text(result, bound.preview, mode) }
         color_batch_text(result)
     }
 }
@@ -97,18 +103,41 @@ priv fn command_argument(operation: str, parameter: str) -> str {
         "identifiers" => "tracks",
         "playlist_id" => "playlist",
         "identifier" => "track",
+        "rating_stars" => "rating",
+        "artwork_path" | "artwork_image" => "artwork",
         _ => std.text.replace(parameter, "_", "-"),
     }
 }
 
+/// Whether the pin offers a parameter only over HTTP.
+priv fn is_http_only(operation: str, name: str) -> bool {
+    match name {
+        "with_track_changes" | "expected_revision" | "expected_revisions" => true,
+        "exclude" => !(operation is "track.batch.transform" | "track.relocate"),
+        "tracks" => operation == "track.batch.update",
+        _ => false,
+    }
+}
+
+/// A number or key as its option spells it.
+priv fn metadata_option(name: str, given: str) -> str fails { OperationError } {
+    if name == "key" {
+        let .Some(key) = djtools.parse_key(given) else { fail OperationError { message: "Use a musical key such as Am, 8A, or none" } }
+        return if key == djtools.KEY_NONE { "-1" } else { std.json.encode(key) }
+    }
+    let option = if name == "year" { "year" } else { "rating" }
+    try { "${metadata_number(given)?}" } catch { std.Malformed { .. } | std.Overflow { .. } => fail OperationError { message: "Set $option to a whole number" } }
+}
+
 /// The request a command line makes, checked like one over HTTP.
-priv fn command_request(matches: cli.Matches) -> BoundOperation needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+priv fn command_request(matches: cli.Matches) -> BoundOperation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
     let (operation, command) = selected_operation(matches)
     let .Some(spec) = operation_specs().get_cloned(operation) else { fail OperationError { message: "Choose a command with --help" } }
     let members = Vec<str>.new()
+    let image: Option<Vec<u8>> = .None
     for name in spec.parameters.keys_view() {
-        // The pin offers these only over HTTP.
-        if name == "with_track_changes" || (name == "exclude" && !(operation is "track.batch.transform" | "track.relocate")) { continue }
+        if is_http_only(operation, name) { continue }
         let argument = command_argument(operation, name)
         let kind = spec.parameters.get_cloned(name) ?? ""
         if kind == "bool" {
@@ -117,7 +146,13 @@ priv fn command_request(matches: cli.Matches) -> BoundOperation needs { std.sys.
         }
         let given = cli.texts(matches, command, argument)
         let .Some(first) = given.get_cloned(0) else { continue }
+        if kind == "[]uint8" {
+            image = .Some(read_cover(first)?)
+            continue
+        }
         let encoded = match kind {
+            "*int64" => metadata_option(name, first)?,
+            "*string" if name == "artwork_path" => std.json.encode(shell_path(first)?),
             // A path on a command line starts at the shell's folder.
             "string" if operation == "track.move" && name == "destination" => std.json.encode(shell_path(first)?),
             "string" | "*string" => std.json.encode(first),
@@ -136,9 +171,11 @@ priv fn command_request(matches: cli.Matches) -> BoundOperation needs { std.sys.
         }
         members.push("\"$name\":$encoded")
     }
-    try { bind_operation(spec, "{${std.text.join(members, ",")}}")? } catch {
+    let bound = try { bind_operation(spec, "{${std.text.join(members, ",")}}", image)? } catch {
         ApiFailure { code, message, .. } => fail OperationError { message: if code == "invalid_parameters" { message.clone() } else { "$code: $message" } },
     }
+    prepare_operation(mut bound)?
+    move bound
 }
 
 /// An absolute path that keeps the final separator, which names a folder.

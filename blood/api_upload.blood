@@ -1,0 +1,179 @@
+namespace engine_cli
+
+/// The next part of a multipart body: its field name, its content and where the
+/// rest of the body starts.
+priv enum UploadStep { Part { name: str, start: u64, end: u64, next: u64 }, End, Broken }
+
+/// The value of a parameter in a header such as `form-data; name="artwork"`.
+priv fn header_parameter(header: str, wanted: str) -> Option<str> {
+    let at = header.find(";") ?? header.len()
+    while at < header.len() {
+        let equals = header.find_from("=", at) ?? return .None
+        let name = std.text.ascii_lower_str(header[at + 1..equals].trim())
+        at = equals + 1
+        let text = std.text.Builder.new()
+        if at < header.len() && header.byte(at) == '"' {
+            at += 1
+            while at < header.len() && header.byte(at) != '"' {
+                if header.byte(at) == '\\' && at + 1 < header.len() { at += 1 }
+                text.push_byte(header.byte(at))
+                at += 1
+            }
+            if at >= header.len() { return .None }
+            at = header.find_from(";", at) ?? header.len()
+        } else {
+            let end = header.find_from(";", at) ?? header.len()
+            text.push_str(header[at..end].trim())
+            at = end
+        }
+        if name == wanted { return .Some(text.finish()) }
+    }
+    .None
+}
+
+/// The separator between the parts of a request, or nothing for another content type.
+priv fn upload_boundary(content_type: str) -> Option<str> {
+    let kind = content_type[0..content_type.find(";") ?? content_type.len()].trim()
+    if std.text.ascii_lower_str(kind) != "multipart/form-data" { return .None }
+    let boundary = header_parameter(content_type, "boundary") ?? return .None
+    if boundary.is_empty() || boundary.len() > 70 { .None } else { .Some(move boundary) }
+}
+
+/// The field name in the headers of a part.
+priv fn upload_name(headers: str) -> str {
+    for line in headers.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].trim()) == "content-disposition" { return header_parameter(line[colon..], "name") ?? "" }
+    }
+    ""
+}
+
+/// Reads the part that starts at `from`, which is 0 for the first one.
+priv fn next_upload(body: [u8], boundary: str, from: u64) -> UploadStep {
+    let mark = std.bytes.of_str("\r\n--$boundary")
+    let at = from
+    if at == 0 {
+        // Nothing has to precede the first separator.
+        let first = mark[2..mark.len()]
+        if body.len >= first.len && body[0..first.len] == first { at = first.len } else {
+            let found = std.bytes.find(body, 0, body.len, mark[..])
+            if found == body.len { return .Broken }
+            at = found + mark.len()
+        }
+    }
+    if at + 2 > body.len { return .Broken }
+    if body[at] == '-' && body[at + 1] == '-' { return .End }
+    while at < body.len && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+    if at + 2 > body.len || body[at] != '\r' || body[at + 1] != '\n' { return .Broken }
+    // The line end before the headers also ends a part that has none.
+    let blank = std.bytes.of_str("\r\n\r\n")
+    let head = std.bytes.find(body, at, body.len, blank[..])
+    if head == body.len { return .Broken }
+    let start = head + 4
+    let end = std.bytes.find(body, start, body.len, mark[..])
+    if end == body.len { return .Broken }
+    .Part { name: upload_name(std.text.from_utf8_lossy(body[at..head])), start, end, next: end + mark.len() }
+}
+
+priv struct TrackUpload { image: Vec<u8>, metadata: str }
+
+priv const COVER_TOO_LARGE: str = "choose an image smaller than 8 MB"
+
+/// The image and the field values of an uploaded edit.
+priv fn read_upload(content_type: str, body: [u8]) -> Result<TrackUpload, str> {
+    let .Some(boundary) = upload_boundary(content_type) else { return .Err("upload the image using multipart/form-data") }
+    let image: Option<Vec<u8>> = .None
+    let metadata: Option<str> = .None
+    let at = 0u64
+    loop {
+        match next_upload(body, boundary, at) {
+            .End => break,
+            .Broken => return .Err("could not read the image upload"),
+            .Part { name, start, end, next } => {
+                if end - start > (if name == "artwork" { COVER_BYTES } else { API_MAX_BODY }) { return .Err(COVER_TOO_LARGE.clone()) }
+                match name {
+                    "artwork" => {
+                        if image.is_some() { return .Err("upload one image at a time") }
+                        image = .Some(body[start..end].to_vec())
+                    },
+                    "metadata" => {
+                        if metadata.is_some() { return .Err("provide metadata only once") }
+                        metadata = .Some(std.text.from_utf8_lossy(body[start..end]))
+                    },
+                    _ => return .Err("unexpected upload field"),
+                }
+                at = next
+            },
+        }
+    }
+    let content = image ?? []
+    if content.is_empty() { return .Err("choose a cover image to upload") }
+    .Ok(TrackUpload { image: move content, metadata: metadata ?? "{}" })
+}
+
+/// The members of an uploaded edit, or why they cannot be read.
+priv fn upload_members(spec: OperationSpec, metadata: str) -> Result<Map<str, str>, str> {
+    let decoded: Result<str, ApiFailure> = try decode_request(std.bytes.of_str(metadata)[..])
+    let document = match move decoded {
+        .Ok(text) => move text,
+        .Err(reason) => return .Err(if reason.message.contains("exactly one") { "provide one metadata object" } else { "invalid track metadata: ${reason.message}" }),
+    }
+    let .Some(members) = object_fields(document) else { return .Err("invalid track metadata: provide a JSON object") }
+    for name in members.keys_view() {
+        let .Some(kind) = spec.parameters.get_view(name) else { return .Err("invalid track metadata: json: unknown field ${std.json.encode(name)}") }
+        if !accepts_type(kind, members.get_cloned(name) ?? "null") { return .Err("invalid track metadata: $name must be ${type_label(kind)}") }
+    }
+    .Ok(move members)
+}
+
+/// The edit an upload asks for, or the response that refuses it. The track is
+/// looked up before the image is read.
+priv fn bind_upload(req: http.Request, target: ApiTarget, position: u64) -> Result<BoundOperation, http.Response>
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let selector = path_param(req, position)
+    if positive_id(selector) <= 0 && !selector.starts_with("eng:") { return .Err(api_error(400, "invalid_track", "Use a positive numeric track ID.")) }
+    if !ApiState.begin_read() { return .Err(api_error(503, "cancelled", "The collection read could not be completed.")) }
+    let found = api_read(target.library.path, .TrackId { id: selector.clone() }, unreadable_library(), TRACK_REPAIR)
+    ApiState.end_read()
+    let id = match move found { .Ok(text) => move text, .Err(refusal) => return .Err(move refusal) }
+    let .Some(spec) = ApiState.specs().get_cloned("track.update") else { return .Err(api_error(404, "unknown_operation", "operation not found")) }
+    let upload = match read_upload(req.header("Content-Type") ?? "", req.body_bytes()) {
+        .Ok(parts) => move parts,
+        .Err(message) => return .Err(api_error(if message == COVER_TOO_LARGE { 413 } else { 400 }, "invalid_artwork", message)),
+    }
+    let members = match upload_members(spec, upload.metadata) {
+        .Ok(fields) => move fields,
+        .Err(message) => return .Err(api_error(400, "invalid_artwork", message)),
+    }
+    let named = json_text(members.get_cloned("identifier") ?? "null") ?? ""
+    if !named.is_empty() && named != selector && named != id {
+        return .Err(api_error(400, "invalid_track", "The uploaded edit identifies a different track."))
+    }
+    members.insert("identifier", std.json.encode(id))
+    let fields = Vec<str>.new()
+    for name in members.keys_view() { fields.push("${std.json.encode(name)}:${members.get_cloned(name) ?? "null"}") }
+    let bound: Result<BoundOperation, ApiFailure> = try bind_operation(spec, "{${std.text.join(fields, ",")}}", .Some(move upload.image))
+    match move bound { .Ok(operation) => .Ok(move operation), .Err(reason) => .Err(api_refusal(400, reason)) }
+}
+
+/// Accepts an uploaded cover, with optional field values, as an edit of one track.
+priv fn upload_response(req: http.Request, target: ApiTarget) -> http.Response
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random } {
+    let operation = match bind_upload(req, target, target.offset) { .Ok(bound) => move bound, .Err(refusal) => return move refusal }
+    let job = new_job_id() ?? return api_error(503, "unavailable", "could not allocate a job")
+    match accept_job(target, job, "", operation) { .Ok(accepted) => move accepted, .Err(reason) => api_refusal(503, reason) }
+}
+
+/// The same with a request ID. A request that was already recorded is answered
+/// without its track or its image.
+priv fn keyed_upload(req: http.Request, target: ApiTarget) -> http.Response
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random } {
+    let id = path_param(req, target.offset)
+    let epoch = match live_request(id) { .Ok(current) => move current, .Err(refusal) => return move refusal }
+    let known = request_answer(recorded_request(id)) ?? return store_unavailable()
+    if known.outcome == "exists" { return request_conflict(target, id, known) }
+    match bind_upload(req, target, target.offset + 1) {
+        .Ok(operation) => admit_request(target, id, epoch, operation),
+        .Err(refusal) => move refusal,
+    }
+}

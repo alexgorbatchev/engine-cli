@@ -260,13 +260,12 @@ priv fn commands() -> Commands {
     flag(mut tree, transform_batch, "library", "Edit every track of the library")
     repeat_option(mut tree, transform_batch, "keep-as-written-add", "Spellings the library keeps when text is recapitalized; repeat or separate with commas")
     repeat_option(mut tree, transform_batch, "keep-as-written-remove", "Spellings to remove from the kept list; repeat or separate with commas")
-    for field in track_fields() {
-        option(mut tree, update_batch, field, "", "Set $field")
-    }
     let update = subcommand(mut tree, track, "update", "Update collection metadata without writing audio")
-    operands(mut tree, update, "id", "ID", .One)
-    for field in track_fields() {
-        option(mut tree, update, field, "", "Set $field")
+    operands(mut tree, update, "track", "ID|REF|PATH", .One)
+    for leaf in [update, update_batch] {
+        for field in track_fields() { option(mut tree, leaf, field, "", "Set $field") }
+        option(mut tree, leaf, "artwork", "", "Set the cover from a PNG, JPEG or GIF image")
+        flag(mut tree, leaf, "clear-artwork", "Remove the cover from the collection")
     }
     let library = subcommand(mut tree, cli.ROOT_CMD, "library", "Check and recover collection data")
     let discover = subcommand(mut tree, library, "discover", "Find Engine DJ libraries on this computer and attached drives")
@@ -473,7 +472,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         return staging_read(library, action == "inspect", value(matches, command, "id"), json)?
     }
     let (operation, _) = selected_operation(matches)
-    if is_checked(operation) { return checked_command(library, matches, mode)? }
+    if is_checked(operation) { return checked_command(library, matches, command_request(matches)?, mode)? }
     if domain == "track" && action == "color" {
         let leaf = cli.chosen(matches, command)
         let as_json = enabled(matches, leaf, "json")
@@ -581,15 +580,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
             let target = cue_target(db, library, value(matches, leaf, "track"))?
             edit_grid(db, library, target, request, enabled(matches, leaf, "dry-run"), no_backup, enabled(matches, leaf, "json"))?
         },
-        ("track", "batch") => {
-            let leaf = cli.chosen(matches, command)
-            let action = matches.spec.command_name(leaf)
-            if action != "update" { fail OperationError { message: "Choose track batch update, find-replace, capitalize, or transform" } }
-            edit_batch(db, library, cli.texts(matches, leaf, "tracks"), BatchIntent { fields: track_changes(matches, leaf)?, by_meaning: false },
-                enabled(matches, leaf, "dry-run"), value(matches, leaf, "plan-token"), no_backup, enabled(matches, leaf, "json"), mode)?
-        },
-        ("track", "update") => update_track(db, library, id_from(value(matches, command, "id"))?,
-            track_changes(matches, command)?, no_backup, json)?,
+        ("track", "batch") => fail OperationError { message: "Choose track batch update, find-replace, capitalize, or transform" },
         ("library", "verify") => {
             media_phase(mode, "library.verify", "phase_start")?
             let audit = provide { TextProgress(mode) } { verify_library(db, library)? }

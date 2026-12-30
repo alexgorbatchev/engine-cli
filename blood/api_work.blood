@@ -22,6 +22,8 @@ priv fn answer_blocking(req: http.Request, target: ApiTarget) -> http.Response
         ROUTE_SYSTEM_CHECK => system_check_response(req),
         ROUTE_REQUESTS => capability_response(),
         ROUTE_REQUEST_SUBMIT => keyed_submission(req, target),
+        ROUTE_UPLOAD => upload_response(req, target),
+        ROUTE_REQUEST_UPLOAD => keyed_upload(req, target),
         ROUTE_REQUEST_CLOSE => close_response(req, target),
         ROUTE_TRACK_PCM | ROUTE_STAGED_PCM => prepare_pcm_response(req, target),
         ROUTE_PCM => pcm_facts_response(req, target),
@@ -141,7 +143,7 @@ priv fn serve_api(options: ApiOptions)
     let bound = try {
         http.BoundServer.bind(http.ServerConfig {
             port: options.port, drain_ms: 100, tick_ms: .Some(1000),
-            config: http.Config { max_body: API_MAX_BODY * 2, max_head: 16384, max_headers: 100 },
+            config: http.Config { max_body: API_MAX_COVER_BODY, max_head: 16384, max_headers: 100 },
         })?
     } catch { std.sys.IoError { kind, .. } => fail OperationError { message: "starting HTTP API: listen tcp 127.0.0.1:${options.port}: ${kind.message()}" } }
     let (server, handle) = move bound

@@ -1,23 +1,5 @@
 namespace engine_cli
 
-/// Text fields a metadata request can hold, with the names the pin uses.
-priv fn metadata_fields(bound: BoundOperation) -> Vec<Field> {
-    let fields = Vec<Field>.new()
-    for name in batch_text_fields() {
-        let raw = raw_parameter(bound, name)
-        if raw != "null" { fields.push(Field { name: name.clone(), encoded: move raw }) }
-    }
-    if raw_parameter(bound, "year") != "null" { fields.push(Field { name: "year", encoded: "${integer_parameter(bound, "year")}" }) }
-    if raw_parameter(bound, "rating_stars") != "null" {
-        fields.push(Field { name: "rating", encoded: "${integer_parameter(bound, "rating_stars") * 20}" })
-    }
-    if raw_parameter(bound, "key") != "null" {
-        let key = integer_parameter(bound, "key")
-        fields.push(Field { name: "key", encoded: if key < 0 { "null" } else { "$key" } })
-    }
-    move fields
-}
-
 /// The complete grid of a request, or nothing when an anchor is malformed.
 priv fn requested_anchors(bound: BoundOperation) -> Option<Vec<djtools.BeatAnchor>> {
     let anchors = Vec<djtools.BeatAnchor>.new()
@@ -229,21 +211,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
                 path_mode: text_parameter(bound, "path_mode"), skip_unavailable: flag_parameter(bound, "skip_unavailable") }, dry, token, true)?
         } else { export_folder(db, library, folder_export_request(bound)?, dry, token)? },
         "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" => membership_operation(db, library, bound, no_backup)?,
-        "track.update" => {
-            let selector = text_parameter(bound, "identifier")
-            let expected = text_parameter(bound, "expected_revision")
-            if !expected.is_empty() { require_tracks(db, library, [selector.clone()].to_vec(), "track_changed_since_view")? }
-            let result = update_track(db, library, cue_target(db, library, selector)?.id, metadata_fields(bound), no_backup, true, expected)?
-            if raw_parameter(bound, "rating_stars") != "null" { let _ = reconcile_tag_playlists(library, "")? }
-            move result
-        },
         "track.analyze" => analysis_operation(db, library, bound, no_backup)?,
         "library.verify" => escape_go_json(std.json.encode(verify_library(db, library)?)),
-        "track.batch.update" => {
-            let result = batch_update_operation(db, library, bound, no_backup)?
-            if !dry && raw_parameter(bound, "rating_stars") != "null" { let _ = reconcile_tag_playlists(library, "")? }
-            move result
-        },
         "track.cue.inspect" => inspect_cues(db, cue_track(db, library, bound)?.id, true)?,
         "track.cue.set" | "track.cue.clear" => {
             let request = cue_request(bound)
@@ -306,8 +275,14 @@ priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
 
 /// Runs one operation. A write that can change the collection runs inside a
 /// history entry, whose ID belongs on the job.
-priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) -> ApiExecution
+priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation) -> ApiExecution
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
+    let bound = requested.clone()
+    let refused: Option<ApiFailure> = try { prepare_operation(mut bound)?; .None } catch {
+        OperationError { message } => .Some(command_failure(message)),
+        std.sys.IoError { kind, path } => .Some(file_failure(kind, path)),
+    }
+    if refused.is_some() { return ApiExecution { result: "", history_id: "", failure: move refused } }
     let restoring = !bound.preview && bound.name == "library.restore"
     let recorded = restoring || (!bound.preview && records_collection(bound.name))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }

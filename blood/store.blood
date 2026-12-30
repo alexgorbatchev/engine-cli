@@ -305,9 +305,3 @@ priv fn chain_order<T>(rows: Vec<T>, id_of: |T| -> i64, next_of: |T| -> Option<i
     if positions.len() != rows.len() { fail engine_library.Error.Invalid { message: "cyclic playlist chain" } }
     move positions
 }
-
-/// The same database for operations that only the Engine Library package has.
-priv fn library_handle(db: Database) -> engine_library.Database
-    needs { Store, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    engine_library.open_database(db.path, db.writable, Store.program())?
-}

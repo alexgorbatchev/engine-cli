@@ -12,7 +12,6 @@ priv const RUNE_LETTER: u32 = 32
 priv const RUNE_DIGIT: u32 = 64
 priv const RUNE_UPPER: u32 = 128
 priv const RUNE_LOWER: u32 = 256
-priv const RUNE_SPACE: u32 = 512
 priv const RUNE_GREEK: u32 = 1024
 priv const SOFT_DOTTED: u32 = 2048
 

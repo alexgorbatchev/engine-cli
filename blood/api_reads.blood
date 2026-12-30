@@ -13,6 +13,8 @@ priv enum ApiRead {
     Overviews { ids: Vec<i64> },
     AudioPath { id: str },
     Artwork { id: str },
+    /// The local ID of a track named by ID or stable reference.
+    TrackId { id: str },
     CollectionAnalysis,
     PlaylistAnalysis { playlist: i64 },
 }
@@ -395,6 +397,10 @@ priv fn observe_api_read(library: str, request: ApiRead) -> str
         .Artwork { id: selector } => {
             let (db, id) = route_track(library, selector)?
             read_artwork_row(db, id)?
+        },
+        .TrackId { id: selector } => {
+            let (_, id) = route_track(library, selector)?
+            "$id"
         },
         .CollectionAnalysis => read_collection_analysis(library)?,
         .PlaylistAnalysis { playlist } => read_playlist_analysis(library, playlist)?,

@@ -6,9 +6,6 @@ priv struct DatabaseUndoSchema { kind: str, name: str, definition: str }
 @derive(std.Json)
 priv struct DatabaseUndoColumn { name: str, pk: i64, hidden: i64 }
 
-@derive(std.Json, Copy)
-priv struct DatabaseUndoFlag { changed: i64 }
-
 priv fn database_undo_schema(db: Database) -> Vec<DatabaseUndoSchema>
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     std.json.decode<Vec<DatabaseUndoSchema>>(query_json(db,
@@ -66,38 +63,6 @@ priv fn database_undo_same(a: str, b: str) -> str {
     "(typeof($a)=typeof($b) AND CASE typeof($a)
       WHEN 'text' THEN CAST($a AS BLOB) IS CAST($b AS BLOB)
       ELSE $a IS $b END)"
-}
-
-priv struct DatabaseUndoTable {
-    name: str
-    fields: Vec<str>
-    keys: Vec<str>
-    data: Vec<str>
-}
-
-priv fn database_undo_tables(db: Database, schema: Vec<DatabaseUndoSchema>)
-    -> Option<Vec<DatabaseUndoTable>>
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let tables = Vec<DatabaseUndoTable>.new()
-    for object in schema {
-        if object.kind != "table" { continue }
-        let columns = std.json.decode<Vec<DatabaseUndoColumn>>(query_json(db,
-            "SELECT name,pk,hidden FROM pragma_table_xinfo(${engine_library.sql_text(object.name)}) ORDER BY cid;")?)?
-        let table = DatabaseUndoTable {
-            name: fingerprint_identifier(object.name), fields: Vec<str>.new(), keys: Vec<str>.new(), data: Vec<str>.new(),
-        }
-        for column in columns {
-            // Virtual and generated columns cannot be replayed as ordinary stored values.
-            if column.hidden != 0 { return .None }
-            let field = fingerprint_identifier(column.name)
-            table.fields.push(field.clone())
-            if column.pk > 0 { table.keys.push(move field) }
-            else { table.data.push(move field) }
-        }
-        if table.keys.is_empty() { return .None }
-        tables.push(move table)
-    }
-    .Some(move tables)
 }
 
 priv fn database_undo_tracked(keys: Vec<str>, row: str) -> str {

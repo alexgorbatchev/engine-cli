@@ -256,6 +256,8 @@ priv fn board_run(mut board: ApiBoard, now: str) -> Option<ApiRun> {
     job.state = .Running
     job.started_at = now.clone()
     let run = ApiRun { id: id.clone(), library: job.library.clone(), request_id: job.request_id.clone(), operation: job.operation.clone() }
+    // Only the run needs the image, and a finished job is kept for a while.
+    job.operation.image = .None
     board.jobs.insert(move id, move job)
     .Some(move run)
 }

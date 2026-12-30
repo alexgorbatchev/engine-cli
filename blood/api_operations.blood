@@ -23,6 +23,11 @@ priv struct BoundOperation {
     /// Labels the write's history entry keeps.
     source: str
     group: str
+    /// An image the request sends. It is not a published parameter.
+    image: Option<Vec<u8>> = .None
+    withheld: Vec<str> = []
+    /// The same image once it is prepared.
+    cover: Option<PreparedCover> = .None
 }
 
 priv fn operation_specs() -> Map<str, OperationSpec> {
@@ -114,6 +119,13 @@ priv fn parameter_members(kind: str) -> Vec<(str, str)> {
         "track.TransformExclusion" => [("track_id", "int64"), ("field", "string")].to_vec(),
         "track.TransformStep" => [("kind", "string"), ("fields", "[]string"), ("find", "string"), ("replacement", "*string"), ("mode", "string"),
             ("match_case", "bool"), ("trim_spaces", "bool"), ("recipe", "string"), ("language", "string"), ("separator", "string"), ("only_empty_artist", "*bool")].to_vec(),
+        "track.MetadataFields" => {
+            let members = Vec<(str, str)>.new()
+            for name in batch_text_fields() { members.push((name.clone(), "*string")) }
+            for name in ["year", "rating_stars", "key"] { members.push((name.clone(), "*int64")) }
+            move members
+        },
+        "track.BatchTrackEdit" => [("identifier", "string"), ("fields", "track.MetadataFields"), ("baseline", "*track.MetadataFields")].to_vec(),
         _ => [],
     }
 }
@@ -159,12 +171,13 @@ priv fn type_label(kind: str) -> str {
     let name = if kind.starts_with("*") { kind[1..kind.len()] } else { kind }
     match name {
         "string" => "a string", "bool" => "true or false", "int" | "int64" => "an integer",
-        "float64" => "a number", "[]string" => "a list of strings", "[]int" | "[]int64" => "a list of integers",
+        "float64" => "a number", "[]uint8" => "base64 text", "[]string" => "a list of strings", "[]int" | "[]int64" => "a list of integers",
         _ => if name.starts_with("[]") { "a list of objects" } else { "an object" },
     }
 }
 
-priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fails { ApiFailure } {
+/// Checks a request. `upload` is an image that came beside the document.
+priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8>> = .None) -> BoundOperation fails { ApiFailure } {
     let .Some(values) = object_fields(document) else { fail invalid_parameters("request must be a JSON object") }
     if spec.limits.clone() is .Some(limits) {
         for name in limits.keys_view() {
@@ -185,6 +198,17 @@ priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fai
         if text.trim().len() > 200 { fail invalid_parameters("$key must be at most 200 characters") }
         labels.insert(key.clone(), text.trim().clone())
     }
+    let image = upload.clone()
+    let withheld = Vec<str>.new()
+    for name in spec.parameters.keys_view() {
+        if spec.parameters.get_view(name) != .Some("[]uint8") { continue }
+        let raw = values.remove(name) ?? continue
+        if raw == "null" { continue }
+        let decoded: Option<Vec<u8>> = if json_text(raw) is .Some(text) { (try std.enc.base64_decode_vec(std.bytes.of_str(text)[..], .Standard)).ok() } else { .None }
+        if decoded.is_none() { fail invalid_parameters("$name must be base64 text") }
+        image = move decoded
+        withheld.push(name.clone())
+    }
     for key in values.keys_view() {
         let .Some(kind) = spec.parameters.get_view(key) else {
             fail invalid_parameters("json: unknown field ${std.json.encode(key)}")
@@ -193,10 +217,13 @@ priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fai
             fail invalid_parameters("$key must be ${type_label(kind)}")
         }
     }
+    // Jobs of uploaded edits publish none of their fields.
+    let admitted: Vec<str> = if upload.is_some() { [] } else { spec.parameters.keys_view().to_vec() }
     let bound = BoundOperation {
         name: spec.name.clone(), effect: spec.effect.clone(), writes: false, preview: false,
-        parameters: move values, admitted: spec.parameters.keys_view().to_vec(),
+        parameters: move values, admitted: move admitted,
         source: labels.get_cloned("history_source") ?? "", group: labels.get_cloned("group_id") ?? "",
+        image: move image, withheld: move withheld,
     }
     bound.preview = operation_previews(bound)
     if operation_problem(bound) is .Some(problem) { fail move problem }
@@ -259,12 +286,13 @@ priv fn public_parameters(bound: BoundOperation) -> (str, Vec<str>) {
     let keys = bound.parameters.keys_view().to_vec()
     keys.sort()
     let shown = Vec<str>.new()
-    let omitted = Vec<str>.new()
+    let omitted = bound.withheld.clone()
     for key in keys {
         if !bound.admitted.contains(key) { continue }
         let raw = raw_parameter(bound, key)
         if private_value(key, raw, 0) { omitted.push(key.clone()) } else { shown.push("${api_string(key)}:${escape_go_json(raw)}") }
     }
+    omitted.sort()
     ("{${std.text.join(shown, ",")}}", move omitted)
 }
 

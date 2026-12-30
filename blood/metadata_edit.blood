@@ -1,0 +1,429 @@
+namespace engine_cli
+
+/// Operations that set values of tracks. The CLI and the HTTP API share them.
+priv fn is_metadata_edit(operation: str) -> bool { operation is "track.update" | "track.batch.update" }
+
+/// A value a request sets. `after` is the reviewed JSON value, `null` when it
+/// empties the field, and `stored` the SQL that writes it.
+priv struct MetadataValue { field: str, column: str, after: str, stored: str }
+
+/// The values one track of a request gets, and those a suggestion was made from.
+priv struct TrackValues { identifier: str, values: Vec<MetadataValue>, baseline: Vec<MetadataValue> }
+
+/// The supplied fields, in the order the target lists them. `null` supplies nothing.
+priv fn metadata_values(given: Map<str, str>) -> Vec<MetadataValue> {
+    let values = Vec<MetadataValue>.new()
+    for name in batch_text_fields() {
+        let text = json_text(given.get_cloned(name) ?? "null") ?? continue
+        values.push(MetadataValue { field: name.clone(), column: name.clone(), after: shown_text(.Some(text.clone())), stored: engine_library.sql_text(text) })
+    }
+    // Only the collection column of a key changes; the analyzed key stays.
+    let numbers: [(str, str, i64, i64)] = [("year", "year", 0, 1), ("rating_stars", "rating", 0, 20), ("key", "key", -1, 1)]
+    for (name, column, empty, scale) in numbers {
+        let number = json_integer(given.get_cloned(name) ?? "null") ?? continue
+        values.push(MetadataValue { field: name.clone(), column: column.clone(), after: shown_number(.Some(number), empty),
+            stored: if number < 0 { "NULL" } else { "${number * scale}" } })
+    }
+    move values
+}
+
+/// A field without text and one with empty text mean the same.
+priv fn shown_text(value: Option<str>) -> str { if value is .Some(text) && !text.is_empty() { api_string(text) } else { "null" } }
+
+priv fn shown_number(value: Option<i64>, empty: i64) -> str { if value is .Some(number) && number != empty { "$number" } else { "null" } }
+
+priv fn metadata_problem(given: Map<str, str>) -> Option<str> {
+    if json_text(given.get_cloned("title") ?? "null") is .Some(title) { if title.trim().is_empty() { return .Some("track title must not be empty") } }
+    for (name, least, most, reason) in [("year", 0i64, 9999i64, "year must be between 0 and 9999"), ("rating_stars", 0, 5, "rating must be between 0 and 5 stars"),
+        ("key", -1, 23, "key must be between 0 and 23, or -1 to clear it")] {
+        let number = json_integer(given.get_cloned(name) ?? "null") ?? continue
+        if number < least || number > most { return .Some(reason.clone()) }
+    }
+    .None
+}
+
+/// Why an edit of one track is not accepted.
+priv fn metadata_edit_problem(bound: BoundOperation) -> Option<str> {
+    if text_parameter(bound, "identifier").trim().is_empty() { return .Some("choose a track to edit") }
+    if metadata_problem(bound.parameters) is .Some(problem) { return .Some(problem) }
+    let named = raw_parameter(bound, "artwork_path") != "null"
+    let clears = flag_parameter(bound, "clear_artwork")
+    if metadata_values(bound.parameters).is_empty() && !named && !clears && bound.image.is_none() { return .Some("choose at least one field to update") }
+    if (clears && (named || bound.image.is_some())) || (named && bound.image.is_some()) { return .Some("choose either an artwork image or clear artwork") }
+    .None
+}
+
+/// Why an edit of several tracks is not accepted, in the target's order.
+priv fn metadata_batch_problem(bound: BoundOperation) -> Option<str> {
+    let identifiers = text_parameters(bound, "identifiers")
+    let tracks = json_items(raw_parameter(bound, "tracks")) ?? []
+    if identifiers.is_empty() && tracks.is_empty() { return .Some("choose between 1 and 500 tracks") }
+    for identifier in identifiers { if identifier.trim().is_empty() { return .Some("choose a track for every identifier") } }
+    if metadata_problem(bound.parameters) is .Some(problem) { return .Some(problem) }
+    for track in tracks {
+        if (json_text(json_member(track, "identifier")) ?? "").trim().is_empty() { return .Some("choose a track for every per-track edit") }
+        let fields = object_fields(json_member(track, "fields")) ?? Map<str, str>.new()
+        if metadata_problem(fields) is .Some(problem) { return .Some(problem) }
+        if metadata_values(fields).is_empty() { return .Some("choose at least one field for each per-track edit") }
+        if object_fields(json_member(track, "baseline")) is .Some(baseline) {
+            if metadata_problem(baseline) is .Some(problem) { return .Some(problem) }
+        }
+    }
+    for excluded in text_parameters(bound, "exclude") { if excluded.trim().is_empty() { return .Some("choose a track for every excluded identifier") } }
+    if bound.image is .Some(image) { if image.is_empty() || image.len() > COVER_BYTES { return .Some("choose an image no larger than 8 MiB") } }
+    let clears = flag_parameter(bound, "clear_artwork")
+    if clears && bound.image.is_some() { return .Some("choose either an artwork image or clear artwork") }
+    let covers = clears || bound.image.is_some()
+    let shared = covers || !metadata_values(bound.parameters).is_empty()
+    if !shared && tracks.is_empty() { return .Some("choose at least one field to update") }
+    if shared && identifiers.is_empty() { return .Some("choose tracks for shared field changes") }
+    let reviewed = !text_parameter(bound, "plan_token").is_empty()
+    if covers && !bound.preview && !reviewed { return .Some("review changes to artwork before applying them") }
+    if bound.preview && reviewed { .Some("review without a plan token, then apply with it") } else { .None }
+}
+
+/// A track's values as a review reads them. The write compares the same rows again.
+@derive(std.Json)
+priv struct MetadataRow {
+    id: i64, filename: Option<str>, values: Vec<Option<str>>, year: Option<i64>, rating: Option<i64>, key: Option<i64>,
+    art_id: Option<i64>, art: Option<str>, art_source: Option<str>, art_hash: Option<str>,
+}
+
+@derive(std.Json)
+priv struct MetadataRead { uuid: str, rows: str }
+
+priv const METADATA_MEMBERS: str = "'year',CAST(t.year AS INTEGER),'rating',CAST(t.rating AS INTEGER),'key',CAST(t.key AS INTEGER),
+    'art_id',t.albumArtId,'art',CAST(t.albumArt AS TEXT),'art_source',CAST(t.albumArtSourceHash AS TEXT),
+    'art_hash',(SELECT CAST(a.hash AS TEXT) FROM AlbumArt a WHERE a.id=t.albumArtId)"
+
+/// A field's current value as a review shows it.
+priv fn current_value(row: MetadataRow, field: str) -> str {
+    match field {
+        "year" => shown_number(row.year, 0),
+        "rating_stars" => shown_number(.Some(std.num.clamp((row.rating ?? 0) / 20, 0, 5)), 0),
+        "key" => shown_number(row.key, -1),
+        "artwork" => current_cover(row),
+        _ => if text_field_index(field) is .Some(index) { shown_text(row.values[index].clone()) } else { "null" },
+    }
+}
+
+/// An intact cover shows its hash. A broken reference is `true`, so it can still
+/// be cleared.
+priv fn current_cover(row: MetadataRow) -> str {
+    let id = row.art_id ?? 0
+    let (uri, source, hash) = (row.art.clone() ?? "", row.art_source.clone() ?? "", row.art_hash.clone() ?? "")
+    if id > 0 && !hash.is_empty() && source == hash && uri == "image://planck/$id" { return api_string(hash) }
+    if id > 0 || !uri.is_empty() || !source.is_empty() { "true" } else { "null" }
+}
+
+priv struct FieldChange { field: str, before: str, after: str }
+
+priv struct MetadataTrack {
+    id: i64
+    title: str
+    changes: Vec<FieldChange> = []
+    /// The values to write, which for one track are all it was given.
+    writes: Vec<MetadataValue> = []
+    excluded: bool = false
+    suggestion: str = ""
+    edited: Vec<FieldChange> = []
+}
+
+priv struct MetadataPlan {
+    tracks: Vec<MetadataTrack> = []
+    /// Selectors that name no track in this library.
+    unresolved: Vec<str> = []
+    changed_tracks: i64 = 0
+    changed_fields: i64 = 0
+    cleared_fields: i64 = 0
+    token: str = ""
+    /// Holds when the library still is as this plan read it.
+    guard: str = ""
+}
+
+/// The tracks a request names, each once in first-seen order.
+priv struct MetadataSelection {
+    ids: Vec<i64> = []
+    unresolved: Vec<str> = []
+    shared: Set<i64>
+    own: Map<i64, TrackValues>
+    excluded: Set<i64>
+}
+
+/// The tracks that `named` stands for. A name without one is kept as unresolved.
+priv fn select_tracks(db: Database, library: str, named: Vec<str>, mut selection: MetadataSelection) -> Vec<i64>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let found = named_track_ids(db, library, named)?
+    for index in 0..found.len() {
+        if found[index] == 0 { if !selection.unresolved.contains(named[index]) { selection.unresolved.push(named[index].clone()) } }
+        else if !selection.ids.contains(found[index]) { selection.ids.push(found[index]) }
+    }
+    move found
+}
+
+priv fn metadata_selection(db: Database, library: str, bound: BoundOperation) -> MetadataSelection
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let selection = MetadataSelection { shared: Set.new(), own: Map.new(), excluded: Set.new() }
+    let shared = if bound.name == "track.update" { [text_parameter(bound, "identifier")].to_vec() } else { text_parameters(bound, "identifiers") }
+    for id in select_tracks(db, library, shared, mut selection)? { if id != 0 { let _ = selection.shared.insert(id) } }
+    let edits = Vec<TrackValues>.new()
+    let named = Vec<str>.new()
+    for track in json_items(raw_parameter(bound, "tracks")) ?? [] {
+        let identifier = json_text(json_member(track, "identifier")) ?? ""
+        named.push(identifier.clone())
+        edits.push(TrackValues { identifier: move identifier, values: metadata_values(object_fields(json_member(track, "fields")) ?? Map<str, str>.new()),
+            baseline: metadata_values(object_fields(json_member(track, "baseline")) ?? Map<str, str>.new()) })
+    }
+    let found = select_tracks(db, library, named, mut selection)?
+    for index in 0..found.len() {
+        if found[index] == 0 { continue }
+        if selection.own.contains(found[index]) { fail OperationError { message: "choose each track at most once in per-track edits" } }
+        selection.own.insert(found[index], edits[index].clone())
+    }
+    for id in named_track_ids(db, library, text_parameters(bound, "exclude"))? { if id != 0 { let _ = selection.excluded.insert(id) } }
+    if selection.ids.len() > 500 { fail OperationError { message: "batch_limit_exceeded: choose between 1 and 500 tracks" } }
+    move selection
+}
+
+/// A track's own values replace the shared ones and keep their place.
+priv fn merged_values(shared: Vec<MetadataValue>, own: Vec<MetadataValue>) -> Vec<MetadataValue> {
+    let merged = Vec<MetadataValue>.new()
+    let used = Set<str>.new()
+    for value in shared {
+        let chosen = for candidate in own { if candidate.field == value.field { break candidate.clone() } } else { value.clone() }
+        let _ = used.insert(chosen.field.clone())
+        merged.push(move chosen)
+    }
+    for value in own { if !used.contains(value.field) { merged.push(value.clone()) } }
+    move merged
+}
+
+/// Works out what an edit changes. It writes nothing.
+priv fn plan_metadata_edit(db: Database, library: str, bound: BoundOperation) -> MetadataPlan
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let single = bound.name == "track.update"
+    let selection = metadata_selection(db, library, bound)?
+    let plan = MetadataPlan { unresolved: selection.unresolved.clone() }
+    let revisions = expected_revisions(bound, selection)?
+    let shared = metadata_values(bound.parameters)
+    if bound.cover is .Some(cover) { shared.push(cover_value(cover.hash)) } else if flag_parameter(bound, "clear_artwork") { shared.push(cover_value("")) }
+    let rows = text_rows_sql(text_scope_sql(TextScope.Named([]), selection.ids), METADATA_MEMBERS)
+    let read = std.json.decode<Vec<MetadataRead>>(query_json(db, "SELECT (SELECT uuid FROM Information WHERE id=1) AS uuid,$rows AS rows;")?)?
+    if read.len() != 1 { fail OperationError { message: "the library has no identity" } }
+    let found = read[0].clone()
+    let evidence = ["metadata.v1", library.clone(), found.uuid.clone(), std.json.encode(plan.unresolved), found.rows.clone()].to_vec()
+    for row in std.json.decode<Vec<MetadataRow>>(found.rows)? {
+        let own = selection.own.get_cloned(row.id) ?? TrackValues { identifier: "", values: [], baseline: [] }
+        let values = if selection.shared.contains(row.id) { merged_values(shared, own.values) } else { own.values.clone() }
+        for value in values { evidence.push("${row.id}:${value.column}=${value.stored}") }
+        let track = MetadataTrack { id: row.id, excluded: selection.excluded.contains(row.id),
+            title: review_title(TrackLabel { id: row.id, title: row.values[0].clone() ?? "", artist: "", filename: row.filename.clone() ?? "" }) }
+        for value in values {
+            let before = current_value(row, value.field)
+            if before != value.after { track.changes.push(FieldChange { field: value.field.clone(), before: move before, after: value.after.clone() }) }
+            else if !single { continue }
+            track.writes.push(value.clone())
+        }
+        for value in own.baseline {
+            let now = current_value(row, value.field)
+            if now != value.after { track.edited.push(FieldChange { field: value.field.clone(), before: value.after.clone(), after: move now }) }
+        }
+        if !own.baseline.is_empty() {
+            track.suggestion = if track.changes.is_empty() { "already_applied" } else if track.edited.is_empty() { "pending" } else { "edited_since" }
+        }
+        if track.excluded { evidence.push("${row.id} excluded") } else if !track.changes.is_empty() {
+            plan.changed_tracks += 1
+            plan.changed_fields += track.changes.len().to_i64()
+            for change in track.changes { if change.after == "null" { plan.cleared_fields += 1 } }
+        }
+        plan.tracks.push(move track)
+    }
+    plan.guard = "(SELECT uuid FROM Information WHERE id=1) IS ${engine_library.sql_text(found.uuid)} AND $rows IS ${engine_library.sql_text(found.rows)}"
+    if revisions is .Some(expected) { plan.guard.push(" AND ${require_track_revisions(db, expected)?}") }
+    plan.token = sha256_hex(std.json.encode(evidence))
+    move plan
+}
+
+/// The cover with this hash, or no cover.
+priv fn cover_value(hash: str) -> MetadataValue {
+    MetadataValue { field: "artwork", column: "albumArt", after: if hash.is_empty() { "null" } else { api_string(hash) }, stored: engine_library.sql_text(hash) }
+}
+
+/// The revisions a client read for exactly the selected tracks.
+priv fn expected_revisions(bound: BoundOperation, selection: MetadataSelection) -> Option<Map<i64, str>> fails { OperationError } {
+    if bound.name == "track.update" {
+        let revision = text_parameter(bound, "expected_revision")
+        if revision.is_empty() { return .None }
+        if selection.ids.is_empty() { fail track_changed("the track is no longer in the collection") }
+        let expected = Map<i64, str>.new()
+        expected.insert(selection.ids[0], move revision)
+        return .Some(move expected)
+    }
+    let .Some(expected) = text_map_parameter(bound, "expected_revisions") else { return .None }
+    if expected.len() != selection.ids.len() || !selection.unresolved.is_empty() { fail track_changed("the track selection changed after it was opened") }
+    for id in selection.ids { if !expected.contains(id) { fail track_changed() } }
+    .Some(move expected)
+}
+
+priv fn metadata_stale() -> OperationError {
+    OperationError { message: "metadata_edit_stale: review the current track information before applying the edit" }
+}
+
+/// The plan of a write, refused when it is not the one the reader reviewed.
+priv fn reviewed_metadata_plan(db: Database, library: str, bound: BoundOperation) -> MetadataPlan
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = plan_metadata_edit(db, library, bound)?
+    if plan.unresolved.get_view(0) is .Some(missing) {
+        if bound.name == "track.update" { fail OperationError { message: "track not found; refresh the collection and try again" } }
+        fail OperationError { message: "not_found: track ${std.json.encode(missing)} is not in this library" }
+    }
+    let token = text_parameter(bound, "plan_token")
+    if token.is_empty() { return move plan }
+    if token != plan.token { fail metadata_stale() }
+    if plan.changed_fields == 0 { fail OperationError { message: "metadata_edit_unchanged: the reviewed edit changes nothing" } }
+    move plan
+}
+
+/// The assignments that write a value.
+priv fn metadata_assignment(value: MetadataValue) -> str {
+    if value.field != "artwork" { return "${value.column}=${value.stored}" }
+    if value.after == "null" { return "albumArtId=NULL,albumArt=NULL,albumArtSourceHash=NULL" }
+    let saved = "(SELECT min(id) FROM AlbumArt WHERE hash=${value.stored})"
+    "albumArtId=$saved,albumArt='image://planck/'||$saved,albumArtSourceHash=${value.stored}"
+}
+
+/// Applies an edit in one transaction. The running history entry holds the
+/// cover file it adds or replaces.
+priv fn apply_metadata_edit(db: Database, library: str, bound: BoundOperation) -> MetadataPlan
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = reviewed_metadata_plan(db, library, bound)?
+    let updates = std.text.Builder.new()
+    let covers = false
+    for track in plan.tracks {
+        if track.excluded || track.writes.is_empty() { continue }
+        let columns = Vec<str>.new()
+        for value in track.writes {
+            covers = covers || (value.field == "artwork" && value.after != "null")
+            columns.push(metadata_assignment(value))
+        }
+        updates.push_str("UPDATE Track SET ${std.text.join(columns, ",")},lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${track.id};
+            INSERT INTO temp.blood_edit_check VALUES (changes()=1);\n")
+    }
+    if updates.is_empty() { return move plan }
+    require_desktop_closed(DesktopProbe.status())?
+    let viewed = !text_parameter(bound, "expected_revision").is_empty() || raw_parameter(bound, "expected_revisions") != "null"
+    let stale = if viewed { track_changed() } else { metadata_stale() }
+    if bound.cover is .Some(cover) && covers { write_with_cover(library, cover, plan.guard, updates.finish(), stale)? }
+    else { checked_transaction(library, plan.guard, updates.finish(), stale)? }
+    // A changed rating can move tracks between tag playlists.
+    if writes_rating(plan) { let _ = reconcile_tag_playlists(library, "")? }
+    move plan
+}
+
+/// Publishes a cover with the rows that show it. A refused write puts back what
+/// the artwork folder held.
+priv fn write_with_cover(library: str, cover: PreparedCover, guard: str, updates: str, stale: OperationError)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let signals = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(library)?
+    let before = publish_cover(mut open, cover, signals)?
+    let hash = engine_library.sql_text(cover.hash)
+    let added = "INSERT INTO AlbumArt(hash,albumArt) SELECT $hash,${engine_library.sql_blob(cover.thumbnail[..])}
+        WHERE NOT EXISTS(SELECT 1 FROM AlbumArt WHERE hash=$hash);\n"
+    try { checked_transaction(library, guard, "$added$updates", stale)? } catch {
+        error => {
+            try { restore_file(open.library, open.history, cover_file(cover.hash)?, before, true, open.entry.id, signals)? } catch {
+                _ => fail OperationError { message: "$HALFWAY: the tracks did not change but the artwork folder did; use library undo --force to recover" },
+            }
+            fail error
+        },
+    }
+}
+
+priv fn writes_rating(plan: MetadataPlan) -> bool {
+    for track in plan.tracks {
+        if track.excluded { continue }
+        for value in track.writes { if value.field == "rating_stars" { return true } }
+    }
+    false
+}
+
+priv fn field_changes_json(changes: Vec<FieldChange>) -> str {
+    let shown = Vec<str>.new()
+    for change in changes { shown.push("{\"field\":\"${change.field}\",\"before\":${change.before},\"after\":${change.after}}") }
+    "[${std.text.join(shown, ",")}]"
+}
+
+priv fn metadata_track_json(track: MetadataTrack) -> str {
+    let out = "{\"track_id\":${track.id},\"title\":${api_string(track.title)},\"changes\":${field_changes_json(track.changes)}"
+    if track.excluded { out.push(",\"excluded\":true") }
+    if !track.suggestion.is_empty() { out.push(",\"suggestion_state\":\"${track.suggestion}\"") }
+    if !track.edited.is_empty() { out.push(",\"edited_fields\":${field_changes_json(track.edited)}") }
+    out.push("}")
+    move out
+}
+
+/// The review of an edit as the API and `--json` publish it.
+priv fn metadata_plan_json(plan: MetadataPlan) -> str {
+    let tracks = Vec<str>.new()
+    for track in plan.tracks { tracks.push(metadata_track_json(track)) }
+    let missing = Vec<str>.new()
+    for name in plan.unresolved { missing.push("{\"identifier\":${api_string(name)},\"error_code\":\"not_found\"}") }
+    let cleared = if plan.cleared_fields > 0 { "\"cleared_fields\":${plan.cleared_fields}," } else { "" }
+    "{\"tracks\":[${std.text.join(tracks, ",")}],\"unresolved\":[${std.text.join(missing, ",")}],\"selected_tracks\":${plan.tracks.len()},\"changed_tracks\":${plan.changed_tracks},\"changed_fields\":${plan.changed_fields},$cleared\"can_apply\":${plan.unresolved.is_empty() && plan.changed_fields > 0},\"plan_token\":\"${plan.token}\",${undo_coverage("restores_values", plan.changed_tracks, "track")}}"
+}
+
+/// Reviews or applies an edit and answers what the API and `--json` publish.
+priv fn run_metadata_edit(library: str, bound: BoundOperation) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    if bound.preview { return metadata_plan_json(plan_metadata_edit(db, library, bound)?) }
+    let plan = apply_metadata_edit(db, library, bound)?
+    if bound.name == "track.update" { return "{\"track_id\":${plan.tracks[0].id}}" }
+    let ids = Vec<i64>.new()
+    let tracks = Vec<str>.new()
+    for track in plan.tracks {
+        if track.excluded || track.changes.is_empty() { continue }
+        ids.push(track.id)
+        tracks.push(metadata_track_json(track))
+    }
+    "{\"track_ids\":${std.json.encode(ids)},\"changed_fields\":${plan.changed_fields},\"tracks\":[${std.text.join(tracks, ",")}]}"
+}
+
+/// An edit's result for people and for agents.
+priv fn metadata_edit_text(result: str, preview: bool, mode: cli_command_kit.Mode) -> str {
+    let agent = mode == .Agent
+    let id = json_member(result, "track_id")
+    if id != "null" { return if agent { "status: ok\ntrack_id: $id" } else { "Updated track $id." } }
+    if !preview {
+        let ids = json_member(result, "track_ids")
+        let count = json_member(result, "changed_fields")
+        if agent { return "status: ok\ntrack_ids: $ids\nchanged_fields: $count" }
+        if ids == "[]" { return "Nothing changed: the selected tracks already have these values." }
+        return "Updated $count fields across ${(json_items(ids) ?? []).len()} tracks. One undo restores the complete edit."
+    }
+    let names: [(str, str)] = if agent { [("selected_tracks", "selected_tracks"), ("changed_tracks", "changed_tracks"), ("changed_fields", "changed_fields")] }
+        else { [("Selected tracks", "selected_tracks"), ("Changed tracks", "changed_tracks"), ("Changed fields", "changed_fields")] }
+    let lines = [labelled(result, names)].to_vec()
+    for track in json_items(json_member(result, "tracks")) ?? [] {
+        let id = json_member(track, "track_id")
+        for change in json_items(json_member(track, "changes")) ?? [] {
+            let field = member_text(change, "field")
+            let (before, after) = (json_member(change, "before"), json_member(change, "after"))
+            lines.push(if agent { "track_id: $id\nfield: $field\nbefore: $before\nafter: $after" }
+                else { "Track $id, $field: ${if before == "null" { "(empty)" } else { before }} -> ${if after == "null" { "(empty)" } else { after }}" })
+        }
+    }
+    for missing in json_items(json_member(result, "unresolved")) ?? [] {
+        lines.push("${if agent { "not_found" } else { "Not in this library" }}: ${member_text(missing, "identifier")}")
+    }
+    let token = member_text(result, "plan_token")
+    if json_member(result, "can_apply") == "true" {
+        lines.push(if agent { "plan_token: $token" } else { "Plan token: $token\nApply identical options with --plan-token and without --dry-run." })
+    } else if !agent { lines.push("Cannot apply: choose tracks in this library and values that change them.") }
+    std.text.join(lines, "\n")
+}

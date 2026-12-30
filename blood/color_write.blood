@@ -188,11 +188,11 @@ priv fn color_recovery(id: str) -> OperationError {
 }
 
 priv fn color_apply_status(history: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    read_batch_status(std.path.join(history, "$id.colors-done"))?
+    read_color_status(std.path.join(history, "$id.colors-done"))?
 }
 
 priv fn color_undo_status(history: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    read_batch_status(std.path.join(history, "$id.colors-undo"))?
+    read_color_status(std.path.join(history, "$id.colors-undo"))?
 }
 
 priv fn require_color_clear(history: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
@@ -317,4 +317,13 @@ priv fn undo_colors(db: Database, library: str, history: str, edit: ColorReceipt
     check_publication_signal(signals)?
     record_color_write(library, history, edit, true)?
     undo_success(id, json)
+}
+
+priv fn read_color_status(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(info) = stat_if_present(path)? else { return "" }
+    if info.kind != .File { return "pending" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => "pending",
+        error => fail error,
+    }
 }

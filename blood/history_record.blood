@@ -33,12 +33,6 @@ priv fn records_collection(operation: str) -> bool {
         | "tag.playlist.create" | "tag.playlist.delete" | "tag.playlist.reconcile"
 }
 
-/// Whether an operation keeps its own history entry, which only lacks what the
-/// recorder adds.
-priv fn records_itself(operation: str) -> bool {
-    operation is "staging.import" | "staging.rm" | "staging.retry" | "track.fetch" | "mix.fetch" | "track.candidates" | "mix.candidates"
-}
-
 /// What a write answers when it changed only some of the files it had to.
 priv const HALFWAY: str = "history_recovery_required"
 

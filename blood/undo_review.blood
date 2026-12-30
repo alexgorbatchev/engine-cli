@@ -72,7 +72,7 @@ priv fn review_undo(folder: str, request: UndoRequest) -> UndoReview
     let selected = select_undo_entries(entries, request.ids)?
     require_history_recovered(entries, if selected.len() == 1 { selected[0].id.clone() } else { "" })?
     let forced = request.force || selected[0].after.is_none()
-    let work = undo_workspace()?
+    let work = private_workspace("undo")?
     defer std.sys.Fs.remove_tree(work)?
     let session = open_undo_session(library, history, work, entries, selected, signals)?
     let plan = plan_undo(session, "kept", request.exclude, if forced { .Overwrite } else { .Keep }, true, signals)?
@@ -85,9 +85,9 @@ priv fn review_undo(folder: str, request: UndoRequest) -> UndoReview
     move review
 }
 
-/// A private directory for the images one undo works on.
-priv fn undo_workspace() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, OperationError } {
-    let work = std.path.join(std.sys.Fs.resolve(std.sys.temp_dir())?, "engine-cli-undo-${edit_id()?}")
+/// A new folder for temporary files that only this user can read.
+priv fn private_workspace(purpose: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, OperationError } {
+    let work = std.path.join(std.sys.Fs.resolve(std.sys.temp_dir())?, "engine-cli-$purpose-${edit_id()?}")
     std.sys.Fs.create_dir_mode(work, 0o700)?
     move work
 }

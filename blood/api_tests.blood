@@ -158,7 +158,7 @@ test "browser origins must match exactly" {
 }
 
 test "the request capability omits uploads instead of denying them" {
-    assert capability_body("07975f16713a3d4c") == "{\"epoch\":\"07975f16713a3d4c\",\"version\":1}"
+    assert capability_body("07975f16713a3d4c") == "{\"epoch\":\"07975f16713a3d4c\",\"track_upload\":true,\"version\":1}"
 }
 
 test "requests are decoded strictly and shown without credentials" {
@@ -292,15 +292,6 @@ test "operations refuse parameters the pin refuses before a job starts" {
     assert test_refusal("track.batch.update", "{\"identifiers\":[\"1\"],\"year\":0,\"plan_token\":\"x\"}")?.is_empty()
 }
 
-test "metadata reviews compare values by what they show" {
-    for (cell, field, shown) in [("n", "genre", ""), ("t", "genre", ""), ("i0", "year", ""), ("i0", "key", "0"), ("i-1", "key", ""),
-        ("i50", "rating", "2"), ("i500", "rating", "5"), ("i19", "rating", ""), ("t41", "genre", "t41")] {
-        assert batch_meaning(cell, field) == shown
-    }
-    assert review_changes("[{\"field\":\"rating\",\"before\":null,\"after\":100},{\"field\":\"genre\",\"before\":\"A\",\"after\":\"\"},{\"field\":\"year\",\"before\":1999,\"after\":0}]")
-        == "[{\"field\":\"rating_stars\",\"before\":null,\"after\":5},{\"field\":\"genre\",\"before\":\"A\",\"after\":null},{\"field\":\"year\",\"before\":1999,\"after\":null}]"
-}
-
 test "a result's history record moves to its job and failures keep pinned codes" {
     assert published_result("{\"id\":1,\"undo_id\":\"abc\"}") == ("{\"id\":1}", "abc")
     assert published_result("{\"undo_id\":null}") == ("{}", "") && published_result("[1]") == ("[1]", "")
@@ -401,13 +392,13 @@ test "a batch edit writes only changed values and a removal needs its review" {
     }
 }
 
-/// Changes track 1 as soon as an edit has written its receipt. The probe runs
+/// Changes track 1 as soon as an edit has opened its history entry. The probe runs
 /// last before the write transaction, so only that transaction can notice.
 priv layer DesktopProbe.Intruding(move library: str, move change: str): DesktopProbe needs { Store, std.sys.Fs, std.sys.Process } {
     fn status() -> DesktopStatus {
-        let receipts = std.path.join(library, ".engine-cli/blood-history")
+        let entries = std.path.join(library, ".engine-cli/history")
         try {
-            for file in (if std.sys.Fs.exists(receipts)? { std.sys.Fs.list(receipts)? } else { [] }) {
+            for file in (if std.sys.Fs.exists(entries)? { std.sys.Fs.list(entries)? } else { [] }) {
                 if !file.name.ends_with(".json") { continue }
                 let db = open_engine_database(std.path.join(library, "Database2/m.db"), true)?
                 transaction(db, "UPDATE Track SET $change WHERE id=1;")?
@@ -443,9 +434,8 @@ test "an edit refuses a track that changed after it was opened, even while the e
                 transaction(db, "UPDATE Track SET path='../one.wav',albumArtSourceHash=NULL WHERE id=1;")?
                 assert refused_while_saving(root, change, operation, body)? == "track_changed_since_view"
                 assert query_json(db, ratings)?.contains("\"--,--\"")
-                assert !history_list(db, root, true)?.contains("\"applied\"")
                 // A refusal leaves nothing that would block the next write.
-                std.sys.Fs.remove_tree(temp.join(".engine-cli/blood-history")?)?
+                for entry in library_history(root)? { assert entry.after.is_some() }
             }
         }
         provide { DesktopProbe.Closed } {

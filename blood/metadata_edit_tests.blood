@@ -1,0 +1,185 @@
+namespace engine_cli
+
+// Two different one-pixel GIF images.
+priv const BLACK_PIXEL: str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="
+priv const WHITE_PIXEL: str = "R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs="
+
+/// Runs one edit inside a history entry after the checks that precede it.
+priv fn metadata_write(root: str, operation: str, members: str) -> RecordedWrite
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, std.sys.IoError } {
+    let bound = text_asked(operation, members)?
+    prepare_operation(mut bound)?
+    record_write(root, WriteOrigin { operation: operation.clone(), no_backup: true }) {
+        try { .Ok(run_metadata_edit(root, bound)?) } catch {
+            OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(command_failure(message)),
+            std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+            error => .Err(ApiFailure { code: "failed", message: "" }),
+        }
+    }
+}
+
+priv fn metadata_review(root: str, members: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let bound = text_asked("track.batch.update", "$members,\"dry_run\":true")?
+    prepare_operation(mut bound)?
+    run_metadata_edit(root, bound)?
+}
+
+priv fn stored_fields(root: str, columns: str) -> str
+    needs { Store, std.sys.Fs } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.json.decode<Vec<DataRow>>(query_json(open_collection(root, false)?, "SELECT group_concat(concat_ws('/',$columns),' ') AS data FROM Track;")?)?[0].data.clone()
+}
+
+test "metadata edits are refused with the pin's reasons before anything is read" {
+    let long = std.text.repeat("A", 11184812)
+    for (operation, members, reason) in [
+        ("track.update", "\"identifier\":\"1\",\"clear_artwork\":true,\"artwork_path\":\"/x.png\"", "choose either an artwork image or clear artwork"),
+        ("track.batch.update", "\"title\":\"x\"", "choose between 1 and 500 tracks"),
+        ("track.batch.update", "\"identifiers\":[\"1\"]", "choose at least one field to update"),
+        ("track.batch.update", "\"identifiers\":[\" \"],\"genre\":\"x\"", "choose a track for every identifier"),
+        ("track.batch.update", "\"identifiers\":[\"1\"],\"clear_artwork\":true", "review changes to artwork before applying them"),
+        ("track.batch.update", "\"identifiers\":[\"1\"],\"artwork_image\":\"\",\"dry_run\":true", "choose an image no larger than 8 MiB"),
+        ("track.batch.update", "\"identifiers\":[\"1\"],\"artwork_image\":\"$long\",\"dry_run\":true", "choose an image no larger than 8 MiB"),
+        ("track.batch.update", "\"identifiers\":[\"1\"],\"artwork_image\":\"%\",\"dry_run\":true", "artwork_image must be base64 text"),
+        ("track.batch.update", "\"identifiers\":[\"1\"],\"artwork_image\":\"AA==\",\"clear_artwork\":true,\"dry_run\":true", "choose either an artwork image or clear artwork"),
+        ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"title\":\"x\"}}],\"genre\":\"x\"", "choose tracks for shared field changes"),
+        ("track.batch.update", "\"tracks\":[{\"fields\":{\"title\":\"x\"}}]", "choose a track for every per-track edit"),
+        ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{}}]", "choose at least one field for each per-track edit"),
+        ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"title\":\" \"}}]", "track title must not be empty"),
+        ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"year\":1},\"baseline\":{\"year\":-1}}]", "year must be between 0 and 9999"),
+        ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"bpm\":1}}]", "tracks must be a list of objects"),
+        ("track.batch.update", "\"identifiers\":[\"1\"],\"exclude\":[\"\"],\"genre\":\"x\"", "choose a track for every excluded identifier"),
+    ] {
+        let said = try { let _ = text_asked(operation, members)?; "" } catch { OperationError { message } => message.clone() }
+        assert said == reason
+    }
+}
+
+test "one batch combines shared and own values, leaves out tracks and shows what a suggestion missed" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-metadata")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        transaction(open_collection(root, true)?, "UPDATE Track SET genre='Old',rating=50 WHERE id=2; UPDATE Track SET genre='',year=0 WHERE id=3;")?
+        let members = "\"identifiers\":[\"1\",\"music/two.wav\",\"2\",\"3\"],\"exclude\":[\"3\"],\"genre\":\"\",\"year\":0,\"rating_stars\":2,\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"genre\":\"Own\",\"key\":0},\"baseline\":{\"genre\":\"Before\"}}]"
+        let review = metadata_review(root, members)?
+        // Two stars, year 0 and no text are what tracks 2 and 3 already show.
+        assert review.contains("{\"track_id\":1,\"title\":\"one\",\"changes\":[{\"field\":\"genre\",\"before\":null,\"after\":\"Own\"},{\"field\":\"rating_stars\",\"before\":null,\"after\":2},{\"field\":\"key\",\"before\":null,\"after\":0}],\"suggestion_state\":\"edited_since\",\"edited_fields\":[{\"field\":\"genre\",\"before\":\"Before\",\"after\":null}]}")
+        assert review.contains("{\"track_id\":2,\"title\":\"two\",\"changes\":[{\"field\":\"genre\",\"before\":\"Old\",\"after\":null}]}")
+        assert review.contains("\"changes\":[{\"field\":\"rating_stars\",\"before\":null,\"after\":2}],\"excluded\":true}")
+        assert review.contains("\"selected_tracks\":3,\"changed_tracks\":2,\"changed_fields\":4,\"cleared_fields\":1,\"can_apply\":true")
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+        let before = stored_fields(root, "genre,rating,year,key")?
+
+        // A track that fails its update takes the others with it.
+        transaction(open_collection(root, true)?, "CREATE TRIGGER block BEFORE UPDATE ON Track WHEN old.id=2 BEGIN SELECT raise(ABORT,'blocked'); END;")?
+        assert write_problem(metadata_write(root, "track.batch.update", "$members,\"plan_token\":\"$token\"")?).contains("blocked")
+        assert stored_fields(root, "genre,rating,year,key")? == before && library_history(root)?.is_empty()
+        transaction(open_collection(root, true)?, "DROP TRIGGER block;")?
+
+        let write = metadata_write(root, "track.batch.update", "$members,\"plan_token\":\"$token\"")?
+        assert write_problem(write) == "" && write.outcome.clone().ok() is .Some(result) && result.starts_with("{\"track_ids\":[1,2],\"changed_fields\":4,\"tracks\":[{\"track_id\":1,")
+        assert stored_fields(root, "COALESCE(genre,'-'),rating,COALESCE(key,'-')")? == "Own/40/0 /50/- /-"
+        // The reviewed edit is spent. An edit that changes nothing is recorded too.
+        assert failure_code(metadata_write(root, "track.batch.update", "$members,\"plan_token\":\"$token\"")?) == "metadata_edit_stale"
+        let again = metadata_write(root, "track.batch.update", "\"identifiers\":[\"1\"],\"genre\":\"Own\"")?
+        assert again.outcome.clone().ok() == .Some("{\"track_ids\":[],\"changed_fields\":0,\"tracks\":[]}")
+        let _ = undone(root, write.history_id)?
+        assert stored_fields(root, "genre,rating,year,key")? == before
+
+        let missing = metadata_review(root, "\"identifiers\":[\"9\",\"1\",\"9\"],\"genre\":\"x\"")?
+        assert missing.contains("\"unresolved\":[{\"identifier\":\"9\",\"error_code\":\"not_found\"}],\"selected_tracks\":1") && missing.contains("\"can_apply\":false")
+        assert failure_code(metadata_write(root, "track.batch.update", "\"identifiers\":[\"9\"],\"genre\":\"x\"")?) == "not_found"
+        let twice = "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"year\":1}},{\"identifier\":\"music/one.wav\",\"fields\":{\"year\":2}}]"
+        assert write_problem(metadata_write(root, "track.batch.update", twice)?).contains("at most once")
+        assert write_problem(metadata_write(root, "track.update", "\"identifier\":\"9\",\"year\":1")?) == "operation_failed: track not found; refresh the collection and try again"
+    }
+}
+
+test "a cover is stored once, undone with its file and put back when its rows cannot change" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-cover")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        let covers = std.path.join(root, "Artwork")
+        let artwork = "albumArt,albumArtId,albumArtSourceHash"
+        let black = "\"identifiers\":[\"1\",\"2\"],\"artwork_image\":\"$BLACK_PIXEL\""
+        let review = metadata_review(root, black)?
+        assert review.contains("\"changed_tracks\":2") && !std.sys.Fs.exists(covers)?
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+
+        // The file is written before the rows. A refused write leaves neither.
+        transaction(open_collection(root, true)?, "CREATE TRIGGER block BEFORE UPDATE ON Track WHEN old.id=2 BEGIN SELECT raise(ABORT,'blocked'); END;")?
+        assert write_problem(metadata_write(root, "track.batch.update", "$black,\"plan_token\":\"$token\"")?).contains("blocked")
+        assert std.sys.Fs.list(covers)?.is_empty() && library_history(root)?.is_empty()
+        transaction(open_collection(root, true)?, "DROP TRIGGER block;")?
+
+        let write = metadata_write(root, "track.batch.update", "$black,\"plan_token\":\"$token\"")?
+        assert write_problem(write) == ""
+        let files = std.sys.Fs.list(covers)?
+        assert files.len() == 1
+        let image = std.sys.Fs.read(std.path.join(covers, files[0].name))?
+        let hash = std.enc.hex_str(std.crypto.sha1(image[..])[..])
+        assert cover_file(hash)? == "Artwork/${files[0].name}" && picture_header(image[..]) is .Size { width: 1400, height: 1400 }
+        assert stored_fields(root, artwork)? == "image://planck/1/1/$hash image://planck/1/1/$hash "
+        assert metadata_review(root, black)?.contains("\"can_apply\":false")
+
+        // Another track shares the row and the file, which then cannot be removed under it.
+        std.sys.Fs.write(std.path.join(root, "white.gif"), std.enc.base64_decode_vec(std.bytes.of_str(WHITE_PIXEL)[..], .Standard)?)?
+        let single = metadata_write(root, "track.update", "\"identifier\":\"3\",\"year\":1999,\"artwork_path\":${std.json.encode(std.path.join(root, "white.gif"))}")?
+        assert write_problem(single) == "" && std.sys.Fs.list(covers)?.len() == 2
+        let clear = "\"identifiers\":[\"1\"],\"clear_artwork\":true"
+        let cleared = json_text(json_member(metadata_review(root, clear)?, "plan_token")) ?? ""
+        assert write_problem(metadata_write(root, "track.batch.update", "$clear,\"plan_token\":\"$cleared\"")?) == ""
+        assert stored_fields(root, "albumArtId,COALESCE(year,'-')")? == "- 1/- 2/1999"
+        let _ = undone(root, single.history_id)?
+        assert std.sys.Fs.list(covers)?.len() == 1 && stored_fields(root, "albumArtId,COALESCE(year,'-')")? == "- 1/- -"
+        assert query_json(open_collection(root, false)?, "SELECT count(*) AS n FROM AlbumArt;")?.contains("1")
+
+        for (picture, reason) in [("AAAA", "invalid_artwork: choose a PNG, JPEG, or GIF image no larger than 40 megapixels"),
+            // Its header claims 65535 by 65535 pixels.
+            ("R0lGODlh/////4AAAAAAAP///w==", "invalid_artwork: choose a PNG, JPEG, or GIF image no larger than 40 megapixels")] {
+            let said = try { let _ = metadata_review(root, "\"identifiers\":[\"1\"],\"artwork_image\":\"$picture\"")?; "" } catch {
+                OperationError { message } => message.clone(),
+                error => fail error,
+            }
+            assert said == reason
+        }
+    }
+}
+
+priv fn upload_body(parts: [(str, str)]) -> Vec<u8> {
+    let body = "preamble"
+    for (headers, content) in parts { body.push("\r\n--b\r\n$headers\r\n\r\n$content") }
+    body.push("\r\n--b--\r\n")
+    std.bytes.of_str(body)
+}
+
+test "an upload is read part by part and refused with the pin's reasons" {
+    assert header_parameter("form-data; filename=\"a;name=\\\"x\\\".png\"; name=artwork", "name") == .Some("artwork")
+    assert header_parameter("form-data; name=\"open", "name").is_none() && header_parameter("form-data", "name").is_none()
+    assert upload_boundary("Multipart/Form-Data; boundary=\"b\"") == .Some("b") && upload_boundary("application/json; boundary=b").is_none()
+    let image = "Content-Disposition: form-data; name=\"artwork\"; filename=\"c.png\"\r\nContent-Type: image/png"
+    let fields = "content-disposition: form-data; name=metadata"
+    match read_upload("multipart/form-data; boundary=b", upload_body([(image.clone(), "one\r\n--c"), (fields.clone(), "{\"year\":1}")])[..]) {
+        .Ok(parts) => { assert parts.image == std.bytes.of_str("one\r\n--c") && parts.metadata == "{\"year\":1}" },
+        .Err(_) => { assert false },
+    }
+    for (kind, body, reason) in [
+        ("application/json", std.bytes.of_str("{}"), "upload the image using multipart/form-data"),
+        ("multipart/form-data; boundary=b", upload_body([(fields.clone(), "{}")]), "choose a cover image to upload"),
+        ("multipart/form-data; boundary=b", upload_body([(image.clone(), "")]), "choose a cover image to upload"),
+        ("multipart/form-data; boundary=b", upload_body([(image.clone(), "a"), (image.clone(), "b")]), "upload one image at a time"),
+        ("multipart/form-data; boundary=b", upload_body([(fields.clone(), "{}"), (fields.clone(), "{}")]), "provide metadata only once"),
+        ("multipart/form-data; boundary=b", upload_body([("Content-Disposition: form-data; name=\"other\"", "a")]), "unexpected upload field"),
+        ("multipart/form-data; boundary=b", std.bytes.of_str("--b\r\n$image\r\n\r\ncut off"), "could not read the image upload"),
+        ("multipart/form-data; boundary=b", std.bytes.of_str("--b"), "could not read the image upload"),
+    ] {
+        match read_upload(kind, body[..]) {
+            .Ok(_) => { assert false },
+            .Err(said) => { assert said == reason },
+        }
+    }
+}
