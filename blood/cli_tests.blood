@@ -1324,6 +1324,53 @@ test "track colors preserve origin assignments and the Go revision without enrol
     }
 }
 
+test "track color edits publish checked assignments, review orphan cleanup and restore the preimage" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-color-write")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let main = temp.join("Database2/m.db")?
+        let db = engine_library.create(main)?
+        let first = engine_library.insert_track(db, "first.wav", "first.wav", .None)?
+        engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='local',originTrackId=1 WHERE id=$first;")?
+        let before = std.sys.Fs.read(main)?
+        let path = color_store_path(root)
+        let initial = color_revision(Vec<ColorAssignment>.new())
+        let intent = ColorIntent.Update { selector: "$first", color: "#AB1234" }
+        assert try { let _ = edit_colors(db, root, intent, "stale", "", true, true)?; false }
+            catch { OperationError { message } => message.starts_with("color_revision_stale"), _ => ? }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+
+        let reply = edit_colors(db, root, intent, initial, "", true, false)?
+        let id = reply.split("\nUndo ID: ")[1].clone()
+        assert read_color_store(root)?.assignments[0].color == "#AB1234"
+        assert undo(db, root, id, true, true, true)?.contains("\"can_undo\":true")
+        let _ = undo(db, root, id, false, true, true)?
+        assert !std.sys.Fs.exists(path)?
+
+        let _ = edit_colors(db, root, intent, initial, "", true, true)?
+        let store = engine_library.open_database(path, true, sqlite_program())?
+        engine_library.transaction(store, "INSERT INTO TrackColor VALUES('retired',4,'#448822');")?
+        let original = read_color_store(root)?
+        let revision = color_revision(original.assignments)
+        let preview = std.json.decode<ColorCleanup>(
+            read_with_history(root, HistoryRead.ColorCleanup { revision: revision.clone() }, true)?)?
+        assert preview.removed_assignments == 1 && !preview.applied
+        assert try { let _ = edit_colors(db, root, .Reconcile, revision, "stale", true, true)?; false }
+            catch { OperationError { message } => message.starts_with("color_plan_stale"), _ => ? }
+        assert color_state_matches(read_color_store(root)?, original)
+
+        let cleaned = edit_colors(db, root, .Reconcile, revision, preview.plan_token, false, false)?
+        let clean_id = cleaned.split("\nUndo ID: ")[1].clone()
+        assert read_color_store(root)?.assignments.len() == 1
+        assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$clean_id/.engine-cli/colors.db")?)?
+        let _ = undo(db, root, clean_id, false, true, true)?
+        assert color_state_matches(read_color_store(root)?, original)
+        assert std.sys.Fs.read(main)? == before
+    }
+}
+
 test "custom-tag reads preserve the stored revision and count available origins" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-custom-tags")?
@@ -1566,7 +1613,9 @@ test "history reads wait for SQLite publication and keep clean libraries unenrol
         {
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer std.sys.Signals.close(move signals)?
-            assert read_under_publication_lock(lock_path, root, request, true, signals)?.is_none()
+            let contender = start_publication_attempt(lock_path)?
+            defer std.sys.IoChild.abort(move contender)
+            assert !publication_ready(mut contender, signals)?
         }
 
         publisher.close_stdin()

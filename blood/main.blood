@@ -94,12 +94,20 @@ priv fn commands() -> Commands {
     for leaf in [list_tags, inspect_tags, batch_tags] { flag(mut tree, leaf, "json", "Print structured results") }
     let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
-    let color = subcommand(mut tree, track, "color", "Inspect library-local track colors")
+    let color = subcommand(mut tree, track, "color", "Inspect and edit library-local track colors")
     let _ = cli.default_sub(mut tree.spec, color, "")
     let list_colors = subcommand(mut tree, color, "list", "List assigned track colors and current revision")
     let inspect_color = subcommand(mut tree, color, "inspect", "Inspect one track's color and current revision")
     operands(mut tree, inspect_color, "track", "ID|REF|PATH", .One)
-    for leaf in [list_colors, inspect_color] { flag(mut tree, leaf, "json", "Print structured results") }
+    let update_color = subcommand(mut tree, color, "update", "Set or clear a track color at the inspected revision")
+    operands(mut tree, update_color, "track", "ID|REF|PATH", .One)
+    option(mut tree, update_color, "color", "", "Six-digit RGB color or an empty value to clear")
+    option(mut tree, update_color, "revision", "", "Revision from track color inspect")
+    let reconcile_color = subcommand(mut tree, color, "reconcile", "Review and remove colors for unavailable tracks")
+    option(mut tree, reconcile_color, "revision", "", "Revision from track color list")
+    option(mut tree, reconcile_color, "plan-token", "", "Apply the reviewed removal plan")
+    flag(mut tree, reconcile_color, "dry-run", "Preview the removals without writing")
+    for leaf in [list_colors, inspect_color, update_color, reconcile_color] { flag(mut tree, leaf, "json", "Print structured results") }
     let cue = subcommand(mut tree, track, "cue", "Inspect and edit native saved hot cues A–H")
     let inspect_cue = subcommand(mut tree, cue, "inspect", "Read saved hot cues and loops")
     let set_cue = subcommand(mut tree, cue, "set", "Set a hot cue's exact source position, name and color")
@@ -339,7 +347,25 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     if domain == "track" && action == "color" {
         let leaf = cli.chosen(matches, command)
         let as_json = enabled(matches, leaf, "json")
-        let request = if matches.spec.command_name(leaf) == "list" { HistoryRead.Colors }
+        let route = matches.spec.command_name(leaf)
+        if route == "reconcile" && enabled(matches, leaf, "dry-run") {
+            return read_with_history(library, HistoryRead.ColorCleanup { revision: value(matches, leaf, "revision") }, as_json)?
+        }
+        if route == "update" || route == "reconcile" {
+            let intent = if route == "reconcile" { ColorIntent.Reconcile } else {
+                let .Some(color) = cli.texts(matches, leaf, "color").get_cloned(0) else {
+                    fail OperationError { message: "color_invalid: Supply --color, or --color= to clear." }
+                }
+                let canonical = std.text.ascii_upper_str(color)
+                if !canonical.is_empty() && !canonical_track_color(canonical) {
+                    fail OperationError { message: "color_invalid: Provide a six-digit RGB color or an empty value to clear." }
+                }
+                ColorIntent.Update { selector: value(matches, leaf, "track"), color: move canonical }
+            }
+            return edit_colors(open_collection(library, false)?, library, intent, value(matches, leaf, "revision"),
+                value(matches, leaf, "plan-token"), no_backup, as_json)?
+        }
+        let request = if route == "list" { HistoryRead.Colors }
             else { HistoryRead.Color { track: value(matches, leaf, "track") } }
         return read_with_history(library, request, as_json)?
     }

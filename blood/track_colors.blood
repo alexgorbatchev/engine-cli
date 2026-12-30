@@ -4,6 +4,9 @@ namespace engine_cli
 priv struct ColorAssignment { origin_uuid: str, origin_track_id: i64, color: str }
 
 @derive(std.Json)
+priv struct ColorState { present: bool, assignments: Vec<ColorAssignment> }
+
+@derive(std.Json)
 priv struct ColorStoreRead { version: Option<i64>, assignments: str }
 
 @derive(std.Json)
@@ -18,13 +21,15 @@ priv struct TrackColorList { revision: str, tracks: Vec<TrackColorValue>, unavai
 @derive(std.Json)
 priv struct TrackColorInspection { track_id: i64, color: str, revision: str, changed: bool }
 
-priv fn read_track_colors(library: str) -> Vec<ColorAssignment>
+priv fn color_store_path(library: str) -> str { std.path.join(library, ".engine-cli/colors.db") }
+
+priv fn read_color_store(library: str) -> ColorState
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
     try {
         let directory = std.path.join(library, ".engine-cli")
-        if !real_directory(directory, false)? { return Vec<ColorAssignment>.new() }
-        let path = std.path.join(directory, "colors.db")
-        let .Some(info) = stat_if_present(path)? else { return Vec<ColorAssignment>.new() }
+        if !real_directory(directory, false)? { return ColorState { present: false, assignments: Vec<ColorAssignment>.new() } }
+        let path = color_store_path(library)
+        let .Some(info) = stat_if_present(path)? else { return ColorState { present: false, assignments: Vec<ColorAssignment>.new() } }
         if info.kind != .File {
             fail OperationError { message: "color_store_unavailable: Expected a regular track-color database." }
         }
@@ -50,7 +55,7 @@ priv fn read_track_colors(library: str) -> Vec<ColorAssignment>
                 fail OperationError { message: "color_store_unavailable: Track-color storage contains an invalid assignment." }
             }
         }
-        move assignments
+        ColorState { present: true, assignments: move assignments }
     } catch {
         OperationError { message } => fail OperationError { message },
         _ => fail OperationError { message: "color_store_unavailable: Could not read track-color storage." },
@@ -74,15 +79,13 @@ priv fn color_revision(assignments: Vec<ColorAssignment>) -> str {
 priv fn list_track_colors(db: engine_library.Database, library: str, json: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let assignments = read_track_colors(library)?
+    let assignments = read_color_store(library)?.assignments
     let revision = color_revision(assignments)
     let assigned = Map<str, str>.new()
     for entry in assignments { assigned.insert("${entry.origin_track_id}:${entry.origin_uuid}", entry.color.clone()) }
-    let raw = engine_library.query_json(db,
-        "SELECT id, originDatabaseUuid AS origin_uuid, originTrackId AS origin_track_id FROM Track ORDER BY id;")?
     let tracks = Vec<TrackColorValue>.new()
     let found = Set<str>.new()
-    for track in std.json.decode<Vec<ColorTrackOrigin>>(raw)? {
+    for track in color_track_origins(db)? {
         let key = "${track.origin_track_id}:${track.origin_uuid}"
         if assigned.get_cloned(key) is .Some(color) {
             let _ = found.insert(key)
@@ -96,8 +99,15 @@ priv fn list_track_colors(db: engine_library.Database, library: str, json: bool)
     std.text.join(lines, "\n")
 }
 
-priv fn inspect_track_color(db: engine_library.Database, library: str, selector: str, json: bool) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn color_track_origins(db: engine_library.Database) -> Vec<ColorTrackOrigin>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let raw = engine_library.query_json(db,
+        "SELECT id, originDatabaseUuid AS origin_uuid, originTrackId AS origin_track_id FROM Track ORDER BY id;")?
+    std.json.decode<Vec<ColorTrackOrigin>>(raw)?
+}
+
+priv fn resolve_color_track(db: engine_library.Database, library: str, selector: str) -> ColorTrackOrigin
+    needs { std.sys.Fs, std.sys.Process }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let .Some(selection) = membership_track_selectors(db, library, [selector.clone()].to_vec())?.get_cloned(0) else {
         fail OperationError { message: "track_not_found: The selected track no longer exists." }
@@ -113,16 +123,32 @@ priv fn inspect_track_color(db: engine_library.Database, library: str, selector:
     if track.origin_uuid.is_empty() || track.origin_track_id <= 0 {
         fail OperationError { message: "color_track_identity_invalid: The selected track has no stable origin identity." }
     }
-    let assignments = read_track_colors(library)?
-    let revision = color_revision(assignments)
-    let color = for entry in assignments {
+    track
+}
+
+priv fn assigned_color(assignments: Vec<ColorAssignment>, track: ColorTrackOrigin) -> str {
+    for entry in assignments {
         if entry.origin_uuid == track.origin_uuid && entry.origin_track_id == track.origin_track_id {
             break entry.color.clone()
         }
     } else { "" }
+}
+
+priv fn render_track_color(result: TrackColorInspection, json: bool, undo_id: str = "") -> str {
     if json {
-        return std.json.encode(TrackColorInspection { track_id: track.id, color: move color, revision: move revision, changed: false })
+        let encoded = std.json.encode(result)
+        if undo_id.is_empty() { return encoded }
+        return "${encoded[0..encoded.len - 1]},\"undo_id\":${std.json.encode(undo_id)}}"
     }
-    let display = if color.is_empty() { "unassigned" } else { move color }
-    "Track: ${track.id}\nColor: $display\nChanged: false\nRevision: $revision"
+    let display = if result.color.is_empty() { "unassigned" } else { result.color.clone() }
+    "Track: ${result.track_id}\nColor: $display\nChanged: ${result.changed}\nRevision: ${result.revision}${undo_hint(undo_id)}"
+}
+
+priv fn inspect_track_color(db: engine_library.Database, library: str, selector: str, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let track = resolve_color_track(db, library, selector)?
+    let assignments = read_color_store(library)?.assignments
+    render_track_color(TrackColorInspection { track_id: track.id, color: assigned_color(assignments, track),
+        revision: color_revision(assignments), changed: false }, json)
 }

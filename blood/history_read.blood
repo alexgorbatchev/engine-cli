@@ -4,6 +4,7 @@ priv enum HistoryRead {
     Sessions { id: i64 },
     Colors,
     Color { track: str },
+    ColorCleanup { revision: str },
     TagList { collection: bool },
     TagInspection { track: str },
     TagBatch { tracks: Vec<str> },
@@ -24,6 +25,8 @@ priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
         .Sessions { id } => session_read(library, id, json)?,
         .Colors => list_track_colors(open_collection(library, false)?, library, json)?,
         .Color { track } => inspect_track_color(open_collection(library, false)?, library, track, json)?,
+        .ColorCleanup { revision } => render_cleanup(
+            color_review(open_collection(library, false)?, library, .Reconcile, revision)?.cleanup, json),
         .TagList { collection } => list_custom_tags(library, collection, json)?,
         .TagInspection { track } => inspect_custom_tags(library, track, json)?,
         .TagBatch { tracks } => batch_inspect_custom_tags(library, tracks, json)?,
@@ -60,31 +63,64 @@ priv fn read_with_history(library: str, request: HistoryRead, json: bool) -> str
     let .Some(history) = directory else {
         fail OperationError { message: "Engine publication history disappeared during the read." }
     }
-    let path = std.path.join(history, "lock.db")
-    if stat_if_present(path)? is .Some(info) && info.kind != .File {
-        fail OperationError { message: "Expected a regular Engine publication lock." }
-    }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
+    let child = hold_publication_lock(history, signals)?
+    defer std.sys.IoChild.abort(move child)
+    require_repair_clear(library)?
+    let result = observe_history(library, request, json)?
+    release_publication_lock(mut child)?
+    check_publication_signal(signals)?
+    result
+}
+
+priv fn hold_publication_lock(history: str, signals: std.sys.SignalWatcher, wait: bool = true) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let path = std.path.join(history, "lock.db")
+    let existing = stat_if_present(path)?
+    let info = if existing is .Some(file) { file } else {
+        // SQLite's no-follow mode needs an existing file on macOS.
+        try {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+            std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.lstat(path)?,
+            error => fail error,
+        }
+    }
+    if info.kind != .File {
+        fail OperationError { message: "Expected a regular Engine publication lock." }
+    }
     loop {
         check_publication_signal(signals)?
-        let observed = read_under_publication_lock(path, library, request, json, signals)?
-        check_publication_signal(signals)?
-        if observed is .Some(output) {
-            return output
+        let child = start_publication_attempt(path, wait)?
+        let ready = try { publication_ready(mut child, signals)? } catch {
+            error => {
+                std.sys.IoChild.abort(move child)
+                fail error
+            },
+        }
+        if ready { return move child }
+        std.sys.IoChild.abort(move child)
+        if !wait {
+            fail OperationError { message: "another engine-cli operation is using this library: sqlite: step: database is locked" }
         }
     }
 }
 
-priv fn read_under_publication_lock(path: str, library: str, request: HistoryRead, json: bool,
-    signals: std.sys.SignalWatcher) -> Option<str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+priv fn start_publication_attempt(path: str, wait: bool = true) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let sql = std.sys.command(sqlite_program())
-    sql.args = ["-noinit", "-batch", "-bail", "-nofollow", "-cmd", ".timeout 250", "--", path.clone()]
-    let options = std.sys.SpawnOptions.piped()
-    let child = std.sys.spawn_io(sql, options)?
-    defer std.sys.IoChild.abort(move child)
+    let timeout = if wait { ".timeout 250" } else { ".timeout 0" }
+    sql.args = ["-noinit", "-batch", "-bail", "-nofollow", "-cmd", timeout, "--", path.clone()]
+    std.sys.spawn_io(sql, std.sys.SpawnOptions.piped())?
+}
+
+priv fn publication_ready(mut child: std.sys.IoChild, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     // SQLite flushes the acknowledgment after BEGIN succeeds. Keep stdin open
     // until the read is finished so the child keeps its transaction alive.
     let handshake = std.bytes.of_str("BEGIN IMMEDIATE;\n.print ready\n")
@@ -112,15 +148,17 @@ priv fn read_under_publication_lock(path: str, library: str, request: HistoryRea
         let error = std.bytes.Bytes.into_str_lossy(move diagnostic)
         if child.wait_within(250_000_000)? is .Some(.Code { code: 1 })
             && (error.trim().ends_with(": database is locked") || error.trim().ends_with(": database is locked (5)")) {
-            return .None
+            return false
         }
         fail OperationError { message: "Could not acquire the Engine publication lock." }
     }
-    require_repair_clear(library)?
-    let result = observe_history(library, request, json)?
+    true
+}
+
+priv fn release_publication_lock(mut child: std.sys.IoChild)
+    needs { std.sys.Process } fails { OperationError, std.sys.IoError } {
     child.close_stdin()
     if !(child.wait_within(1_000_000_000)? is .Some(.Code { code: 0 })) {
         fail OperationError { message: "Could not release the Engine publication lock." }
     }
-    .Some(move result)
 }

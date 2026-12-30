@@ -1,0 +1,324 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct ColorCleanup {
+    revision: str
+    plan_token: str
+    unavailable_tracks: u64
+    removed_assignments: u64
+    applied: bool
+}
+
+priv enum ColorIntent {
+    Update { selector: str, color: str },
+    Reconcile,
+}
+
+priv struct ColorReview {
+    before: ColorState
+    after: ColorState
+    track_id: i64
+    cleanup: ColorCleanup
+}
+
+@derive(std.Json)
+priv struct ColorReceipt {
+    history_id: str
+    library_uuid: str
+    created_at: str
+    track_id: i64
+    before: ColorState
+    after: ColorState
+}
+
+priv fn color_review(db: engine_library.Database, library: str, intent: ColorIntent, revision: str) -> ColorReview
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let before = read_color_store(library)?
+    if revision != color_revision(before.assignments) {
+        fail color_stale()
+    }
+    let next = Vec<ColorAssignment>.new()
+    let missing = Vec<ColorAssignment>.new()
+    let track_id = match intent {
+        .Update { selector, color } => {
+            let track = resolve_color_track(db, library, selector)?
+            if color == assigned_color(before.assignments, track) {
+                fail OperationError { message: "color_no_changes: The selected track already has this color." }
+            }
+            for row in before.assignments {
+                if row.origin_uuid != track.origin_uuid || row.origin_track_id != track.origin_track_id {
+                    next.push(row.clone())
+                }
+            }
+            if !color.is_empty() {
+                next.push(ColorAssignment { origin_uuid: track.origin_uuid.clone(), origin_track_id: track.origin_track_id,
+                    color: color.clone() })
+                next.sort_by(|a, b| if a.origin_uuid == b.origin_uuid { a.origin_track_id.cmp(b.origin_track_id) }
+                    else { std.text.cmp(a.origin_uuid, b.origin_uuid) })
+            }
+            track.id
+        },
+        .Reconcile => {
+            let available = Set<str>.new()
+            for track in color_track_origins(db)? {
+                let _ = available.insert("${track.origin_track_id}:${track.origin_uuid}")
+            }
+            for row in before.assignments {
+                if available.contains("${row.origin_track_id}:${row.origin_uuid}") { next.push(row.clone()) }
+                else { missing.push(row.clone()) }
+            }
+            0
+        },
+    }
+    let encoded = escape_go_json("{\"Revision\":${std.json.encode(revision)},\"Missing\":${std.json.encode(missing)}}")
+    ColorReview { before: move before, after: ColorState { present: true, assignments: move next }, track_id,
+        cleanup: ColorCleanup { revision: revision.clone(), plan_token: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(encoded)[..])),
+            unavailable_tracks: missing.len(), removed_assignments: missing.len(), applied: false } }
+}
+
+priv fn color_stale() -> OperationError {
+    OperationError { message: "color_revision_stale: Inspect the current track colors before saving changes." }
+}
+
+priv fn check_cleanup(review: ColorReview, plan_token: str) fails { OperationError } {
+    if plan_token != review.cleanup.plan_token {
+        fail OperationError { message: "color_plan_stale: Review the current unavailable-track colors before removing them." }
+    }
+    if review.cleanup.removed_assignments == 0 {
+        fail OperationError { message: "color_no_changes: There are no unavailable-track colors to remove." }
+    }
+}
+
+priv fn render_cleanup(result: ColorCleanup, json: bool, undo_id: str = "") -> str {
+    if json {
+        let encoded = std.json.encode(result)
+        if undo_id.is_empty() { return encoded }
+        return "${encoded[0..encoded.len - 1]},\"undo_id\":${std.json.encode(undo_id)}}"
+    }
+    "Unavailable tracks: ${result.unavailable_tracks}\nRemoved colors: ${result.removed_assignments}\nApplied: ${result.applied}\nRevision: ${result.revision}\nPlan token: ${result.plan_token}${undo_hint(undo_id)}"
+}
+
+priv fn color_state_matches(current: ColorState, expected: ColorState) -> bool {
+    current.present == expected.present && color_revision(current.assignments) == color_revision(expected.assignments)
+}
+
+priv fn color_guard(assignments: Vec<ColorAssignment>) -> str {
+    let encoded = engine_library.sql_text(std.json.encode(assignments))
+    "INSERT INTO temp.blood_color_check VALUES ((SELECT version FROM Metadata WHERE id=1) IS 1
+        AND (SELECT count(*) FROM TrackColor) = ${assignments.len()}
+        AND NOT EXISTS (SELECT originUUID COLLATE BINARY, originTrackId, color COLLATE BINARY FROM TrackColor
+            EXCEPT SELECT json_extract(value, '$.origin_uuid'), json_extract(value, '$.origin_track_id'),
+            json_extract(value, '$.color') FROM json_each($encoded)));"
+}
+
+priv fn require_color_sidecars_absent(path: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if stat_if_present("$path$suffix")? is .Some(_) {
+            fail OperationError { message: "color_store_unavailable: Unexpected SQLite sidecars next to the color database." }
+        }
+    }
+}
+
+priv fn replace_colors(library: str, before: ColorState, after: ColorState, token: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let path = color_store_path(library)
+    let encoded = engine_library.sql_text(std.json.encode(after.assignments))
+    let check = "CREATE TEMP TABLE blood_color_check (ok INTEGER NOT NULL CHECK(ok=1));"
+    let insert = "INSERT INTO TrackColor (originUUID, originTrackId, color)
+        SELECT json_extract(value, '$.origin_uuid'), json_extract(value, '$.origin_track_id'),
+               json_extract(value, '$.color') FROM json_each($encoded);"
+    if before.present && after.present {
+        let store = engine_library.open_database(path, true, sqlite_program())?
+        engine_library.transaction(store,
+            "$check ${color_guard(before.assignments)} DELETE FROM TrackColor; $insert ${color_guard(after.assignments)}")?
+        return
+    }
+    require_color_sidecars_absent(path)?
+    if !after.present {
+        // A first assignment created the file. Refuse to remove it if another
+        // program has added schema objects that the color revision cannot see.
+        let store = engine_library.open_database(path, false, sqlite_program())?
+        let extra = engine_library.query_json(store,
+            "SELECT name FROM sqlite_schema WHERE name NOT IN ('Metadata', 'TrackColor', 'sqlite_autoindex_TrackColor_1');")?
+        if extra != "[]" || !color_state_matches(read_color_store(library)?, before) {
+            fail color_stale()
+        }
+        std.sys.Fs.remove(path)?
+        sync_directory(std.path.join(library, ".engine-cli"))?
+        return
+    }
+    let directory = std.path.join(library, ".engine-cli")
+    let stage = std.path.join(directory, ".blood-colors-$token")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    defer std.sys.Fs.remove_tree(stage)?
+    let staged = std.path.join(stage, "colors.db")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 0o600)?
+    std.sys.Fs.close_quiet(move file)
+    let store = engine_library.open_database(staged, true, sqlite_program())?
+    engine_library.transaction(store, "CREATE TABLE Metadata(id INTEGER NOT NULL PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
+        INSERT INTO Metadata VALUES(1,1);
+        CREATE TABLE TrackColor(originUUID TEXT NOT NULL CHECK(length(originUUID)>0),
+            originTrackId INTEGER NOT NULL CHECK(originTrackId>0),color TEXT NOT NULL, PRIMARY KEY(originUUID,originTrackId));
+        $check $insert ${color_guard(after.assignments)}")?
+    let staged_file = std.sys.Fs.open(staged, .Read)?
+    defer std.sys.Fs.close_quiet(move staged_file)
+    std.sys.Fs.sync(staged_file, .Stable)?
+    require_color_sidecars_absent(path)?
+    let publish = std.sys.command("link")
+    publish.args = [staged, path.clone()].to_vec()
+    publish.timeout_ns = 10_000_000_000
+    let result = std.sys.run_bytes(publish, 4096)?
+    if !(result.status is .Code { code: 0 }) {
+        if stat_if_present(path)?.is_some() && result.status is .Code { code: 1 } { fail color_stale() }
+        fail engine_library.Error.Invalid { message: std.text.from_utf8_lossy(result.stderr[..]) }
+    }
+    sync_directory(directory)?
+}
+
+priv fn color_receipt_path(history: str, id: str) -> str { std.path.join(history, "$id.colors.json") }
+
+priv fn color_recovery(id: str) -> OperationError {
+    OperationError { message: "color_recovery_required: Review operation $id with library undo $id --dry-run." }
+}
+
+priv fn color_apply_status(history: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_batch_status(std.path.join(history, "$id.colors-done"))?
+}
+
+priv fn color_undo_status(history: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_batch_status(std.path.join(history, "$id.colors-undo"))?
+}
+
+priv fn require_color_clear(history: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    for entry in std.sys.Fs.list(history)? {
+        if !entry.name.ends_with(".colors.json") { continue }
+        let id = entry.name[0..entry.name.len - 12].clone()
+        let apply = color_apply_status(history, id)?
+        let undo = color_undo_status(history, id)?
+        if entry.kind != .File || (apply != "applied\n" && apply != "rolled back\n")
+            || (undo != "" && undo != "undone\n" && undo != "rolled back\n") { fail color_recovery(id) }
+    }
+}
+
+priv fn read_color_receipt(path: str, id: str) -> ColorReceipt
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    validate_history_id(id)?
+    if std.sys.Fs.lstat(path)?.kind != .File { fail color_recovery(id) }
+    let receipt = std.json.decode<ColorReceipt>(std.sys.Fs.read_text(path)?)?
+    if receipt.history_id != id || receipt.library_uuid.is_empty() || receipt.track_id < 0
+        || !receipt.after.present || (!receipt.before.present && !receipt.before.assignments.is_empty()) { fail color_recovery(id) }
+    receipt
+}
+
+priv fn record_color_write(library: str, history: str, edit: ColorReceipt, reversing: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error } {
+    let id = edit.history_id
+    let before = if reversing { edit.after.clone() } else { edit.before.clone() }
+    let after = if reversing { edit.before.clone() } else { edit.after.clone() }
+    let mark = std.path.join(history, if reversing { "$id.colors-undo" } else { "$id.colors-done" })
+    if reversing { write_edit_status(mark, "pending\n")? }
+    else { write_history_file(color_receipt_path(history, id), std.json.encode(edit))? }
+    try { replace_colors(library, before, after, id)? } catch {
+        engine_library.Error.Sqlite { message } => {
+            if color_state_matches(read_color_store(library)?, before) {
+                write_edit_status(mark, "rolled back\n")?
+                fail engine_library.Error.Sqlite { message }
+            }
+            fail color_recovery(id)
+        },
+        OperationError { message } => {
+            write_edit_status(mark, "rolled back\n")?
+            fail OperationError { message }
+        },
+        _ => fail color_recovery(id),
+    }
+    try { write_edit_status(mark, if reversing { "undone\n" } else { "applied\n" })? } catch {
+        _ => fail color_recovery(id),
+    }
+}
+
+priv fn edit_colors(db: engine_library.Database, library: str, intent: ColorIntent, revision: str,
+        plan: str, no_backup: bool, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.Malformed, std.json.Bad, engine_library.Error } {
+    require_repair_clear(library)?
+    let first = color_review(db, library, intent, revision)?
+    if intent is .Reconcile { check_cleanup(first, plan)? }
+    require_desktop_closed(DesktopProbe.status())?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let publisher = storage(library, "history", true)?.unwrap_or("")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let child = hold_publication_lock(publisher, signals, false)?
+    defer std.sys.IoChild.abort(move child)
+    require_repair_clear(library)?
+    let review = color_review(db, library, intent, revision)?
+    if intent is .Reconcile { check_cleanup(review, plan)? }
+    if review.track_id != first.track_id || !color_state_matches(review.after, first.after) { fail color_stale() }
+    let uuid = database_identity(db)?
+    let id = edit_id()?
+    if !no_backup { snapshot_edit(db, library, id, review.before.present)? }
+    require_desktop_closed(DesktopProbe.status())?
+    let current = color_review(db, library, intent, revision)?
+    if current.track_id != review.track_id || !color_state_matches(current.before, review.before)
+        || !color_state_matches(current.after, review.after) || database_identity(db)? != uuid { fail color_stale() }
+    check_publication_signal(signals)?
+    let edit = ColorReceipt { history_id: id.clone(), library_uuid: uuid, track_id: review.track_id,
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), before: review.before.clone(), after: review.after.clone() }
+    record_color_write(library, history, edit, false)?
+    release_publication_lock(mut child)?
+    let updated = color_revision(edit.after.assignments)
+    match intent {
+        .Update { color, .. } => render_track_color(TrackColorInspection { track_id: edit.track_id, changed: true,
+            revision: move updated, color: color.clone() }, json, id),
+        .Reconcile => {
+            let cleanup = review.cleanup.clone()
+            cleanup.revision = move updated
+            cleanup.applied = true
+            render_cleanup(cleanup, json, id)
+        },
+    }
+}
+
+priv fn color_receipt_state(db: engine_library.Database, library: str, history: str, edit: ColorReceipt) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    if database_identity(db)? != edit.library_uuid { return "conflict" }
+    let apply = color_apply_status(history, edit.history_id)?
+    if apply == "rolled back\n" { return "unchanged" }
+    if apply != "applied\n" { return "apply_pending" }
+    let undo = color_undo_status(history, edit.history_id)?
+    if undo == "undone\n" { return "undone" }
+    if undo != "" && undo != "rolled back\n" { return "undo_pending" }
+    if color_state_matches(read_color_store(library)?, edit.after) { "applied" } else { "conflict" }
+}
+
+priv fn undo_colors(db: engine_library.Database, library: str, history: str, edit: ColorReceipt,
+        dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let id = edit.history_id
+    if dry_run { return undo_preview(id, color_receipt_state(db, library, history, edit)?, json) }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let publisher = storage(library, "history", true)?.unwrap_or("")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let child = hold_publication_lock(publisher, signals, false)?
+    defer std.sys.IoChild.abort(move child)
+    require_repair_clear(library)?
+    if color_receipt_state(db, library, history, edit)? != "applied" { fail color_stale() }
+    if !no_backup { snapshot_edit(db, library, edit_id()?, true)? }
+    require_desktop_closed(DesktopProbe.status())?
+    if color_receipt_state(db, library, history, edit)? != "applied" { fail color_stale() }
+    check_publication_signal(signals)?
+    record_color_write(library, history, edit, true)?
+    release_publication_lock(mut child)?
+    undo_success(id, json)
+}

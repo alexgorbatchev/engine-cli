@@ -165,6 +165,7 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
         require_restore_clear(history)?
         require_import_clear(history)?
         require_batch_clear(history)?
+        require_color_clear(history)?
     } catch {
         error => {
             std.sys.Fs.Lock.release(move lock)
@@ -190,7 +191,7 @@ priv fn write_edit_status(path: str, content: str) needs { std.sys.Fs } fails { 
     std.sys.AtomicFile.commit_durable(move file, .Stable)?
 }
 
-priv fn snapshot_edit(db: engine_library.Database, library: str, token: str)
+priv fn snapshot_edit(db: engine_library.Database, library: str, token: str, include_colors: bool = false)
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
@@ -206,6 +207,13 @@ priv fn snapshot_edit(db: engine_library.Database, library: str, token: str)
         engine_library.snapshot(db, std.path.join(staged_collection, "m.db"))?
         snapshot_side_databases(collection, staged_collection, true)?
         snapshot_side_databases(library, stage, false)?
+        if include_colors {
+            let directory = std.path.join(stage, ".engine-cli")
+            std.sys.Fs.create_dir_mode(directory, 0o700)?
+            let colors = engine_library.open_database(color_store_path(library), false, sqlite_program())?
+            engine_library.snapshot(colors, std.path.join(directory, "colors.db"))?
+            sync_directory(directory)?
+        }
         require_desktop_closed(DesktopProbe.status())?
         std.sys.Fs.rename(stage, destination)?
         sync_directory(backup)?
@@ -407,7 +415,7 @@ priv fn receipt_state(db: engine_library.Database, history: str, edit: Edit) -> 
 }
 
 priv fn history_list(db: engine_library.Database, library: str, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
     let rows = Vec<str>.new()
     let lines = Vec<str>.new()
@@ -461,6 +469,16 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
                 lines.push("$name $op $id $state")
                 continue
             }
+            if file.ends_with(".colors.json") {
+                let id = file[0..file.len - 12].clone()
+                if color_apply_status(history, id)? == "rolled back\n" { continue }
+                let edit = read_color_receipt(std.path.join(history, file), id)?
+                let operation = if edit.track_id == 0 { "track.color.reconcile" } else { "track.color.update" }
+                let state = color_receipt_state(db, library, history, edit)?
+                rows.push("{\"id\":\"$id\",\"operation\":\"$operation\",\"entity_id\":${edit.track_id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+                lines.push("$id $operation ${edit.track_id} $state")
+                continue
+            }
             if file.ends_with(".batch.json") {
                 let name = file[0..file.len - 11].clone()
                 if batch_apply_status(history, name)? == "rolled back\n" { continue }
@@ -485,8 +503,8 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
 }
 
 priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
-    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError, PublicationWaitCancelled } {
     let .Some(history) = storage(library, "blood-history", false)? else {
         fail OperationError { message: "No recorded Blood edits for this library" }
     }
@@ -514,6 +532,10 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     let membership_path = std.path.join(history, "$token.memberships.json")
     if std.sys.Fs.exists(membership_path)? {
         return undo_memberships(db, library, history, read_membership_receipt(membership_path, token)?, dry_run, no_backup, json)?
+    }
+    let colors = color_receipt_path(history, token)
+    if stat_if_present(colors)?.is_some() {
+        return undo_colors(db, library, history, read_color_receipt(colors, token)?, dry_run, no_backup, json)?
     }
     let batch = batch_receipt_path(history, token)
     if std.sys.Fs.exists(batch)? {
