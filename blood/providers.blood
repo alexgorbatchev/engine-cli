@@ -1,0 +1,110 @@
+namespace engine_cli
+
+priv const FETCH_MIX_MINIMUM: str = "2.1.4"
+
+@derive(std.Json)
+priv struct AiProvider {
+    ID: str = ""
+    Name: str = ""
+    DefaultModel: str = ""
+    EnvVar: str = ""
+    Status: str = ""
+    Active: bool = false
+    IsDefault: bool = false
+}
+
+@derive(std.Json)
+priv struct AiProviders {
+    providers: Option<Vec<AiProvider>> = .None
+}
+
+priv fn provider_environment(managed_bin: str) -> Vec<str> needs { std.sys.Env } {
+    let env = Vec<str>.new()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = try { entry.key.to_str()? } catch { std.Malformed { .. } => continue }
+        if std.text.ascii_upper_str(key) is "AGENT" | "PATH" { continue }
+        let value = try { entry.value.to_str()? } catch { std.Malformed { .. } => continue }
+        env.push("$key=$value")
+    }
+    let separator = if std.os.windows() { ";" } else { ":" }
+    let path = std.sys.Env.var("PATH") ?? ""
+    env.push("PATH=$managed_bin$separator$path")
+    env.push("AGENT=1")
+    move env
+}
+
+priv fn fetch_mix_providers(inspect: bool, name: str) -> (str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let verified = try {
+        let bin = cli_deps.managed_bin_dir("engine-cli")?
+        let report = cli_deps.verify(cli_deps.Dependency { name: "fetch-mix", minimum: FETCH_MIX_MINIMUM }, bin)?
+        let child_bin = cli_deps.managed_bin_dir("fetch-mix")?
+        (move child_bin, move report)
+    } catch {
+        error => return ("", "Could not check the fetch-mix installation: $error"),
+    }
+    let (child_bin, report) = move verified
+    if report.status is .Missing {
+        return ("", "fetch-mix is unavailable; make fetch-mix $FETCH_MIX_MINIMUM or newer available on PATH")
+    }
+    if !report.satisfied() {
+        let found = if report.version is .Some(version) { "version $version" } else { "an unrecognized version" }
+        return ("", "fetch-mix reports $found but requires $FETCH_MIX_MINIMUM or newer; update fetch-mix")
+    }
+    let .Some(path) = report.path else { return ("", "Could not resolve the fetch-mix executable") }
+    let command = std.sys.command(path)
+    command.args = if inspect { ["--json", "ai", "inspect", name.clone()] } else { ["--json", "ai", "list"] }
+    command.env = .Some(provider_environment(child_bin))
+    command.timeout_ns = 30_000_000_000
+    let child = try { std.sys.run_bytes(command, 1_048_576)? } catch {
+        std.sys.IoError { .. } => return ("", "Could not run fetch-mix"),
+    }
+    if child.timed_out { return ("", "fetch-mix provider inspection timed out") }
+    if child.truncated { return ("", "fetch-mix provider output exceeded 1 MiB") }
+    let stdout = std.text.from_utf8_lossy(child.stdout.view_of())
+    if child.status is .Code { code: 0 } { return (move stdout, "") }
+    if child.status is .Code { code } {
+        let stderr = std.text.from_utf8_lossy(child.stderr.view_of())
+        let first_line = stderr.split("\n")[0].trim_end()
+        let detail = if first_line.contains("panic:") || first_line.contains("Traceback") {
+            "operation failed; run the dependent tool separately for details"
+        } else {
+            first_line[0..first_line.floor_char_boundary(std.num.min(first_line.len, 1024))]
+        }
+        let prefix = "fetch-mix failed: fetch-mix: exit status $code"
+        return (move stdout, if detail.is_empty() { prefix } else { "$prefix; $detail" })
+    }
+    (move stdout, "fetch-mix stopped before returning provider information")
+}
+
+priv fn provider_command(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let inspect = matches.spec.command_name(command) == "inspect"
+    let name = value(matches, command, "provider")
+    if inspect && name.is_empty() { return cli_command_kit.failure(mode, "provider must not be empty") }
+    let compact = enabled(matches, command, "json")
+    let (stdout, error) = fetch_mix_providers(inspect, name)
+    let format_error = "fetch-mix did not return its machine JSON result; install a version supporting --json"
+    let output = try {
+        if inspect {
+            let provider = if error.is_empty() || !stdout.is_empty() { std.json.decode<AiProvider>(stdout)? } else { AiProvider {} }
+            if compact { std.json.encode(provider) } else { std.json.encode_pretty(provider) }
+        } else {
+            let providers = if error.is_empty() || !stdout.is_empty() { std.json.decode<AiProviders>(stdout)? } else { AiProviders {} }
+            if compact { std.json.encode(providers) } else { std.json.encode_pretty(providers) }
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            if error.is_empty() { error = format_error }
+            if inspect {
+                if compact { std.json.encode(AiProvider {}) } else { std.json.encode_pretty(AiProvider {}) }
+            } else {
+                if compact { std.json.encode(AiProviders {}) } else { std.json.encode_pretty(AiProviders {}) }
+            }
+        },
+    }
+    let text = "${escape_go_json(output)}\n"
+    if error.is_empty() { return cli_command_kit.success(text) }
+    std.sys.Stdio.write_out_no_sigpipe(text)?
+    cli_command_kit.failure(mode, error)
+}

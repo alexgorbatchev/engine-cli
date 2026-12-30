@@ -103,8 +103,12 @@ priv fn library_preferences(state: str, path: Option<str>, name: Option<str>, hi
         entry.path = discovery_display_path(entry.path, home)
         display.push(move entry)
     }
-    let encoded = if json { std.json.encode(display) } else { std.json.encode_pretty(display) }
-    // Match the released CLI's Go JSON encoder for names embedded in HTML.
+    escape_go_json(if json { std.json.encode(display) } else { std.json.encode_pretty(display) })
+}
+
+priv fn escape_go_json(text: str) -> str {
+    // Match the released CLI's Go JSON encoder for text embedded in HTML.
+    let encoded = text.clone()
     for (char, escaped) in [
         ("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"),
         ("\u{2028}", "\\u2028"), ("\u{2029}", "\\u2029"),

@@ -53,6 +53,7 @@ just build
 | `library restore SNAPSHOT` | Supply an existing collection with `--lib-dir PATH`. Replaces the standard files present in the snapshot. Use `--dry-run` to read and validate the proposed destinations and `--json` for structured results. |
 | `library history` | Lists durable Blood single-track metadata, batch metadata, cue, grid, playlist and registration receipts. Restore receipts are stored separately. Go edits and history formats are outside this command. |
 | `library undo HISTORY-ID` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to check the receipt without making changes. An explicit ID is required. |
+| `ai list`, `ai inspect PROVIDER` | Reads provider information from fetch-mix 2.1.4 or newer. Use `--json` for compact output. Requires no selected Engine library. |
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh and Fish. The skill links to this reference for the Blood build. |
 
@@ -147,7 +148,6 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 
 | Area | Command paths relative to the area |
 | --- | --- |
-| `ai` | `inspect`, `list` |
 | `api` | `serve` |
 | `completion` | `powershell` |
 | `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |

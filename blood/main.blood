@@ -8,6 +8,14 @@ priv fn spec() -> cli.Spec {
     let _ = cli.default_sub(mut tree, cli.ROOT_CMD, "")
     option(mut tree, cli.ROOT_CMD, "lib-dir", "l", "Engine Library directory")
     flag(mut tree, cli.ROOT_CMD, "no-backup", "Skip the automatic snapshot before an edit")
+    let ai = cli.sub(mut tree, cli.ROOT_CMD, "ai", "Inspect tracklist AI providers")
+    let _ = cli.default_sub(mut tree, ai, "")
+    let inspect_provider = cli.sub(mut tree, ai, "inspect", "Inspect an AI provider")
+    operands(mut tree, inspect_provider, "provider", "provider", .One)
+    let list_providers = cli.sub(mut tree, ai, "list", "List available AI providers")
+    for leaf in [inspect_provider, list_providers] {
+        flag(mut tree, leaf, "json", "Print compact structured results")
+    }
     let playlist = cli.sub(mut tree, cli.ROOT_CMD, "playlist", "Browse and edit playlists")
     let _ = cli.sub(mut tree, playlist, "list", "Show the saved playlist hierarchy and track counts")
     let inspect_playlist = cli.sub(mut tree, playlist, "inspect", "Read playlists and tracks in saved order")
@@ -397,6 +405,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
                 cli_command_kit.parse(app, ["--help"].to_vec(), mode, help),
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
+                matches.spec.command_name(group) == "ai" &&
+                    matches.spec.command_name(cli.chosen(matches, group)).is_empty()
+            } => cli_command_kit.parse(app, ["ai", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
                 matches.spec.command_name(group) == "session" &&
                     matches.spec.command_name(cli.chosen(matches, group)).is_empty()
             } => cli_command_kit.parse(app, ["session", "--help"].to_vec(), mode, help),
@@ -418,8 +431,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
             .Print { response } => response,
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
-                let result = provide { NativeDiscovery } { run_live(matches, mode)? }
-                cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
+                let domain = cli.chosen(matches, cli.ROOT_CMD)
+                if matches.spec.command_name(domain) == "ai" {
+                    let command = cli.chosen(matches, domain)
+                    provider_command(matches, command, mode)?
+                } else {
+                    let result = provide { NativeDiscovery } { run_live(matches, mode)? }
+                    cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
+                }
             },
         }
     } catch {

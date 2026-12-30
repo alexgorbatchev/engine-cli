@@ -22,12 +22,15 @@ Package {
             url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git",
             rev: "a72e5650d0bec42c43b2b09f677a3fad62390b9b",
         }, caps: [.Env, .Fs, .Process, .Stdio] },
+        Dep { name: "cli_deps", source: .Git {
+            url: "https://github.com/alexgorbatchev/cli-deps-blood.git",
+            rev: "6270b8e7bbba5d5b724229c36829f9bff1c90d17",
+        }, caps: [.Env, .Fs, .Process] },
         Dep { name: "time", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "5e39bf1df33b6f948a10ad29dc8060682bf0233d", path: "pkg/time" }, caps: [.Fs] },
         Dep { name: "regex", source: .Blood },
     ]
     grants: [
         Grant { via: ["engine_library", "audio_metadata"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
-        Grant { via: ["engine_library", "audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
         Grant { via: ["engine_library", "audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
     ]
 }
