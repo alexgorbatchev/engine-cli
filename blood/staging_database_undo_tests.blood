@@ -85,7 +85,8 @@ test "staging database undo preserves later rows and fields and refuses conflict
         assert engine_library.query_json(replay_db, "SELECT title FROM Track WHERE id=1;")?.contains("Imported")
         assert engine_library.query_json(replay_db, "SELECT message FROM Audit WHERE id=7;")?.contains("Concurrent write")
         undo_test_sql(sqlite, replay, "DELETE FROM Audit WHERE id=7;")?
-        apply_staging_database_undo(replay, images, sqlite, signals)?
+        std.sys.Fs.symlink(root, std.path.join(root, "linked"))?
+        apply_staging_database_undo(std.path.join(root, "linked/replay.db"), images, sqlite, signals)?
         assert staging_database_fingerprint(replay, sqlite, signals)? == staging_database_fingerprint(images.restored, sqlite, signals)?
         let conflicting = std.path.join(root, "conflicting")
         let review = StagingDatabaseUndoInput { current: current.clone(), before: before.clone(), after: after.clone(), work: conflicting.clone() }

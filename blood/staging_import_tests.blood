@@ -94,3 +94,34 @@ test "staging database fingerprint matches Go for logical SQLite state" {
         assert staging_database_fingerprint(backup, "sqlite3", signals)? == expected
     }
 }
+
+test "the import writer opens its locks below a linked folder" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-import-locks")?
+        defer std.r#test.TempDir.close(move temp)?
+        let real = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(std.path.join(real, "real"), 0o700)?
+        std.sys.Fs.symlink(std.path.join(real, "real"), std.path.join(real, "linked"))?
+        let linked = std.path.join(real, "linked")
+        let entry = StagingOperation { id: "receipt", operation: "staging.import" }
+        for folder in ["history", "staging"] {
+            std.sys.Fs.create_dir_mode(std.path.join(linked, folder), 0o700)?
+            std.sys.write_text(std.path.join(linked, "$folder/lock.db"), "")?
+        }
+        let history = std.path.join(linked, "history")
+        std.sys.write_text(staging_import_receipt_path(history, entry), staging_import_receipt(entry))?
+        let _ = engine_library.create(std.path.join(real, "m.db"))?
+        let command = std.sys.command(sqlite_program())
+        command.args = ["-noinit", "-batch", "-bail", "-ifexists", "-nofollow", "--", std.path.join(real, "m.db")]
+        let script = "${staging_admission_sql(history, std.path.join(linked, "staging"), entry)?}SELECT 'admitted';"
+        let child = std.sys.spawn_stdin(command)?
+        try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str(script)[..])? } catch {
+            error => {
+                std.sys.PipeChild.abort(move child)
+                fail error
+            },
+        }
+        let output = std.sys.PipeChild.close(move child)?
+        assert output.status is .Code { code: 0 } && output.stdout.trim() == "admitted"
+    }
+}

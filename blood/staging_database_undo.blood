@@ -236,6 +236,10 @@ priv fn apply_staging_database_undo(current: str, images: StagingDatabaseUndoIma
     needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
     check_publication_signal(signals)?
+    // SQLite refuses any link in the path, and the library may lie below one.
+    let flavor = std.path.host_flavor()
+    let folder = std.path.parent_in(flavor, current) catch { std.NotFound {} => fail std.sys.io(.NotFound, current) }
+    let target = std.path.join(std.sys.Fs.resolve(folder)?, discovery_name(current))
     let recorded = engine_library.open_database(images.current, false, sqlite)?
     let original = engine_library.open_database(images.restored, false, sqlite)?
     let schema = database_undo_schema(recorded)?
@@ -262,7 +266,7 @@ priv fn apply_staging_database_undo(current: str, images: StagingDatabaseUndoIma
     }
     let attach = "${database_undo_attach(original.path(), "original")}\n${database_undo_attach(recorded.path(), "recorded")}"
     check_publication_signal(signals)?
-    let _ = database_undo_sql(sqlite, current, "$admission$attach
+    let _ = database_undo_sql(sqlite, target, "$admission$attach
         PRAGMA foreign_keys=OFF;
         BEGIN IMMEDIATE;
         CREATE TEMP TABLE undo_check(ok INTEGER NOT NULL CONSTRAINT conflicting_database_edit CHECK(ok=1));

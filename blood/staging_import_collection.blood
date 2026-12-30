@@ -135,8 +135,9 @@ priv fn staging_admission_sql(history: str, root: str, entry: StagingOperation) 
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let receipt = engine_library.sql_text(staging_import_receipt_path(history, entry))
     let expected = engine_library.sql_blob(std.bytes.of_str(staging_import_receipt(entry))[..])
-    let publisher_lock = std.path.join(history, "lock.db")
-    let staging_lock = std.path.join(root, "lock.db")
+    // SQLite refuses any link in these paths, and the library may lie below one.
+    let publisher_lock = std.path.join(std.sys.Fs.resolve(history)?, "lock.db")
+    let staging_lock = std.path.join(std.sys.Fs.resolve(root)?, "lock.db")
     if std.sys.Fs.lstat(publisher_lock)?.kind != .File || std.sys.Fs.lstat(staging_lock)?.kind != .File {
         fail OperationError { message: "Expected regular publisher and staging locks for the import." }
     }
