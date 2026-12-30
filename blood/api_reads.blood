@@ -1,0 +1,581 @@
+namespace engine_cli
+
+/// One consistent collection read behind an HTTP route.
+priv enum ApiRead {
+    Details { kind: str, ids: Vec<i64>, refs: Vec<str> },
+    Track { id: str },
+    Performance { id: str },
+    BeatGrid { id: str },
+    Sessions { query: str, track: i64 },
+    Session { id: i64 },
+}
+
+@derive(std.Json)
+priv struct ApiTrackRow {
+    data: str, id: i64, path: Option<str>, filename: Option<str>, edited: Option<str>,
+    title: Option<str>, artist: Option<str>, album: Option<str>, genre: Option<str>, comment: Option<str>,
+    label: Option<str>, composer: Option<str>, remixer: Option<str>, year: Option<i64>, rating: Option<i64>,
+    key: Option<i64>, art_id: Option<i64>, art: Option<str>, art_hash: Option<str>,
+    length: Option<i64>, bpm: Option<str>, added: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct ApiPlayRow { identity: str, count: i64, last: str }
+
+@derive(Copy)
+priv struct ApiPlays { count: i64, last: i64 }
+
+@derive(std.Json)
+priv struct ApiSession {
+    id: i64, title: str, is_titled: bool, start_time: Option<i64>, last_play_time: Option<i64>,
+    timezone: str, drive: str, track_count: i64,
+}
+
+@derive(std.Json)
+priv struct ApiSessions {
+    available: bool
+    sessions: Vec<ApiSession>
+    @std.Json(omit_empty)
+    track_id: Option<i64>
+}
+
+@derive(std.Json)
+priv struct ApiPlayText { id: i64, text: str }
+
+@derive(std.Json)
+priv struct ApiSessionPlay { id: i64, identity: str, last: str }
+
+@derive(std.Json)
+priv struct ApiGridRow { beat: Option<str>, locked: i64 }
+
+priv fn read_refusal(code: str, message: str) -> OperationError { OperationError { message: "$code: $message" } }
+
+/// Splits a `code: message` failure; other text has no code.
+priv fn coded_failure(text: str) -> Option<ApiFailure> {
+    let end = text.find(": ") ?? return .None
+    if end == 0 { return .None }
+    for byte in std.bytes.of_str(text[0..end]) {
+        if !(byte == '_' || byte >= 'a' && byte <= 'z') { return .None }
+    }
+    .Some(ApiFailure { code: text[0..end].clone(), message: text[end + 2..text.len()].clone() })
+}
+
+/// Text and integer values as the pin's revision encodes them.
+priv fn revision_text(value: Option<str>) -> str {
+    if value is .Some(text) { "{\"String\":${api_string(text)},\"Valid\":true}" } else { "{\"String\":\"\",\"Valid\":false}" }
+}
+
+priv fn revision_integer(value: Option<i64>) -> str { "{\"Int64\":${value ?? 0},\"Valid\":${value.is_some()}}" }
+
+priv fn metadata_revision(row: ApiTrackRow) -> str {
+    let values = ["${row.id}"].to_vec()
+    for text in [row.path.clone(), row.filename.clone(), row.edited.clone(), row.title.clone(), row.artist.clone(),
+        row.album.clone(), row.genre.clone(), row.comment.clone(), row.label.clone(), row.composer.clone(), row.remixer.clone()] {
+        values.push(revision_text(text))
+    }
+    for number in [row.year, row.rating, row.key, row.art_id] { values.push(revision_integer(number)) }
+    values.push(revision_text(row.art))
+    values.push(revision_text(row.art_hash))
+    sha256_hex("[${std.text.join(values, ",")}]")
+}
+
+/// Recorded plays by library track, or `None` without a readable history.
+priv fn track_plays(library: str, db: engine_library.Database) -> Option<Map<i64, ApiPlays>>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows: Option<Vec<ApiPlayRow>> = try {
+        let .Some(history) = history_database(library)? else { return .None }
+        .Some(std.json.decode<Vec<ApiPlayRow>>(engine_library.query_json(history, "
+            SELECT ${history_identity("t")} AS identity, COUNT(*) AS count,
+                CAST(COALESCE(MAX(CASE WHEN l.timezone IS NOT NULL AND e.startTime>0 THEN e.startTime END),0) AS TEXT) AS last
+            FROM HistorylistEntity e JOIN Historylist l ON l.id=e.listId AND l.isDeleted=0
+            JOIN Track t ON t.id=e.trackId GROUP BY t.id;")?)?)
+    } catch {
+        engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+        | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => .None,
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(plays) = rows else { return .None }
+    let tracks = library_tracks(import_track_rows(db)?)
+    let counts = Map<i64, ApiPlays>.new()
+    for row in plays {
+        let resolved = try { resolve_play(tracks, std.json.decode<SessionTrack>(row.identity)?)? } catch {
+            OperationError { .. } => return .None,
+            std.json.Bad { .. } => return .None,
+        }
+        let last = try { history_int(row.last)? } catch { OperationError { .. } => return .None }
+        let .Some(id) = resolved else { continue }
+        let known = counts.get_cloned(id) ?? ApiPlays { count: 0, last: 0 }
+        counts.insert(id, ApiPlays { count: known.count + row.count, last: std.num.max(known.last, last) })
+    }
+    .Some(move counts)
+}
+
+priv struct ApiTrack { data: str, length: i64 }
+
+/// The pin's track records without their closing brace, so that callers can
+/// add a reference.
+priv fn api_tracks(db: engine_library.Database, ids: Vec<i64>, plays: Option<Map<i64, ApiPlays>>) -> Map<i64, ApiTrack>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let tracks = Map<i64, ApiTrack>.new()
+    if ids.is_empty() { return move tracks }
+    let rows = std.json.decode<Vec<ApiTrackRow>>(engine_library.query_json(db, "
+        SELECT json_remove(${track_projection("t.path")},'$.playCount','$.lastPlayed','$.bpmAnalyzed') AS data,
+            t.id,t.path,t.filename,CAST(t.lastEditTime AS TEXT) AS edited,t.title,t.artist,t.album,t.genre,t.comment,
+            t.label,t.composer,t.remixer,t.year,t.rating,t.key,t.albumArtId AS art_id,t.albumArt AS art,
+            t.albumArtSourceHash AS art_hash,t.length,CASE WHEN t.bpmAnalyzed IS NOT NULL THEN printf('%!.17g',t.bpmAnalyzed) END AS bpm,t.dateAdded AS added
+        FROM Track t WHERE t.id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)?
+    for row in rows {
+        let bpm = if row.bpm is .Some(text) { std.json.encode(std.num.parse_f64(text)?) } else { "null" }
+        let count = "null"
+        let last = "null"
+        if plays is .Some(known) {
+            let played = known.get_cloned(row.id) ?? ApiPlays { count: 0, last: 0 }
+            count = "${played.count}"
+            if played.last > 0 { last = "${played.last}" }
+        }
+        let added = if row.added is .Some(seconds) { "$seconds" } else { "null" }
+        let data = "${row.data[0..row.data.len() - 1]},\"bpmAnalyzed\":$bpm,\"dateAdded\":$added,\"playCount\":$count,\"lastPlayed\":$last,\"quality\":null,\"metadataRevision\":\"${metadata_revision(row)}\""
+        tracks.insert(row.id, ApiTrack { data: move data, length: row.length ?? 0 })
+    }
+    move tracks
+}
+
+/// References by kind and local ID, or `None` for an unregistered library.
+priv struct ApiReferences { tracks: Map<i64, str>, playlists: Map<i64, str>, ids: Map<str, i64> }
+
+priv fn api_references(db: engine_library.Database, library: str) -> Option<ApiReferences>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let .Some(registry) = read_registration(library)? else { return .None }
+    check_registration(registry, database_identity(db)?)?
+    let found = ApiReferences { tracks: Map.new(), playlists: Map.new(), ids: Map.new() }
+    for kind in ["track", "playlist"] {
+        for row in reference_candidates(db, kind)? {
+            let .Some(entity) = stable_entity(registry, kind, row) else {
+                fail OperationError { message: "track ${row.id} has no origin identity" }
+            }
+            if found.ids.contains(entity.ref) { fail OperationError { message: "ambiguous native origin identity" } }
+            found.ids.insert(entity.ref.clone(), entity.id)
+            if kind == "track" { found.tracks.insert(entity.id, entity.ref.clone()) }
+            else { found.playlists.insert(entity.id, entity.ref.clone()) }
+        }
+    }
+    .Some(move found)
+}
+
+priv fn reference_field(references: Option<ApiReferences>, kind: str, id: i64) -> str {
+    let .Some(known) = references else { return "" }
+    let ref = if kind == "track" { known.tracks.get_cloned(id) } else { known.playlists.get_cloned(id) }
+    ",\"ref\":${api_string(ref ?? "")}"
+}
+
+priv fn read_api_details(library: str, kind: str, ids: Vec<i64>, refs: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let references = api_references(db, library)?
+    let wanted = ids.clone()
+    if !refs.is_empty() {
+        let .Some(known) = references else { fail OperationError { message: "library is not registered; run library register" } }
+        for ref in refs {
+            let id = known.ids.get_cloned(ref) ?? 0
+            let matches = id > 0 && ref.split(":")[2] == kind
+            wanted.push(if matches { id } else { 0 })
+        }
+    }
+    let plays = track_plays(library, db)?
+    let items = Vec<str>.new()
+    let tracks = if kind == "track" { api_tracks(db, wanted, plays)? } else { Map<i64, ApiTrack>.new() }
+    for index in 0..wanted.len() {
+        let id = wanted[index]
+        let record = if id == 0 { "" } else if kind == "track" {
+            if tracks.get_view(id) is .Some(track) { "${track.data}${reference_field(references, "track", id)}}" } else { "" }
+        } else { api_playlist(db, id, plays, references)? }
+        let ref = if refs.is_empty() { if record.is_empty() { "" } else { reference_field(references, kind, id) } } else { ",\"ref\":${api_string(refs[index])}" }
+        items.push(if !record.is_empty() { "{\"id\":$id,\"data\":$record$ref}" } else {
+            let message = if id == 0 { "Reference is missing or belongs to a different library." } else { "$kind $id is not in this library" }
+            "{\"id\":$id,\"data\":null,\"error\":{\"code\":\"not_found\",\"message\":\"$message\"}$ref}"
+        })
+    }
+    "{\"items\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn api_playlist(db: engine_library.Database, id: i64, plays: Option<Map<i64, ApiPlays>>, references: Option<ApiReferences>) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let .Some(playlist) = playlist_title(db, id)? else { return "" }
+    let ids = local_ids(db, id)?
+    let tracks = api_tracks(db, ids, plays)?
+    let ordered = Vec<str>.new()
+    let duration = 0i64
+    for track_id in ids {
+        let .Some(track) = tracks.get_view(track_id) else { continue }
+        ordered.push("${track.data}${reference_field(references, "track", track_id)}}")
+        duration += track.length
+    }
+    "{\"id\":$id,\"parentId\":${playlist.parentId},\"title\":${api_string(playlist.title ?? "")},\"trackCount\":${ordered.len()},\"totalDurationSeconds\":$duration,\"tracks\":[${std.text.join(ordered, ",")}]${reference_field(references, "playlist", id)}}"
+}
+
+/// Opens the library and resolves the track that a `/tracks/{id}` route names.
+priv fn route_track(library: str, selector: str) -> (engine_library.Database, i64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let db = try { open_collection(library, false)? } catch {
+        _ => fail read_refusal("library_unavailable", "Could not open the library. Check the configured library folder."),
+    }
+    let found = try {
+        let id = if selector.starts_with("eng:") { reference_id(reference_index(db, library, "track")?, selector)? }
+            else { std.text.parse_i64(selector)? }
+        if engine_library.query_json(db, "SELECT id FROM Track WHERE id=$id;")? == "[]" { 0i64 } else { id }
+    } catch { _ => fail read_refusal("library_unavailable", "Could not read this track from the library.") }
+    if found == 0 { fail read_refusal("track_not_found", "This track is no longer in the library.") }
+    (move db, found)
+}
+
+priv fn read_api_grid(db: engine_library.Database, id: i64) -> str
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let missing = "{\"grid\":null}"
+    if !has_performance_table(db)? { return missing }
+    let rows = std.json.decode<Vec<ApiGridRow>>(engine_library.query_json(db, "
+        SELECT CASE WHEN p.beatData IS NOT NULL THEN hex(p.beatData) END AS beat, COALESCE(t.isBeatGridLocked,0)<>0 AS locked
+        FROM Track t JOIN PerformanceData p ON p.trackId=t.id WHERE t.id=$id LIMIT 1;")?)?
+    if rows.is_empty() { return missing }
+    let row = rows[0].clone()
+    let bytes = blob(row.beat)?.unwrap_or([])
+    if bytes.is_empty() { return missing }
+    try {
+        let data = djtools.decode_beat_data(bytes[..])?
+        let anchors = data.adjusted_grid.clone()
+        if anchors.len() < 2 { return missing }
+        normalize_grid_end(mut anchors)
+        djtools.validate_beat_anchors(anchors[..])?
+        let grid = grid_preview(data.sample_rate, djtools.beat_grid_bpm(data.sample_rate, anchors[..]), anchors[..], true)
+        "${grid[0..grid.len() - 1]},\"locked\":${row.locked == 1}}"
+    } catch {
+        djtools.Error.Invalid { .. } => fail read_refusal("invalid_beatgrid", "The saved Engine beat grid could not be read. Reanalyze this track."),
+    }
+}
+
+priv fn read_api_performance(db: engine_library.Database, id: i64) -> str
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    try { inspect_cues(db, id, true)? } catch {
+        djtools.Error.Invalid { .. } => fail read_refusal("invalid_saved_performance", "Could not read saved cues and loops."),
+        error => fail error,
+    }
+}
+
+priv fn api_session(row: SessionRow, zone: time.TimeZone, city: str) -> ApiSession fails { OperationError } {
+    let summary = session_summary(row, zone, city)?
+    let last = history_optional_int(row.last)?
+    let known: Option<i64> = if last is .Some(seconds) && summary.start_time is .Some(start) && seconds >= start { .Some(seconds) } else { .None }
+    ApiSession { id: summary.id, title: summary.title.clone(), is_titled: summary.is_titled, start_time: summary.start_time,
+        last_play_time: known, timezone: summary.timezone.clone(), drive: summary.drive.clone(), track_count: summary.track_count }
+}
+
+/// Requires the collection as the pin does, so that a missing library is not
+/// reported as one without history.
+priv fn session_collection(library: str) -> engine_library.Database
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    try {
+        if stat_if_present(std.path.join(library, "Database2/m.db"))?.is_none() {
+            fail read_refusal("library_not_found", "The library database is missing. Check the configured library folder.")
+        }
+        open_collection(library, false)?
+    } catch {
+        OperationError { message } => {
+            if message.starts_with("library_not_found: ") { fail OperationError { message: move message } }
+            fail read_refusal("library_unavailable", "Could not open the library. Check the configured library folder.")
+        },
+        _ => fail read_refusal("library_unavailable", "Could not open the library. Check the configured library folder."),
+    }
+}
+
+priv fn contains_terms(text: str, terms: Vec<str>) -> bool {
+    let folded = folded_name(canonical_name(text))
+    for term in terms { if !folded.contains(term) { return false } }
+    true
+}
+
+/// Sessions whose saved title or any one play contains every search term.
+priv fn matching_sessions(history: engine_library.Database, sessions: Vec<ApiSession>, query: str) -> Vec<ApiSession>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let terms = std.text.split_whitespace(folded_name(canonical_name(query)))
+    if terms.is_empty() || sessions.is_empty() { return sessions.clone() }
+    let matched = Set<i64>.new()
+    for row in std.json.decode<Vec<ApiPlayText>>(engine_library.query_json(history, "
+        SELECT DISTINCT l.id, COALESCE(t.title,'')||' '||COALESCE(t.artist,'') AS text
+        FROM Historylist l JOIN HistorylistEntity e ON e.listId=l.id JOIN Track t ON t.id=e.trackId
+        WHERE l.isDeleted=0 AND l.startTime IS NOT NULL;")?)? {
+        if contains_terms(row.text, terms) { let _ = matched.insert(row.id) }
+    }
+    let kept = Vec<ApiSession>.new()
+    for session in sessions {
+        if matched.contains(session.id) || session.is_titled && contains_terms(session.title, terms) { kept.push(session.clone()) }
+    }
+    move kept
+}
+
+/// Sessions that played one library track, latest play of it first.
+priv fn sessions_with_track(history: engine_library.Database, tracks: LibraryTracks, sessions: Vec<ApiSession>, track: i64) -> Vec<ApiSession>
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let latest = Map<i64, i64>.new()
+    for row in std.json.decode<Vec<ApiSessionPlay>>(engine_library.query_json(history, "
+        SELECT l.id, ${history_identity("t")} AS identity,
+            CAST(COALESCE(MAX(CASE WHEN l.timezone IS NOT NULL AND e.startTime>0 THEN e.startTime END),0) AS TEXT) AS last
+        FROM Historylist l JOIN HistorylistEntity e ON e.listId=l.id JOIN Track t ON t.id=e.trackId
+        WHERE l.isDeleted=0 AND l.startTime IS NOT NULL GROUP BY l.id,t.id;")?)? {
+        if resolve_play(tracks, std.json.decode<SessionTrack>(row.identity)?)? is .Some(id) && id == track {
+            latest.insert(row.id, std.num.max(latest.get_cloned(row.id) ?? 0, history_int(row.last)?))
+        }
+    }
+    let kept = Vec<(i64, u64, ApiSession)>.new()
+    for session in sessions {
+        if latest.get_cloned(session.id) is .Some(last) { kept.push((0 - last, kept.len(), session.clone())) }
+    }
+    kept.sort_by_key(|entry| (entry.0, entry.1))
+    let ordered = Vec<ApiSession>.new()
+    for entry in move kept { ordered.push(move entry.2) }
+    move ordered
+}
+
+priv fn read_api_sessions(library: str, query: str, track: i64) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let db = session_collection(library)?
+    let tracks = try { library_tracks(if track > 0 { import_track_rows(db)? } else { [] }) } catch {
+        _ => fail read_refusal("library_unavailable", "Could not read the library."),
+    }
+    let track_id: Option<i64> = if track > 0 { .Some(track) } else { .None }
+    try {
+        let .Some(history) = history_database(library)? else {
+            return std.json.encode(ApiSessions { available: false, sessions: [], track_id })
+        }
+        let local = history_local_zone()
+        let sessions = Vec<ApiSession>.new()
+        for row in session_rows(history, 0)? {
+            let (zone, city) = session_zone(row.timezone, local)
+            sessions.push(api_session(row, zone, city)?)
+        }
+        let found = matching_sessions(history, sessions, query)?
+        if track > 0 { found = sessions_with_track(history, tracks, found, track)? }
+        std.json.encode(ApiSessions { available: true, sessions: move found, track_id })
+    } catch { _ => fail read_refusal("play_history_unreadable", "Could not read the library's play history.") }
+}
+
+priv fn read_api_session(library: str, id: i64) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let db = session_collection(library)?
+    let tracks = try { import_track_rows(db)? } catch { _ => fail read_refusal("library_unavailable", "Could not read the library.") }
+    let details: Option<str> = try {
+        let .Some(history) = history_database(library)? else {
+            fail read_refusal("play_history_unavailable", "This library has no play history yet.")
+        }
+        if session_rows(history, id)?.is_empty() { Option<str>.None } else {
+            let snapshot = session_snapshot(history, id)?
+            let row = std.json.decode<SessionRow>(snapshot.summary)?
+            let (zone, city) = session_zone(row.timezone, history_local_zone())
+            let summary = std.json.encode(api_session(row, zone, city)?)
+            Option<str>.Some("${summary[0..summary.len() - 1]},\"entries\":${std.json.encode(session_plays(tracks, snapshot.plays)?)}}")
+        }
+    } catch {
+        OperationError { message } => {
+            if message.starts_with("play_history_unavailable: ") { fail OperationError { message: move message } }
+            fail read_refusal("play_history_unreadable", "Could not read the library's play history.")
+        },
+        _ => fail read_refusal("play_history_unreadable", "Could not read the library's play history."),
+    }
+    let .Some(found) = details else { fail read_refusal("session_not_found", "This played session is no longer in the history.") }
+    move found
+}
+
+priv fn observe_api_read(library: str, request: ApiRead) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    match request {
+        .Details { kind, ids, refs } => read_api_details(library, kind, ids, refs)?,
+        .Track { id: selector } => {
+            let (db, id) = route_track(library, selector)?
+            let tracks = api_tracks(db, [id].to_vec(), track_plays(library, db)?)?
+            let .Some(track) = tracks.get_view(id) else { fail read_refusal("track_not_found", "This track is no longer in the library.") }
+            "${track.data}}"
+        },
+        .Performance { id: selector } => {
+            let (db, id) = route_track(library, selector)?
+            read_api_performance(db, id)?
+        },
+        .BeatGrid { id: selector } => {
+            let (db, id) = route_track(library, selector)?
+            read_api_grid(db, id)?
+        },
+        .Sessions { query, track } => read_api_sessions(library, query, track)?,
+        .Session { id } => read_api_session(library, id)?,
+    }
+}
+
+/// Failures that name their own HTTP answer; others take the route's.
+priv fn refusal_status(code: str) -> u16 {
+    match code {
+        "track_not_found" | "session_not_found" | "play_history_unavailable" | "library_not_found" => 404,
+        "invalid_beatgrid" | "invalid_saved_performance" => 422,
+        "library_unavailable" | "play_history_unreadable" => 503,
+        _ => 0,
+    }
+}
+
+priv fn api_read_response(library: str, move request: ApiRead, fallback: ApiFailure, repair: str) -> http.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let result: Result<str, str> = try { .Ok(read_with_history(library, .Api { request: move request }, true)?) } catch {
+        OperationError { message } => .Err(move message),
+        _ => .Err(""),
+    }
+    match move result {
+        .Ok(body) => api_json(200, escape_go_json(body)),
+        .Err(message) => {
+            let coded = coded_failure(message) ?? ApiFailure { code: "", message: "" }
+            if coded.code == "smartlist_repair_pending" { return api_error(503, coded.code, repair) }
+            let status = refusal_status(coded.code)
+            if status > 0 { api_refusal(status, coded) } else { api_refusal(503, fallback) }
+        },
+    }
+}
+
+priv const READ_FAILED: str = "Could not read the selected library."
+priv const TRACK_REPAIR: str = "Finish the interrupted Smartlist repair before reading this library."
+
+priv fn unreadable_library() -> ApiFailure { ApiFailure { code: "library_unavailable", message: READ_FAILED } }
+
+priv fn details_response(req: http.Request, library: str, kind: str) -> http.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let ids = Vec<i64>.new()
+    let refs = Vec<str>.new()
+    for (key, value) in request_query(req) ?? [] {
+        if key != "ids" && key != "refs" { return api_error(400, "invalid_ids", "Use either ids or refs query parameters.") }
+        for part in value.split(",") {
+            if key == "refs" { refs.push(part.clone()) } else {
+                ids.push(try { std.text.parse_i64(part)? } catch {
+                    std.Malformed { .. } => return api_error(400, "invalid_ids", "Use positive numeric IDs."),
+                    std.Overflow { .. } => return api_error(400, "invalid_ids", "Use positive numeric IDs."),
+                })
+            }
+        }
+    }
+    if selection_problem(ids, refs) is .Some(message) { return api_error(400, "invalid_ids", message) }
+    api_read_response(library, .Details { kind: kind.clone(), ids: move ids, refs: move refs }, unreadable_library(), READ_FAILED)
+}
+
+/// The pin's limits on selected IDs and references.
+priv fn selection_problem(ids: Vec<i64>, refs: Vec<str>) -> Option<str> {
+    if !refs.is_empty() {
+        if !ids.is_empty() { return .Some("choose refs or ids") }
+        if refs.len() > 500 { return .Some("provide between 1 and 500 references") }
+        for ref in refs { if !ref.starts_with("eng:") || ref.split(":").len() != 4 { return .Some("invalid entity reference") } }
+        return .None
+    }
+    if ids.is_empty() || ids.len() > 500 { return .Some("provide between 1 and 500 IDs") }
+    for id in ids { if id <= 0 { return .Some("IDs must be positive integers") } }
+    .None
+}
+
+priv fn positive_id(text: str) -> i64 {
+    try { std.text.parse_i64(text)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+priv fn track_response(req: http.Request, target: ApiTarget) -> http.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let id = path_param(req, target.offset)
+    if positive_id(id) <= 0 && !id.starts_with("eng:") { return api_error(400, "invalid_track", "Use a positive numeric track ID.") }
+    let library = target.library.path
+    match target.route {
+        ROUTE_PERFORMANCE => api_read_response(library, .Performance { id: move id },
+            ApiFailure { code: "saved_performance_unavailable", message: "Could not read saved cues and loops." }, TRACK_REPAIR),
+        ROUTE_BEATGRID => api_read_response(library, .BeatGrid { id: move id },
+            ApiFailure { code: "analysis_unavailable", message: "Could not read this track's beat grid." }, TRACK_REPAIR),
+        _ => api_read_response(library, .Track { id: move id }, unreadable_library(), TRACK_REPAIR),
+    }
+}
+
+priv fn sessions_response(req: http.Request, library: str) -> http.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let query: Option<str> = .None
+    let track: Option<str> = .None
+    // The first value of a repeated key counts.
+    for (key, value) in request_query(req) ?? [] {
+        if key == "q" && query.is_none() { query = .Some(value.clone()) }
+        if key == "track" && track.is_none() { track = .Some(value.clone()) }
+    }
+    let id = if track is .Some(text) { positive_id(text) } else { 0 }
+    if track.is_some() && id <= 0 { return api_error(400, "invalid_track", "Use a positive numeric track ID.") }
+    api_read_response(library, .Sessions { query: query ?? "", track: id }, ApiFailure { code: "library_unavailable", message: "Could not read the library." }, READ_FAILED)
+}
+
+priv fn session_response(req: http.Request, target: ApiTarget) -> http.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let id = positive_id(path_param(req, target.offset))
+    if id <= 0 { return api_error(400, "invalid_session", "Use a positive numeric session ID.") }
+    api_read_response(target.library.path, .Session { id }, ApiFailure { code: "library_unavailable", message: "Could not read the library." }, READ_FAILED)
+}
+
+/// A value that changes with every commit to the collection.
+priv fn collection_revision_response(library: str) -> http.Response needs { std.sys.Fs } {
+    let path = std.path.join(library, "Database2/m.db")
+    let text = ""
+    for suffix in ["", "-wal"] {
+        let found = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat("$path$suffix")?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            std.sys.IoError { .. } => return api_error(503, "library_unavailable", "The library database revision could not be read."),
+        }
+        let .Some(info) = found else {
+            if suffix == "-wal" { continue }
+            return api_error(404, "library_not_found", "The library database is unavailable.")
+        }
+        if info.kind != .File { return api_error(503, "library_unavailable", "The library database revision could not be read.") }
+        text.push("$suffix:${info.modified.ns}:${info.len}\n")
+    }
+    api_json(200, "{\"revision\":\"${sha256_hex(text)}\"}")
+}
+
+@derive(std.Json)
+priv struct StagedMediaFacts {
+    genre: str = ""
+    year: i64 = 0
+    duration: f64 = 0.0
+    format: str = ""
+    bitrate: i64 = 0
+    file_size: i64 = 0
+}
+
+/// Acquired items with the media facts their files and manifests give.
+priv fn read_staging(library: str) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let .Some(root) = storage(library, "staging", false)? else { return "[]" }
+    let items = Vec<str>.new()
+    for item in list_staged_items(root)? {
+        if item.owner == "intake" { continue }
+        let manifest = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(root, item.id), "item.json"), 4_194_304)?
+        let facts = std.json.decode<StagedMediaFacts>(std.text.from_utf8_lossy(manifest.view_of()))?
+        let ready = item.kind != "mix" && item.status == "ready" && !item.audio_path.is_empty()
+        if ready {
+            let audio = std.path.join(root, item.audio_path)
+            if facts.format.is_empty() { facts.format = std.text.ascii_lower_str(std.path.extension(item.audio_path) ?? "") }
+            if facts.file_size == 0 { facts.file_size = (std.sys.Fs.lstat(audio)?).len.to_i64() }
+        }
+        let text = std.json.encode(item)
+        let fields = Vec<str>.new()
+        if !facts.genre.is_empty() { fields.push(",\"genre\":${std.json.encode(facts.genre)}") }
+        if facts.year != 0 { fields.push(",\"year\":${facts.year}") }
+        if facts.duration != 0.0 { fields.push(",\"duration\":${std.json.encode(facts.duration)}") }
+        if !facts.format.is_empty() { fields.push(",\"format\":${std.json.encode(facts.format)}") }
+        if facts.bitrate != 0 { fields.push(",\"bitrate\":${facts.bitrate}") }
+        if facts.file_size != 0 { fields.push(",\"file_size\":${facts.file_size}") }
+        if ready && !item.artwork_path.is_empty() { fields.push(",\"has_artwork\":true") }
+        items.push("${text[0..text.len() - 1]}${std.text.join(fields, "")}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn staging_response(library: str) -> http.Response needs { std.sys.Fs } {
+    try { api_json(200, escape_go_json(read_staging(library)?)) } catch {
+        OperationError { message } => api_error(503, "staging_unavailable", message),
+        std.sys.IoError { kind, path } => api_error(503, "staging_unavailable", "$path: ${kind.message()}"),
+        std.json.Bad { .. } => api_error(503, "staging_unavailable", "a staged item could not be read"),
+    }
+}

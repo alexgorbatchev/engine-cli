@@ -188,3 +188,70 @@ test "the published catalog decodes and its operations are unique" {
     let items = json_items(api_catalog()) ?? []
     assert !items.is_empty() && operation_specs().len() == items.len()
 }
+
+test "track reads keep the pinned revision, exact numbers and plays by library track" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-reads")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let track = engine_library.insert_track(db, "first.wav", "first.wav", .Some("A <b>"))?
+        engine_library.transaction(db, "UPDATE Track SET bpmAnalyzed=0.1+0.2,lastEditTime=1719828000 WHERE id=$track;")?
+        let row = ApiTrackRow { data: "{}", id: 1, path: .Some("a"), filename: .None, edited: .Some("1719828000"), title: .Some("A <b>"),
+            artist: .None, album: .None, genre: .None, comment: .None, label: .None, composer: .None, remixer: .None, year: .Some(2020),
+            rating: .None, key: .None, art_id: .None, art: .None, art_hash: .None, length: .None, bpm: .None, added: .None }
+        assert metadata_revision(row) == "6c489f606793ae439a0a7be6deb9a09c8112006935b86d977df5b8339e7ecbcc"
+
+        let unplayed = observe_api_read(root, .Track { id: "$track" })?
+        assert unplayed.contains("\"bpmAnalyzed\":0.30000000000000004") && unplayed.contains("\"playCount\":null,\"lastPlayed\":null")
+        assert !unplayed.contains("\"ref\"")
+        std.sys.Fs.write_atomic(temp.join("Database2/hm.db")?, std.bytes.of_str("")[..])?
+        let history = engine_library.open_database(temp.join("Database2/hm.db")?, true, sqlite_program())?
+        engine_library.transaction(history, "
+            CREATE TABLE Historylist (id INTEGER PRIMARY KEY,title TEXT,startTime INTEGER,timezone TEXT,originDriveName TEXT,isDeleted INTEGER);
+            CREATE TABLE HistorylistEntity (id INTEGER PRIMARY KEY,listId INTEGER,trackId INTEGER,startTime INTEGER);
+            CREATE TABLE Track (id INTEGER PRIMARY KEY,path TEXT,title TEXT,artist TEXT,length INTEGER,originTrackId INTEGER,originDatabaseUuid TEXT);
+            INSERT INTO Historylist VALUES(1,'Caf\u{e9}',100,'UTC','USB',0),(2,'',200,NULL,NULL,0);
+            INSERT INTO Track(id,path,title,artist) VALUES(7,'first.wav','Stra\u{df}e','DJ'),(8,'first.wav','Again','DJ');
+            INSERT INTO HistorylistEntity VALUES(1,1,7,150),(2,2,8,250),(3,1,7,140);")?
+        // Two history copies of one track add up; a session without a zone has no times.
+        assert observe_api_read(root, .Track { id: "$track" })?.contains("\"playCount\":3,\"lastPlayed\":150")
+        for (query, wanted) in [("STRASSE dj", 1u64), ("cafe\u{301}", 1), ("again", 1), ("strasse again", 0), ("", 2)] {
+            let found = std.json.decode<ApiSessions>(observe_api_read(root, .Sessions { query: query.clone(), track: 0 })?)?
+            assert found.available && found.sessions.len() == wanted
+        }
+        let played = std.json.decode<ApiSessions>(observe_api_read(root, .Sessions { query: "", track })?)?
+        assert played.sessions.len() == 2 && played.sessions[0].id == 1 && played.sessions[0].last_play_time == .Some(150)
+    }
+}
+
+test "read failures name the pinned codes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-missing")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        for (request, code) in [(ApiRead.Track { id: "1" }, "library_unavailable"), (ApiRead.Sessions { query: "", track: 0 }, "library_not_found")] {
+            let failed: Result<str, str> = try { .Ok(observe_api_read(root, request)?) } catch { OperationError { message } => .Err(move message), error => fail error }
+            assert failed is .Err(message) && coded_failure(message) is .Some(reason) && reason.code == code
+        }
+    }
+    assert coded_failure("a b: c").is_none() && coded_failure("plain").is_none()
+    assert selection_problem([1i64].to_vec(), []).is_none() && selection_problem([], ["eng:a:track:b"].to_vec()).is_none()
+    assert selection_problem([0i64].to_vec(), []).is_some() && selection_problem([], ["eng:a"].to_vec()).is_some()
+    assert selection_problem([1i64].to_vec(), ["eng:a:track:b"].to_vec()).is_some() && selection_problem([], []).is_some()
+}
+
+test "the state database opens below a linked folder but not through a linked file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-state-link")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Fs.create_dir_mode(temp.join("real")?, 0o700)?
+        std.sys.Fs.symlink(temp.join("real")?, temp.join("linked")?)?
+        assert local_state_transaction(temp.join("linked/state.db")?, ["SELECT 1;"].to_vec())?.trim() == "1"
+        assert std.sys.Fs.exists(temp.join("real/state.db")?)?
+        std.sys.Fs.symlink(temp.join("real/state.db")?, temp.join("real/other.db")?)?
+        assert try { let _ = local_state_transaction(temp.join("real/other.db")?, ["SELECT 1;"].to_vec())?; false }
+            catch { OperationError { .. } => true, error => fail error }
+    }
+}

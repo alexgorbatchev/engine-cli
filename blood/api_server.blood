@@ -21,6 +21,15 @@ priv const ROUTE_PREFERENCES: u32 = 11
 priv const ROUTE_PREFERENCES_UPDATE: u32 = 12
 priv const ROUTE_LIBRARIES: u32 = 13
 priv const ROUTE_LIBRARIES_OPEN: u32 = 14
+priv const ROUTE_TRACKS: u32 = 15
+priv const ROUTE_REVISION: u32 = 16
+priv const ROUTE_TRACK: u32 = 17
+priv const ROUTE_PERFORMANCE: u32 = 18
+priv const ROUTE_BEATGRID: u32 = 19
+priv const ROUTE_PLAYLISTS: u32 = 20
+priv const ROUTE_SESSIONS: u32 = 21
+priv const ROUTE_SESSION: u32 = 22
+priv const ROUTE_STAGING: u32 = 23
 
 priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
 
@@ -38,6 +47,15 @@ priv fn api_routes() -> Vec<ApiRoute> {
         ApiRoute { method: .Get, pattern: "/v1/system/check", id: ROUTE_SYSTEM_CHECK, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/library-preferences", id: ROUTE_PREFERENCES, worker: true },
         ApiRoute { method: .Patch, pattern: "/v1/library-preferences", id: ROUTE_PREFERENCES_UPDATE, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks", id: ROUTE_TRACKS, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/revision", id: ROUTE_REVISION, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/{id}", id: ROUTE_TRACK, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/performance", id: ROUTE_PERFORMANCE, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/beatgrid", id: ROUTE_BEATGRID, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/playlists", id: ROUTE_PLAYLISTS, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/sessions", id: ROUTE_SESSIONS, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/sessions/{id}", id: ROUTE_SESSION, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/staging", id: ROUTE_STAGING, worker: true },
     ].to_vec()
 }
 
@@ -50,6 +68,13 @@ priv fn api_json(status: u16, body: str) -> http.Response {
 }
 
 priv fn api_refusal(status: u16, reason: ApiFailure) -> http.Response { api_error(status, reason.code, reason.message) }
+
+/// A decoded path parameter; an undecodable one matches nothing.
+priv fn path_param(req: http.Request, index: u64) -> str {
+    let text = ""
+    try { std.url.decode_segment(req.param(index) ?? "", mut text)? } catch { std.Malformed { .. } => return "" }
+    move text
+}
 
 /// The host part of a Host header, without its port.
 priv fn host_name(host: str) -> str {
@@ -133,7 +158,7 @@ priv fn api_target(req: http.Request, route: u32) -> Result<ApiTarget, http.Resp
     if route < API_SCOPED {
         return .Ok(ApiTarget { library: ApiLibrary { path: config.library, key: "", is_default: true }, prefix: "/v1", offset: 0, route })
     }
-    let key = req.param(0) ?? ""
+    let key = path_param(req, 0)
     for library in ApiState.libraries() {
         if library.key == key {
             let path = if library.is_default { config.library.clone() } else { library.path.clone() }
@@ -239,7 +264,7 @@ priv layer ApiEdge: http.Exchange needs { ApiState, std.sys.Clock, std.sys.Rando
             .Ok(found) => move found,
             .Err(response) => return .Reply(finish_response(req, response)),
         }
-        let id = req.param(target.offset) ?? ""
+        let id = path_param(req, target.offset)
         let library = target.library.path.clone()
         let response = match target.route {
             ROUTE_CATALOG => api_json(200, api_catalog()),
@@ -303,7 +328,7 @@ priv fn unknown_job() -> http.Response { api_error(404, "unknown_job", "job not 
 priv fn oversized_response(req: http.Request, route: u32) -> http.Response needs { ApiState } {
     let target = match api_target(req, route) { .Ok(found) => move found, .Err(response) => return move response }
     if target.route == ROUTE_SUBMIT || target.route == ROUTE_REQUEST_SUBMIT {
-        let name = req.param(target.offset + (if target.route == ROUTE_SUBMIT { 0 } else { 1 })) ?? ""
+        let name = path_param(req, target.offset + (if target.route == ROUTE_SUBMIT { 0 } else { 1 }))
         if !ApiState.specs().contains(name) { return api_error(404, "unknown_operation", "operation not found") }
     }
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }

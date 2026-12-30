@@ -8,6 +8,8 @@ priv struct SessionRow {
     timezone: str
     drive: str
     track_count: i64
+    /// Latest recorded play start, for the HTTP API.
+    last: Option<str>
 }
 
 @derive(std.Json)
@@ -189,7 +191,8 @@ priv fn session_summary_sql(id: i64) -> str {
     "SELECT l.id, CAST(COALESCE(l.title,'') AS TEXT) AS title,
         CAST(l.startTime AS TEXT) AS start, CAST(COALESCE(l.timezone,'') AS TEXT) AS timezone,
         CAST(COALESCE(l.originDriveName,'') AS TEXT) AS drive,
-        (SELECT COUNT(*) FROM HistorylistEntity e WHERE e.listId=l.id) AS track_count
+        (SELECT COUNT(*) FROM HistorylistEntity e WHERE e.listId=l.id) AS track_count,
+        (SELECT CAST(MAX(e.startTime) AS TEXT) FROM HistorylistEntity e WHERE e.listId=l.id) AS last
         FROM Historylist l WHERE l.isDeleted=0 AND l.startTime IS NOT NULL AND ($id=0 OR l.id=$id)"
 }
 
@@ -208,7 +211,7 @@ priv fn session_snapshot(history: engine_library.Database, id: i64) -> SessionSn
     needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let identity = history_identity("t")
     let rows = engine_library.query_json(history, "SELECT json_object('id',id,'title',title,'start',start,
-        'timezone',timezone,'drive',drive,'track_count',track_count) AS summary,
+        'timezone',timezone,'drive',drive,'track_count',track_count,'last',last) AS summary,
         (SELECT json_group_array(json_object('played',played,'untimed',untimed,'identity',identity,
         'title',title,'artist',artist,'length',length)) FROM (
             SELECT CAST(COALESCE(e.startTime,0) AS TEXT) AS played,
@@ -224,8 +227,10 @@ priv fn session_snapshot(history: engine_library.Database, id: i64) -> SessionSn
     move snapshot
 }
 
-priv fn session_plays(tracks: Vec<ImportTrackRow>, rows: str) -> Vec<SessionPlay>
-    fails { OperationError, std.json.Bad } {
+/// Library tracks by the identities that history copies keep.
+priv struct LibraryTracks { by_path: Map<str, i64>, by_origin: Map<str, i64> }
+
+priv fn library_tracks(tracks: Vec<ImportTrackRow>) -> LibraryTracks {
     let by_path = Map<str, i64>.new()
     let by_origin = Map<str, i64>.new()
     for track in tracks {
@@ -235,14 +240,23 @@ priv fn session_plays(tracks: Vec<ImportTrackRow>, rows: str) -> Vec<SessionPlay
             by_origin.insert("$id:$uuid", track.id)
         }
     }
+    LibraryTracks { by_path: move by_path, by_origin: move by_origin }
+}
+
+/// Engine resolves a played copy by its path first, then by its origin.
+priv fn resolve_play(library: LibraryTracks, identity: SessionTrack) -> Option<i64> fails { OperationError } {
+    let origin = history_origin(identity)?
+    if library.by_path.get_cloned(identity.path) is .Some(track_id) { return .Some(track_id) }
+    library.by_origin.get_cloned(origin)
+}
+
+priv fn session_plays(tracks: Vec<ImportTrackRow>, rows: str) -> Vec<SessionPlay>
+    fails { OperationError, std.json.Bad } {
+    let library = library_tracks(tracks)
     let plays = Vec<SessionPlay>.new()
     for row in std.json.decode<Vec<SessionPlayRow>>(rows)? {
         let seconds = history_int(row.played)?
-        let identity = std.json.decode<SessionTrack>(row.identity)?
-        let origin = history_origin(identity)?
-        let resolved: Option<i64> = if by_path.get_cloned(identity.path) is .Some(track_id) {
-            .Some(track_id)
-        } else { by_origin.get_cloned(origin) }
+        let resolved = resolve_play(library, std.json.decode<SessionTrack>(row.identity)?)?
         let played_at: Option<i64> = if row.untimed == 1 { .None } else { history_time(seconds) }
         let position = plays.len() + 1
         plays.push(SessionPlay { position, title: row.title.clone(), artist: row.artist.clone(),

@@ -160,11 +160,11 @@ priv fn capability_response() -> http.Response
 
 priv fn keyed_submission(req: http.Request, target: ApiTarget) -> http.Response
     needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let id = req.param(target.offset) ?? ""
+    let id = path_param(req, target.offset)
     if !is_request_id(id) { return invalid_request_id() }
     let epoch = current_epoch("") ?? return store_unavailable()
     if id[0..16] != epoch { return epoch_mismatch(epoch) }
-    let operation = match bind_submission(req, req.param(target.offset + 1) ?? "") {
+    let operation = match bind_submission(req, path_param(req, target.offset + 1)) {
         .Ok(bound) => move bound,
         .Err(refusal) => return move refusal,
     }
@@ -196,7 +196,7 @@ priv fn keyed_submission(req: http.Request, target: ApiTarget) -> http.Response
 
 priv fn close_response(req: http.Request, target: ApiTarget) -> http.Response
     needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let id = req.param(target.offset) ?? ""
+    let id = path_param(req, target.offset)
     if !is_request_id(id) { return invalid_request_id() }
     let epoch = current_epoch("") ?? ""
     let answer = request_answer(request_step(id, epoch, 2, "", unix_now())) ?? return store_unavailable()

@@ -165,6 +165,12 @@ The global `--lib-dir` and `--no-backup` options apply to the server's default l
 | `GET /v1/libraries`, `POST /v1/libraries` | Lists or opens libraries. Each open library repeats the routes in this table under `/v1/libraries/{key}`. |
 | `GET /v1/library-preferences`, `PATCH /v1/library-preferences` | Reads or changes sidebar names and visibility. |
 | `GET /v1/system/check` | Reports whether Engine DJ Desktop is running. |
+| `GET /v1/tracks?ids=\|refs=`, `GET /v1/playlists?ids=\|refs=` | Reads up to 500 tracks or playlists in request order. |
+| `GET /v1/tracks/{id}` | Reads one track by numeric ID or registered reference. |
+| `GET /v1/tracks/{id}/performance`, `GET /v1/tracks/{id}/beatgrid` | Reads saved cues and loops, or the saved beat grid and its lock. |
+| `GET /v1/tracks/revision` | Changes with every commit to the collection. |
+| `GET /v1/sessions?q=&track=`, `GET /v1/sessions/{id}` | Searches played sessions or reads one with its tracks. |
+| `GET /v1/staging` | Lists staged items outside the incoming queue. |
 
 Collection writes run one at a time across all open libraries, in the order they arrive. Reads that arrive after a waiting write run after it.
 
@@ -175,6 +181,10 @@ Differences from the target revision:
 - Jobs report `queued`, `phase_start` and their final event. They send no intermediate phases or percentages.
 - At most 16 jobs run at the same time. Others wait in the queue.
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
+- `quality` in track records is always null because this build has no quality cache.
+- Saved performance has no `revision` for a track without saved beat data, so its cues cannot be edited.
+- Staged items have no `matches`. They show `duration`, `bitrate`, `genre` and `year` only when their manifest holds them, because the server does not probe staged audio.
+- `/v1/libraries/{key}` without a further path answers 404 without a redirect.
 - A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.
 
 ## Write safety
