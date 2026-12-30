@@ -25,14 +25,14 @@ priv struct SessionSummary {
 priv struct SessionList { available: bool, sessions: Vec<SessionSummary> }
 
 @derive(std.Json)
+priv struct SessionSnapshot { summary: str, plays: str }
+
+@derive(std.Json)
 priv struct SessionTrack {
     path: str
     origin_id: Option<str>
     origin_uuid: str
 }
-
-@derive(std.Json)
-priv struct SessionLibraryTrack { id: i64, identity: str }
 
 @derive(std.Json)
 priv struct SessionPlayRow {
@@ -181,13 +181,16 @@ priv fn history_database(root: str) -> Option<engine_library.Database>
 
 priv fn session_rows(history: engine_library.Database, id: i64) -> Vec<SessionRow>
     needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let rows = engine_library.query_json(history, "SELECT l.id, CAST(COALESCE(l.title,'') AS TEXT) AS title,
+    let rows = engine_library.query_json(history, "${session_summary_sql(id)} ORDER BY startTime DESC,id DESC;")?
+    std.json.decode<Vec<SessionRow>>(rows)?
+}
+
+priv fn session_summary_sql(id: i64) -> str {
+    "SELECT l.id, CAST(COALESCE(l.title,'') AS TEXT) AS title,
         CAST(l.startTime AS TEXT) AS start, CAST(COALESCE(l.timezone,'') AS TEXT) AS timezone,
         CAST(COALESCE(l.originDriveName,'') AS TEXT) AS drive,
         (SELECT COUNT(*) FROM HistorylistEntity e WHERE e.listId=l.id) AS track_count
-        FROM Historylist l WHERE l.isDeleted=0 AND l.startTime IS NOT NULL AND ($id=0 OR l.id=$id)
-        ORDER BY l.startTime DESC,l.id DESC;")?
-    std.json.decode<Vec<SessionRow>>(rows)?
+        FROM Historylist l WHERE l.isDeleted=0 AND l.startTime IS NOT NULL AND ($id=0 OR l.id=$id)"
 }
 
 priv fn history_identity(alias: str) -> str {
@@ -201,23 +204,37 @@ priv fn history_origin(track: SessionTrack) -> str fails { OperationError } {
     if origin is .Some(id) && id > 0 && !track.origin_uuid.is_empty() { "$id:${track.origin_uuid}" } else { "" }
 }
 
-priv fn session_plays(history: engine_library.Database, db: engine_library.Database, id: i64) -> Vec<SessionPlay>
+priv fn session_snapshot(history: engine_library.Database, id: i64) -> SessionSnapshot
     needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let identity = history_identity("t")
-    let tracks = engine_library.query_json(db, "SELECT t.id,$identity AS identity FROM Track t ORDER BY t.id;")?
+    let rows = engine_library.query_json(history, "SELECT json_object('id',id,'title',title,'start',start,
+        'timezone',timezone,'drive',drive,'track_count',track_count) AS summary,
+        (SELECT json_group_array(json_object('played',played,'untimed',untimed,'identity',identity,
+        'title',title,'artist',artist,'length',length)) FROM (
+            SELECT CAST(COALESCE(e.startTime,0) AS TEXT) AS played,
+            l.timezone IS NULL AS untimed,$identity AS identity,CAST(COALESCE(t.title,'') AS TEXT) AS title,
+            CAST(COALESCE(t.artist,'') AS TEXT) AS artist,CAST(t.length AS TEXT) AS length
+            FROM HistorylistEntity e JOIN Historylist l ON l.id=e.listId LEFT JOIN Track t ON t.id=e.trackId
+            WHERE e.listId=$id ORDER BY e.startTime,e.id
+        )) AS plays FROM (${session_summary_sql(id)});")?
+    let snapshots = std.json.decode<Vec<SessionSnapshot>>(rows)?
+    let .Some(snapshot) = snapshots.get_cloned(0) else {
+        fail OperationError { message: "this played session is no longer in the history" }
+    }
+    move snapshot
+}
+
+priv fn session_plays(tracks: Vec<ImportTrackRow>, rows: str) -> Vec<SessionPlay>
+    fails { OperationError, std.json.Bad } {
     let by_path = Map<str, i64>.new()
     let by_origin = Map<str, i64>.new()
-    for track in std.json.decode<Vec<SessionLibraryTrack>>(tracks)? {
-        let identity = std.json.decode<SessionTrack>(track.identity)?
-        let origin = history_origin(identity)?
-        if !identity.path.is_empty() { by_path.insert(identity.path.clone(), track.id) }
-        if !origin.is_empty() { by_origin.insert(move origin, track.id) }
+    for track in tracks {
+        if track.path is .Some(path) && !path.is_empty() { by_path.insert(path.clone(), track.id) }
+        if track.origin_track_id is .Some(id) && id > 0 &&
+            track.origin_database_uuid is .Some(uuid) && !uuid.is_empty() {
+            by_origin.insert("$id:$uuid", track.id)
+        }
     }
-    let rows = engine_library.query_json(history, "SELECT CAST(COALESCE(e.startTime,0) AS TEXT) AS played,
-        l.timezone IS NULL AS untimed,$identity AS identity,CAST(COALESCE(t.title,'') AS TEXT) AS title,
-        CAST(COALESCE(t.artist,'') AS TEXT) AS artist,CAST(t.length AS TEXT) AS length
-        FROM HistorylistEntity e JOIN Historylist l ON l.id=e.listId LEFT JOIN Track t ON t.id=e.trackId
-        WHERE e.listId=$id ORDER BY e.startTime,e.id;")?
     let plays = Vec<SessionPlay>.new()
     for row in std.json.decode<Vec<SessionPlayRow>>(rows)? {
         let seconds = history_int(row.played)?
@@ -241,10 +258,11 @@ priv fn session_cell_width(cell: str) -> u64 {
     width
 }
 
-priv fn session_table(rows: Vec<[str; 5]>) -> str {
+priv fn session_table(rows: Vec<[str; 5]>, columns: u64) -> str {
+    let last = columns - 1
     let widths = [0u64; 4]
     for row in rows {
-        for col in 0..4 {
+        for col in 0..last {
             let width = session_cell_width(row[col])
             if width > widths[col] { widths[col] = width }
         }
@@ -252,11 +270,11 @@ priv fn session_table(rows: Vec<[str; 5]>) -> str {
     let lines = Vec<str>.new()
     for row in rows {
         let line = ""
-        for col in 0..4 {
+        for col in 0..last {
             line.push(row[col])
             line.push(std.text.repeat(" ", widths[col] + 2 - session_cell_width(row[col])))
         }
-        line.push(row[4])
+        line.push(row[last])
         lines.push(move line)
     }
     std.text.join(lines, "\n")
@@ -276,12 +294,11 @@ priv fn session_read(root: str, id: i64, json: bool) -> str
         return if json { std.json.encode(SessionList { available: false, sessions: [] }) }
             else { "This library has no play history yet." }
     }
-    let rows = session_rows(history, id)?
     let local = history_local_zone()
     if id == 0 {
         let sessions = Vec<SessionSummary>.new()
         let table = [["ID", "SESSION", "STARTED", "TRACKS", "DRIVE"]].to_vec()
-        for row in rows {
+        for row in session_rows(history, id)? {
             let (zone, city) = session_zone(row.timezone, local)
             let summary = session_summary(row, zone, city)?
             if !json {
@@ -291,17 +308,16 @@ priv fn session_read(root: str, id: i64, json: bool) -> str
             sessions.push(move summary)
         }
         return if json { std.json.encode(SessionList { available: true, sessions: move sessions }) }
-            else if sessions.is_empty() { "No played sessions." } else { session_table(table) }
+            else if sessions.is_empty() { "No played sessions." } else { session_table(table, 5) }
     }
-    let .Some(row) = rows.get_cloned(0) else {
-        fail OperationError { message: "this played session is no longer in the history" }
-    }
+    let snapshot = session_snapshot(history, id)?
+    let row = std.json.decode<SessionRow>(snapshot.summary)?
     let (zone, city) = session_zone(row.timezone, local)
     let summary = session_summary(row, zone, city)?
     let .Some(collection) = db else {
         fail OperationError { message: "this played session is no longer in the history" }
     }
-    let entries = session_plays(history, collection, id)?
+    let entries = session_plays(import_track_rows(collection)?, snapshot.plays)?
     if json {
         return std.json.encode(SessionDetails {
             id: summary.id, title: summary.title.clone(), is_titled: summary.is_titled,
@@ -314,5 +330,5 @@ priv fn session_read(root: str, id: i64, json: bool) -> str
         let track = if play.track_id is .Some(track_id) && track_id > 0 { "$track_id" } else { "missing" }
         table.push(["${play.position}", session_time(play.played_at, zone)?, play.title.clone(), play.artist.clone(), track])
     }
-    "${summary.title} (${summary.track_count} tracks)\n${session_table(table)}"
+    "${summary.title} (${summary.track_count} tracks)\n${session_table(table, 5)}"
 }

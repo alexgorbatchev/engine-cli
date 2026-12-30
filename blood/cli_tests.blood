@@ -1244,3 +1244,61 @@ test "played session operands and out-of-range times fail before rendering" {
     assert try { let _ = session_date(std.i64.MAX, time.TimeZone.utc(), false)?; false }
         catch { OperationError { .. } => true }
 }
+
+test "reviewed session import preserves first plays and refuses stale history before writing" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-session-import")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let path = temp.join("Database2/hm.db")?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let _ = engine_library.create_playlist(db, "Evening", 0)?
+        let _ = engine_library.create_playlist(db, "Evening 4", 0)?
+        let first = engine_library.insert_track(db, "First.wav", "First.wav", .Some("First"))?
+        let second = engine_library.insert_track(db, "Second.wav", "Second.wav", .Some("Second"))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("")[..])?
+        let history = engine_library.open_database(path, true, sqlite_program())?
+        engine_library.transaction(history, "
+            CREATE TABLE Historylist (id INTEGER PRIMARY KEY,title TEXT,startTime INTEGER,timezone TEXT,originDriveName TEXT,isDeleted INTEGER);
+            CREATE TABLE HistorylistEntity (id INTEGER PRIMARY KEY,listId INTEGER,trackId INTEGER,startTime INTEGER);
+            CREATE TABLE Track (id INTEGER PRIMARY KEY,path TEXT,title TEXT,artist TEXT,length INTEGER,originTrackId INTEGER,originDatabaseUuid TEXT);
+            INSERT INTO Historylist VALUES (1,'Evening',1719828000,'UTC','USB',0);
+            INSERT INTO Track VALUES (1,'First.wav','First','DJ',120,NULL,NULL),(2,'Second.wav','Second','DJ',130,NULL,NULL);
+            INSERT INTO HistorylistEntity VALUES (1,1,2,1719828000),(2,1,1,1719828010),(3,1,2,1719828020),(4,1,99,1719828030);
+        ")?
+        let request = SessionImportRequest { id: 1, name: "", parent: "", skip_missing: false }
+        let blocked = review_session_import(db, root, request)?.plan
+        assert !blocked.can_apply
+        assert blocked.name == "Evening 5"
+        assert blocked.track_ids == [second, first].to_vec()
+        assert blocked.entries[2].status == "duplicate"
+        assert blocked.duplicate_count == 1
+        assert blocked.missing_count == 1
+        assert try { import_session(db, root, request, false, blocked.plan_token, false, true)?; false }
+            catch { OperationError { message } => message.contains("session_import_unresolved"), error => fail error }
+
+        request.skip_missing = true
+        let reviewed = review_session_import(db, root, request)?.plan
+        engine_library.transaction(history, "UPDATE HistorylistEntity SET startTime=startTime+1 WHERE id=1;")?
+        assert try { import_session(db, root, request, false, reviewed.plan_token, false, true)?; false }
+            catch { OperationError { message } => message.contains("session_import_stale"), error => fail error }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        assert engine_library.playlists(db, 0)?.len() == 2
+        let history_before = std.sys.Fs.read(path)?
+        let current = review_session_import(db, root, request)?.plan
+        let result = std.json.decode<SessionImportResult>(import_session(db, root, request, false, current.plan_token, false, true)?)?
+        assert result.name == "Evening 5"
+        assert result.track_ids == [second, first].to_vec()
+        assert result.imported_count == 2 && result.duplicate_count == 1 && result.skipped_count == 1
+        let members = engine_library.memberships(db, result.playlist_id)?
+        assert members[0].local_track_id == .Some(second)
+        assert members[0].next_id == .Some(members[1].id)
+        assert members[1].local_track_id == .Some(first)
+        assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-${result.undo_id}/Database2/m.db")?)?
+        let _ = undo(db, root, result.undo_id, false, true, true)?
+        assert engine_library.playlists(db, 0)?.len() == 2
+        assert engine_library.memberships(db, result.playlist_id)?.is_empty()
+        assert std.sys.Fs.read(path)? == history_before
+    }
+}

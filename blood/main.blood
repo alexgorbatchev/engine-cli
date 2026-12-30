@@ -56,7 +56,14 @@ priv fn spec() -> cli.Spec {
     let list_sessions = cli.sub(mut tree, session, "list", "List played sessions, newest first")
     let inspect_session = cli.sub(mut tree, session, "inspect", "Show a played session's tracks in play order")
     operands(mut tree, inspect_session, "id", "id", .One)
-    for leaf in [list_sessions, inspect_session] {
+    let import_session = cli.sub(mut tree, session, "import", "Review and create a playlist from a played session")
+    operands(mut tree, import_session, "id", "id", .One)
+    option(mut tree, import_session, "name", "", "Name for the new playlist; defaults to the session title")
+    option(mut tree, import_session, "parent", "", "Destination parent playlist ID or reference")
+    option(mut tree, import_session, "plan-token", "", "Apply the exact reviewed plan")
+    flag(mut tree, import_session, "skip-missing", "Explicitly omit plays missing from the library")
+    flag(mut tree, import_session, "dry-run", "Review without changing the collection")
+    for leaf in [list_sessions, inspect_session, import_session] {
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
     let track = cli.sub(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
@@ -266,7 +273,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         return restore_command(library, value(matches, command, "path"),
             enabled(matches, command, "dry-run"), no_backup, json, mode)?
     }
-    if domain == "session" {
+    if domain == "session" && action != "import" {
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
         require_repair_clear(library)?
         let result = session_read(library, id, json)?
@@ -275,6 +282,10 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     }
     let db = open_collection(library, false)?
     match (domain, action) {
+        ("session", "import") => import_session(db, library, SessionImportRequest {
+            id: session_id(value(matches, command, "id"))?, name: value(matches, command, "name"),
+            parent: value(matches, command, "parent"), skip_missing: enabled(matches, command, "skip-missing"),
+        }, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"), no_backup, json)?,
         ("playlist", "list") => playlist_tree(db, mode)?,
         ("playlist", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, true, json)?,
         ("track", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, false, json)?,

@@ -1,0 +1,187 @@
+namespace engine_cli
+
+priv struct SessionImportRequest { id: i64, name: str, parent: str, skip_missing: bool }
+
+@derive(std.Json)
+priv struct SessionImportPlan {
+    session: i64, session_title: str, name: str, parent_id: i64, skip_missing: bool,
+    entries: Vec<SessionPlay>, track_ids: Vec<i64>, duplicate_count: u64, missing_count: u64,
+    can_apply: bool, plan_token: str,
+}
+
+priv struct SessionImportReview {
+    plan: SessionImportPlan,
+    destination: ReviewedImportDestination,
+    tracks: Vec<engine_library.PlaylistImportTrack>,
+}
+
+@derive(std.Json)
+priv struct SessionImportResult {
+    playlist_id: i64, name: str, track_ids: Vec<i64>, imported_count: u64,
+    duplicate_count: u64, skipped_count: u64, undo_id: str,
+}
+
+priv fn session_import_error(code: str, message: str) -> OperationError {
+    OperationError { message: "session_import_$code: $message" }
+}
+
+@derive(std.Json)
+priv struct SessionSibling { title: Option<str> }
+
+priv fn session_import_name(db: engine_library.Database, parent: i64, name: str, title: str) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let explicit = name.trim()
+    let base = if explicit.is_empty() { title.trim() } else { explicit.clone() }
+    if base.is_empty() {
+        fail session_import_error("target", "choose a name for a playlist from an untitled, undated session")
+    }
+    let rows = std.json.decode<Vec<SessionSibling>>(engine_library.query_json(db,
+        "SELECT title FROM Playlist WHERE parentListId=$parent;")?)?
+    let taken = false
+    let last = 1i64
+    let prefix = "$base "
+    for row in rows {
+        let .Some(sibling) = row.title else { continue }
+        if sibling == base { taken = true; continue }
+        let suffix = std.text.strip_prefix(sibling, prefix) ?? ""
+        if suffix.is_empty() { continue }
+        let number = try { std.text.parse_i64(suffix)? }
+            catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if number > last { last = number }
+    }
+    if !taken { return move base }
+    if !explicit.is_empty() {
+        fail session_import_error("target", "a playlist with this name already exists in the destination")
+    }
+    if last == std.i64.MAX {
+        fail session_import_error("target", "choose a name for the new playlist")
+    }
+    "$base ${last + 1}"
+}
+
+priv fn review_session_import(db: engine_library.Database, library: str, request: SessionImportRequest)
+    -> SessionImportReview needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
+    require_repair_clear(library)?
+    let .Some(history) = history_database(library)? else {
+        fail OperationError { message: "play_history_unavailable: this library has no play history yet" }
+    }
+    let snapshot = session_snapshot(history, request.id)?
+    let row = std.json.decode<SessionRow>(snapshot.summary)?
+    let (zone, city) = session_zone(row.timezone, history_local_zone())
+    let summary = session_summary(row, zone, city)?
+    let selector = request.parent.trim()
+    let parent = if selector.is_empty() || selector == "0" { 0 }
+        else { playlist_selector(db, library, selector)? }
+    let name = session_import_name(db, parent, request.name, summary.title)?
+    let destination = review_import_destination(db, library, name, parent)?
+    let rows = import_track_rows(db)?
+    let identities = Map<i64, ImportTrackRow>.new()
+    let paths = Map<str, u64>.new()
+    let origins = Map<str, u64>.new()
+    for track in rows {
+        identities.insert(track.id, track.clone())
+        if track.path is .Some(path) { paths.insert(path.clone(), (paths.get_cloned(path) ?? 0) + 1) }
+        if track.origin_track_id is .Some(id) && track.origin_database_uuid is .Some(uuid) {
+            let key = "$id:$uuid"
+            origins.insert(key.clone(), (origins.get_cloned(key) ?? 0) + 1)
+        }
+    }
+    let entries = Vec<SessionPlay>.new()
+    let tracks = Vec<engine_library.PlaylistImportTrack>.new()
+    let ids = Vec<i64>.new()
+    let seen = Set<i64>.new()
+    let duplicates = 0u64
+    let missing = 0u64
+    for entry in session_plays(rows, snapshot.plays)? {
+        let play = entry.clone()
+        if play.track_id is .Some(id) && identities.get_cloned(id) is .Some(track) {
+            if seen.insert(id) {
+                let path = track.path.unwrap_or("")
+                let raw_id = track.origin_track_id
+                let resolved_id = raw_id.unwrap_or(id)
+                let uuid = track.origin_database_uuid.clone().unwrap_or(destination.revision.uuid.clone())
+                let expected = if raw_id.is_some() { 1 } else { 0 }
+                if path.is_empty() || paths.get_cloned(path) != .Some(1) ||
+                    raw_id.is_some() != track.origin_database_uuid.is_some() || resolved_id <= 0 || uuid.is_empty() ||
+                    (origins.get_cloned("$resolved_id:$uuid") ?? 0) != expected {
+                    fail session_import_error("target", "track $id has an ambiguous saved path or origin")
+                }
+                tracks.push(engine_library.PlaylistImportTrack { id, path,
+                    origin_track_id: track.origin_track_id, origin_database_uuid: track.origin_database_uuid.clone() })
+                ids.push(id)
+            } else {
+                play.status = "duplicate"
+                duplicates += 1
+            }
+        } else {
+            play.status = "missing"
+            play.track_id = .None
+            missing += 1
+        }
+        entries.push(move play)
+    }
+    let plan = SessionImportPlan { session: summary.id, session_title: summary.title.clone(),
+        name, parent_id: parent, skip_missing: request.skip_missing, entries, track_ids: ids,
+        duplicate_count: duplicates, missing_count: missing,
+        can_apply: !tracks.is_empty() && (missing == 0 || request.skip_missing), plan_token: "" }
+    let fingerprint = std.json.encode(["session.import", library.clone(), snapshot.summary.clone(),
+        snapshot.plays.clone(), std.json.encode(plan), std.json.encode(destination.target), std.json.encode(tracks),
+        destination.revision.uuid.clone(), destination.revision.state.clone()].to_vec())
+    plan.plan_token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
+    require_repair_clear(library)?
+    SessionImportReview { plan, destination, tracks }
+}
+
+priv fn session_import_preview(plan: SessionImportPlan, json: bool) -> str needs { std.sys.Env } {
+    if json { return std.json.encode(plan) }
+    let table = [["#", "TRACK", "ARTIST", "OUTCOME", ""]].to_vec()
+    for play in plan.entries {
+        table.push(["${play.position}", cli_command_kit.display_message(play.title),
+            cli_command_kit.display_message(play.artist), play.status.clone(), ""])
+    }
+    let next = if plan.track_ids.is_empty() {
+        "Not applicable: none of this session's tracks are in the library."
+    } else if !plan.can_apply {
+        "Not applicable as reviewed: add --skip-missing or restore the missing tracks."
+    } else {
+        "Plan token: ${plan.plan_token}\nApply by replacing --dry-run with --plan-token and the token above."
+    }
+    "New playlist ${std.json.encode(plan.name)} from ${std.json.encode(plan.session_title)}: ${plan.track_ids.len()} tracks, ${plan.duplicate_count} repeated plays omitted, ${plan.missing_count} missing tracks.\n${session_table(table, 4)}\n$next"
+}
+
+priv fn check_session_import_plan(plan: SessionImportPlan, token: str) fails { OperationError } {
+    if token.is_empty() || token != plan.plan_token {
+        fail session_import_error("stale", "review the played session again before creating its playlist")
+    }
+    if !plan.can_apply { fail session_import_error("unresolved", "review skipping tracks that are no longer in the library") }
+}
+
+priv fn import_session(db: engine_library.Database, library: str, request: SessionImportRequest,
+    dry_run: bool, token: str, no_backup: bool, json: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
+    if dry_run { return session_import_preview(review_session_import(db, library, request)?.plan, json) }
+    require_desktop_closed(DesktopProbe.status())?
+    let first = review_session_import(db, library, request)?
+    check_session_import_plan(first.plan, token)?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let id = edit_id()?
+    if !no_backup { snapshot_edit(db, library, id)? }
+    let writer = open_collection(library, true)?
+    let review = review_session_import(db, library, request)?
+    check_session_import_plan(review.plan, token)?
+    require_desktop_closed(DesktopProbe.status())?
+    let plan = review.plan
+    let snapshot: Option<str> = if no_backup { .None } else { .Some(std.path.join(library, ".engine-cli/backups/blood-$id")) }
+    let publication = ImportPublication { history, id: id.clone(), snapshot }
+    let playlist = commit_reviewed_import(writer, publication, std.json.encode(plan), review.destination, review.tracks)?
+    if json {
+        return std.json.encode(SessionImportResult { playlist_id: playlist, name: plan.name.clone(),
+            track_ids: plan.track_ids.clone(), imported_count: plan.track_ids.len(), duplicate_count: plan.duplicate_count,
+            skipped_count: plan.missing_count, undo_id: id })
+    }
+    "Created playlist $playlist ${std.json.encode(plan.name)}: ${plan.track_ids.len()} tracks, ${plan.duplicate_count} repeated plays omitted, ${plan.missing_count} missing tracks skipped.${undo_hint(id)}"
+}

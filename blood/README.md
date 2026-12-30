@@ -33,6 +33,7 @@ just build
 | `playlist rename ID NAME` | Renames a playlist or folder and keeps its links. Refuses any collection with saved Smartlists because their stored paths may need to change. |
 | `session list` | Lists played sessions newest first. With `--json`, `available:false` indicates missing history or missing native history tables. |
 | `session inspect ID` | Reads every play in order, including repeats and plays with no corresponding collection track. Use `--json` for raw Unix timestamps and track IDs. |
+| `session import ID` | Reviews a new playlist from played tracks. Repeat the preview options with `--plan-token` to apply. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track update ID` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. |
 | `track batch update ID\|REF\|PATH...` | Reviews the exact collection metadata changes and applies them together. Supports the scalar fields from `track update`. |
@@ -57,6 +58,8 @@ Except where shown above, native command spelling and help may differ. Use `--js
 ## Played sessions
 
 Sessions read `Database2/hm.db` and inspect resolves saved track copies against `Database2/m.db` by exact path, then exact origin ID and database UUID. The history reader does not create or modify either database. SQLite may use sidecars to read committed WAL data. Displayed times and generated titles use the host's installed IANA time zone data. An empty or unknown zone uses local time. Inspect does not display a play time when the recorded zone is NULL.
+
+Import keeps the first play of each resolved track in play order. Review with `--dry-run` and, if needed, `--skip-missing` to omit missing tracks. The destination defaults to the collection root and the playlist name defaults to the session title with a numeric suffix when the title is taken. Apply takes a safety snapshot by default and returns an undo ID. It writes only to the main collection database and uses the same destination and recovery safeguards as playlist file import.
 
 ## Playlist files
 
@@ -148,7 +151,6 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `library` | `create`, `delete`, `discover`, `fixture capture`, `media aggregate`, `move`, `preferences list`, `preferences update`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
-| `session` | `import` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
 | `tag` | `category create`, `category delete`, `category list`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |
 | `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |
