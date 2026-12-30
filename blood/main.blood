@@ -677,17 +677,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 } else if matches.spec.command_name(domain) == "ai" {
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "api" {
-                    provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc } { api_serve_command(matches, command)? }
+                    provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
-                    provide { std.tasks.PoolTasks, std.os.Libc } { track_analysis_live(matches, command, mode)? }
+                    provide { std.tasks.PoolTasks, std.os.Libc, NativeProcesses } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
                     inspect_mix_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "retry" {
                     staging_retry_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "import" {
-                    provide { std.os.Libc } { staging_import_live(matches, command)? }
+                    provide { std.os.Libc, NativeProcesses } { staging_import_live(matches, command)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
                     mix_fetch_command(matches, command, mode)?
                 } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
@@ -701,7 +701,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "duplicate" {
                     provide { std.os.Libc, LiveStore(sqlite_program()) } { duplicate_command(matches, cli.chosen(matches, command), mode)? }
                 } else {
-                    let result = provide { NativeDiscovery, std.os.Libc } { run_live(matches, mode)? }
+                    let result = provide { NativeDiscovery, std.os.Libc, NativeProcesses } { run_live(matches, mode)? }
                     cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
                 }
             },

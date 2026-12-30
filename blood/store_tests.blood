@@ -76,3 +76,19 @@ test "a copy is refused for a link, a locked or damaged database, or a taken nam
         assert std.sys.Fs.list(folder)?.len() == 1
     }
 }
+
+test "the process list of this computer names this process and answers at once" {
+    provide { std.sys.Host, NativeProcesses } {
+        let buffer = Vec<u8>.filled(1_048_576, 0)
+        let length = NativeProcesses.list(mut buffer[..])
+        if std.os.target() is .Linux { assert length == 0; return }
+        assert length > 0
+        // The newest process can be the first line.
+        let lines = "\n${std.text.from_utf8_lossy(buffer[0..length.to_u64()])}"
+        assert lines.contains("\n${std.sys.Process.pid()} ")
+        assert host_desktop_status().running.is_some()
+        // A list that does not fit reports the size it needs.
+        let small = Vec<u8>.filled(8, 7)
+        assert NativeProcesses.list(mut small[..]) > 8
+    }
+}

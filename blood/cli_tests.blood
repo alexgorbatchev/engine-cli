@@ -227,6 +227,8 @@ test "desktop process parser recognizes macOS name and fails closed on missing o
     assert state.running == .Some(true)
     assert state.pids == [2i64, 7].to_vec()
     assert parse_desktop_processes(" 1 launchd\n 27 Engine DJ Helper\n").running == .Some(false)
+    // A process without a name is not Desktop.
+    assert parse_desktop_processes("0 kernel_task\n31 \n").running == .Some(false)
     assert parse_desktop_processes("").running == .None
     assert parse_desktop_processes("not-a-pid Engine DJ\n").running == .None
 }
