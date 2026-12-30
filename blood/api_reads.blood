@@ -11,6 +11,8 @@ priv enum ApiRead {
     Playlists { mixed: bool },
     TrackList,
     Overviews { ids: Vec<i64> },
+    AudioPath { id: str },
+    Artwork { id: str },
     CollectionAnalysis,
     PlaylistAnalysis { playlist: i64 },
 }
@@ -386,6 +388,14 @@ priv fn observe_api_read(library: str, request: ApiRead) -> str
         .Playlists { mixed } => read_playlist_hierarchy(library, mixed)?,
         .TrackList => read_track_list(library)?,
         .Overviews { ids } => read_track_overviews(library, ids)?,
+        .AudioPath { id: selector } => {
+            let (db, id) = route_track(library, selector)?
+            read_audio_path(db, id)?
+        },
+        .Artwork { id: selector } => {
+            let (db, id) = route_track(library, selector)?
+            read_artwork_row(db, id)?
+        },
         .CollectionAnalysis => read_collection_analysis(library)?,
         .PlaylistAnalysis { playlist } => read_playlist_analysis(library, playlist)?,
     }
@@ -394,9 +404,9 @@ priv fn observe_api_read(library: str, request: ApiRead) -> str
 /// Failures that name their own HTTP answer; others take the route's.
 priv fn refusal_status(code: str) -> u16 {
     match code {
-        "track_not_found" | "session_not_found" | "play_history_unavailable" | "library_not_found" => 404,
+        "track_not_found" | "session_not_found" | "play_history_unavailable" | "library_not_found" | "audio_unavailable" => 404,
         "invalid_beatgrid" | "invalid_saved_performance" => 422,
-        "library_unavailable" | "play_history_unreadable" => 503,
+        "library_unavailable" | "play_history_unreadable" | "artwork_unavailable" => 503,
         _ => 0,
     }
 }

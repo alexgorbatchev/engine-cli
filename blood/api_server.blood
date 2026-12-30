@@ -31,6 +31,16 @@ priv const ROUTE_SESSIONS: u32 = 21
 priv const ROUTE_SESSION: u32 = 22
 priv const ROUTE_STAGING: u32 = 23
 priv const ROUTE_OVERVIEWS: u32 = 24
+priv const ROUTE_TRACK_AUDIO: u32 = 25
+priv const ROUTE_TRACK_ARTWORK: u32 = 26
+priv const ROUTE_TRACK_WAVEFORM: u32 = 27
+priv const ROUTE_TRACK_PCM: u32 = 28
+priv const ROUTE_STAGED_AUDIO: u32 = 29
+priv const ROUTE_STAGED_ARTWORK: u32 = 30
+priv const ROUTE_STAGED_PCM: u32 = 31
+priv const ROUTE_PCM: u32 = 32
+priv const ROUTE_PCM_WINDOW: u32 = 33
+priv const ROUTE_PCM_RELEASE: u32 = 34
 
 priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
 
@@ -58,6 +68,16 @@ priv fn api_routes() -> Vec<ApiRoute> {
         ApiRoute { method: .Get, pattern: "/v1/sessions", id: ROUTE_SESSIONS, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/sessions/{id}", id: ROUTE_SESSION, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/staging", id: ROUTE_STAGING, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/audio", id: ROUTE_TRACK_AUDIO, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/artwork", id: ROUTE_TRACK_ARTWORK, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/waveform", id: ROUTE_TRACK_WAVEFORM, worker: true },
+        ApiRoute { method: .Post, pattern: "/v1/tracks/{id}/pcm", id: ROUTE_TRACK_PCM, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/staging/{id}/audio", id: ROUTE_STAGED_AUDIO, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/staging/{id}/artwork", id: ROUTE_STAGED_ARTWORK, worker: true },
+        ApiRoute { method: .Post, pattern: "/v1/staging/{id}/pcm", id: ROUTE_STAGED_PCM, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/pcm/{generation}", id: ROUTE_PCM, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/pcm/{generation}/windows", id: ROUTE_PCM_WINDOW, worker: true },
+        ApiRoute { method: .Delete, pattern: "/v1/pcm/{generation}", id: ROUTE_PCM_RELEASE, worker: true },
     ].to_vec()
 }
 
@@ -236,7 +256,7 @@ priv fn new_job_id() -> Option<str> needs { std.sys.Random } {
 
 priv struct ApiStreamState { job: str, after: u64, written_at: u64 }
 
-priv layer ApiEdge: http.Exchange needs { ApiState, std.sys.Clock, std.sys.Random } {
+priv layer ApiEdge: http.Exchange needs { ApiState, MediaStreams, std.sys.Clock, std.sys.Random } {
     let streams: std.sync.Mutex<Map<u64, ApiStreamState>> = std.sync.Mutex.new(Map.new())
     defer drop_streams(move streams)
 
@@ -304,6 +324,7 @@ priv layer ApiEdge: http.Exchange needs { ApiState, std.sys.Clock, std.sys.Rando
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let key = flight.raw()
+        if MediaStreams.next(key, mut out) is .Some(step) { return step }
         let .Some(state) = std.sync.Mutex.with(streams, { mut m => m.lookup(key) }) else { return .Done }
         let now = std.perf.now_ns()
         let before = out.len()
@@ -321,6 +342,7 @@ priv layer ApiEdge: http.Exchange needs { ApiState, std.sys.Clock, std.sys.Rando
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        MediaStreams.end(meta.request_id)
         std.sync.Mutex.with(streams, { mut m => { let _ = m.remove(meta.request_id) } })
     }
 }
@@ -335,8 +357,10 @@ priv fn oversized_response(req: http.Request, route: u32) -> http.Response needs
         let name = path_param(req, target.offset + (if target.route == ROUTE_SUBMIT { 0 } else { 1 }))
         if !ApiState.specs().contains(name) { return api_error(404, "unknown_operation", "operation not found") }
     }
-    if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
+    let prepares = target.route == ROUTE_TRACK_PCM || target.route == ROUTE_STAGED_PCM
+    if !media_type_is_json(req) { return api_error(415, "invalid_content_type", if prepares { "Use application/json." } else { "use application/json" }) }
     match target.route {
+        ROUTE_TRACK_PCM | ROUTE_STAGED_PCM => pcm_refusal(.Invalid),
         ROUTE_LIBRARIES_OPEN => api_error(400, "invalid_paths", "provide paths for 1 to 64 existing Engine libraries"),
         ROUTE_PREFERENCES_UPDATE => api_error(400, "invalid_parameters", "The library preference could not be saved."),
         _ => api_error(400, "invalid_request", "http: request body too large"),
@@ -344,10 +368,18 @@ priv fn oversized_response(req: http.Request, route: u32) -> http.Response needs
 }
 
 priv fn stream_head(req: http.Request) -> http.ResponseHead needs { ApiState } {
-    let head = http.ResponseHead.new(200)
-    let headers = cors_headers(req.header("Origin") ?? "", ApiState.config().origins, req.header("Host") ?? "")
-    headers.push(("Content-Type", "text/event-stream"))
-    headers.push(("X-Accel-Buffering", "no"))
+    response_head(req, 200, [("Content-Type", "text/event-stream"), ("X-Accel-Buffering", "no")])
+}
+
+/// The head of a streamed response. Its own headers replace the shared ones.
+priv fn response_head(req: http.Request, status: u16, own: Vec<(str, str)>) -> http.ResponseHead needs { ApiState } {
+    let head = http.ResponseHead.new(status)
+    let headers = own.clone()
+    for (name, value) in cors_headers(req.header("Origin") ?? "", ApiState.config().origins, req.header("Host") ?? "") {
+        let replaced = false
+        for (given, _) in own { if given == name { replaced = true } }
+        if !replaced { headers.push((name.clone(), value.clone())) }
+    }
     for (name, value) in headers {
         head = try { http.ResponseHead.with_header(head.clone(), name, value)? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => head.clone() }
     }

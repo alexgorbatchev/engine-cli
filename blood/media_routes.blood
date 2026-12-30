@@ -1,0 +1,297 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct AudioPathRow { path: str }
+
+@derive(std.Json)
+priv struct ArtworkRow { image: str, hash: str, source: str }
+
+/// The stored path of a track's audio, as a JSON string.
+priv fn read_audio_path(db: Database, id: i64) -> str
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<AudioPathRow>>(query_json(db, "SELECT COALESCE(path,'') AS path FROM Track WHERE id=$id;")?)?
+    let path = if rows.is_empty() { "" } else { rows[0].path.clone() }
+    if path.is_empty() { fail read_refusal("audio_unavailable", "This track has no local audio file.") }
+    std.json.encode(path)
+}
+
+/// A track's saved cover and the hashes that name its file in the artwork folder.
+priv fn read_artwork_row(db: Database, id: i64) -> str
+    needs { Store } fails { OperationError, std.json.Bad } {
+    let found = try { query_json(db, "
+        SELECT COALESCE(hex(a.albumArt),'') AS image,hex(COALESCE(a.hash,'')) AS hash,hex(COALESCE(t.albumArtSourceHash,'')) AS source
+        FROM Track t LEFT JOIN AlbumArt a ON a.id=t.albumArtId WHERE t.id=$id;")? } catch {
+        _ => fail read_refusal("artwork_unavailable", "Could not read this track's cover artwork."),
+    }
+    let rows = std.json.decode<Vec<ArtworkRow>>(found)?
+    if rows.is_empty() { fail read_refusal("artwork_unavailable", "Could not read this track's cover artwork.") }
+    std.json.encode(rows[0])
+}
+
+priv fn cancelled_read() -> http.Response { api_error(503, "cancelled", "The collection read could not be completed.") }
+
+/// Finds a track's audio file while the collection cannot change.
+priv fn track_audio_path(req: http.Request, target: ApiTarget) -> Result<str, http.Response>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let id = path_param(req, target.offset)
+    if positive_id(id) <= 0 && !id.starts_with("eng:") { return .Err(api_error(400, "invalid_track", "Use a positive numeric track ID.")) }
+    let body = api_read(target.library.path, .AudioPath { id: move id }, unreadable_library(), TRACK_REPAIR)?
+    let stored = std.json.decode<str>(body) ?? ""
+    .Ok(if std.path.is_abs(stored) { stored } else { std.path.normalize(std.path.join(target.library.path, stored)) })
+}
+
+/// A staged item's audio or artwork. Links that lead out of the staging folder are refused.
+priv fn staged_route_file(req: http.Request, target: ApiTarget, artwork: bool) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let root = storage(target.library.path, "staging", false)? ?? return .None
+        let item = read_staged_item(root, path_param(req, target.offset))?
+        let path = if artwork { item.artwork_path.clone() } else { item.audio_path.clone() }
+        if path.is_empty() { return .None }
+        let found = std.sys.Fs.resolve(std.path.join(root, path))?
+        if !found.starts_with("${std.sys.Fs.resolve(root)?}/") { return .None }
+        Option<str>.Some(move found)
+    } catch {
+        OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn missing_audio() -> http.Response {
+    api_error(404, "audio_unavailable", "The audio file could not be opened. Check that its drive is connected.")
+}
+
+priv fn missing_staged() -> http.Response { api_error(404, "staged_media_unavailable", "This staged media is unavailable.") }
+
+/// The audio file a route plays, with its media type and state.
+priv fn playable_audio(req: http.Request, target: ApiTarget) -> Result<(str, str, std.sys.Stat), http.Response>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    // Audio elements that load without CORS name no origin, which the allowlist needs.
+    if req.header("Sec-Fetch-Dest") == .Some("audio") && req.header("Sec-Fetch-Site") != .Some("same-origin") && (req.header("Origin") ?? "").is_empty() {
+        return .Err(api_error(403, "origin_required", "Audio previews require an allowed browser origin."))
+    }
+    let staged = target.route == ROUTE_STAGED_AUDIO
+    let path = if staged { staged_route_file(req, target, false) ?? return .Err(missing_staged()) } else { track_audio_path(req, target)? }
+    let kind = media_type(path)
+    if !kind.starts_with("audio/") {
+        return .Err(if staged { api_error(415, "unsupported_media", "This file type is not available for preview.") }
+            else { api_error(415, "unsupported_audio", "This file type is not available for browser playback.") })
+    }
+    let info = media_file(path) ?? return .Err(if staged { missing_staged() } else { missing_audio() })
+    .Ok((move path, move kind, info))
+}
+
+priv fn audio_outcome(req: http.Request, target: ApiTarget, request: u64) -> http.Outcome
+    needs { Store, ApiState, MediaStreams, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    if !ApiState.begin_read() { return .Reply(finish_response(req, cancelled_read())) }
+    let found = playable_audio(req, target)
+    ApiState.end_read()
+    let (path, kind, info) = match move found { .Ok(audio) => move audio, .Err(refusal) => return .Reply(finish_response(req, refusal)) }
+    let facts = ContentFacts { content_type: kind.clone(), etag: "", modified: .Some(info.modified), length: info.len }
+    match answer_content(req, facts) {
+        .Empty(response) => .Reply(finish_response(req, response)),
+        .Send { status, headers, start, end } => {
+            let length = end - start
+            let slice = MediaSlice { path: move path, file: media_identity(info), at: start, end }
+            let head_only = req.method() == .Head
+            let streamed = length > (if status == 206 { RANGE_MEDIA_BYTES } else { WHOLE_MEDIA_BYTES })
+            if streamed && !head_only {
+                headers.push(("Content-Type", kind.clone()))
+                MediaStreams.keep(request, move slice)
+                return .Pull { head: response_head(req, status, headers), flight: http.FlightId.new(request) }
+            }
+            let body: http.Body = if length == 0 { .Empty } else if head_only { .SizedEmpty(length) } else {
+                let data = std.bytes.Bytes.with_capacity(length)
+                if !read_media_slice(mut slice, length, mut data) { return .Reply(finish_response(req, missing_audio())) }
+                .Bytes(std.bytes.Bytes.into_vec(move data))
+            }
+            .Reply(finish_response(req, with_headers(http.Response { status, content_type: move kind, headers: "", body: move body }, headers)))
+        },
+    }
+}
+
+/// The first image in the library's artwork folder that one of the hashes names.
+priv fn cached_artwork(library: str, hashes: Vec<str>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for encoded in hashes {
+        let hash = std.enc.hex_decode_vec(encoded)?
+        if hash.len() == 40 { hash = std.enc.hex_decode_vec(std.text.from_utf8_lossy(hash[..])) ?? continue }
+        if hash.len() != 20 { continue }
+        for name in [std.enc.base64_str(hash[..], .UrlNoPad), std.enc.hex_str(hash[..])] {
+            let data = try { std.sys.Fs.read(std.path.join(library, "Artwork/$name.jpg"))? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                error => fail error,
+            }
+            if !data.is_empty() { return move data }
+        }
+    }
+    []
+}
+
+priv fn artwork_response(req: http.Request, target: ApiTarget) -> http.Response
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let id = path_param(req, target.offset)
+    if positive_id(id) <= 0 && !id.starts_with("eng:") { return api_error(400, "invalid_track", "Use a positive numeric track ID.") }
+    let library = target.library.path
+    let body = match api_read(library, .Artwork { id: move id }, unreadable_library(), TRACK_REPAIR) { .Ok(found) => move found, .Err(refusal) => return move refusal }
+    let full = false
+    for (key, value) in request_query(req) ?? [] {
+        if key == "size" {
+            full = value == "full"
+            break
+        }
+    }
+    let data = try {
+        let row = std.json.decode<ArtworkRow>(body)?
+        let image = std.enc.hex_decode_vec(row.image)?
+        let hashes = [row.hash.clone(), row.source.clone()].to_vec()
+        if image.is_empty() { cached_artwork(library, hashes)? } else if full {
+            let larger = cached_artwork(library, hashes) ?? []
+            if larger.is_empty() { move image } else { move larger }
+        } else { move image }
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } | std.sys.IoError { .. } =>
+            return api_error(503, "artwork_unavailable", "Could not read this track's cached cover artwork."),
+    }
+    if data.is_empty() { return api_error(404, "artwork_unavailable", "This track has no cover artwork.") }
+    let kind = picture_type(data[..])
+    if kind.is_empty() { return api_error(415, "unsupported_artwork", "This artwork format cannot be displayed.") }
+    revalidated_response(req, kind, data[..])
+}
+
+priv fn staged_artwork_response(req: http.Request, target: ApiTarget) -> http.Response needs { std.sys.Fs } {
+    let path = staged_route_file(req, target, true) ?? return missing_staged()
+    if media_file(path).is_none() { return missing_staged() }
+    let kind = media_type(path)
+    if !kind.starts_with("image/") { return api_error(415, "unsupported_media", "This file type is not available for preview.") }
+    let data = std.sys.Fs.read(path) ?? return api_error(503, "staged_media_unavailable", "This staged media is unavailable.")
+    revalidated_response(req, kind, data[..])
+}
+
+priv fn pcm_refusal(problem: PcmProblem) -> http.Response {
+    match problem {
+        .Invalid => api_error(400, "pcm_invalid_request", "Use a supported sample rate and a bounded nonnegative frame window."),
+        .Missing => api_error(404, "pcm_generation_unavailable", "Prepare this audio again."),
+        .Changed => api_error(409, "pcm_source_changed", "The audio changed. Prepare it again."),
+        .Busy => api_error(503, "pcm_busy", "Audio preparation is busy. Retry when another request finishes."),
+        .Closed => api_error(503, "pcm_unavailable", "Audio preparation is shutting down."),
+        .Cancelled => api_error(408, "pcm_cancelled", "Audio preparation was cancelled."),
+        .Unavailable => api_error(503, "pcm_decoder_unavailable", "Install a supported FFmpeg build and retry."),
+        .Timeline => api_error(422, "pcm_timeline_unsupported", "This audio has an ambiguous presentation timeline."),
+        .ExtentUnknown => api_error(416, "pcm_extent_unknown", "Read an earlier audio window to establish the end of this source."),
+        .Decode => api_error(422, "pcm_decode_failed", "This audio could not be prepared for loop playback."),
+    }
+}
+
+/// The sample rate and format of a request to prepare audio.
+priv fn pcm_request(body: [u8]) -> Option<(i64, bool)> {
+    if body.len() > 1024 { return .None }
+    let document = std.json.Doc.parse(std.text.from_utf8(body.to_vec()) ?? return .None) ?? return .None
+    let root = document.root()
+    if !root.is_object() { return .None }
+    let rate = 0i64
+    let format = ""
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let raw = std.text.from_utf8_lossy(field.value.raw_bytes())
+        match std.text.ascii_lower_str(field.key_str())[..] {
+            "sample_rate" => { if !field.value.is_null() { rate = (decimal(raw) ?? return .None).to_i64() } },
+            "format" => { if !field.value.is_null() { format = std.json.decode<str>(raw) ?? return .None } },
+            _ => return .None,
+        }
+    }
+    if rate != 44100 && rate != 48000 { return .None }
+    match format[..] { "" | "f32le" => .Some((rate, false)), "s16le" => .Some((rate, true)), _ => .None }
+}
+
+priv fn pcm_facts_json(id: str, facts: PcmFacts) -> str {
+    let length = if facts.length is .Some(frames) { "$frames" } else { "null" }
+    "{\"id\":\"$id\",\"sample_rate\":${facts.rate},\"channels\":2,\"format\":\"${if facts.int16 { "s16le" } else { "f32le" }}\",\"length_frames\":$length,\"max_window_frames\":$PCM_WINDOW_FRAMES}"
+}
+
+priv fn prepare_pcm_response(req: http.Request, target: ApiTarget) -> http.Response
+    needs { Store, ApiState, PcmAudio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "Use application/json.") }
+    let (rate, int16) = pcm_request(req.body_bytes()) ?? return pcm_refusal(.Invalid)
+    if !ApiState.begin_read() { return cancelled_read() }
+    let found: Result<str, http.Response> = if target.route == ROUTE_STAGED_PCM {
+        let path = staged_route_file(req, target, false) ?? ""
+        if path.is_empty() || media_file(path).is_none() { .Err(api_error(404, "staged_media_unavailable", "This staged audio is unavailable.")) } else { .Ok(move path) }
+    } else { readable_track_audio(req, target) }
+    ApiState.end_read()
+    let path = match move found { .Ok(path) => move path, .Err(refusal) => return move refusal }
+    let created: Result<(str, PcmFacts), PcmProblem> = try PcmAudio.create(target.library.path, path, rate, int16)
+    match created {
+        .Ok((id, facts)) => api_json(201, pcm_facts_json(id, facts)).with_header("Location", "/v1/pcm/$id"),
+        .Err(problem) => pcm_refusal(problem),
+    }
+}
+
+priv fn readable_track_audio(req: http.Request, target: ApiTarget) -> Result<str, http.Response>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let path = track_audio_path(req, target)?
+    if media_file(path).is_none() { return .Err(missing_audio()) }
+    .Ok(move path)
+}
+
+priv fn pcm_facts_response(req: http.Request, target: ApiTarget) -> http.Response needs { PcmAudio } {
+    let id = path_param(req, target.offset)
+    let found: Result<PcmFacts, PcmProblem> = try PcmAudio.facts(target.library.path, id)
+    match found { .Ok(facts) => api_json(200, pcm_facts_json(id, facts)), .Err(problem) => pcm_refusal(problem) }
+}
+
+priv fn pcm_window_response(req: http.Request, target: ApiTarget) -> http.Response needs { PcmAudio } {
+    let start: Option<i64> = .None
+    let count: Option<i64> = .None
+    for (key, value) in request_query(req) ?? return pcm_refusal(.Invalid) {
+        let number = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return pcm_refusal(.Invalid) }
+        if key == "start_frame" && start.is_none() { start = .Some(number) }
+        else if key == "frame_count" && count.is_none() { count = .Some(number) }
+        else { return pcm_refusal(.Invalid) }
+    }
+    let id = path_param(req, target.offset)
+    let found: Result<PcmWindow, PcmProblem> = try PcmAudio.window(target.library.path, id, start ?? -1, count ?? -1)
+    match move found {
+        .Err(problem) => pcm_refusal(problem),
+        .Ok(window) => http.Response.bytes(200, window.data.clone()).with_content_type("application/octet-stream")
+            .with_header("X-PCM-Generation", id)
+            .with_header("X-PCM-Sample-Rate", "${window.facts.rate}")
+            .with_header("X-PCM-Channels", "2")
+            .with_header("X-PCM-Start-Frame", "${window.start}")
+            .with_header("X-PCM-Frame-Count", "${window.frames}")
+            .with_header("X-PCM-Length-Frames", if window.facts.length is .Some(frames) { "$frames" } else { "unknown" }),
+    }
+}
+
+priv fn pcm_release_response(req: http.Request, target: ApiTarget) -> http.Response needs { PcmAudio } {
+    let done: Result<(), PcmProblem> = try PcmAudio.release(target.library.path, path_param(req, target.offset))
+    match done { .Ok(_) => http.Response.empty(204), .Err(problem) => pcm_refusal(problem) }
+}
+
+/// Measures a track's levels, so that a page draws its waveform without
+/// loading the audio. Writes nothing.
+priv fn waveform_response(req: http.Request, target: ApiTarget) -> http.Response
+    needs { Store, ApiState, PcmAudio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    if !ApiState.begin_read() { return cancelled_read() }
+    let found = readable_track_audio(req, target)
+    ApiState.end_read()
+    let path = match move found { .Ok(path) => move path, .Err(refusal) => return move refusal }
+    let info = media_file(path) ?? return missing_audio()
+    let tag = waveform_etag(media_identity(info))
+    let kind = "application/octet-stream"
+    if req.method() == .Head {
+        return http.Response.empty(200).with_content_type(kind).with_header("ETag", tag).with_header("Cache-Control", PRIVATE_CACHE)
+    }
+    let measured: Result<Waveform, PcmProblem> = try PcmAudio.measure(path)
+    match move measured {
+        .Err(problem) => pcm_refusal(problem),
+        .Ok(waveform) => {
+            let response = http.Response.bytes(200, waveform.levels.view_of().to_vec()).with_content_type(kind)
+                .with_header("Cache-Control", PRIVATE_CACHE)
+                .with_header("X-Waveform-Sample-Rate", "$WAVEFORM_RATE")
+                .with_header("X-Waveform-Block-Frames", "$WAVEFORM_BLOCK_FRAMES")
+                .with_header("X-Waveform-Frames", "${waveform.frames}")
+            // A file that changed meanwhile must not be remembered under either version.
+            let after = media_file(path)
+            let same = if after is .Some(current) { media_identity(current) == media_identity(info) } else { false }
+            if same { response.with_header("ETag", tag) } else { response }
+        },
+    }
+}

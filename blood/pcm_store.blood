@@ -1,0 +1,292 @@
+namespace engine_cli
+
+priv const PCM_WINDOW_FRAMES: i64 = 96000
+priv const PCM_GENERATIONS: u64 = 8
+priv const PCM_DECODERS: u64 = 2
+priv const PCM_CACHE_BYTES: u64 = 33554432
+priv const PCM_IDLE_NS: u64 = 120_000_000_000
+priv const WAVEFORM_DECODERS: u64 = 2
+priv const WAVEFORM_WAITING: u64 = 8
+
+priv struct PcmPage { start: i64, data: std.bytes.Bytes, used: u64 }
+
+/// What a reader of one prepared file takes along, without the lock.
+priv struct PcmFacts {
+    path: str
+    file: MediaIdentity
+    rate: i64
+    int16: bool
+    /// The end of the audio, once a read has established it.
+    length: Option<i64> = .None
+    /// Frames that were read, which the end cannot fall short of.
+    proven: i64 = 0
+}
+
+priv struct PcmGeneration { id: str, owner: str, facts: PcmFacts, used_ns: u64, busy: bool, pages: Vec<PcmPage> }
+
+priv struct PcmState {
+    items: Vec<PcmGeneration> = Vec.new()
+    decoding: u64 = 0
+    cached: u64 = 0
+    clock: u64 = 0
+    closed: bool = false
+    ticket: u64 = 0
+    waiting: Vec<u64> = Vec.new()
+    measuring: u64 = 0
+}
+
+priv struct PcmWindow { facts: PcmFacts, start: i64, frames: i64, data: Vec<u8> }
+
+/// Audio prepared for playback in windows of frames, for all libraries of a server.
+priv shareable service PcmAudio {
+    /// Prepares a file and returns its ID with what is known about it.
+    fn create(owner: str, path: str, rate: i64, int16: bool) -> (str, PcmFacts) fails { PcmProblem };
+    fn facts(owner: str, id: str) -> PcmFacts fails { PcmProblem };
+    fn window(owner: str, id: str, start: i64, count: i64) -> PcmWindow fails { PcmProblem };
+    fn release(owner: str, id: str) fails { PcmProblem };
+    fn measure(path: str) -> Waveform fails { PcmProblem };
+    /// Refuses new work and stops what is running.
+    fn close();
+}
+
+priv layer LivePcmAudio: PcmAudio needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Mutex<PcmState> = std.sync.Mutex.new(PcmState {})
+    defer drop_pcm(move state)
+
+    fn create(owner: str, path: str, rate: i64, int16: bool) -> (str, PcmFacts) fails { PcmProblem } {
+        if rate != 44100 && rate != 48000 { fail PcmProblem.Invalid }
+        let info = media_file(path) ?? fail PcmProblem.Invalid
+        let facts = PcmFacts { path: path.clone(), file: media_identity(info), rate, int16 }
+        let id = std.enc.hex_str((try { std.sys.Random.bytes(24)? } catch { std.os.Errno { .. } => fail PcmProblem.Closed })[..])
+        let now = std.sys.Clock.now()
+        let refused = std.sync.Mutex.with(state, { mut kept =>
+            if kept.closed { return Option<PcmProblem>.Some(.Closed) }
+            expire_pcm(mut kept, now)
+            if kept.items.len() >= PCM_GENERATIONS { return .Some(.Busy) }
+            kept.items.push(PcmGeneration { id: id.clone(), owner: owner.clone(), facts: facts.clone(), used_ns: now, busy: false, pages: Vec.new() })
+            .None
+        })
+        if refused is .Some(problem) { fail problem }
+        let prepared: Result<(), PcmProblem> = try use_pcm(state, owner, id, { mut facts => try {
+            let extent = probe_audio(facts.path, facts.rate, 0, || pcm_stopped(state, id))?
+            if extent.packets == 0 { fail PcmProblem.Timeline }
+            if extent.is_end { establish_end(mut facts, extent.end)? }
+        } })
+        if prepared is .Err(problem) {
+            std.sync.Mutex.with(state, { mut kept => remove_pcm(mut kept, id) })
+            fail problem
+        }
+        let ready = pcm_facts(state, owner, id)?
+        (id, ready)
+    }
+
+    fn facts(owner: str, id: str) -> PcmFacts fails { PcmProblem } {
+        use_pcm(state, owner, id, { mut _facts => Result<(), PcmProblem>.Ok(()) })?
+        pcm_facts(state, owner, id)?
+    }
+
+    fn window(owner: str, id: str, start: i64, count: i64) -> PcmWindow fails { PcmProblem } {
+        // Leaves room for the times of the last page.
+        if start < 0 || count <= 0 || count > PCM_WINDOW_FRAMES || start > std.i64.MAX - count - PCM_PROBE_SECONDS * 48000 { fail PcmProblem.Invalid }
+        use_pcm(state, owner, id, { mut facts => try {
+            let data = read_window(state, id, mut facts, start, count)?
+            let frames = (data.len() / PCM_FRAME_BYTES).to_i64()
+            let bytes = if facts.int16 { int16_samples(data.view_of()) } else { std.bytes.Bytes.into_vec(move data) }
+            PcmWindow { facts: facts.clone(), start, frames, data: move bytes }
+        } })?
+    }
+
+    fn release(owner: str, id: str) fails { PcmProblem } {
+        let found = std.sync.Mutex.with(state, { mut kept =>
+            let known = if pcm_index(kept, id) is .Some(at) { kept.items[at].owner == owner } else { false }
+            if known { remove_pcm(mut kept, id) }
+            known
+        })
+        if !found { fail PcmProblem.Missing }
+    }
+
+    fn measure(path: str) -> Waveform fails { PcmProblem } {
+        let ticket = std.sync.Mutex.with(state, { mut kept =>
+            kept.ticket += 1
+            kept.waiting.push(kept.ticket)
+            // Nothing tells that a client has left. The oldest of many requests is
+            // most likely one that nobody waits for anymore.
+            if kept.waiting.len() > WAVEFORM_WAITING { let _ = kept.waiting.try_remove(0) }
+            kept.ticket
+        })
+        loop {
+            let turn = std.sync.Mutex.with(state, { mut kept => waveform_turn(mut kept, ticket) })
+            match turn {
+                .Some(.None) => break,
+                .Some(.Some(problem)) => fail problem,
+                .None => std.sys.Clock.sleep(std.time.millis(10)),
+            }
+        }
+        defer std.sync.Mutex.with(state, { mut kept => { kept.measuring -= 1 } })
+        measure_waveform(path, || std.sync.Mutex.with(state, { mut kept => kept.closed }))?
+    }
+
+    fn close() {
+        std.sync.Mutex.with(state, { mut kept => {
+            kept.closed = true
+            kept.items = Vec.new()
+            kept.cached = 0
+        } })
+    }
+}
+
+priv fn drop_pcm(move state: std.sync.Mutex<PcmState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// Whether a waveform may start: the newest request goes first, because it is
+/// the track a person looks at now. `None` means to keep waiting.
+priv fn waveform_turn(mut kept: PcmState, ticket: u64) -> Option<Option<PcmProblem>> {
+    if kept.closed { return .Some(.Some(.Closed)) }
+    if !kept.waiting.contains(ticket) { return .Some(.Some(.Busy)) }
+    if kept.measuring >= WAVEFORM_DECODERS || kept.waiting[kept.waiting.len() - 1] != ticket { return .None }
+    let _ = kept.waiting.try_remove(kept.waiting.len() - 1)
+    kept.measuring += 1
+    .Some(.None)
+}
+
+priv fn pcm_facts(state: std.sync.Mutex<PcmState>, owner: str, id: str) -> PcmFacts fails { PcmProblem } {
+    let found = std.sync.Mutex.with(state, { mut kept =>
+        if pcm_index(kept, id) is .Some(at) { if kept.items[at].owner == owner { return Option<PcmFacts>.Some(kept.items[at].facts.clone()) } }
+        .None
+    })
+    found ?? fail PcmProblem.Missing
+}
+
+priv fn pcm_index(kept: PcmState, id: str) -> Option<u64> {
+    for at in 0..kept.items.len() { if kept.items[at].id == id { return .Some(at) } }
+    .None
+}
+
+priv fn remove_pcm(mut kept: PcmState, id: str) {
+    let at = pcm_index(kept, id) ?? return
+    for page in kept.items[at].pages { kept.cached -= page.data.len() }
+    let _ = kept.items.try_remove(at)
+}
+
+priv fn expire_pcm(mut kept: PcmState, now: u64) {
+    let idle = Vec<str>.new()
+    for item in kept.items { if !item.busy && now.saturating_sub(item.used_ns) >= PCM_IDLE_NS { idle.push(item.id.clone()) } }
+    for id in idle { remove_pcm(mut kept, id) }
+}
+
+priv fn pcm_stopped(state: std.sync.Mutex<PcmState>, id: str) -> bool {
+    std.sync.Mutex.with(state, { mut kept => kept.closed || pcm_index(kept, id).is_none() })
+}
+
+priv fn establish_end(mut facts: PcmFacts, end: i64) fails { PcmProblem } {
+    if end < facts.proven { fail PcmProblem.Timeline }
+    if facts.length is .Some(known) { if known != end { fail PcmProblem.Timeline } }
+    facts.length = .Some(end)
+}
+
+priv fn check_unchanged(facts: PcmFacts) needs { std.sys.Fs } fails { PcmProblem } {
+    let info = media_file(facts.path) ?? fail PcmProblem.Changed
+    if media_identity(info) != facts.file { fail PcmProblem.Changed }
+}
+
+/// Runs one piece of work on a prepared file, which takes one at a time.
+priv fn use_pcm<T>(state: std.sync.Mutex<PcmState>, owner: str, id: str, work: (mut PcmFacts) -> Result<T, PcmProblem>) -> T
+    needs { std.sys.Fs, std.sys.Clock } fails { PcmProblem } {
+    let now = std.sys.Clock.now()
+    let taken: Result<PcmFacts, PcmProblem> = std.sync.Mutex.with(state, { mut kept =>
+        if kept.closed { return .Err(.Closed) }
+        expire_pcm(mut kept, now)
+        let at = pcm_index(kept, id) ?? return .Err(.Missing)
+        if kept.items[at].owner != owner { return .Err(.Missing) }
+        if kept.items[at].busy || kept.decoding >= PCM_DECODERS { return .Err(.Busy) }
+        kept.items[at].busy = true
+        kept.decoding += 1
+        .Ok(kept.items[at].facts.clone())
+    })
+    let facts = taken?
+    let result: Result<T, PcmProblem> = try {
+        check_unchanged(facts)?
+        let done = work(mut facts)?
+        check_unchanged(facts)?
+        move done
+    }
+    let ended = std.sys.Clock.now()
+    let failed: Option<PcmProblem> = if result is .Err(problem) { .Some(problem) } else { .None }
+    std.sync.Mutex.with(state, { mut kept => {
+        kept.decoding -= 1
+        if failed is .Some(.Changed) || failed is .Some(.Timeline) { remove_pcm(mut kept, id) }
+        if pcm_index(kept, id) is .Some(at) {
+            kept.items[at].busy = false
+            kept.items[at].used_ns = ended
+            kept.items[at].facts = facts.clone()
+        }
+    } })
+    (move result)?
+}
+
+priv fn read_window(state: std.sync.Mutex<PcmState>, id: str, mut facts: PcmFacts, start: i64, count: i64) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { PcmProblem } {
+    let data = std.bytes.Bytes.with_capacity(count.to_u64() * PCM_FRAME_BYTES)
+    let step = PCM_PAGE_SECONDS * facts.rate
+    let cursor = start
+    loop {
+        let end = std.num.min(start + count, facts.length ?? std.i64.MAX)
+        if cursor >= end { break }
+        let page_start = cursor / step * step
+        let page = read_page(state, id, mut facts, page_start)?
+        let limit = std.num.min(end, facts.length ?? std.i64.MAX)
+        if cursor >= limit { break }
+        let page_end = page_start + (page.len() / PCM_FRAME_BYTES).to_i64()
+        if page_end <= cursor { fail PcmProblem.Timeline }
+        let until = std.num.min(limit, page_end)
+        data.push_bytes(page.view_of()[(cursor - page_start).to_u64() * PCM_FRAME_BYTES..(until - page_start).to_u64() * PCM_FRAME_BYTES])
+        cursor = until
+    }
+    move data
+}
+
+priv fn read_page(state: std.sync.Mutex<PcmState>, id: str, mut facts: PcmFacts, start: i64) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { PcmProblem } {
+    let kept_page = std.sync.Mutex.with(state, { mut kept =>
+        kept.clock += 1
+        let clock = kept.clock
+        let at = pcm_index(kept, id) ?? return Option<std.bytes.Bytes>.None
+        for index in 0..kept.items[at].pages.len() {
+            if kept.items[at].pages[index].start == start {
+                kept.items[at].pages[index].used = clock
+                return .Some(kept.items[at].pages[index].data.clone())
+            }
+        }
+        .None
+    })
+    if kept_page is .Some(data) { return move data }
+    let (data, end) = decode_page(facts.path, facts.rate, start, || pcm_stopped(state, id))?
+    if end is .Some(frames) { establish_end(mut facts, frames)? }
+    if data.len() > 0 { facts.proven = std.num.max(facts.proven, start + (data.len() / PCM_FRAME_BYTES).to_i64()) }
+    let stored = std.sync.Mutex.with(state, { mut kept =>
+        let at = pcm_index(kept, id) ?? return false
+        while kept.cached + data.len() > PCM_CACHE_BYTES { if !evict_page(mut kept) { break } }
+        kept.clock += 1
+        kept.cached += data.len()
+        kept.items[at].pages.push(PcmPage { start, data: data.clone(), used: kept.clock })
+        true
+    })
+    if !stored { fail PcmProblem.Cancelled }
+    move data
+}
+
+/// Forgets the page that was read longest ago.
+priv fn evict_page(mut kept: PcmState) -> bool {
+    let oldest = std.u64.MAX
+    let place: Option<(u64, u64)> = .None
+    for at in 0..kept.items.len() {
+        for index in 0..kept.items[at].pages.len() {
+            if kept.items[at].pages[index].used < oldest {
+                oldest = kept.items[at].pages[index].used
+                place = .Some((at, index))
+            }
+        }
+    }
+    let .Some((at, index)) = place else { return false }
+    if kept.items[at].pages.try_remove(index) is .Some(page) { kept.cached -= page.data.len() }
+    true
+}

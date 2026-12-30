@@ -111,25 +111,6 @@ priv fn read_playlist_analysis(library: str, playlist: i64) -> str
     "[${std.text.join(items, ",")}]"
 }
 
-/// Whether an `If-None-Match` or `If-Match` header names a content tag.
-priv fn names_tag(header: str, tag: str, weak: bool) -> bool {
-    for part in header.split(",") {
-        let named = part.trim()
-        if named == "*" || named == tag || weak && named == "W/$tag" { return true }
-    }
-    false
-}
-
-/// An answer that a browser may keep but must check again before each use.
-priv fn revalidated_response(req: http.Request, body: str) -> http.Response {
-    let tag = "\"${sha256_hex(body)}\""
-    let changed = if req.header("If-Match") is .Some(header) { !names_tag(header, tag, false) } else { false }
-    let kept = if req.header("If-None-Match") is .Some(header) { names_tag(header, tag, true) } else { false }
-    let response = if changed { http.Response.empty(412).with_content_type("application/json") } else if kept { http.Response.empty(304) }
-        else { http.Response.text(200, body.clone()).with_content_type("application/json") }
-    response.with_header("Cache-Control", "private, no-cache").with_header("ETag", tag)
-}
-
 priv fn overviews_response(req: http.Request, library: str) -> http.Response
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let ids = Vec<i64>.new()
@@ -144,7 +125,7 @@ priv fn overviews_response(req: http.Request, library: str) -> http.Response
     }
     if selection_problem(ids, []) is .Some(message) { return api_error(400, "invalid_ids", message) }
     match api_read(library, .Overviews { ids: move ids }, unreadable_library(), READ_FAILED) {
-        .Ok(body) => revalidated_response(req, body),
+        .Ok(body) => revalidated_response(req, "application/json", std.bytes.of_str(body)[..]),
         .Err(refusal) => move refusal,
     }
 }

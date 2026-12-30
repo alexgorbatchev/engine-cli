@@ -1,0 +1,115 @@
+namespace engine_cli
+
+priv const WAVEFORM_RATE: i64 = 44100
+/// 105 blocks a second.
+priv const WAVEFORM_BLOCK_FRAMES: u64 = 420
+/// Changes when the same file would measure differently.
+priv const WAVEFORM_REVISION: u64 = 1
+
+@derive(Copy)
+priv struct WaveformBand {
+    b0: f32, a1: f32, a2: f32
+    x1: f32 = 0.0
+    x2: f32 = 0.0
+    y1: f32 = 0.0
+    y2: f32 = 0.0
+    power: f32 = 0.0
+}
+
+/// Measures the level of each block in three bands in single precision, as
+/// Engine DJ's own waveform does.
+priv struct Waveform {
+    low: WaveformBand
+    mid: WaveformBand
+    high: WaveformBand
+    frames: u64 = 0
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    levels: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn waveform_band(centre: f32, octaves: f32) -> WaveformBand {
+    let turn: f32 = 6.2831855
+    let half_ln2: f32 = 0.3465736
+    let rate: f32 = 44100.0
+    let omega: f32 = centre * turn / rate
+    let sine: f32 = std.f64.sin(omega.to_f64()).to_f32()
+    let cosine: f32 = std.f64.cos(omega.to_f64()).to_f32()
+    let width: f32 = octaves * half_ln2 * omega / sine
+    let alpha: f32 = std.f64.sinh(width.to_f64()).to_f32() * sine
+    let a0: f32 = alpha + 1.0
+    WaveformBand { b0: alpha / a0, a1: cosine * -2.0 / a0, a2: (1.0 - alpha) / a0 }
+}
+
+priv fn new_waveform() -> Waveform {
+    Waveform { low: waveform_band(65.0, 3.0), mid: waveform_band(519.8, 3.0), high: waveform_band(5881.29, 2.0) }
+}
+
+priv fn filter_band(mut band: WaveformBand, sample: f32) {
+    let y: f32 = band.b0 * (sample - band.x2) - band.a1 * band.y1 - band.a2 * band.y2
+    band.x2 = band.x1
+    band.x1 = sample
+    band.y2 = band.y1
+    band.y1 = y
+    band.power += y * y
+}
+
+priv fn take_level(mut band: WaveformBand) -> f32 {
+    let gain: f32 = 1.0 / 1680.0
+    let level: f32 = std.f64.sqrt((band.power * gain).to_f64()).to_f32()
+    band.power = 0.0
+    level
+}
+
+priv fn finish_block(mut waveform: Waveform) {
+    let low = take_level(mut waveform.low)
+    let mid = take_level(mut waveform.mid)
+    let high = take_level(mut waveform.high)
+    // Engine drops a block when any band passes full scale. An invalid number fails the same comparison.
+    let kept = low <= 1.0 && mid <= 1.0 && high <= 1.0
+    for level in [low, mid, high] { waveform.levels.push_u32_le(if kept { level.to_bits() } else { 0 }) }
+}
+
+priv fn feed_frames(mut waveform: Waveform, data: [u8]) {
+    for index in 0..data.len() / PCM_FRAME_BYTES {
+        let at = index * PCM_FRAME_BYTES
+        let mono: f32 = std.f32.from_bits(std.bytes.load_u32_le(data, at)) + std.f32.from_bits(std.bytes.load_u32_le(data, at + 4))
+        filter_band(mut waveform.low, mono)
+        filter_band(mut waveform.mid, mono)
+        filter_band(mut waveform.high, mono)
+        waveform.frames += 1
+        if waveform.frames % WAVEFORM_BLOCK_FRAMES == 0 { finish_block(mut waveform) }
+    }
+}
+
+/// Takes interleaved float stereo, which a pipe can cut anywhere.
+priv fn feed_waveform(mut waveform: Waveform, data: [u8]) {
+    let at: u64 = 0
+    if waveform.rest.len() > 0 {
+        at = std.num.min(PCM_FRAME_BYTES - waveform.rest.len(), data.len())
+        waveform.rest.push_bytes(data[0..at])
+        if waveform.rest.len() < PCM_FRAME_BYTES { return }
+        let frame = waveform.rest.view_of().to_vec()
+        waveform.rest.clear()
+        feed_frames(mut waveform, frame[..])
+    }
+    let whole = at + (data.len() - at) / PCM_FRAME_BYTES * PCM_FRAME_BYTES
+    feed_frames(mut waveform, data[at..whole])
+    waveform.rest.push_bytes(data[whole..data.len()])
+}
+
+/// Decodes a whole file once. A damaged part costs its own blocks only.
+priv fn measure_waveform(path: str, stopped: || -> bool) -> Waveform needs { std.sys.Process } fails { PcmProblem } {
+    let waveform = new_waveform()
+    let output: Vec<str> = ["-af", resample_filter(WAVEFORM_RATE, 0), "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"]
+    run_decoder(path, decoder_arguments(0, false), output, stopped, |part| {
+        feed_waveform(mut waveform, part)
+        true
+    })?
+    if waveform.rest.len() > 0 { fail PcmProblem.Decode }
+    move waveform
+}
+
+priv fn waveform_etag(file: MediaIdentity) -> str {
+    let sum = sha256_hex("$WAVEFORM_REVISION:${file.length}:${file.modified_ns}")
+    "\"${sum[0..32]}\""
+}

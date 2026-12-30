@@ -57,9 +57,3 @@ test "overviews and analysis states tell what is saved for each track" {
         assert observe_api_read(root, .CollectionAnalysis)?.starts_with("[${std.text.replace(first, "\"grid\":true", "\"grid\":false")},")
     }
 }
-
-test "a content tag matches as a list, a wildcard or a weak tag" {
-    for (header, strong, weak) in [("\"a\"", true, true), ("\"b\", \"a\"", true, true), ("*", true, true), ("W/\"a\"", false, true), ("\"b\"", false, false), ("", false, false)] {
-        assert names_tag(header, "\"a\"", false) == strong && names_tag(header, "\"a\"", true) == weak
-    }
-}

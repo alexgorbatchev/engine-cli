@@ -182,6 +182,11 @@ The global `--lib-dir` and `--no-backup` options apply to the server's default l
 | `GET /v1/tracks/{id}/performance`, `GET /v1/tracks/{id}/beatgrid` | Reads saved cues and loops, or the saved beat grid and its lock. |
 | `GET /v1/tracks/revision` | Changes with every commit to the collection. |
 | `GET /v1/tracks/overviews?ids=` | Reads the overview waveforms that Engine stored for up to 500 tracks, in request order. A track without one has an `error_code`. Browsers may keep the answer and check it with its `ETag`. |
+| `GET /v1/tracks/{id}/audio` | Sends the original audio file, with `HEAD`, one byte range and `Last-Modified` conditions. |
+| `GET /v1/tracks/{id}/artwork?size=full` | Sends the saved artwork. Without `size=full` it prefers the small image in the database to the cached file. |
+| `GET /v1/tracks/{id}/waveform` | Measures the low, mid and high levels of the audio, as single-precision values for 105 blocks a second. |
+| `POST /v1/tracks/{id}/pcm`, `GET /v1/pcm/{id}`, `GET /v1/pcm/{id}/windows?start_frame=&frame_count=`, `DELETE /v1/pcm/{id}` | Prepares audio as stereo samples at 44100 or 48000 Hz (`format` is `f32le` or `s16le`), reads up to 96000 frames at once and releases it. |
+| `GET /v1/staging/{id}/audio`, `GET /v1/staging/{id}/artwork`, `POST /v1/staging/{id}/pcm` | The same for a staged item. |
 | `GET /v1/sessions?q=&track=`, `GET /v1/sessions/{id}` | Searches played sessions or reads one with its tracks. |
 | `GET /v1/staging` | Lists staged items outside the incoming queue. |
 
@@ -202,11 +207,13 @@ Operations take the parameter names that the target revision documents. Review o
 
 `track.analysis.status` and `playlist.analysis.status` tell for each track whether a BPM, a key and a usable beat grid are saved, and whether the grid is locked. An unreadable grid counts as missing. A playlist lists its tracks in playlist order and leaves out members that name no track of the library.
 
+PCM and waveform routes need FFmpeg on PATH and answer 503 without it. The server prepares up to 8 files and runs 2 decoders for them at a time. It forgets a prepared file when the file changes or after 2 minutes without a read. Up to 2 waveforms are measured at once, the newest request first. When more than 8 wait, the oldest is refused as busy.
+
 Collection writes run one at a time across all open libraries, in the order they arrive. Reads that arrive after a waiting write run after it.
 
 Differences from the target revision:
 
-- The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
+- The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` omits `track_upload` because track uploads are unavailable.
 - Some commands have no operation yet. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `track.duplicate.inspect` and the acquisition and tag inspection commands are not offered yet.
 - These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
@@ -219,6 +226,8 @@ Differences from the target revision:
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved.
 - A failed job has no `result`, except `track.analyze`, which lists the tracks it wrote before it failed or was cancelled.
 - `track.analyze` and `library.verify` report the progress of each track or playlist. Other jobs report only `queued`, `phase_start` and their final event. No job reports the steps of its safety copy.
+- A request for several byte ranges gets the whole file, and `bytes=-0` gets 416. A range over 4 MiB and a file over 256 MiB are sent without `Content-Length`. Media types come from a fixed list instead of the system's.
+- A waveform or a PCM page that a client stops waiting for is still finished. The target revision measures one waveform at a time, in the order of the requests. `HEAD` on a waveform reports a length of zero.
 - At most 16 jobs run at the same time. Others wait in the queue.
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
 - `quality` in track records is always null because this build has no quality cache.

@@ -2,23 +2,32 @@ namespace engine_cli
 
 /// Blocking routes: file, database and process work runs here, off the reactor.
 priv layer ApiWork: http.WorkerHandler
-    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NativeDiscovery, std.os.Libc, NativeProcesses } {
+    needs { ApiState, PcmAudio, MediaStreams, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NativeDiscovery, std.os.Libc, NativeProcesses } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let response = match api_target(req, meta.route_id) {
-            .Err(refusal) => move refusal,
-            .Ok(target) => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(ApiState.config().environment)), std.sys.Signals.Test, JobSignals(.Some("")) } { answer_blocking(req, target) },
+        match api_target(req, meta.route_id) {
+            .Err(refusal) => .Reply(finish_response(req, refusal)),
+            .Ok(target) => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(ApiState.config().environment)), std.sys.Signals.Test, JobSignals(.Some("")) } {
+                match target.route {
+                    ROUTE_TRACK_AUDIO | ROUTE_STAGED_AUDIO => audio_outcome(req, target, meta.request_id),
+                    _ => .Reply(finish_response(req, answer_blocking(req, target))),
+                }
+            },
         }
-        .Reply(finish_response(req, response))
     }
 }
 
 priv fn answer_blocking(req: http.Request, target: ApiTarget) -> http.Response
-    needs { Store, ApiState, DesktopProbe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, NativeDiscovery } {
+    needs { Store, ApiState, PcmAudio, DesktopProbe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, NativeDiscovery } {
     match target.route {
         ROUTE_SYSTEM_CHECK => system_check_response(req),
         ROUTE_REQUESTS => capability_response(),
         ROUTE_REQUEST_SUBMIT => keyed_submission(req, target),
         ROUTE_REQUEST_CLOSE => close_response(req, target),
+        ROUTE_TRACK_PCM | ROUTE_STAGED_PCM => prepare_pcm_response(req, target),
+        ROUTE_PCM => pcm_facts_response(req, target),
+        ROUTE_PCM_WINDOW => pcm_window_response(req, target),
+        ROUTE_PCM_RELEASE => pcm_release_response(req, target),
+        ROUTE_TRACK_WAVEFORM => waveform_response(req, target),
         _ => {
             // Collection reads wait for active collection writes.
             if !ApiState.begin_read() {
@@ -46,6 +55,8 @@ priv fn answer_read(req: http.Request, target: ApiTarget) -> http.Response
         ROUTE_SESSIONS => sessions_response(req, target.library.path),
         ROUTE_SESSION => session_response(req, target),
         ROUTE_STAGING => staging_response(target.library.path),
+        ROUTE_TRACK_ARTWORK => artwork_response(req, target),
+        ROUTE_STAGED_ARTWORK => staged_artwork_response(req, target),
         _ => unmatched_response(req),
     }
 }
@@ -120,7 +131,8 @@ priv fn serve_api(options: ApiOptions)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
     let pool = try {
-        http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512 }, workers: API_REQUEST_TASKS })?
+        http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512 }, workers: API_REQUEST_TASKS,
+            max_response_bytes: WHOLE_MEDIA_BYTES + 65536 })?
     } catch { http.WorkerLimitExceeded { .. } => fail OperationError { message: "this computer allows too few threads for the HTTP API" } }
     defer pool.release()
     let bound = try {
@@ -131,7 +143,7 @@ priv fn serve_api(options: ApiOptions)
     } catch { std.sys.IoError { kind, .. } => fail OperationError { message: "starting HTTP API: listen tcp 127.0.0.1:${options.port}: ${kind.message()}" } }
     let (server, handle) = move bound
     defer handle.release()
-    provide { LiveApiState(options.config, handle), KeptAnalysisReviews, http.SseHub.None } {
+    provide { LiveApiState(options.config, handle), KeptAnalysisReviews, LivePcmAudio, KeptMediaStreams, http.SseHub.None } {
         let opened: Result<(), OperationError> = provide { LiveStore(sqlite_in(options.config.environment)) } {
             try open_startup_libraries(options.config.library, options.libraries)
         }
@@ -153,6 +165,7 @@ priv fn serve_api(options: ApiOptions)
                     healthy = served.is_some()
                 }
                 ApiState.close(api_now())
+                PcmAudio.close()
                 pool.close()
                 std.tasks.Task.join_ok(move requests)
                 for task in move jobs { std.tasks.Task.join_ok(move task) }

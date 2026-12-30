@@ -1,0 +1,177 @@
+namespace engine_cli
+
+priv const PCM_FRAME_BYTES: u64 = 8
+priv const PCM_PAGE_SECONDS: i64 = 2
+priv const PCM_PROBE_SECONDS: i64 = 6
+priv const PCM_PROBE_PACKETS: u64 = 256
+priv const PCM_PROBE_BYTES: u64 = 65536
+priv const PCM_POLL_NS: u64 = 25_000_000
+
+@derive(Copy, std.Eq, std.Show)
+priv enum PcmProblem { Invalid, Missing, Changed, Busy, Closed, Cancelled, Unavailable, Timeline, ExtentUnknown, Decode }
+
+/// FFmpeg arguments that read the audio on standard input. A start past zero
+/// seeks early enough to warm up the decoder and the resampler.
+priv fn decoder_arguments(aligned: i64, strict: bool) -> Vec<str> {
+    let args: Vec<str> = ["-hide_banner", "-v", "error", "-nostdin", "-threads", "1"]
+    if strict { args.push("-xerror") }
+    for text in ["-copyts", "-start_at_zero"] { args.push(text.clone()) }
+    // Even a seek to zero changes how AAC priming is skipped, so the start opens without one.
+    if aligned > 0 { for text in ["-ss", "${aligned - 1}", "-noaccurate_seek"] { args.push(text.clone()) } }
+    if std.os.target() is .Windows { for text in ["-protocol_whitelist", "file", "-i"] { args.push(text.clone()) } }
+    else { for text in ["-protocol_whitelist", "fd", "-blocksize", "65536", "-i"] { args.push(text.clone()) } }
+    move args
+}
+
+priv fn resample_filter(rate: i64, aligned: i64) -> str {
+    let filter = "aresample=$rate:resampler=swr:filter_size=32:phase_shift=10:linear_interp=1:exact_rational=1:dither_method=none:out_sample_fmt=flt:out_chlayout=stereo"
+    if aligned > 0 { "atrim=start=$aligned,$filter" } else { filter }
+}
+
+/// Runs FFmpeg on one file and hands on its output until it ends, `feed` or `stopped` says so.
+priv fn run_decoder(path: str, input: Vec<str>, output: Vec<str>, stopped: || -> bool, feed: |[u8]| -> bool)
+    needs { std.sys.Process } fails { PcmProblem } {
+    let windows = std.os.target() is .Windows
+    let program = "ffmpeg"
+    let args = input.clone()
+    args.push(if windows { "file:$path" } else { "fd:" })
+    for text in ["-map", "0:a:0", "-vn", "-sn", "-dn"] { args.push(text.clone()) }
+    for text in output { args.push(text.clone()) }
+    if !windows {
+        // The shell only connects the file and is then replaced by FFmpeg, which
+        // cannot open any other file or address.
+        let through: Vec<str> = ["-c", "exec ffmpeg \"$$@\" <\"$$0\"", path.clone()]
+        for text in args { through.push(text.clone()) }
+        args = move through
+        program = "/bin/sh"
+    }
+    let command = std.sys.command(program)
+    command.args = move args
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    options.own_group = true
+    let child = try { std.sys.spawn_io(command, options)? } catch { std.sys.IoError { .. } => fail PcmProblem.Unavailable }
+    defer std.sys.IoChild.abort(move child)
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        if stopped() { fail PcmProblem.Cancelled }
+        chunk.clear()
+        let ended = try { child.read_stdout_within(mut chunk, PCM_POLL_NS)? == 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => fail PcmProblem.Decode,
+        }
+        if ended { break }
+        if !feed(chunk.view_of()) { fail PcmProblem.Timeline }
+    }
+    let status = loop {
+        if stopped() { fail PcmProblem.Cancelled }
+        let found = try { child.wait_within(PCM_POLL_NS)? } catch { std.sys.IoError { .. } => fail PcmProblem.Decode }
+        if found is .Some(exit) { break exit }
+    }
+    match status {
+        .Code { code: 0 } => (),
+        .Code { code: 126 } | .Code { code: 127 } if !windows => fail PcmProblem.Unavailable,
+        _ => fail PcmProblem.Decode,
+    }
+}
+
+priv fn decoder_output(path: str, input: Vec<str>, output: Vec<str>, limit: u64, stopped: || -> bool) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { PcmProblem } {
+    let data = std.bytes.Bytes.new()
+    run_decoder(path, input, output, stopped, |part| {
+        data.push_bytes(part)
+        data.len() <= limit
+    })?
+    move data
+}
+
+/// What a bounded look at the audio from one point shows: where it stops, and
+/// whether that is the end of the audio or only of the look.
+@derive(Copy, std.Eq, std.Show)
+priv struct PcmExtent { end: i64, packets: u64, is_end: bool }
+
+priv fn packet_frames(line: str, expected: i64) -> i64 fails { PcmProblem } {
+    let fields = line.split(",")
+    if fields.len() != 6 { fail PcmProblem.Timeline }
+    let values = Vec<i64>.new()
+    for index in 0..5 { values.push(try { std.text.parse_i64(fields[index].trim())? } catch { _ => fail PcmProblem.Timeline }) }
+    let frames = values[3]
+    if values[0] != 0 || values[1] != expected || values[2] != expected || frames <= 0 || frames > PCM_PROBE_SECONDS * 48000
+        || values[4] != frames * PCM_FRAME_BYTES.to_i64() { fail PcmProblem.Timeline }
+    let sum = fields[5].trim()
+    if !sum.starts_with("0x") || sum.len() < 3 || sum.len() > 10 { fail PcmProblem.Timeline }
+    for index in 2..sum.len() { if std.enc.hex_nibble(sum.byte(index)).is_none() { fail PcmProblem.Timeline } }
+    frames
+}
+
+/// Reads FFmpeg's list of decoded packets. A gap or an overlap between them fails.
+priv fn parse_extent(text: str, rate: i64, start: i64) -> PcmExtent fails { PcmProblem } {
+    let headers = Map<str, str>.new()
+    let end = start
+    let packets = 0u64
+    for line in text.lines() {
+        if line.starts_with("#") {
+            let colon = line.find(":") ?? fail PcmProblem.Timeline
+            let key = line[0..colon].clone()
+            if headers.contains(key) { fail PcmProblem.Timeline }
+            headers.insert(move key, line[colon + 1..line.len()].trim().clone())
+        } else if !line.trim().is_empty() {
+            end += packet_frames(line, end)?
+            packets += 1
+            if packets > PCM_PROBE_PACKETS || end - start > PCM_PROBE_SECONDS * rate { fail PcmProblem.Timeline }
+        }
+    }
+    for (key, wanted) in [("#tb 0", "1/$rate"), ("#media_type 0", "audio"), ("#codec_id 0", "pcm_f32le"), ("#sample_rate 0", "$rate"), ("#channel_layout_name 0", "stereo")] {
+        if (headers.get_cloned(key) ?? "") != wanted { fail PcmProblem.Timeline }
+    }
+    PcmExtent { end, packets, is_end: packets > 0 && packets < PCM_PROBE_PACKETS && end - start < PCM_PROBE_SECONDS * rate }
+}
+
+priv fn pcm_encoding(rate: i64, filter: str) -> Vec<str> {
+    ["-af", filter.clone(), "-c:a", "pcm_f32le", "-enc_time_base:a", "1:$rate", "-avoid_negative_ts", "disabled"].to_vec()
+}
+
+priv fn probe_audio(path: str, rate: i64, aligned: i64, stopped: || -> bool) -> PcmExtent
+    needs { std.sys.Process } fails { PcmProblem } {
+    let output = pcm_encoding(rate, "${resample_filter(rate, aligned)},atrim=end_sample=${PCM_PROBE_SECONDS * rate}")
+    for text in ["-frames:a", "$PCM_PROBE_PACKETS", "-f", "framecrc", "pipe:1"] { output.push(text.clone()) }
+    let data = decoder_output(path, decoder_arguments(aligned, true), output, PCM_PROBE_BYTES, stopped)?
+    parse_extent(std.text.from_utf8_lossy(data.view_of()), rate, aligned * rate)?
+}
+
+/// One page of float samples from a multiple of the page length, and the end of
+/// the audio when the page reaches it.
+priv fn decode_page(path: str, rate: i64, start: i64, stopped: || -> bool) -> (std.bytes.Bytes, Option<i64>)
+    needs { std.sys.Process } fails { PcmProblem } {
+    let aligned = std.num.max(0i64, start / rate - PCM_PAGE_SECONDS)
+    let extent = probe_audio(path, rate, aligned, stopped)?
+    if extent.packets == 0 { fail PcmProblem.ExtentUnknown }
+    let known: Option<i64> = if extent.is_end { .Some(extent.end) } else { .None }
+    if start >= extent.end {
+        if !extent.is_end { fail PcmProblem.ExtentUnknown }
+        return (std.bytes.Bytes.new(), known)
+    }
+    let whole = start + PCM_PAGE_SECONDS * rate
+    let end = std.num.min(whole, extent.end)
+    if end < whole && !extent.is_end { fail PcmProblem.Timeline }
+    let first = start - aligned * rate
+    let output = pcm_encoding(rate, "${resample_filter(rate, aligned)},atrim=start_sample=$first:end_sample=${first + end - start}")
+    for text in ["-f", "f32le", "pipe:1"] { output.push(text.clone()) }
+    let size = (end - start).to_u64() * PCM_FRAME_BYTES
+    let data = decoder_output(path, decoder_arguments(aligned, true), output, size, stopped)?
+    if data.len() != size { fail PcmProblem.Timeline }
+    (move data, known)
+}
+
+/// Rounds float samples to sixteen bits. Samples past full scale clip.
+priv fn int16_samples(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2)
+    for index in 0..data.len() / 4 {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(data, index * 4)).to_f64()
+        let bounded = if sample.is_nan() { 0.0 } else { std.f64.clamp(sample, -1.0, 1.0) }
+        let value = std.f64.round_ties_even(bounded * 32767.0).to_i64()
+        out.push_u16_le((if value < 0 { value + 65536 } else { value }).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

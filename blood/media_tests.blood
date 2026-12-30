@@ -1,0 +1,160 @@
+namespace engine_cli
+
+priv fn content_status(text: str, facts: ContentFacts) -> (u16, str, u64, u64) fails { std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: localhost\r\n$text\r\n")
+    let scan: u64 = 0
+    let .Whole { req: wire } = http.next_request(rx.view_of(), mut scan, rx.len()) else { fail std.Malformed { at: 0 } }
+    let req = http.Request.from_wire(wire, move rx)
+    match answer_content(req, facts) {
+        .Empty(response) => (response.status, response.header("Content-Range") ?? "", 0, 0),
+        .Send { status, headers, start, end } => {
+            let range = ""
+            for (name, value) in headers { if name == "Content-Range" { range = value.clone() } }
+            (status, range, start, end)
+        },
+    }
+}
+
+test "ranges and conditions choose the part of a file to send" {
+    let modified = std.time.parse_rfc3339("2024-07-01T10:00:00Z")?
+    let facts = ContentFacts { content_type: "audio/mpeg", etag: "", modified: .Some(modified), length: 1000 }
+    let date = http.format_date(modified)
+    for (text, wanted) in [
+        ("", (200u16, "", 0u64, 1000u64)), ("Range: bytes=0-99\r\n", (206, "bytes 0-99/1000", 0, 100)),
+        ("Range: bytes=990-\r\n", (206, "bytes 990-999/1000", 990, 1000)), ("Range: bytes=-10\r\n", (206, "bytes 990-999/1000", 990, 1000)),
+        ("Range: bytes=990-5000\r\n", (206, "bytes 990-999/1000", 990, 1000)), ("Range: bytes=1000-\r\n", (416, "bytes */1000", 0, 0)),
+        ("Range: bytes=x\r\n", (416, "", 0, 0)), ("Range: bytes=0-1,5-6\r\n", (200, "", 0, 1000)),
+        ("Range: bytes=0-9\r\nIf-Range: $date\r\n", (206, "bytes 0-9/1000", 0, 10)), ("Range: bytes=0-9\r\nIf-Range: \"x\"\r\n", (200, "", 0, 1000)),
+        ("If-Modified-Since: $date\r\n", (304, "", 0, 0)), ("If-Match: \"x\"\r\n", (412, "", 0, 0)),
+    ] {
+        assert content_status(text, facts)? == wanted
+    }
+    let empty = ContentFacts { content_type: "audio/mpeg", etag: "", modified: .None, length: 0 }
+    assert content_status("Range: bytes=0-5\r\n", empty)? == (200, "", 0, 0)
+}
+
+test "a file is read in parts until it changes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-media")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("a.mp3")?
+        std.sys.write_text(path, "0123456789")?
+        let info = media_file(path) ?? fail std.NotFound {}
+        assert media_file(temp.path()).is_none() && media_file("$path.gone").is_none()
+        provide { KeptMediaStreams } {
+            MediaStreams.keep(7, MediaSlice { path: path.clone(), file: media_identity(info), at: 2, end: 9 })
+            let out = std.bytes.Bytes.new()
+            while MediaStreams.next(7, mut out) is .Some(.More) {}
+            assert out.to_str()? == "2345678"
+            MediaStreams.end(7)
+            assert MediaStreams.next(7, mut out).is_none()
+        }
+        let slice = MediaSlice { path: path.clone(), file: media_identity(info), at: 0, end: 10 }
+        std.sys.write_text(path, "0123456789 and more")?
+        let out = std.bytes.Bytes.new()
+        assert !read_media_slice(mut slice, 10, mut out)
+    }
+}
+
+test "media types follow the name and pictures their first bytes" {
+    for (name, kind) in [("a.MP3", "audio/mpeg"), ("a.flac", "audio/x-flac"), ("a.m4a", "audio/mp4"), ("a.txt", ""), ("a", "")] {
+        assert media_type("/music/$name").starts_with(kind) && media_type("/music/$name").is_empty() == kind.is_empty()
+    }
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]
+    let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0]
+    assert picture_type(png[..]) == "image/png" && picture_type(jpeg[..]) == "image/jpeg"
+    assert picture_type(std.bytes.of_str("RIFF....WEBPVP8 ")[..]) == "image/webp" && picture_type(std.bytes.of_str("<svg/>")[..]) == "" && picture_type([]) == ""
+}
+
+priv fn crc_list(rate: str, lines: str) -> str {
+    "#software: x\n#tb 0: 1/$rate\n#media_type 0: audio\n#codec_id 0: pcm_f32le\n#sample_rate 0: $rate\n#channel_layout_name 0: stereo\n$lines"
+}
+
+priv fn extent_of(text: str, start: i64) -> Option<PcmExtent> {
+    let found: Result<PcmExtent, PcmProblem> = try parse_extent(text, 48000, start)
+    found.ok()
+}
+
+test "a packet list tells where the audio ends" {
+    let first = "0, 0, 0, 1000, 8000, 0x1234abcd\n"
+    assert extent_of(crc_list("48000", "${first}0, 1000, 1000, 24, 192, 0x0\n"), 0) == .Some(PcmExtent { end: 1024, packets: 2, is_end: true })
+    assert extent_of(crc_list("48000", "0, 96000, 96000, 288000, 2304000, 0x1\n"), 96000) == .Some(PcmExtent { end: 384000, packets: 1, is_end: false })
+    assert extent_of(crc_list("48000", ""), 0) == .Some(PcmExtent { end: 0, packets: 0, is_end: false })
+    for text in [
+        crc_list("44100", first), crc_list("48000", "${first}0, 1001, 1001, 24, 192, 0x0\n"), crc_list("48000", "${first}0, 999, 999, 24, 192, 0x0\n"),
+        crc_list("48000", "0, 0, 0, 1000, 7999, 0x1\n"), crc_list("48000", "1, 0, 0, 1000, 8000, 0x1\n"), crc_list("48000", "0, 0, 0, 1000, 8000, zz\n"),
+        crc_list("48000", "0, 0, 0, 1000, 8000\n"), crc_list("48000", "#tb 0: 1/48000\n"), crc_list("48000", "${first}0, 1000, 1000, 288000, 2304000, 0x0\n"),
+    ] { assert extent_of(text, 0).is_none() }
+}
+
+priv fn floats(values: Vec<f32>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for value in values { out.push_u32_le(value.to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "samples round to sixteen bits and clip" {
+    let data = floats([0.0, 1.0, -1.0, 2.0, -2.0, 0.5, std.f32.from_bits(0x7fc00000)])
+    let wanted: Vec<u8> = [0, 0, 0xff, 0x7f, 0x01, 0x80, 0xff, 0x7f, 0x01, 0x80, 0x00, 0x40, 0, 0]
+    assert int16_samples(data[..]) == wanted
+}
+
+test "waveform levels do not depend on how the samples arrive" {
+    let samples = Vec<f32>.new()
+    for index in 0..1000 {
+        let value = std.f64.sin(index.to_f64() * 0.05).to_f32()
+        samples.push(value)
+        samples.push(value)
+    }
+    let data = floats(samples)
+    let whole = new_waveform()
+    feed_waveform(mut whole, data[..])
+    assert whole.frames == 1000 && whole.levels.len() == 2 * 12 && whole.rest.len() == 0
+    let parts = new_waveform()
+    let at: u64 = 0
+    while at < data.len() {
+        let next = std.num.min(at + 13, data.len())
+        feed_waveform(mut parts, data[at..next])
+        at = next
+    }
+    assert parts.levels.view_of().to_vec() == whole.levels.view_of().to_vec() && parts.frames == 1000
+    // A block past full scale counts as silence.
+    let loud = new_waveform()
+    for _ in 0..420 { feed_waveform(mut loud, floats([std.f32.from_bits(0x7fc00000), 1.0])[..]) }
+    assert loud.levels.view_of().to_vec() == Vec.filled(12, 0u8)
+}
+
+test "the newest waveform goes first and two run at once" {
+    let kept = PcmState { waiting: [1u64, 2, 3].to_vec() }
+    assert waveform_turn(mut kept, 1).is_none() && waveform_turn(mut kept, 2).is_none()
+    assert waveform_turn(mut kept, 3) == .Some(.None) && waveform_turn(mut kept, 1).is_none()
+    assert waveform_turn(mut kept, 2) == .Some(.None) && waveform_turn(mut kept, 1).is_none()
+    kept.measuring -= 1
+    assert waveform_turn(mut kept, 1) == .Some(.None)
+    assert waveform_turn(mut kept, 9) == .Some(.Some(.Busy))
+    kept.closed = true
+    assert waveform_turn(mut kept, 9) == .Some(.Some(.Closed))
+}
+
+priv fn page(start: i64, used: u64) -> PcmPage { PcmPage { start, data: std.bytes.Bytes.from_vec(Vec.filled(10, 0u8)), used } }
+
+test "the page that was read longest ago is forgotten first" {
+    let file = MediaIdentity { dev: 0, inode: 0, inode_hi: 0, length: 0, modified_ns: 0 }
+    let facts = PcmFacts { path: "a", file, rate: 48000, int16: true }
+    let kept = PcmState { cached: 30, items: [
+        PcmGeneration { id: "one", owner: "x", facts: facts.clone(), used_ns: 0, busy: false, pages: [page(0, 5), page(1, 2)] },
+        PcmGeneration { id: "two", owner: "x", facts: facts.clone(), used_ns: PCM_IDLE_NS, busy: false, pages: [page(0, 3)] },
+    ] }
+    assert evict_page(mut kept) && kept.cached == 20 && kept.items[0].pages.len() == 1
+    expire_pcm(mut kept, PCM_IDLE_NS)
+    assert kept.items.len() == 1 && kept.items[0].id == "two" && kept.cached == 10
+    assert evict_page(mut kept) && kept.cached == 0 && !evict_page(mut kept)
+}
+
+priv fn pcm_request_of(text: str) -> Option<(i64, bool)> { pcm_request(std.bytes.of_str(text)[..]) }
+
+test "preparing audio takes exactly a rate and a format" {
+    assert pcm_request_of("{\"sample_rate\":48000}") == .Some((48000, false)) && pcm_request_of("{\"sample_rate\":44100,\"format\":\"s16le\"}") == .Some((44100, true))
+    for text in ["", "null", "{}", "{\"sample_rate\":\"48000\"}", "{\"sample_rate\":48000,\"x\":1}", "{\"sample_rate\":48000} 1"] { assert pcm_request_of(text).is_none() }
+}
