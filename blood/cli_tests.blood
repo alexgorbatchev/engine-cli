@@ -1418,3 +1418,34 @@ test "library preferences preserve omitted values and reactivate entries without
         }
     }
 }
+
+test "history reads wait for SQLite publication and keep clean libraries unenrolled" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-history-read")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let request = HistoryRead.Sessions { id: 0 }
+        let empty = "{\"available\":false,\"sessions\":[]}"
+        assert read_with_history(root, request, true)? == empty
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli")?, 0o700)?
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli/history")?, 0o700)?
+        let lock_path = std.path.join(root, ".engine-cli/history/lock.db")
+        let command = std.sys.command(sqlite_program())
+        command.args = ["-noinit", "-batch", "-bail", "--", lock_path.clone()]
+        let publisher = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move publisher)
+        let start = std.bytes.of_str("BEGIN IMMEDIATE;\n.print held\n")
+        assert publisher.write_some(start[..])? == start.len()
+        let reply = std.bytes.Bytes.new()
+        let _ = publisher.read_stdout_within(mut reply, 2_000_000_000)?
+        assert std.bytes.Bytes.into_str_lossy(move reply).trim() == "held"
+        assert read_under_publication_lock(lock_path, root, request, true)?.is_none()
+
+        publisher.close_stdin()
+        assert publisher.wait_within(2_000_000_000)? is .Some(.Code { code: 0 })
+        assert read_with_history(root, request, true)? == empty
+    }
+}

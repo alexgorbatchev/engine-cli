@@ -304,10 +304,14 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     }
     if domain == "session" && action != "import" {
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
-        require_repair_clear(library)?
-        let result = session_read(library, id, json)?
-        require_repair_clear(library)?
-        return move result
+        return read_with_history(library, .Sessions { id }, json)?
+    }
+    if domain == "track" && action == "color" {
+        let leaf = cli.chosen(matches, command)
+        let as_json = enabled(matches, leaf, "json")
+        let request = if matches.spec.command_name(leaf) == "list" { HistoryRead.Colors }
+            else { HistoryRead.Color { track: value(matches, leaf, "track") } }
+        return read_with_history(library, request, as_json)?
     }
     let db = open_collection(library, false)?
     match (domain, action) {
@@ -352,16 +356,6 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
             let destination = if membership_action == "move" { playlist_selector(db, library, value(matches, leaf, "destination"))? } else { source }
             edit_playlist_tracks(db, library, membership_action, source, destination, cli.texts(matches, leaf, "tracks"),
                 no_backup, enabled(matches, leaf, "json"), mode)?
-        },
-        ("track", "color") => {
-            let leaf = cli.chosen(matches, command)
-            let color_action = matches.spec.command_name(leaf)
-            let as_json = enabled(matches, leaf, "json")
-            require_repair_clear(library)?
-            let result = if color_action == "list" { list_track_colors(db, library, as_json)? }
-                else { inspect_track_color(db, library, value(matches, leaf, "track"), as_json)? }
-            require_repair_clear(library)?
-            move result
         },
         ("track", "cue") => {
             let leaf = cli.chosen(matches, command)

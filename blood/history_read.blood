@@ -1,0 +1,99 @@
+namespace engine_cli
+
+priv enum HistoryRead {
+    Sessions { id: i64 },
+    Colors,
+    Color { track: str },
+}
+
+priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    match request {
+        .Sessions { id } => session_read(library, id, json)?,
+        .Colors => list_track_colors(open_collection(library, false)?, library, json)?,
+        .Color { track } => inspect_track_color(open_collection(library, false)?, library, track, json)?,
+    }
+}
+
+priv fn enrolled_history(library: str) -> Option<str>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    require_repair_clear(library)?
+    let .Some(directory) = storage(library, "history", false)? else { return .None }
+    let entries = std.sys.Fs.list_lossless(directory)?
+    if entries.entries.is_empty() && entries.invalid.is_empty() { .None } else { .Some(directory) }
+}
+
+priv fn read_with_history(library: str, request: HistoryRead, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let directory = enrolled_history(library)?
+    if directory.is_none() {
+        // The first publisher creates history before changing any targets.
+        // Repeat the observation under its lock if it enrolled during this read.
+        let observed = try { Option<str>.Some(observe_history(library, request, json)?) } catch {
+            error => {
+                directory = enrolled_history(library)?
+                if directory.is_none() { fail error }
+                .None
+            },
+        }
+        if observed is .Some(output) {
+            directory = enrolled_history(library)?
+            if directory.is_none() { return output }
+        }
+    }
+    let .Some(history) = directory else {
+        fail OperationError { message: "Engine publication history disappeared during the read." }
+    }
+    let path = std.path.join(history, "lock.db")
+    if stat_if_present(path)? is .Some(info) && info.kind != .File {
+        fail OperationError { message: "Expected a regular Engine publication lock." }
+    }
+    loop {
+        if read_under_publication_lock(path, library, request, json)? is .Some(output) {
+            return output
+        }
+    }
+}
+
+priv fn read_under_publication_lock(path: str, library: str, request: HistoryRead, json: bool) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let sql = std.sys.command(sqlite_program())
+    sql.args = ["-noinit", "-batch", "-bail", "-nofollow", "-cmd", ".timeout 250", "--", path.clone()]
+    let options = std.sys.SpawnOptions.piped()
+    let child = std.sys.spawn_io(sql, options)?
+    defer std.sys.IoChild.abort(move child)
+    // SQLite flushes the acknowledgment after BEGIN succeeds. Keep stdin open
+    // until the read is finished so the child keeps its transaction alive.
+    let handshake = std.bytes.of_str("BEGIN IMMEDIATE;\n.print ready\n")
+    if child.write_some(handshake[..])? != handshake.len() {
+        fail OperationError { message: "Could not request the Engine publication lock." }
+    }
+    let ready = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns().saturating_add(2_000_000_000)
+    while ready.len() < 6 {
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 || child.read_stdout_within(mut ready, remaining)? == 0 { break }
+    }
+    if std.bytes.Bytes.into_str_lossy(move ready).trim() != "ready" {
+        // Retry busy locks like the released CLI. A short SQLite timeout also
+        // bounds the life of an acquisition attempt if the caller exits.
+        let diagnostic = std.bytes.Bytes.new()
+        let _ = child.read_stderr_within(mut diagnostic, 250_000_000)?
+        let error = std.bytes.Bytes.into_str_lossy(move diagnostic)
+        if child.wait_within(250_000_000)? is .Some(.Code { code: 1 })
+            && (error.trim().ends_with(": database is locked") || error.trim().ends_with(": database is locked (5)")) {
+            return .None
+        }
+        fail OperationError { message: "Could not acquire the Engine publication lock." }
+    }
+    require_repair_clear(library)?
+    let result = observe_history(library, request, json)?
+    child.close_stdin()
+    if !(child.wait_within(1_000_000_000)? is .Some(.Code { code: 0 })) {
+        fail OperationError { message: "Could not release the Engine publication lock." }
+    }
+    .Some(move result)
+}
