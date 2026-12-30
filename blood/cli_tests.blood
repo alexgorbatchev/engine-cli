@@ -1,5 +1,35 @@
 namespace engine_cli
 
+test "discovery checks header bytes without opening the collection and remembers the result" {
+    provide { std.sys.Host, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-discover")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let library = temp.join("Drive/Engine Library")?
+        let directory = std.path.join(library, "Database2")
+        create_state_directory(directory)?
+        let database = std.path.join(directory, "m.db")
+        let header = "SQLite format 3\0"
+        std.sys.write_text(database, header)?
+        let state = temp.join("state/state.db")?
+        let report = std.json.decode<DiscoveryReport>(
+            discovery_command([root.clone(), temp.join("Drive")?, library.clone()].to_vec(), state, .Agent, true)?)?
+        assert report.libraries.len() == 1 && report.warnings.is_empty()
+        assert report.libraries[0].path == std.sys.Fs.resolve(library)? && report.libraries[0].registration == "unregistered"
+        assert std.sys.Fs.exists(state)?
+        assert std.sys.Fs.read_text(database)? == header
+        assert !std.sys.Fs.exists("$database-wal")? && !std.sys.Fs.exists("$database-shm")?
+
+        std.sys.write_text(database, "not a database")?
+        let missing_state = temp.join("missing/state.db")?
+        let invalid = std.json.decode<DiscoveryReport>(
+            discovery_command([library.clone()].to_vec(), missing_state, .Agent, true)?)?
+        assert invalid.libraries.is_empty() && invalid.warnings.len() == 1
+        assert invalid.warnings[0].message == "database does not have a SQLite header"
+        assert !std.sys.Fs.exists(missing_state)?
+    }
+}
+
 test "entity listing preserves saved lineage and rejects missing or foreign registration" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-references")?

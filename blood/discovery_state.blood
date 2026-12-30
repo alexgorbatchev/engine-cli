@@ -1,0 +1,91 @@
+namespace engine_cli
+
+priv fn discovery_state_path(selected: str) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if !selected.is_empty() { return discovery_absolute(selected)? }
+    let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if std.path.OsPath.from_str(root).is_absolute_in(std.path.host_flavor()) {
+        return std.path.join(root, "engine-cli/state.db")
+    }
+    let .Some(home) = std.sys.home_dir() else {
+        fail OperationError { message: "Select a state database with --state-db when the home directory is unavailable" }
+    }
+    discovery_absolute(std.path.join(home, ".local/state/engine-cli/state.db"))?
+}
+
+priv fn create_state_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if discovery_stat(path)?.kind != .Dir { fail std.sys.io(.NotDir, path) }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound => fail std.sys.io(.NotFound, path) }
+            if parent == path { fail std.sys.io(.NotFound, path) }
+            create_state_directory(parent)?
+            try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => {
+                    if discovery_stat(path)?.kind != .Dir { fail std.sys.io(.NotDir, path) }
+                },
+                error => fail error,
+            }
+        },
+        error => fail error,
+    }
+}
+
+priv fn remember_discovered_libraries(selected: str, libraries: Vec<DiscoveredLibrary>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let path = discovery_state_path(selected)?
+    let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound =>
+        fail OperationError { message: "State database requires a file path" }
+    }
+    create_state_directory(parent)?
+    if stat_if_present(path)?.is_none() {
+        try {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+            std.sys.Fs.close_quiet(move file)
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                if stat_if_present(path)?.is_none() { fail std.sys.io(.NotFound, path) }
+            },
+            error => fail error,
+        }
+    }
+    if stat_if_present(path)? is .Some(info) {
+        if info.kind != .File || info.nlink > 1 {
+            fail OperationError { message: "Expected a regular state database at $path" }
+        }
+    }
+    let statements = Vec<str>.new()
+    statements.push("BEGIN IMMEDIATE;
+        CREATE TEMP TABLE check_state(valid INTEGER CONSTRAINT supported_engine_state CHECK(valid=1));
+        INSERT INTO check_state SELECT
+            (application_id = 0 AND user_version = 0 AND
+                NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'))
+            OR (application_id = 1162757971 AND user_version = 1)
+            FROM pragma_application_id, pragma_user_version;
+        CREATE TABLE IF NOT EXISTS libraries (
+            path TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)),
+            retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1))
+        ) STRICT;
+        PRAGMA application_id=1162757971;
+        PRAGMA user_version=1;")
+    for lib in libraries {
+        statements.push("INSERT INTO libraries(path) VALUES(${engine_library.sql_text(lib.path)})
+            ON CONFLICT(path) DO UPDATE SET retired=0;")
+    }
+    statements.push("COMMIT;")
+    let cmd = std.sys.command(sqlite_program())
+    cmd.args = ["-noinit", "-batch", "-bail", "-safe", "-nofollow",
+        "-cmd", ".timeout 5000", path, std.text.join(statements, "\n")].to_vec()
+    cmd.timeout_ns = 10000000000
+    let response = std.sys.run_bytes(cmd, 65536)?
+    if !(response.status is .Code { code: 0 }) {
+        let diagnostic = std.text.from_utf8_lossy(response.stderr[..]).trim()
+        if diagnostic.contains("CHECK constraint failed: supported_engine_state") {
+            fail OperationError { message: "not a supported Engine state database" }
+        }
+        fail OperationError { message: "Could not update the Engine state database: $diagnostic" }
+    }
+}

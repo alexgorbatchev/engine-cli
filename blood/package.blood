@@ -4,6 +4,11 @@ Package {
     toolchain: "0.0.26"
     entry: "engine_cli.main"
     caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio]
+    ffi: Ffi {
+        symbols: ["engine_discovery_locations"]
+        common: Link { c_sources: ["native/discovery.c"] }
+        windows: Link { libs: ["shell32", "ole32"] }
+    }
     deps: [
         Dep { name: "engine_library", source: .Git {
             url: "https://github.com/alexgorbatchev/engine-library-blood.git",

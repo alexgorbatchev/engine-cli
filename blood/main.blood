@@ -130,6 +130,10 @@ priv fn spec() -> cli.Spec {
         option(mut tree, update, field, "", "Set $field")
     }
     let library = cli.sub(mut tree, cli.ROOT_CMD, "library", "Check and recover collection data")
+    let discover = cli.sub(mut tree, library, "discover", "Find Engine DJ libraries on this computer and attached drives")
+    operands(mut tree, discover, "paths", "path", .Many)
+    option(mut tree, discover, "state-db", "", "Persistent known-library and sidebar preferences database")
+    flag(mut tree, discover, "json", "Print discovered libraries and warnings as JSON")
     let register = cli.sub(mut tree, library, "register", "Register a library for stable references and syncing")
     flag(mut tree, register, "new-copy", "Assign this copied library a separate instance identity")
     flag(mut tree, register, "json", "Return registration as JSON")
@@ -397,7 +401,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
             .Print { response } => response,
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
-                let result = run_live(matches, mode)?
+                let result = provide { NativeDiscovery } { run_live(matches, mode)? }
                 cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
             },
         }

@@ -1,0 +1,252 @@
+namespace engine_cli
+
+priv extern service NativeDiscovery {
+    fn locations(mut buffer: [u8]) -> i64 = "engine_discovery_locations"
+}
+
+priv struct DiscoveryRoot { path: str, name: str, source: str }
+
+@derive(std.Json)
+priv struct DiscoveredLibrary {
+    @std.Json(omit_empty)
+    id: Option<str>
+    registration: str
+    name: str
+    source: str
+    path: str
+    database: str
+}
+
+@derive(std.Json)
+priv struct DiscoveryWarning { path: str, message: str }
+
+@derive(std.Json)
+priv struct DiscoveryReport { libraries: Vec<DiscoveredLibrary>, warnings: Vec<DiscoveryWarning> }
+
+@derive(std.Json)
+priv struct DiscoveryIdentity { version: i64, id: str, engine_uuid: str, playlists: Option<Map<str, str>> }
+
+priv fn discovery_absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    if std.path.OsPath.from_str(path).is_absolute_in(flavor) { return std.path.normalize_in(flavor, path) }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, std.sys.Fs.resolve(".")?, path))
+}
+
+priv fn discovery_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn discovery_name(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let clean = if path.is_empty() { "." } else { std.path.normalize_in(flavor, path) }
+    std.path.file_name_in(flavor, clean) ?? clean
+}
+
+priv fn local_discovery_root(path: str) -> DiscoveryRoot {
+    DiscoveryRoot { path: path.clone(), name: "Local library", source: "local" }
+}
+
+priv fn default_discovery_roots(mut warnings: Vec<DiscoveryWarning>) -> Vec<DiscoveryRoot>
+    needs { NativeDiscovery, std.sys.Env } {
+    let roots = Vec<DiscoveryRoot>.new()
+    let platform = std.os.target()
+    let parts = Vec<str>.new()
+    if platform == .MacOs || platform == .Windows {
+        let buffer = [0u8; 524288].to_vec()
+        let size = NativeDiscovery.locations(mut buffer[..])
+        if size < 0 {
+            let kind = if platform == .MacOs { "mounted" } else { "attached" }
+            warnings.push(DiscoveryWarning { path: "", message: "listing $kind drives: could not read the local drive list" })
+        } else if size > 0 {
+            let text = std.text.from_utf8_lossy(buffer[..size.to_u64()])
+            for part in text.split("\0") { parts.push(part.clone()) }
+        }
+    }
+    if platform == .Windows && !parts.is_empty() {
+        let music = parts.get_cloned(0) ?? ""
+        if music.is_empty() {
+            warnings.push(DiscoveryWarning { path: "", message: "locating Music folder: could not read the Windows Music location" })
+        } else {
+            roots.push(local_discovery_root(music))
+        }
+    }
+    match std.sys.home_dir() {
+        .Some(home) => roots.push(local_discovery_root(std.path.join(home, "Music"))),
+        .None => warnings.push(DiscoveryWarning { path: "", message: "could not determine the home directory" }),
+    }
+    match platform {
+        .MacOs => {
+            for path in parts {
+                if path.is_empty() { continue }
+                let name = if path == "/" { "Local disk" } else { "Drive: ${discovery_name(path)}" }
+                roots.push(DiscoveryRoot { path: path.clone(), name, source: "drive" })
+            }
+        },
+        .Windows => {
+            let index = 1u64
+            while index + 1 < parts.len() {
+                let path = parts.get_cloned(index) ?? ""
+                let label = parts.get_cloned(index + 1) ?? ""
+                index += 2
+                if path.is_empty() { continue }
+                let drive = path[..2]
+                let name = if label.is_empty() { "Drive: $drive" } else { "Drive: $label ($drive)" }
+                roots.push(DiscoveryRoot { path, name, source: "drive" })
+            }
+        },
+        _ => warnings.push(DiscoveryWarning {
+            path: "", message: "automatic attached-drive discovery is available on macOS and Windows; provide search paths on this system",
+        }),
+    }
+    move roots
+}
+
+priv fn discovery_inspect(candidate: str) -> (str, std.sys.Stat)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let path = discovery_absolute(candidate)?
+    if discovery_stat(path)?.kind != .Dir {
+        fail OperationError { message: "search path is not a directory" }
+    }
+    let database = std.path.join(path, "Database2/m.db")
+    if discovery_stat(database)?.kind != .File {
+        fail OperationError { message: "database is not a regular file" }
+    }
+    let file = std.sys.Fs.open(database, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file)?
+    if info.kind != .File {
+        fail OperationError { message: "database is not a regular file" }
+    }
+    let header = std.bytes.Bytes.new()
+    while header.len() < 16 {
+        let count = std.sys.Fs.read_some_max(file, mut header, 16 - header.len())?
+        if count == 0 { break }
+    }
+    if header.view_of() != std.bytes.of_str("SQLite format 3\0").view_of() {
+        fail OperationError { message: "database does not have a SQLite header" }
+    }
+    (std.sys.Fs.resolve(path)?, info)
+}
+
+priv fn discovery_identity(path: str) -> Option<str>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if !real_directory(std.path.join(path, ".engine-cli"), false)? { return .None }
+    let identity = try { identity_source(identity_path(path))? } catch {
+        std.Malformed { .. } => fail OperationError { message: "reading library identity: invalid UTF-8" },
+        error => fail error,
+    }
+    let .Some(content) = move identity else { return .None }
+    let saved = try { std.json.decode<DiscoveryIdentity>(content)? } catch {
+        std.json.Bad { .. } => fail OperationError { message: "reading library identity: invalid JSON" },
+    }
+    if saved.version != 1 || saved.id.is_empty() || saved.engine_uuid.is_empty() || saved.playlists.is_none() {
+        fail OperationError { message: "unsupported or damaged library identity" }
+    }
+    .Some(saved.id)
+}
+
+priv fn discovery_report(paths: Vec<str>) -> DiscoveryReport
+    needs { NativeDiscovery, std.sys.Env, std.sys.Fs } fails { OperationError } {
+    let warnings = Vec<DiscoveryWarning>.new()
+    let roots = if paths.is_empty() { default_discovery_roots(mut warnings) } else {
+        let explicit = Vec<DiscoveryRoot>.new()
+        for path in paths {
+            if path.is_empty() { fail OperationError { message: "search path must not be empty" } }
+            explicit.push(DiscoveryRoot { path: path.clone(), name: "Folder: ${discovery_name(path)}", source: "folder" })
+        }
+        move explicit
+    }
+    let seen = Set<str>.new()
+    let files = Vec<std.sys.FileId>.new()
+    let identities = Map<str, u64>.new()
+    let libraries = Vec<DiscoveredLibrary>.new()
+    for root in roots {
+        for candidate in [root.path.clone(), std.path.join(root.path, "Engine Library"), std.path.join(root.path, "Music/Engine Library")] {
+            let (path, info) = try { discovery_inspect(candidate)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => {
+                    if seen.insert(candidate.clone()) {
+                        let message = if kind == .NotDir { "not a directory" } else { kind.message() }
+                        warnings.push(DiscoveryWarning { path: candidate.clone(), message })
+                    }
+                    continue
+                },
+                OperationError { message } => {
+                    if seen.insert(candidate.clone()) { warnings.push(DiscoveryWarning { path: candidate.clone(), message }) }
+                    continue
+                },
+            }
+            if !seen.insert(path.clone()) { continue }
+            if info.file_id() is .Some(file) {
+                if files.contains(file) { continue }
+                files.push(file)
+            }
+
+            let registration = "unregistered"
+            let id = try { discovery_identity(path)? } catch {
+                OperationError { message } => {
+                    registration = "invalid_identity"
+                    warnings.push(DiscoveryWarning { path: path.clone(), message })
+                    .None
+                },
+                std.sys.IoError { kind, path: failed } => {
+                    registration = "invalid_identity"
+                    warnings.push(DiscoveryWarning { path: path.clone(), message: "$failed: ${kind.message()}" })
+                    .None
+                },
+            }
+            if id is .Some(value) {
+                registration = "registered"
+                identities.insert(value.clone(), (identities.get_cloned(value) ?? 0) + 1)
+            }
+            libraries.push(DiscoveredLibrary {
+                id, registration, name: root.name.clone(), source: root.source.clone(),
+                path: path.clone(), database: std.path.join(path, "Database2/m.db"),
+            })
+        }
+    }
+    let final_libraries = Vec<DiscoveredLibrary>.new()
+    for lib in move libraries {
+        if lib.id is .Some(id) {
+            if (identities.get_cloned(id) ?? 0) > 1 { lib.registration = "identity_conflict" }
+        }
+        final_libraries.push(move lib)
+    }
+    final_libraries.sort_by(|left, right| left.path.cmp(right.path))
+    warnings.sort_by(|left, right| left.path.cmp(right.path))
+    DiscoveryReport { libraries: move final_libraries, warnings: move warnings }
+}
+
+priv fn discovery_display_path(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == home { return "~" }
+    let separator = if std.path.host_flavor() == .Windows { "\\" } else { "/" }
+    if path.starts_with("$home$separator") { return "~${path[home.len()..]}" }
+    path.clone()
+}
+
+priv fn discovery_command(paths: Vec<str>, state: str, mode: cli_command_kit.Mode, json: bool) -> str
+    needs { NativeDiscovery, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { OperationError, std.sys.IoError } {
+    let report = discovery_report(paths)?
+    if !report.libraries.is_empty() { remember_discovered_libraries(state, report.libraries)? }
+    let home = std.sys.home_dir() ?? ""
+    let libraries = Vec<DiscoveredLibrary>.new()
+    for lib in move report.libraries {
+        lib.path = discovery_display_path(lib.path, home)
+        lib.database = discovery_display_path(lib.database, home)
+        libraries.push(move lib)
+    }
+    let warnings = Vec<DiscoveryWarning>.new()
+    for warning in move report.warnings {
+        warning.path = discovery_display_path(warning.path, home)
+        warnings.push(move warning)
+    }
+    if json { return std.json.encode(DiscoveryReport { libraries: move libraries, warnings: move warnings }) }
+    let lines = Vec<str>.new()
+    if mode == .Agent { lines.push("count: ${libraries.len()}") }
+    else if libraries.is_empty() { lines.push("No Engine DJ libraries found.") }
+    for lib in libraries { lines.push("library: ${lib.path} | name: ${lib.name} | source: ${lib.source}") }
+    for warning in warnings { std.sys.Stdio.eprintln("warning: ${warning.path} ${warning.message}") }
+    std.text.join(lines, "\n")
+}
