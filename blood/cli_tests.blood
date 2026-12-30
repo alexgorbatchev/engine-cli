@@ -1798,3 +1798,29 @@ test "custom-tag deletion review checks live origins and undo restores removed a
         assert tag_stores_equal(initial, read_tag_store(root)?)
     }
 }
+
+test "embedded tag inspection preserves Go JSON order and omits empty dimensions" {
+    let inspection = std.json.decode<EmbeddedInspection>(
+        r#"{"artwork_width":0,"artwork_height":600,"raw_tags":{"title":"A","comment":"B","artist":"C"}}"#)?
+    let encoded = std.json.encode(normalize_embedded_inspection(inspection))
+    assert !encoded.contains("artwork_width")
+    assert encoded.contains("\"artwork_height\":600")
+    assert encoded.contains(r#""raw_tags":{"artist":"C","comment":"B","title":"A"}"#)
+}
+
+test "embedded tag selectors retain request order and duplicate paths" {
+    let tree = commands()
+    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
+    let args = ["track", "tags", "inspect", "--paths", r#""x,y.wav""#, "--paths", "a.wav,x.wav"].to_vec()
+    let .Domain { matches } = cli_command_kit.parse(app, args, .Agent, cli_command_kit.HelpOptions {}) else {
+        assert false
+        return
+    }
+    let track = cli.chosen(matches, cli.ROOT_CMD)
+    let tags = cli.chosen(matches, track)
+    let inspect = cli.chosen(matches, tags)
+    let selection = media_selection(matches, inspect)?
+    assert selection.source is .Path
+    assert selection.batch
+    assert selection.items == ["x,y.wav", "a.wav", "x.wav"].to_vec()
+}

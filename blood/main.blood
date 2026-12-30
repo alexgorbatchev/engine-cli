@@ -147,6 +147,15 @@ priv fn commands() -> Commands {
     }
     let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
+    let tags = subcommand(mut tree, track, "tags", "Inspect tags embedded in audio files")
+    let _ = cli.default_sub(mut tree.spec, tags, "")
+    let inspect_media = subcommand(mut tree, tags, "inspect", "Inspect actual audio file tags")
+    operands(mut tree, inspect_media, "media", "path|identifier", .Many)
+    option(mut tree, inspect_media, "path", "", "Select a local audio file")
+    repeat_option(mut tree, inspect_media, "paths", "Select local audio paths; repeat or separate with commas")
+    option(mut tree, inspect_media, "staging-id", "", "Select a staged item")
+    repeat_option(mut tree, inspect_media, "staging-ids", "Select staged items; repeat or separate with commas")
+    flag(mut tree, inspect_media, "json", "Print compact structured results")
     let color = subcommand(mut tree, track, "color", "Inspect and edit library-local track colors")
     let _ = cli.default_sub(mut tree.spec, color, "")
     let list_colors = subcommand(mut tree, color, "list", "List assigned track colors and current revision")
@@ -634,6 +643,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Si
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "track" && matches.spec.command_name(command) == "tags" &&
+                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
+            } => cli_command_kit.parse(app, ["track", "tags", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
                 matches.spec.command_name(group) == "track" && matches.spec.command_name(command) == "color" &&
                     matches.spec.command_name(cli.chosen(matches, command)).is_empty()
             } => cli_command_kit.parse(app, ["track", "color", "--help"].to_vec(), mode, help),
@@ -656,13 +671,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Si
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
                 let domain = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, domain)
                 if domain == completion {
                     shell_completion(app, matches, domain, tree.routes, mode, help)
                 } else if matches.spec.command_name(domain) == "ai" {
-                    let command = cli.chosen(matches, domain)
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
+                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
+                    tag_inspection_command(matches, cli.chosen(matches, command), mode)?
                 } else {
                     let result = provide { NativeDiscovery } { run_live(matches, mode)? }
                     cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })

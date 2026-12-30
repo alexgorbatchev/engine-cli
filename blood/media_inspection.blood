@@ -1,0 +1,384 @@
+namespace engine_cli
+
+@derive(Copy)
+priv enum MediaSource { Library, Staging, Path }
+
+priv struct MediaSelection {
+    source: MediaSource
+    items: Vec<str>
+    batch: bool
+}
+
+priv fn collection_argument(text: str) -> bool {
+    if text.starts_with("eng:") { return true }
+    let number = if text.starts_with("+") { text[1..] } else { text }
+    if number.starts_with("-") && text.starts_with("+") { return false }
+    try { let _ = std.text.parse_i64(number)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+}
+
+priv fn media_selection(matches: cli.Matches, cmd: cli.CmdId) -> MediaSelection fails { OperationError } {
+    let positional = cli.texts(matches, cmd, "media")
+    let local = for item in positional { if !collection_argument(item) { break true } } else { false }
+    let explicit_path = cli.texts(matches, cmd, "path").get_cloned(0)
+    let staging_id = value(matches, cmd, "staging-id")
+    let paths = Vec<str>.new()
+    let staging_ids = Vec<str>.new()
+    let explicit_paths = cli.texts(matches, cmd, "paths")
+    for raw in explicit_paths {
+        if !raw.is_empty() { read_tag_selector_record(raw, mut paths, "paths")? }
+    }
+    for raw in cli.texts(matches, cmd, "staging-ids") {
+        if !raw.is_empty() { read_tag_selector_record(raw, mut staging_ids, "staging-ids")? }
+    }
+    let path = explicit_path ?? if local && positional.len() == 1 { positional[0].clone() } else { "" }
+    if explicit_paths.is_empty() && local && positional.len() > 1 { paths = positional.clone() }
+    let selections = Vec<MediaSelection>.new()
+    if !local && !positional.is_empty() {
+        selections.push(MediaSelection { source: .Library, items: positional.clone(), batch: positional.len() > 1 })
+    }
+    if !path.is_empty() { selections.push(MediaSelection { source: .Path, items: [path].to_vec(), batch: false }) }
+    if !paths.is_empty() { selections.push(MediaSelection { source: .Path, items: move paths, batch: true }) }
+    if !staging_id.is_empty() { selections.push(MediaSelection { source: .Staging, items: [staging_id].to_vec(), batch: false }) }
+    if !staging_ids.is_empty() { selections.push(MediaSelection { source: .Staging, items: move staging_ids, batch: true }) }
+    if selections.len() != 1 {
+        fail OperationError { message: "choose exactly one of identifier, staging_id, path, identifiers, staging_ids, or paths" }
+    }
+    let selected = selections[0]
+    if selected.items.len() > 200 { fail OperationError { message: "select at most 200 files" } }
+    for item in selected.items {
+        if item.trim().is_empty() { fail OperationError { message: "media selection contains an empty item" } }
+    }
+    selected.clone()
+}
+
+@derive(std.Json)
+priv struct MediaTrackPath { path: str }
+
+priv fn collection_media_path(library: str, selection: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let selector = if selection.starts_with("+") && collection_argument(selection) { selection[1..].clone() } else { selection.clone() }
+    let .Some(track) = membership_track_selectors(db, library, [selector].to_vec())?.get_cloned(0) else {
+        fail OperationError { message: "track not found" }
+    }
+    let condition = if track.id is .Some(id) { "id=$id" } else { "path=${engine_library.sql_text(track.path ?? "")}" }
+    let rows = std.json.decode<Vec<MediaTrackPath>>(engine_library.query_json(db,
+        "SELECT COALESCE(path,'') AS path FROM Track WHERE $condition LIMIT 1;")?)?
+    let .Some(row) = rows.get_cloned(0) else { fail OperationError { message: "track not found" } }
+    let flavor = std.path.host_flavor()
+    if std.path.OsPath.from_str(row.path).is_absolute_in(flavor) { row.path.clone() }
+    else { std.path.normalize_in(flavor, std.path.join(library, row.path)) }
+}
+
+@derive(std.Json)
+priv struct StagedMedia {
+    id: str = ""
+    kind: str = ""
+    parent_id: str = ""
+    status: str = ""
+    audio_path: str = ""
+    artwork_path: str = ""
+}
+
+priv fn valid_staged_id(id: str) -> bool {
+    if id.len != 32 { return false }
+    for char in id.chars() { if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') { return false } }
+    true
+}
+
+priv fn staged_relative_path(id: str, path: str) -> bool {
+    if !path.starts_with("$id/") { return false }
+    for component in path.split("/") { if component == ".." { return false } }
+    true
+}
+
+priv fn staged_media_path(library: str, id: str) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
+    }
+    let directory = std.path.join(root, id)
+    if !real_directory(directory, false)? { fail std.sys.io(.NotFound, directory) }
+    let manifest = std.path.join(directory, "item.json")
+    let bytes = std.sys.Fs.read_regular_bounded(manifest, 4_194_304)?
+    let item = std.json.decode<StagedMedia>(std.text.from_utf8_lossy(bytes.view_of()))?
+    if !valid_staged_id(item.id) { fail OperationError { message: "invalid staged item ID" } }
+    if !(item.kind is "track" | "mix") { fail OperationError { message: "staged item must be a track or mix" } }
+    if !item.parent_id.is_empty() && (!valid_staged_id(item.parent_id) || item.parent_id == item.id || item.kind != "track") {
+        fail OperationError { message: "invalid staged mix parent" }
+    }
+    if !(item.status is "pending" | "ready" | "failed") { fail OperationError { message: "invalid staged item status" } }
+    for path in [item.audio_path.clone(), item.artwork_path.clone()] {
+        if !path.is_empty() && !staged_relative_path(item.id, path) {
+            fail OperationError { message: "staged media path must be inside its item directory" }
+        }
+    }
+    if item.id != id { fail OperationError { message: "staged item identity does not match its directory" } }
+    if item.audio_path.is_empty() { fail OperationError { message: "staged media is unavailable" } }
+    let path = root.clone()
+    let last = item.audio_path.split("/")
+    let index = 0u64
+    for part in last {
+        index += 1
+        path = std.path.join(path, part)
+        let kind = std.sys.Fs.lstat(path)?.kind
+        if (index < last.len() && kind != .Dir) || (index == last.len() && kind != .File) {
+            fail OperationError { message: "staged media is not a regular file" }
+        }
+    }
+    move path
+}
+
+@derive(std.Json)
+priv struct EmbeddedInspection {
+    path: str = ""
+    filename: str = ""
+    format: str = ""
+    codec: str = ""
+    duration: i64 = 0
+    duration_seconds: f64 = 0.0
+    bit_rate_kbps: i64 = 0
+    sample_rate_hz: i64 = 0
+    channels: i64 = 0
+    @std.Json(omit_empty)
+    title: str = ""
+    @std.Json(omit_empty)
+    artist: str = ""
+    @std.Json(omit_empty)
+    album: str = ""
+    @std.Json(omit_empty)
+    date: str = ""
+    @std.Json(omit_empty)
+    genre: str = ""
+    @std.Json(omit_empty)
+    comment: str = ""
+    has_artwork: bool = false
+    @std.Json(omit_empty)
+    artwork_width: Option<i64> = .None
+    @std.Json(omit_empty)
+    artwork_height: Option<i64> = .None
+    is_square_artwork: bool = false
+    @std.Json(omit_empty)
+    raw_tags: Map<str, str> = Map<str, str>.new()
+}
+
+priv fn normalize_embedded_inspection(inspection: EmbeddedInspection) -> EmbeddedInspection {
+    let result = inspection.clone()
+    if result.artwork_width == .Some(0) { result.artwork_width = .None }
+    if result.artwork_height == .Some(0) { result.artwork_height = .None }
+    let keys = Vec<str>.new()
+    for (key, _) in inspection.raw_tags.entries() { keys.push(key.clone()) }
+    keys.sort_by(|left, right| std.text.cmp(left, right))
+    let sorted = Map<str, str>.new()
+    for key in keys {
+        if inspection.raw_tags.get_cloned(key) is .Some(value) { sorted.insert(key.clone(), move value) }
+    }
+    result.raw_tags = move sorted
+    move result
+}
+
+@derive(std.Json)
+priv struct InspectedTagFile {
+    input_file: str = ""
+    @std.Json(omit_empty)
+    output_file: str = ""
+    status: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    inspection: Option<EmbeddedInspection> = .None
+    @std.Json(omit_empty)
+    metadata: Option<std.json.Value> = .None
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+priv struct TagInspectionResult {
+    status: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    results: Option<Vec<InspectedTagFile>> = .None
+}
+
+@derive(std.Json)
+priv struct TagInspectionEntry {
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    identifier: Option<str> = .None
+    @std.Json(omit_empty)
+    path: Option<str> = .None
+    result: Option<TagInspectionResult> = .None
+    @std.Json(omit_empty)
+    staging_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TagInspectionBatch {
+    status: str
+    succeeded: u64
+    failed: u64
+    results: Vec<TagInspectionEntry>
+}
+
+priv fn media_status_error(status: str, error: str) -> str {
+    if status is "success" | "ok" | "quality_warning" | "skipped" | "partial" | "preview" | "candidates" | "current" { "" }
+    else if error.is_empty() { "unexpected result status ${std.json.encode(status)}" }
+    else { tool_diagnostic(error) }
+}
+
+priv fn run_tag_inspection(path: str, mode: cli_command_kit.Mode) -> (TagInspectionResult, str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (tool, found) = inspect_tool_requirement("tag-track", mode)
+    if !tool.satisfied { return (TagInspectionResult {}, tool.error.clone(), tool.error_code.clone()) }
+    let .Some(executable) = found else { return (TagInspectionResult {}, "Could not resolve tag-track", "tool_unavailable") }
+    let child = try {
+        let bin = cli_deps.managed_bin_dir("tag-track")?
+        let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
+        let command = std.sys.command(executable)
+        command.args = ["--json", "track", "inspect", "--", path.clone()]
+        command.env = .Some(provider_environment(bin, .Some(tool_search_path("tag-track", executable, engine_bin))))
+        command.timeout_ns = 30_000_000_000
+        std.sys.run_bytes(command, 1_048_576)?
+    } catch {
+        std.sys.IoError { kind, .. } => return (TagInspectionResult {}, "Could not run tag-track: ${kind.message()}", "tool_failed"),
+        error => return (TagInspectionResult {}, "Could not resolve managed tag-track directories: $error", "tool_failed"),
+    }
+    if child.timed_out { return (TagInspectionResult {}, "tag-track inspection timed out", "timed_out") }
+    if child.truncated { return (TagInspectionResult {}, "tag-track inspection output exceeded 1 MiB", "tool_failed") }
+    let failure = if child.status is .Code { code: 0 } { "" }
+        else if child.status is .Code { code } {
+            let stderr = tool_diagnostic(std.text.from_utf8_lossy(child.stderr.view_of()))
+            "tag-track failed: tag-track: exit status $code; $stderr"
+        } else { "tag-track stopped before returning the inspection" }
+    let source = std.text.from_utf8_lossy(child.stdout.view_of())
+    let decoded = try { std.json.decode<Option<TagInspectionResult>>(source)? ?? TagInspectionResult {} } catch {
+        std.json.Bad { .. } => {
+            if !failure.is_empty() { return (TagInspectionResult {}, move failure, "tool_failed") }
+            return (TagInspectionResult {}, "tag-track did not return its machine JSON result; install a version supporting --json",
+                "operation_failed")
+        },
+    }
+    decoded.error_code = if decoded.error.is_empty() { "" } else { "tool_failed" }
+    if decoded.results is .Some(files) {
+        let normalized = Vec<InspectedTagFile>.new()
+        for file in files {
+            let row = file.clone()
+            row.error_code = if file.error.is_empty() { "" } else { "tool_failed" }
+            if file.inspection is .Some(inspection) {
+                row.inspection = .Some(normalize_embedded_inspection(inspection))
+            }
+            normalized.push(move row)
+        }
+        decoded.results = .Some(move normalized)
+    }
+    if !failure.is_empty() { return (move decoded, move failure, "tool_failed") }
+    let error = media_status_error(decoded.status, decoded.error)
+    if !error.is_empty() { return (move decoded, move error, "tool_failed") }
+    let count = if decoded.results is .Some(rows) { rows.len() } else { 0 }
+    if count != 1 { return (move decoded, "tag-track returned $count results for one file", "operation_failed") }
+    let message = if decoded.results is .Some(rows) { media_status_error(rows[0].status, rows[0].error) } else { "" }
+    let code = if message.is_empty() { "" } else { "tool_failed" }
+    (move decoded, move message, code)
+}
+
+priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str, mode: cli_command_kit.Mode) -> TagInspectionEntry
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let entry = TagInspectionEntry {}
+    match source {
+        .Library => { entry.identifier = .Some(item.clone()) },
+        .Path => { entry.path = .Some(item.clone()) },
+        .Staging => { entry.staging_id = .Some(item.clone()) },
+    }
+    let path = try {
+        match source {
+            .Library => read_with_history(library_path(matches)?, .MediaPath { track: item.clone() }, false)?,
+            .Path => item.clone(),
+            .Staging => {
+                if !valid_staged_id(item) { fail OperationError { message: "invalid staged item ID" } }
+                staged_media_path(library_path(matches)?, item)?
+            },
+        }
+    } catch {
+        OperationError { message } | engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => {
+            entry.error = message.clone()
+            entry.error_code = "operation_failed"
+            return move entry
+        },
+        std.sys.IoError { kind, path } => {
+            if source is .Staging && kind == .NotFound {
+                let directory = std.path.join(".engine-cli/staging", item)
+                let relative = path.split("$directory/").get_cloned(1) ?? "item.json"
+                entry.error = "openat $item/$relative: no such file or directory"
+                entry.error_code = "resource_not_found"
+            } else {
+                entry.error = "stat $path: ${kind.message()}"
+                entry.error_code = if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
+            }
+            return move entry
+        },
+        PublicationWaitCancelled {} => {
+            entry.error = "context canceled"
+            entry.error_code = "cancelled"
+            return move entry
+        },
+        std.json.Bad { .. } | std.Malformed { .. } | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => {
+            entry.error = "could not resolve media path"
+            entry.error_code = "operation_failed"
+            return move entry
+        },
+    }
+    let (result, error, error_code) = run_tag_inspection(path, mode)
+    entry.result = .Some(move result)
+    entry.error = move error
+    entry.error_code = move error_code
+    move entry
+}
+
+priv fn media_phase(mode: cli_command_kit.Mode, phase: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let percent = if phase == "complete" { "100.0" } else { "0.0" }
+    std.sys.Stdio.write_err_bytes_no_sigpipe(if mode == .Agent {
+        "progress: $percent phase: track.tags.inspect type: $phase\n"
+    } else { "$percent% track.tags.inspect\n" })?
+}
+
+priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let selected = try { media_selection(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
+    let compact = enabled(matches, cmd, "json")
+    media_phase(mode, "phase_start")?
+    if !selected.batch {
+        let entry = inspect_media_item(matches, selected.source, selected.items[0], mode)
+        media_phase(mode, if entry.error.is_empty() { "complete" } else { "error" })?
+        if entry.result is .Some(result) {
+            let output = if compact { std.json.encode(result) } else { std.json.encode_pretty(result) }
+            std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+        }
+        if !entry.error.is_empty() { return tool_failure(mode, entry.error) }
+        return cli_command_kit.success("")
+    }
+    let items = Vec<TagInspectionEntry>.new()
+    let failures = 0u64
+    for item in selected.items {
+        let entry = inspect_media_item(matches, selected.source, item, mode)
+        if !entry.error.is_empty() { failures += 1 }
+        items.push(move entry)
+    }
+    let total = items.len()
+    let status = if failures == 0 { "success" } else if failures == total { "failed" } else { "partial" }
+    let batch = TagInspectionBatch { status: status.clone(), succeeded: total - failures, failed: failures, results: move items }
+    media_phase(mode, if status == "failed" { "error" } else { "complete" })?
+    let output = if compact { std.json.encode(batch) } else { std.json.encode_pretty(batch) }
+    std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+    if failures == 0 { return cli_command_kit.success("") }
+    if status == "failed" { return tool_failure(mode, "all $total files failed; inspect per-file results") }
+    tool_failure(mode, "$failures of $total files failed; inspect per-file results")
+}

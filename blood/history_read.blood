@@ -4,6 +4,7 @@ priv enum HistoryRead {
     Sessions { id: i64 },
     Colors,
     Color { track: str },
+    MediaPath { track: str },
     ColorCleanup { revision: str },
     TagList { collection: bool },
     TagInspection { track: str },
@@ -26,6 +27,7 @@ priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
     match request {
         .Sessions { id } => session_read(library, id, json)?,
         .Colors => list_track_colors(open_collection(library, false)?, library, json)?,
+        .MediaPath { track } => collection_media_path(library, track)?,
         .Color { track } => inspect_track_color(open_collection(library, false)?, library, track, json)?,
         .ColorCleanup { revision } => render_cleanup(
             color_review(open_collection(library, false)?, library, .Reconcile, revision)?.cleanup, json),
