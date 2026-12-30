@@ -34,11 +34,14 @@ priv fn create_state_directory(path: str) needs { std.sys.Fs } fails { std.sys.I
 
 priv fn local_state_transaction(selected: str, statements: Vec<str>) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
-    let path = local_state_path(selected)?
-    let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound =>
+    let requested = local_state_path(selected)?
+    let parent = try { std.path.parent_in(std.path.host_flavor(), requested)? } catch { std.NotFound =>
         fail OperationError { message: "State database requires a file path" }
     }
     create_state_directory(parent)?
+    // SQLite refuses any symbolic link in the path, and folders above the
+    // database may be links. The database file itself must not be one.
+    let path = std.path.join(std.sys.Fs.resolve(parent)?, discovery_name(requested))
     if stat_if_present(path)?.is_none() {
         try {
             let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
