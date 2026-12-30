@@ -115,3 +115,11 @@ priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     }
     provide { DesktopProbe.Live } { run(matches, mode)? }
 }
+
+priv fn track_analysis_live(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode)
+    -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
+        std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { DesktopProbe.Live } { track_analysis_command(matches, command, mode)? }
+}

@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.26"
     entry: "engine_cli.main"
-    caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio]
+    caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio, .Scheduler]
     ffi: Ffi {
         symbols: ["engine_discovery_locations"]
         common: Link { c_sources: ["native/discovery.c"] }

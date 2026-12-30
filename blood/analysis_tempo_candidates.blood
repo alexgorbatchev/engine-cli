@@ -1,0 +1,163 @@
+// Tempo candidates adapted from tactus v0.1.0 (MIT, see TACTUS-LICENSE.txt).
+namespace engine_cli
+
+priv const TEMPO_FFT_WINDOW: u64 = 1024
+priv const TEMPO_FFT_HOP: u64 = ANALYSIS_RATE / 100
+priv const TEMPO_CORRELATION_RATE: f64 = 1000.0
+priv const TEMPO_SEARCH_STEP: f64 = 0.25
+priv const TEMPO_SEARCH_START: f64 = 50.0
+priv const TEMPO_SEARCH_STEPS: u64 = 641
+
+@derive(Copy)
+priv struct TempoAudioTooShort {}
+
+@derive(Copy)
+priv struct NoAnalysisBeat {}
+
+@derive(Copy, std.Json)
+priv struct TempoCandidate {
+    bpm: f64,
+    support: f64,
+    confidence: f64,
+}
+
+priv struct TempoCorrelation {
+    envelope: Vec<f64>,
+    mean: f64,
+    variation: f64,
+}
+
+// The decoder supplies mono PCM at ANALYSIS_RATE. This envelope uses the
+// tempo estimator's hop and spectral weights, independent of grid fitting.
+priv fn tempo_flux(pcm: [f32]) -> Vec<f64> {
+    let envelope = Vec<f64>.new()
+    let transform = Vec<[f64; 2]>.filled(TEMPO_FFT_WINDOW, [0.0, 0.0])
+    let taper = Vec<f64>.filled(TEMPO_FFT_WINDOW, 0.0)
+    let previous = Vec<f64>.filled(TEMPO_FFT_WINDOW / 2, 0.0)
+    for i in 0..TEMPO_FFT_WINDOW {
+        taper[i] = 0.5 - 0.5 * (std.f64.TAU * i.to_f64() / (TEMPO_FFT_WINDOW - 1).to_f64()).cos()
+    }
+    let start: u64 = 0
+    while start + TEMPO_FFT_WINDOW <= pcm.len() {
+        for i in 0..TEMPO_FFT_WINDOW { transform[i] = [pcm[start + i].to_f64() * taper[i], 0.0] }
+        analysis_fft(mut transform[..])
+        let flux = 0.0
+        for bin in 0..TEMPO_FFT_WINDOW / 2 {
+            let z = transform[bin]
+            let magnitude = (z[0] * z[0] + z[1] * z[1]).sqrt().log1p()
+            flux += (magnitude - previous[bin]).max(0.0)
+            previous[bin] = magnitude
+        }
+        if start > 0 { envelope.push(flux) }
+        start += TEMPO_FFT_HOP
+    }
+    move envelope
+}
+
+priv fn tempo_correlation(flux: [f64]) -> TempoCorrelation fails { TempoAudioTooShort } {
+    let source_rate = ANALYSIS_RATE.to_f64() / TEMPO_FFT_HOP.to_f64()
+    let size = (flux.len().to_f64() * TEMPO_CORRELATION_RATE / source_rate).to_u64()
+    // Two periods of the slowest tempo in the peak sweep.
+    if size < 2400 { fail TempoAudioTooShort {} }
+    let envelope = Vec<f64>.new()
+    let total = 0.0
+    for i in 0..size {
+        let time = i.to_f64() * source_rate / TEMPO_CORRELATION_RATE
+        let low = time.to_u64()
+        let fraction = time - low.to_f64()
+        let value = if low + 1 < flux.len() {
+            flux[low] * (1.0 - fraction) + flux[low + 1] * fraction
+        } else { flux[low] }
+        total += value
+        envelope.push(value)
+    }
+    let mean = total / size.to_f64()
+    let variation = 0.0
+    for value in envelope[..] {
+        let difference = value - mean
+        variation += difference * difference
+    }
+    TempoCorrelation { envelope: move envelope, mean: mean, variation: variation }
+}
+
+priv fn periodic_strength(correlation: TempoCorrelation, bpm: f64) -> f64 {
+    let lag = (TEMPO_CORRELATION_RATE * 60.0 / bpm).round().to_u64()
+    if correlation.variation == 0.0 || lag == 0 || lag >= correlation.envelope.len() { return 0.0 }
+    let product = 0.0
+    for i in lag..correlation.envelope.len() {
+        product += (correlation.envelope[i] - correlation.mean) * (correlation.envelope[i - lag] - correlation.mean)
+    }
+    product / correlation.variation
+}
+
+priv fn tempo_peaks(correlation: TempoCorrelation) -> Vec<f64> {
+    let strengths = Vec<f64>.filled(TEMPO_SEARCH_STEPS, 0.0)
+    let maximum: f64 = 0.0
+    for i in 0..TEMPO_SEARCH_STEPS {
+        let bpm = TEMPO_SEARCH_START + i.to_f64() * TEMPO_SEARCH_STEP
+        strengths[i] = periodic_strength(correlation, bpm)
+        maximum = maximum.max(strengths[i])
+    }
+    let peaks = Vec<f64>.new()
+    if maximum <= 0.0 { return move peaks }
+    for i in 0..TEMPO_SEARCH_STEPS {
+        let value = strengths[i]
+        if value < 0.4 * maximum { continue }
+        let low = std.num.max(i, 5) - 5
+        let high = std.num.min(i + 6, TEMPO_SEARCH_STEPS)
+        let is_peak = for neighbor in low..high {
+            if strengths[neighbor] > value { break false }
+        } else { true }
+        if is_peak { peaks.push(refined_tempo_peak(strengths[..], i)) }
+    }
+    move peaks
+}
+
+priv fn refined_tempo_peak(strengths: [f64], i: u64) -> f64 {
+    let bpm = TEMPO_SEARCH_START + i.to_f64() * TEMPO_SEARCH_STEP
+    if i == 0 || i == strengths.len() - 1 { return bpm }
+    let curvature = strengths[i - 1] - 2.0 * strengths[i] + strengths[i + 1]
+    if curvature >= 0.0 { return bpm }
+    let adjustment = (0.5 * (strengths[i - 1] - strengths[i + 1]) / curvature).clamp(-0.5, 0.5)
+    bpm + adjustment * TEMPO_SEARCH_STEP
+}
+
+priv fn fold_tempo(peak: f64, minimum: f64) -> f64 {
+    let bpm = peak
+    while bpm >= 2.0 * minimum { bpm /= 2.0 }
+    while bpm < minimum * (1.0 - 0.005) { bpm *= 2.0 }
+    bpm.max(minimum)
+}
+
+// The caller provides a validated minimum tempo and searches one octave.
+priv fn window_tempo_candidates(pcm: [f32], minimum: f64) -> Vec<TempoCandidate> fails { TempoAudioTooShort, NoAnalysisBeat } {
+    let flux = tempo_flux(pcm)
+    let correlation = tempo_correlation(flux[..])?
+    let peaks = tempo_peaks(correlation)
+    if peaks.is_empty() { fail NoAnalysisBeat {} }
+
+    let buckets = Map<i64, TempoCandidate>.new()
+    for peak in peaks[..] {
+        let bpm = fold_tempo(peak, minimum)
+        let strength = periodic_strength(correlation, bpm)
+        let support = strength + 0.6 * (periodic_strength(correlation, bpm / 2.0) + periodic_strength(correlation, bpm * 2.0))
+        let key = bpm.round().to_i64()
+        if buckets.get_cloned(key) is .Some(prior) && support <= prior.support { continue }
+        buckets.insert(key, TempoCandidate { bpm: bpm, support: support, confidence: strength.clamp(0.0, 1.0) })
+    }
+    let primary = -std.f64.INFINITY
+    for (_, candidate) in buckets.entries() { primary = primary.max(candidate.support) }
+    let candidates = Vec<TempoCandidate>.new()
+    for (_, candidate) in buckets.entries() {
+        let support = if primary > 0.0 { candidate.support / primary } else { candidate.support }
+        candidates.push(TempoCandidate { bpm: candidate.bpm, support: support, confidence: candidate.confidence })
+    }
+    candidates.sort_by(|a, b| {
+        if a.support > b.support { .Less }
+        else if a.support < b.support { .Greater }
+        else if a.bpm < b.bpm { .Less }
+        else if a.bpm > b.bpm { .Greater }
+        else { .Equal }
+    })
+    move candidates
+}

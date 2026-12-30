@@ -1,0 +1,76 @@
+namespace engine_cli
+
+test "Engine key distinguishes empty, too-short and silent PCM" {
+    let empty = new_key_analyzer()
+    let error = try {
+        let _ = finish_key_analysis(mut empty)?
+        "none"
+    } catch {
+        KeyAudioTooShort {} => "short",
+        NoAnalysisKey {} => "undetected",
+    }
+    assert error == "undetected"
+
+    let silence = Vec.from_fn(KEY_WINDOW, |_| 0.0f32)
+    let short = new_key_analyzer()
+    feed_key_analysis(mut short, silence[..KEY_WINDOW - 1])
+    let error = try {
+        let _ = finish_key_analysis(mut short)?
+        "none"
+    } catch {
+        KeyAudioTooShort {} => "short",
+        NoAnalysisKey {} => "undetected",
+    }
+    assert error == "short"
+
+    let silent = new_key_analyzer()
+    feed_key_analysis(mut silent, silence[..])
+    let error = try {
+        let _ = finish_key_analysis(mut silent)?
+        "none"
+    } catch {
+        KeyAudioTooShort {} => "short",
+        NoAnalysisKey {} => "undetected",
+    }
+    assert error == "undetected"
+}
+
+test "Engine key weights a complete trailing window by its RMS" {
+    let first: [f64; 3] = [261.6255653005986, 329.6275569128699, 391.99543598174927]
+    let last: [f64; 3] = [369.9944227116344, 466.1637615180899, 554.3652619537442]
+    let samples = Vec.from_fn(ANALYSIS_WINDOW + ANALYSIS_TRAILING_WINDOW, |i| {
+        if i < ANALYSIS_WINDOW {
+            analysis_test_chord(first, 0.25, i)
+        } else {
+            analysis_test_chord(last, 1.0, i - ANALYSIS_WINDOW)
+        }
+    })
+    let analyzer = new_key_analyzer()
+    let cursor: u64 = 0
+    let cutoff = samples.len() - 1
+    while cursor < cutoff {
+        let end = std.num.min(cursor + 997, cutoff)
+        feed_key_analysis(mut analyzer, samples[cursor..end])
+        cursor = end
+    }
+    feed_key_analysis(mut analyzer, samples[cutoff..])
+    let key = finish_key_analysis(mut analyzer)?
+    assert key.index == 12
+    assert key.camelot == "2B"
+    assert (key.confidence - 0.6492503995935294).abs() <= 1e-9
+
+    let shorter = new_key_analyzer()
+    feed_key_analysis(mut shorter, samples[..cutoff])
+    let key = finish_key_analysis(mut shorter)?
+    assert key.index == 0
+    assert key.camelot == "8B"
+    assert (key.confidence - 0.8142623418469382).abs() <= 1e-9
+}
+
+priv fn analysis_test_chord(frequencies: [f64; 3], gain: f64, index: u64) -> f32 {
+    let sample = 0.0
+    for frequency in frequencies {
+        sample += (std.f64.TAU * frequency * index.to_f64() / ANALYSIS_RATE.to_f64()).sin()
+    }
+    (gain * sample / 3.0).to_f32()
+}

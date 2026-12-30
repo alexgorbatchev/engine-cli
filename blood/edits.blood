@@ -167,6 +167,7 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
         require_batch_clear(history)?
         require_color_clear(history)?
         require_tag_clear(history)?
+        require_analysis_clear(history)?
     } catch {
         error => {
             std.sys.Fs.Lock.release(move lock)
@@ -450,6 +451,18 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
                 lines.push("$name ${edit.operation} ${edit.track_id} $state")
                 continue
             }
+            if file.ends_with(".analysis.json") {
+                let name = file[0..file.len - 14].clone()
+                let edit = read_analysis_receipt(std.path.join(history, file), name)?
+                if edit.tracks.is_empty() { continue }
+                let state = analysis_receipt_state(db, history, edit)?
+                let ids = Vec<i64>.new()
+                for track in edit.tracks { ids.push(track.id) }
+                let tracks = std.json.encode(ids)
+                rows.push("{\"id\":\"$name\",\"operation\":\"track.analyze\",\"track_ids\":$tracks,\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+                lines.push("$name track.analyze $tracks $state")
+                continue
+            }
             if file.ends_with(".grid.json") {
                 let name = file[0..file.len - 10].clone()
                 let edit = read_grid_receipt(std.path.join(history, file), name)?
@@ -553,6 +566,11 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     let cue_path = std.path.join(history, "$token.cue.json")
     if std.sys.Fs.exists(cue_path)? {
         return undo_cue(db, library, history, read_cue_receipt(cue_path, token)?, dry_run, no_backup, json)?
+    }
+    let analysis_path = analysis_receipt_path(history, token)
+    if std.sys.Fs.exists(analysis_path)? {
+        let receipt = read_analysis_receipt(analysis_path, token)?
+        return undo_track_analysis(db, library, history, receipt, dry_run, no_backup, json)?
     }
     let grid_path = std.path.join(history, "$token.grid.json")
     if std.sys.Fs.exists(grid_path)? {

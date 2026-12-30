@@ -936,6 +936,50 @@ priv fn grid_test_track(db: engine_library.Database) -> CueTarget
     CueTarget { id, guard: "1" }
 }
 
+test "track analysis rejects off-target writes and restores a newly created performance row" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-analysis-guard")?
+        defer std.r#test.TempDir.close(move temp)?
+        let db = engine_library.create(temp.join("m.db")?)?
+        let sample = grid_test_track(db)?
+        let id = engine_library.insert_track(db, "target.wav", "target.wav", .Some("Target"))?
+        let target = CueTarget { id, guard: "1" }
+        engine_library.transaction(db, "DELETE FROM PerformanceData WHERE trackId=$id;")?
+
+        let saved = read_analysis_track(db, id, true)?
+        assert !saved.values.performance_row
+        let original = std.json.encode(saved.values)
+        let uuid = database_identity(db)?
+        let after = saved.values.clone()
+        after.bpm = "i124"
+        after.analyzed = grid_real_value(124.25)
+        after.key = .Some(0)
+        after.beat = read_analysis_track(db, sample.id, true)?.values.beat
+        after.track_data = .Some("01")
+        after.performance_row = true
+        let change = TrackAnalysisChange { id, before: saved.values.clone(), after: after.clone(),
+            identity: saved.identity.clone(), locked: saved.locked, other_performance: saved.other_performance.clone() }
+        let apply_sql = analysis_track_sql(uuid, target, change, true, false)?
+        let undo_sql = analysis_track_sql(uuid, target, change, true, true)?
+        engine_library.transaction(db, "CREATE TRIGGER fixture_off_target AFTER INSERT ON PerformanceData
+            WHEN NEW.trackId=$id BEGIN UPDATE Track SET title='Unexpected' WHERE id=${sample.id}; END;")?
+        assert try { analysis_write_transaction(db, apply_sql, true)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("CHECK constraint failed"), error => fail error }
+        assert std.json.encode(read_analysis_track(db, id, true)?.values) == original
+        assert read_analysis_track(db, sample.id, true)?.title == "Source"
+        engine_library.transaction(db, "DROP TRIGGER fixture_off_target;")?
+        analysis_write_transaction(db, apply_sql, true)?
+        assert std.json.encode(read_analysis_track(db, id, true)?.values) == std.json.encode(after)
+        engine_library.transaction(db, "UPDATE Track SET bpm=123 WHERE id=$id;")?
+        assert try { analysis_write_transaction(db, undo_sql, true)?; false }
+            catch { engine_library.Error.Sqlite { message } => message.contains("CHECK constraint failed"), error => fail error }
+        assert read_analysis_track(db, id, true)?.values.bpm == "i123"
+        engine_library.transaction(db, "UPDATE Track SET bpm=124 WHERE id=$id;")?
+        analysis_write_transaction(db, undo_sql, true)?
+        assert std.json.encode(read_analysis_track(db, id, true)?.values) == original
+    }
+}
+
 test "grid preview uses saved timing and apply supports exact checked undo" {
     provide { std.sys.Host, DesktopProbe.Closed } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-grid-edit")?

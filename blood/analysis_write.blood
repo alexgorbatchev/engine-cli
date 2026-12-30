@@ -1,0 +1,244 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct TrackAnalysisRow {
+    bpm: str
+    analyzed: str
+    key: Option<i64>
+    beat: Option<str>
+    track_data: Option<str>
+    performance_row: i64
+    locked: Option<i64>
+    title: str
+    filename: str
+    path: str
+    identity: str
+    other_performance: str
+}
+
+@derive(std.Json)
+priv struct TrackAnalysisChange {
+    id: i64
+    before: TrackAnalysisValues
+    after: TrackAnalysisValues
+    identity: str
+    locked: Option<i64>
+    other_performance: str
+}
+
+@derive(std.Json)
+priv struct TrackAnalysisReceipt {
+    history_id: str
+    library_uuid: str
+    created_at: str
+    performance_table: bool
+    tracks: Vec<TrackAnalysisChange>
+}
+
+priv fn analysis_track_identity() -> str {
+    "json_array(t.originDatabaseUuid,t.originTrackId,t.path,t.filename)"
+}
+
+priv fn analysis_other_performance() -> str {
+    "json_array(hex(p.quickCues),typeof(p.quickCues),hex(p.loops),typeof(p.loops),${cue_other_columns()})"
+}
+
+priv fn read_analysis_track(db: engine_library.Database, id: i64, performance_table: bool) -> TrackAnalysisSaved
+    needs { std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let join = if performance_table { "LEFT JOIN PerformanceData p ON p.trackId=t.id" } else { "" }
+    let columns = if performance_table {
+        "(p.trackId IS NOT NULL) AS performance_row,
+            CASE WHEN p.beatData IS NOT NULL THEN hex(p.beatData) END AS beat,
+            CASE WHEN p.trackData IS NOT NULL THEN hex(p.trackData) END AS track_data,
+            ${analysis_other_performance()} AS other_performance"
+    } else { "0 AS performance_row,NULL AS beat,NULL AS track_data,'' AS other_performance" }
+    let check = if performance_table {
+        "typeof(p.beatData) IN ('null','blob') AND typeof(p.trackData) IN ('null','blob')"
+    } else { "1" }
+    let rows = std.json.decode<Vec<TrackAnalysisRow>>(engine_library.query_json(db, "
+        SELECT ${grid_bpm_value("t.bpm")} AS bpm,${grid_bpm_value("t.bpmAnalyzed")} AS analyzed,
+            t.key AS key,t.isBeatGridLocked AS locked,COALESCE(t.title,'') AS title,
+            COALESCE(t.filename,'') AS filename,COALESCE(t.path,'') AS path,${analysis_track_identity()} AS identity,
+            $columns
+        FROM Track t $join WHERE t.id=$id AND ($check);")?)?
+    if rows.len() != 1 {
+        fail OperationError { message: "Track $id is missing or its native analysis data is unsupported." }
+    }
+    let row = rows[0].clone()
+    let _ = grid_bpm_sql(row.bpm)?
+    let _ = grid_bpm_sql(row.analyzed)?
+    TrackAnalysisSaved { values: TrackAnalysisValues { bpm: row.bpm.clone(), analyzed: row.analyzed.clone(), key: row.key,
+        beat: row.beat.clone(), track_data: row.track_data.clone(), performance_row: row.performance_row != 0 },
+        locked: row.locked, title: row.title.clone(), filename: row.filename.clone(), path: row.path.clone(),
+        identity: row.identity.clone(), other_performance: row.other_performance.clone() }
+}
+
+priv fn analysis_sql_int(value: Option<i64>) -> str {
+    if value is .Some(integer) { "$integer" } else { "NULL" }
+}
+
+priv fn analysis_track_guard(uuid: str, target: CueTarget, change: TrackAnalysisChange,
+        values: TrackAnalysisValues, performance_table: bool) -> str fails { std.Malformed } {
+    let join = if performance_table { "LEFT JOIN PerformanceData p ON p.trackId=t.id" } else { "" }
+    let performance = if performance_table {
+        let expected_row: i64 = if values.performance_row { 1 } else { 0 }
+        "(p.trackId IS NOT NULL)=$expected_row AND
+         p.beatData IS ${cue_blob_sql(values.beat)?} AND p.trackData IS ${cue_blob_sql(values.track_data)?}
+         AND ${analysis_other_performance()} IS ${engine_library.sql_text(change.other_performance)}"
+    } else { "NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='PerformanceData')" }
+    "(SELECT uuid FROM Information WHERE id=1) IS ${engine_library.sql_text(uuid)} AND
+        EXISTS(SELECT 1 FROM Track t $join WHERE t.id=${target.id} AND (${target.guard})
+            AND ${analysis_track_identity()} IS ${engine_library.sql_text(change.identity)}
+            AND ${grid_bpm_value("t.bpm")} IS ${engine_library.sql_text(values.bpm)}
+            AND ${grid_bpm_value("t.bpmAnalyzed")} IS ${engine_library.sql_text(values.analyzed)}
+            AND t.key IS ${analysis_sql_int(values.key)} AND t.isBeatGridLocked IS ${analysis_sql_int(change.locked)}
+            AND ($performance))"
+}
+
+priv fn analysis_track_sql(uuid: str, target: CueTarget, change: TrackAnalysisChange,
+        performance_table: bool, reverse: bool) -> str fails { OperationError, std.Malformed } {
+    let (current, desired) = if reverse { (change.after.clone(), change.before.clone()) }
+        else { (change.before.clone(), change.after.clone()) }
+    let before = analysis_track_guard(uuid, target, change, current, performance_table)?
+    let after = analysis_track_guard(uuid, target, change, desired, performance_table)?
+    let id = target.id
+    let sql = Vec<str>.new()
+    sql.push("INSERT INTO blood_analysis_check VALUES (($before));")
+    if current.bpm != desired.bpm || current.analyzed != desired.analyzed || current.key != desired.key {
+        let updates = Vec<str>.new()
+        if current.bpm != desired.bpm || current.analyzed != desired.analyzed {
+            updates.push("bpm=${grid_bpm_sql(desired.bpm)?},bpmAnalyzed=${grid_bpm_sql(desired.analyzed)?}")
+        }
+        if current.key != desired.key { updates.push("key=${analysis_sql_int(desired.key)}") }
+        let track_timestamp = track_timestamp_trigger("Track", "trigger_after_update_only_Track_timestamp", "rowid=new.rowid")
+        sql.push(analysis_checked_mutation("UPDATE Track SET ${std.text.join(updates, ",")} WHERE id=$id", track_timestamp))
+    }
+    if current.performance_row != desired.performance_row || current.beat != desired.beat || current.track_data != desired.track_data {
+        if !performance_table {
+            fail OperationError { message: "A native PerformanceData table is required to save a beat grid." }
+        }
+        let beat = cue_blob_sql(desired.beat)?
+        let data = cue_blob_sql(desired.track_data)?
+        if !current.performance_row {
+            sql.push(analysis_checked_mutation("INSERT INTO PerformanceData(trackId,beatData,trackData)
+                VALUES($id,$beat,$data)", "0"))
+        } else if !desired.performance_row {
+            sql.push(analysis_checked_mutation("DELETE FROM PerformanceData WHERE trackId=$id", "0"))
+        } else {
+            sql.push(analysis_checked_mutation("UPDATE PerformanceData SET beatData=$beat,trackData=$data WHERE trackId=$id",
+                performance_timestamp_trigger()))
+        }
+    }
+    sql.push("INSERT INTO blood_analysis_check VALUES (($after));")
+    std.text.join(sql, "\n")
+}
+
+priv fn analysis_checked_mutation(statement: str, timestamp: str) -> str {
+    "UPDATE blood_analysis_changes SET preimage=total_changes()+1;
+     $statement;
+     INSERT INTO blood_analysis_check SELECT changes()=1 AND
+        total_changes()-(SELECT preimage FROM blood_analysis_changes)=1+($timestamp);"
+}
+
+priv fn analysis_write_transaction(db: engine_library.Database, sql: str, performance: bool)
+    needs { std.sys.Process, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError } {
+    let schema = if performance { "INSERT INTO blood_analysis_check VALUES ((${cue_schema()}));" } else { "" }
+    require_desktop_closed(DesktopProbe.status())?
+    engine_library.transaction(db, "
+        CREATE TEMP TABLE blood_analysis_check(ok INTEGER NOT NULL CHECK(ok=1));
+        CREATE TEMP TABLE blood_analysis_changes AS SELECT total_changes() AS preimage;
+        $schema
+        $sql")?
+}
+
+priv fn analysis_receipt_path(history: str, token: str) -> str {
+    std.path.join(history, "$token.analysis.json")
+}
+
+priv fn analysis_fence_path(history: str) -> str { std.path.join(history, "analysis.pending") }
+
+priv fn require_analysis_clear(history: str) needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
+    if std.sys.Fs.exists(analysis_fence_path(history))? {
+        fail OperationError { message: "A track analysis write needs recovery before this library can be edited." }
+    }
+}
+
+priv fn read_analysis_receipt(path: str, token: str) -> TrackAnalysisReceipt
+    needs { std.sys.Fs } fails { OperationError, std.json.Bad, std.sys.IoError, std.Malformed } {
+    validate_history_id(token)?
+    let receipt = std.json.decode<TrackAnalysisReceipt>(std.sys.Fs.read_text(path)?)?
+    if receipt.history_id != token || receipt.tracks.len() > 500 {
+        fail OperationError { message: "Invalid track analysis receipt." }
+    }
+    move receipt
+}
+
+priv fn analysis_receipt_state(db: engine_library.Database, history: str, receipt: TrackAnalysisReceipt) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if std.sys.Fs.exists(analysis_fence_path(history))? { return "interrupted" }
+    analysis_receipt_state_without_fence(db, history, receipt)?
+}
+
+priv fn analysis_receipt_state_without_fence(db: engine_library.Database, history: str, receipt: TrackAnalysisReceipt) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if database_identity(db)? != receipt.library_uuid { return "conflict" }
+    if receipt.tracks.is_empty() { return "unchanged" }
+    let reversing = std.sys.Fs.exists(undo_marker(history, receipt.history_id))?
+    for change in receipt.tracks {
+        let target = CueTarget { id: change.id, guard: "1" }
+        let expect = if reversing { change.before.clone() } else { change.after.clone() }
+        if !cue_matches(db, analysis_track_guard(receipt.library_uuid, target, change, expect, receipt.performance_table)?)? {
+            return "conflict"
+        }
+    }
+    if reversing { "undone" } else { "applied" }
+}
+
+priv fn undo_track_analysis(db: engine_library.Database, library: str, history: str, receipt: TrackAnalysisReceipt,
+        dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let token = receipt.history_id.clone()
+    if dry_run { return undo_preview(token, analysis_receipt_state(db, history, receipt)?, json) }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if analysis_receipt_state(db, history, receipt)? != "applied" {
+        fail OperationError { message: "undo_conflict: The analyzed tracks changed or the edit was already reverted." }
+    }
+    let sql = Vec<str>.new()
+    for change in receipt.tracks {
+        sql.push(analysis_track_sql(receipt.library_uuid, CueTarget { id: change.id, guard: "1" }, change, receipt.performance_table, true)?)
+    }
+    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
+    let writer = open_collection(library, true)?
+    let fence = analysis_fence_path(history)
+    write_history_file(fence, "undo $token\n")?
+    try {
+        analysis_write_transaction(writer, std.text.join(sql, "\n"), receipt.performance_table)?
+    } catch {
+        OperationError { message } => {
+            remove_analysis_fence(history)?
+            fail OperationError { message }
+        },
+        engine_library.Error.Sqlite { message } => {
+            if analysis_receipt_state_without_fence(db, history, receipt)? == "applied" {
+                remove_analysis_fence(history)?
+            }
+            fail engine_library.Error.Sqlite { message }
+        },
+        error => fail error,
+    }
+    write_history_file(undo_marker(history, token), "undone\n")?
+    remove_analysis_fence(history)?
+    undo_success(token, json)
+}
+
+priv fn remove_analysis_fence(history: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(analysis_fence_path(history))?
+    sync_directory(history)?
+}

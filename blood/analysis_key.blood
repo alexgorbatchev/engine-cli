@@ -1,0 +1,231 @@
+// Spectral key estimation adapted from mixedkey v0.1.0 (MIT, see MIXEDKEY-LICENSE.txt).
+namespace engine_cli
+
+priv const ANALYSIS_RATE: u64 = 22050
+priv const KEY_WINDOW: u64 = 8192
+priv const KEY_HOP: u64 = 4096
+priv const KEY_FIRST_BIN: u64 = 25
+priv const KEY_BIN_END: u64 = 781
+priv const ANALYSIS_WINDOW: u64 = 30 * ANALYSIS_RATE
+priv const ANALYSIS_TRAILING_WINDOW: u64 = 10 * ANALYSIS_RATE
+
+priv const AARDEN_MAJOR: [f64; 12] = [
+    17.7661, 0.145624, 14.9265, 0.160186, 19.8049, 11.3587,
+    0.291248, 22.062, 0.145624, 8.15494, 0.232998, 4.95122,
+]
+priv const AARDEN_MINOR: [f64; 12] = [
+    18.2648, 0.737619, 14.0499, 16.8599, 0.702494, 14.4362,
+    0.702494, 18.6161, 4.56621, 1.93186, 7.37619, 1.75623,
+]
+
+@derive(Copy)
+priv struct KeyAudioTooShort {}
+
+@derive(Copy)
+priv struct NoAnalysisKey {}
+
+@derive(std.Json)
+priv struct AnalyzedKey {
+    index: i64,
+    camelot: str,
+    confidence: f64,
+}
+
+priv struct KeyAnalyzer {
+    window: Vec<f32>,
+    scores: [f64; 24],
+    weight: f64,
+    closed_windows: u64,
+    short_windows: u64,
+}
+
+priv fn new_key_analyzer() -> KeyAnalyzer {
+    KeyAnalyzer { window: Vec<f32>.new(), scores: [0.0; 24], weight: 0.0,
+        closed_windows: 0, short_windows: 0 }
+}
+
+// Input consists of mono PCM decoded at ANALYSIS_RATE. Preserve window boundaries
+// independently of the block size used by the decoder.
+priv fn feed_key_analysis(mut analyzer: KeyAnalyzer, pcm: [f32]) {
+    for sample in pcm {
+        analyzer.window.push(sample)
+        if analyzer.window.len() == ANALYSIS_WINDOW { close_key_window(mut analyzer) }
+    }
+}
+
+priv fn finish_key_analysis(mut analyzer: KeyAnalyzer) -> AnalyzedKey fails { KeyAudioTooShort, NoAnalysisKey } {
+    if analyzer.window.len() >= ANALYSIS_TRAILING_WINDOW || analyzer.closed_windows == 0 {
+        close_key_window(mut analyzer)
+    }
+    if analyzer.weight <= 0.0 {
+        if analyzer.short_windows > 0 && analyzer.short_windows == analyzer.closed_windows { fail KeyAudioTooShort {} }
+        fail NoAnalysisKey {}
+    }
+    let best = -1.0
+    let index: i64 = 0
+    let camelot = ""
+    for slot in 0..24 {
+        let score = analyzer.scores[slot]
+        let key_index = djtools.key_from_pitch_class((slot % 12).to_i64(), slot >= 12)
+        let label = djtools.camelot_key(key_index).unwrap_or("")
+        if score > best || (score == best && label < camelot) {
+            best = score
+            index = key_index
+            camelot = move label
+        }
+    }
+    if best <= 0.0 { fail NoAnalysisKey {} }
+    AnalyzedKey { index: index, camelot: move camelot, confidence: (best / analyzer.weight).min(1.0) }
+}
+
+priv fn close_key_window(mut analyzer: KeyAnalyzer) {
+    if analyzer.window.is_empty() { return }
+    analyzer.closed_windows += 1
+    if analyzer.window.len() < KEY_WINDOW {
+        analyzer.short_windows += 1
+        analyzer.window.clear()
+        return
+    }
+    let chroma = key_chroma(analyzer.window[..])
+    let scores = key_correlations(chroma)
+    let peak: f64 = 0.0
+    for score in scores { peak = peak.max(score) }
+    if peak > 1e-12 {
+        let energy = 0.0
+        for sample in analyzer.window[..] {
+            let value = sample.to_f64()
+            energy += value * value
+        }
+        let weight = (energy / analyzer.window.len().to_f64()).sqrt()
+        analyzer.weight += weight
+        for slot in 0..24 {
+            analyzer.scores[slot] += weight * scores[slot].clamp(0.0, 1.0)
+        }
+    }
+    analyzer.window.clear()
+}
+
+priv fn key_chroma(pcm: [f32]) -> [f64; 12] {
+    // FFT bins with centers in the 65–2100 Hz pitch band.
+    let positions = Vec<f64>.new()
+    for bin in KEY_FIRST_BIN..KEY_BIN_END {
+        let hz = bin.to_f64() * ANALYSIS_RATE.to_f64() / KEY_WINDOW.to_f64()
+        positions.push(12.0 * (hz / 16.351597831287414).log2())
+    }
+    let taper = Vec<f64>.new()
+    let transform = Vec<[f64; 2]>.new()
+    for i in 0..KEY_WINDOW {
+        taper.push(0.5 - 0.5 * (std.f64.TAU * i.to_f64() / (KEY_WINDOW - 1).to_f64()).cos())
+        transform.push([0.0, 0.0])
+    }
+    let spectrum = Vec<f64>.new()
+    let magnitudes = Vec<f64>.new()
+    for _ in KEY_FIRST_BIN..KEY_BIN_END {
+        spectrum.push(0.0)
+        magnitudes.push(0.0)
+    }
+    let start: u64 = 0
+    while start + KEY_WINDOW <= pcm.len() {
+        for i in 0..KEY_WINDOW { transform[i] = [pcm[start + i].to_f64() * taper[i], 0.0] }
+        analysis_fft(mut transform[..])
+        let total = 0.0
+        for i in 0..magnitudes.len() {
+            let bin = transform[KEY_FIRST_BIN + i]
+            let magnitude = (bin[0] * bin[0] + bin[1] * bin[1]).sqrt()
+            magnitudes[i] = magnitude
+            total += magnitude
+        }
+        if total > 0.0 {
+            for i in 0..magnitudes.len() { spectrum[i] += magnitudes[i] / total }
+        }
+        start += KEY_HOP
+    }
+    let x = 0.0
+    let y = 0.0
+    for i in 0..spectrum.len() {
+        let angle = std.f64.TAU * (positions[i] - positions[i].round())
+        x += spectrum[i] * angle.cos()
+        y += spectrum[i] * angle.sin()
+    }
+    let adjustment = if x == 0.0 && y == 0.0 { 0.0 } else { std.f64.atan2(y, x) / std.f64.TAU }
+    let chroma: [f64; 12] = [0.0; 12]
+    for i in 0..spectrum.len() {
+        let note = (positions[i] - adjustment).round().to_i64()
+        let pitch = ((note % 12 + 12) % 12).to_u64()
+        chroma[pitch] += spectrum[i]
+    }
+    chroma
+}
+
+priv fn key_correlations(chroma: [f64; 12]) -> [f64; 24] {
+    let chroma_mean = 0.0
+    for value in chroma { chroma_mean += value }
+    chroma_mean /= 12.0
+    let scores: [f64; 24] = [0.0; 24]
+    for slot in 0..24 {
+        let profile = if slot < 12 { AARDEN_MAJOR } else { AARDEN_MINOR }
+        let tonic = slot % 12
+        let profile_mean = 0.0
+        for pitch in 0..12 { profile_mean += profile[(pitch + 12 - tonic) % 12] }
+        profile_mean /= 12.0
+        let product = 0.0
+        let chroma_square = 0.0
+        let profile_square = 0.0
+        for pitch in 0..12 {
+            let x = chroma[pitch] - chroma_mean
+            let y = profile[(pitch + 12 - tonic) % 12] - profile_mean
+            product += x * y
+            chroma_square += x * x
+            profile_square += y * y
+        }
+        let norm = (chroma_square * profile_square).sqrt()
+        if norm != 0.0 { scores[slot] = product / norm }
+    }
+    scores
+}
+
+// Radix-2 FFT. The caller provides a power-of-two number of complex pairs.
+priv fn analysis_fft(mut signal: [[f64; 2]]) {
+    let size = signal.len()
+    let reversed: u64 = 0
+    for i in 1..size {
+        let bit = size / 2
+        while (reversed & bit) != 0 {
+            reversed = reversed ^ bit
+            bit /= 2
+        }
+        reversed = reversed ^ bit
+        if i < reversed {
+            let temporary = signal[i]
+            signal[i] = signal[reversed]
+            signal[reversed] = temporary
+        }
+    }
+    let width: u64 = 2
+    while width <= size {
+        let phase = -std.f64.TAU / width.to_f64()
+        let root_real = phase.cos()
+        let root_imag = phase.sin()
+        let half = width / 2
+        let start: u64 = 0
+        while start < size {
+            let real = 1.0
+            let imag = 0.0
+            for offset in 0..half {
+                let left = start + offset
+                let right = left + half
+                let odd = signal[right]
+                let even = signal[left]
+                let x = odd[0] * real - odd[1] * imag
+                let y = odd[0] * imag + odd[1] * real
+                signal[right] = [even[0] - x, even[1] - y]
+                signal[left] = [even[0] + x, even[1] + y]
+                let next_real = real * root_real - imag * root_imag
+                imag = real * root_imag + imag * root_real
+                real = next_real
+            }
+            start += width
+        }
+        width *= 2
+    }
+}

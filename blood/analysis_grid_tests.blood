@@ -1,0 +1,75 @@
+namespace engine_cli
+
+@derive(Copy)
+priv struct GridFixture {
+    size: u64,
+    period: u64,
+    transition: u64,
+    second_period: u64,
+    phase: u64,
+    minimum: f64,
+}
+
+test "Engine analysis matches released beat grids across tempo changes and partial windows" {
+    verify_analysis_grid(GridFixture { size: 176400, period: 11025, transition: 0, second_period: 0, phase: 0, minimum: 88.0 },
+        120.03420197730894, 0.9999677962906096, [
+        AnalysisBeat { time: -1.4952475897848037, index: -4 },
+        AnalysisBeat { time: 9.001760589918748, index: 17 },
+    ])?
+    verify_analysis_grid(GridFixture { size: 242550, period: 13781, transition: 0, second_period: 0, phase: 2241, minimum: 75.0 },
+        96.03674587452221, 0.999984702953435, [
+        AnalysisBeat { time: -1.9698994513957406, index: -4 },
+        AnalysisBeat { time: 12.399600341975571, index: 19 },
+    ])?
+    verify_analysis_grid(GridFixture { size: 418950, period: 9973, transition: 0, second_period: 0, phase: 155, minimum: 118.0 },
+        132.65846856803313, 0.9999605603714494, [
+        AnalysisBeat { time: -1.3607023739441273, index: -4 },
+        AnalysisBeat { time: 20.349181895698322, index: 44 },
+    ])?
+    verify_analysis_grid(GridFixture { size: 859950, period: 10817, transition: 661500, second_period: 13001, phase: 391, minimum: 88.0 },
+        122.31884057972785, 0.9999611008295944, [
+        AnalysisBeat { time: -1.4851862150860666, index: -4 },
+        AnalysisBeat { time: 40.20912658111643, index: 81 },
+    ])?
+    verify_analysis_grid(GridFixture { size: 882000, period: 10817, transition: 661500, second_period: 13001, phase: 391, minimum: 88.0 },
+        122.31884057972788, 0.514376442483511, [
+        AnalysisBeat { time: -1.9757075421002135, index: -4 },
+        AnalysisBeat { time: 41.19016923514472, index: 84 },
+    ])?
+    verify_analysis_grid(GridFixture { size: 2646000, period: 11325, transition: 1323000, second_period: 9361, phase: 691, minimum: 88.0 },
+        129.12564443967705, 0.5001088583951759, [
+        AnalysisBeat { time: -1.5664494643485842, index: -4 },
+        AnalysisBeat { time: 59.97177274656588, index: 116 },
+        AnalysisBeat { time: 121.10476792810277, index: 260 },
+    ])?
+}
+
+priv fn verify_analysis_grid(fixture: GridFixture, bpm: f64, confidence: f64, expected: [AnalysisBeat])
+    fails { TempoAudioTooShort, NoAnalysisBeat } {
+    let pcm = Vec.from_fn(fixture.size, |i| {
+        let (local, period) = if fixture.transition > 0 && i >= fixture.transition {
+            (i - fixture.transition + fixture.phase, fixture.second_period)
+        } else { (i + fixture.phase, fixture.period) }
+        let amplitude = if local / period % 4 == 0 { 1.0f32 } else { 0.5f32 }
+        if local % period < 142 {
+            amplitude * (((i * 17) % 101).to_i64() - 50).to_f32() / 64.0
+        } else if (local + period / 2) % period < 181 {
+            amplitude * (((i * 37) % 83).to_i64() - 41).to_f32() / 256.0
+        } else { 0.0f32 }
+    })
+    let tracker = new_tempo_analyzer(fixture.minimum)
+    let cursor: u64 = 0
+    while cursor < pcm.len() {
+        let end = std.num.min(cursor + 10469, pcm.len())
+        feed_tempo_analysis(mut tracker, pcm[cursor..end])
+        cursor = end
+    }
+    let tempo = finish_tempo_analysis(mut tracker)?
+    assert (tempo.bpm - bpm).abs() <= 1e-8
+    assert (tempo.confidence - confidence).abs() <= 1e-9
+    assert tempo.anchors.len() == expected.len()
+    for i in 0..expected.len() {
+        assert tempo.anchors[i].index == expected[i].index
+        assert (tempo.anchors[i].time - expected[i].time).abs() <= 1e-8
+    }
+}

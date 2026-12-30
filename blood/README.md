@@ -38,6 +38,7 @@ just build
 | `session inspect ID` | Reads every play in order, including repeats and plays with no corresponding collection track. Use `--json` for raw Unix timestamps and track IDs. |
 | `session import ID` | Reviews a new playlist from played tracks. Repeat the preview options with `--plan-token` to apply. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
+| `track analyze ID\|REF\|PATH...` | Analyzes BPM, musical key, and beat grids with Blood using FFmpeg and FFprobe on PATH. Accepts `--bpm`, `--key`, `--grid`, `--bpm-range`, `--missing-only`, and `--json`. Analyzes up to four tracks concurrently and reports results in request order. Completed writes survive cancellation and share an undo ID. |
 | `track tags inspect SELECTOR...` | Reads embedded media metadata through managed `tag-track`. Accepts local files, collection IDs and stable references, or `--staging-id`. Batch options retain order and report individual failures. |
 | `track verify SELECTOR` | Reports spectral bandwidth, peak, RMS, and suggested gain through an installed Blood `fetch-track` build. Accepts a path, URL, collection ID or stable reference, or `--staging-id`. Use `--min-bandwidth-khz` to set the cutoff. `--auto-install` allows the installed companion to provision its own dependencies. |
 | `track update ID` | Edits collection fields only. Accepts `--title`, `--artist`, `--album`, `--genre`, `--comment`, `--label`, `--composer`, `--remixer`, `--year`, `--rating` and `--key`. An explicit empty string clears a text field other than title. The rating is 0–5. Key accepts a note name or Camelot key. |
@@ -188,4 +189,4 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |
-| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags update`, `upgrade` |
+| `track` | `add`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags update`, `upgrade` |

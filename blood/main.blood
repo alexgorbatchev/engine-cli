@@ -147,6 +147,14 @@ priv fn commands() -> Commands {
     }
     let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
+    let analyze = subcommand(mut tree, track, "analyze", "Analyze BPM, musical key, and beat grid from audio")
+    operands(mut tree, analyze, "tracks", "REF|ID|PATH", .Many)
+    flag(mut tree, analyze, "bpm", "Analyze BPM")
+    flag(mut tree, analyze, "key", "Analyze the musical key")
+    flag(mut tree, analyze, "grid", "Analyze the beat grid")
+    flag(mut tree, analyze, "missing-only", "Keep BPM, keys, and beat grids tracks already have")
+    option(mut tree, analyze, "bpm-range", "", "Tempo range: 58-115, 68-135, 78-155, 88-175 (default), or 98-195")
+    flag(mut tree, analyze, "json", "Print compact structured results")
     let verify_media = subcommand(mut tree, track, "verify", "Verify the spectral quality of remote, local, collection, or staged audio")
     operands(mut tree, verify_media, "media", "url|path|identifier", .Maybe)
     option(mut tree, verify_media, "target", "", "Verify this URL or local path")
@@ -685,6 +693,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
+                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
+                    provide { std.tasks.PoolTasks } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
                     verify_media_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {

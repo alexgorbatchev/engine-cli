@@ -96,7 +96,7 @@ priv fn verification_selection(matches: cli.Matches, cmd: cli.CmdId) -> (MediaSo
 }
 
 @derive(Copy)
-priv struct VerificationCancelled {}
+priv struct MediaCancelled {}
 
 priv fn stop_media_verification(mut child: std.sys.IoChild)
     needs { std.sys.ProcSys, std.sys.Clock } {
@@ -111,16 +111,31 @@ priv fn stop_media_verification(mut child: std.sys.IoChild)
     }
 }
 
-priv fn capture_media_verification(command: std.sys.Command, signals: std.sys.SignalWatcher)
-    -> std.sys.BytesOutput
-    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
-    fails { std.sys.IoError, VerificationCancelled } {
+priv enum MediaCaptureInterrupt {
+    Cancelled
+    SignalError { error: std.sys.IoError }
+}
+
+priv fn media_capture_check(status: Result<(), MediaCaptureInterrupt>)
+    fails { std.sys.IoError, MediaCancelled } {
+    match status {
+        .Ok(()) => (),
+        .Err(.Cancelled) => fail MediaCancelled {},
+        .Err(.SignalError { error }) => fail error.clone(),
+    }
+}
+
+priv fn capture_media_process(command: std.sys.Command,
+        check: () -> Result<(), MediaCaptureInterrupt> from { check }, graceful: bool = true) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+    fails { std.sys.IoError, MediaCancelled } {
     let limit = 1_048_576u64
-    if std.sys.Signals.try_recv(signals)?.is_some() { fail VerificationCancelled {} }
+    media_capture_check(check())?
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
     options.own_group = true
-    let deadline = std.sys.Clock.now() + command.timeout_ns
+    let deadline: Option<u64> = if command.timeout_ns == 0 { .None }
+        else { .Some(std.sys.Clock.now().saturating_add(command.timeout_ns)) }
     let process = command.clone()
     process.timeout_ns = 0
     let child = std.sys.spawn_io(process, options)?
@@ -131,11 +146,11 @@ priv fn capture_media_verification(command: std.sys.Command, signals: std.sys.Si
     let stderr_done = false
     let poll = 25_000_000u64
     loop {
-        if std.sys.Signals.try_recv(signals)?.is_some() {
-            stop_media_verification(mut child)
-            fail VerificationCancelled {}
-        }
-        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        try { media_capture_check(check())? } catch { error => {
+            if graceful { stop_media_verification(mut child) }
+            fail error
+        } }
+        let remaining = if deadline is .Some(end) { end.saturating_sub(std.sys.Clock.now()) } else { poll }
         if remaining == 0 {
             stop_media_verification(mut child)
             return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true }
@@ -159,7 +174,7 @@ priv fn capture_media_verification(command: std.sys.Command, signals: std.sys.Si
         }
         if stdout_done && stderr_done {
             if child.wait_within(wait)? is .Some(status) {
-                if std.sys.Signals.try_recv(signals)?.is_some() { fail VerificationCancelled {} }
+                media_capture_check(check())?
                 return std.sys.BytesOutput { status,
                     stdout: std.bytes.Bytes.into_vec(move stdout), stderr: std.bytes.Bytes.into_vec(move stderr) }
             }
@@ -169,7 +184,7 @@ priv fn capture_media_verification(command: std.sys.Command, signals: std.sys.Si
 
 priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode: cli_command_kit.Mode,
     signals: std.sys.SignalWatcher) -> (Option<VerifiedMedia>, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { VerificationCancelled } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { MediaCancelled } {
     let (tool, found) = inspect_tool_requirement("fetch-track", mode)
     if !tool.satisfied {
         if auto_install { return (.None, "Install a Blood fetch-track build before verifying audio") }
@@ -191,9 +206,14 @@ priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode
         command.args = move args
         command.env = .Some(provider_environment(bin, .Some(tool_search_path("fetch-track", executable, engine_bin))))
         command.timeout_ns = 330_000_000_000
-        capture_media_verification(command, signals)?
+        capture_media_process(command, || -> Result<(), MediaCaptureInterrupt> {
+            try { analysis_signal(signals)?; .Ok(()) } catch {
+                MediaCancelled {} => .Err(.Cancelled),
+                error => .Err(.SignalError { error }),
+            }
+        })?
     } catch {
-        VerificationCancelled {} => fail VerificationCancelled {},
+        MediaCancelled {} => fail MediaCancelled {},
         std.sys.IoError { kind, .. } => return (.None, "Could not run fetch-track: ${kind.message()}"),
         error => return (.None, "Could not resolve managed fetch-track directories: $error"),
     }
@@ -229,7 +249,7 @@ priv fn verify_media_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_com
     let cancelled = false
     let (result, diagnostic): (Option<VerifiedMedia>, str) = if path is .Some(resolved) {
         try { run_media_verification(resolved, minimum, enabled(matches, cmd, "auto-install"), mode, signals)? } catch {
-            VerificationCancelled {} => {
+            MediaCancelled {} => {
                 cancelled = true
                 (.Some(VerifiedMedia {}), "context canceled")
             },

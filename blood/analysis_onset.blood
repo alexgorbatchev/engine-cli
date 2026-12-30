@@ -1,0 +1,129 @@
+namespace engine_cli
+
+priv const ONSET_SIZE: u64 = 1024
+priv const ONSET_HOP: u64 = 128
+priv const ONSET_BINS: u64 = ONSET_SIZE / 2 + 1
+priv const ONSET_BANDS: u64 = 12
+priv const ONSET_BAND_HOP: u64 = 4
+priv const ONSET_FRAME_RATE: f64 = 22050.0 / 128.0
+priv const ONSET_LATENCY: f64 = 0.0125
+
+// Log-spaced bands from 60 Hz to 8 kHz, rounded to bins at 22050 Hz.
+priv const ONSET_BAND_EDGES: [u64; 13] = [3, 4, 6, 9, 14, 21, 32, 48, 73, 109, 164, 247, 372]
+// The first nine positive bins own the kick-drum band, with the 180 Hz cutoff rounded up.
+priv const ONSET_LOW_BIN: u64 = 9
+
+priv struct OnsetTracker {
+    pending: [f32; 1024],
+    filled: u64,
+    taper: Vec<f64>,
+    transform: Vec<[f64; 2]>,
+    previous: [f64; 513],
+    broad: Vec<f32>,
+    low: Vec<f32>,
+    bands: Vec<[f32; 12]>,
+}
+
+priv fn new_onset_tracker() -> OnsetTracker {
+    OnsetTracker {
+        pending: [0.0; 1024],
+        filled: 0,
+        taper: Vec.from_fn(ONSET_SIZE, |i| 0.5 - 0.5 * (std.f64.TAU * i.to_f64() / (ONSET_SIZE - 1).to_f64()).cos()),
+        transform: Vec.from_fn(ONSET_SIZE, |_| [0.0f64, 0.0]),
+        previous: [0.0; 513],
+        broad: Vec<f32>.new(),
+        low: Vec<f32>.new(),
+        bands: Vec<[f32; 12]>.new(),
+    }
+}
+
+priv fn feed_onset_tracker(mut tracker: OnsetTracker, samples: [f32]) {
+    for sample in samples {
+        tracker.pending[tracker.filled] = sample
+        tracker.filled += 1
+        if tracker.filled == ONSET_SIZE {
+            append_onset_frame(mut tracker)
+            for i in 0..ONSET_SIZE - ONSET_HOP { tracker.pending[i] = tracker.pending[i + ONSET_HOP] }
+            tracker.filled -= ONSET_HOP
+        }
+    }
+}
+
+priv fn append_onset_frame(mut tracker: OnsetTracker) {
+    for i in 0..ONSET_SIZE {
+        tracker.transform[i] = [tracker.pending[i].to_f64() * tracker.taper[i], 0.0]
+    }
+    analysis_fft(mut tracker.transform[..])
+    let frame = tracker.broad.len()
+    let broad = 0.0
+    let low = 0.0
+    for bin in 1..ONSET_BINS {
+        let z = tracker.transform[bin]
+        let log_magnitude = (z[0] * z[0] + z[1] * z[1]).sqrt().log1p()
+        if frame > 0 {
+            let flux = (log_magnitude - tracker.previous[bin]).max(0.0)
+            broad += flux
+            if bin <= ONSET_LOW_BIN { low += flux }
+        }
+        tracker.previous[bin] = log_magnitude
+    }
+    tracker.broad.push(broad.to_f32())
+    tracker.low.push(low.to_f32())
+    if frame % ONSET_BAND_HOP == 0 {
+        let energies: [f32; 12] = [0.0; 12]
+        for band in 0..ONSET_BANDS {
+            let start = ONSET_BAND_EDGES[band]
+            let end = ONSET_BAND_EDGES[band + 1]
+            let power = 0.0
+            for bin in start..end {
+                let z = tracker.transform[bin]
+                let magnitude = (z[0] * z[0] + z[1] * z[1]).sqrt()
+                power += magnitude * magnitude
+            }
+            energies[band] = (1e-9 + power).ln().to_f32()
+        }
+        tracker.bands.push(energies)
+    }
+}
+
+priv fn onset_frame_time(frame: f64) -> f64 {
+    (frame * ONSET_HOP.to_f64() + (ONSET_SIZE / 2).to_f64()) / ANALYSIS_RATE.to_f64() + ONSET_LATENCY
+}
+
+priv fn onset_frame_at(time: f64) -> f64 {
+    ((time - ONSET_LATENCY) * ANALYSIS_RATE.to_f64() - (ONSET_SIZE / 2).to_f64()) / ONSET_HOP.to_f64()
+}
+
+priv fn onset_envelope(tracker: OnsetTracker) -> Vec<f64> {
+    let broad = detrend_onset(tracker.broad[..])
+    let low = detrend_onset(tracker.low[..])
+    Vec.from_fn(broad.len(), |i| 0.5 * broad[i] + low[i])
+}
+
+priv fn detrend_onset(flux: [f32]) -> Vec<f64> {
+    // Rounded quarter-second radius in onset frames.
+    let radius: u64 = 43
+    let out = Vec<f64>.new()
+    let sum = 0.0
+    let mean = 0.0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 0..flux.len() {
+        while hi < flux.len() && hi <= i + radius {
+            sum += flux[hi].to_f64()
+            hi += 1
+        }
+        while lo < i.saturating_sub(radius) {
+            sum -= flux[lo].to_f64()
+            lo += 1
+        }
+        let value = (flux[i].to_f64() - sum / (hi - lo).to_f64()).max(0.0)
+        out.push(value)
+        mean += value
+    }
+    if mean > 0.0 {
+        mean /= out.len().to_f64()
+        for i in 0..out.len() { out[i] /= mean }
+    }
+    move out
+}

@@ -1,0 +1,208 @@
+namespace engine_cli
+
+priv const ANALYSIS_POLL_NS: u64 = 25_000_000
+
+@derive(std.Json)
+priv struct AnalysisIssue {
+    code: str,
+    message: str,
+}
+
+priv struct AnalysisAudioError { message: str }
+
+priv struct AnalysisMedia {
+    duration: f64,
+    tempo: Option<AnalyzedTempo>,
+    tempo_error: Option<AnalysisIssue>,
+    key: Option<AnalyzedKey>,
+    key_error: Option<AnalysisIssue>,
+}
+
+priv struct AnalysisPcm {
+    tail: [u8; 4] = [0; 4],
+    tail_size: u64 = 0,
+    samples: Vec<f32> = Vec<f32>.new(),
+}
+
+priv fn analysis_sample(bits: u32) -> f32 fails { AnalysisAudioError } {
+    let sample = std.f32.from_bits(bits)
+    if !sample.is_finite() || sample.abs() > 1_000_000.0 {
+        fail AnalysisAudioError { message: "decoded audio contains invalid samples" }
+    }
+    sample
+}
+
+// A pipe read can end anywhere inside the Float32 stream.
+priv fn read_analysis_pcm(mut pcm: AnalysisPcm, bytes: [u8]) fails { AnalysisAudioError } {
+    pcm.samples.clear()
+    let at: u64 = 0
+    if pcm.tail_size > 0 {
+        while pcm.tail_size < 4 && at < bytes.len() {
+            pcm.tail[pcm.tail_size] = bytes[at]
+            pcm.tail_size += 1
+            at += 1
+        }
+        if pcm.tail_size < 4 { return }
+        pcm.samples.push(analysis_sample(std.bytes.load_u32_le(pcm.tail[..], 0))?)
+        pcm.tail_size = 0
+    }
+    while bytes.len() - at >= 4 {
+        pcm.samples.push(analysis_sample(std.bytes.load_u32_le(bytes, at))?)
+        at += 4
+    }
+    while at < bytes.len() {
+        pcm.tail[pcm.tail_size] = bytes[at]
+        pcm.tail_size += 1
+        at += 1
+    }
+}
+
+priv fn analysis_signal(signals: std.sys.SignalWatcher)
+    needs { std.sys.Signals } fails { std.sys.IoError, MediaCancelled } {
+    if std.sys.Signals.try_recv(signals)?.is_some() { fail MediaCancelled {} }
+}
+
+priv fn check_analysis_cancel(cancel: std.tasks.CancelSource) fails { MediaCancelled } {
+    if cancel.is_cancelled() { fail MediaCancelled {} }
+}
+
+priv fn short_analysis() -> AnalysisIssue {
+    AnalysisIssue { code: "audio_too_short", message: "The audio is too short to analyze." }
+}
+
+priv fn analysis_process_status(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status $code",
+        .Signal { number } => "terminated by signal $number",
+        .Unknown => "process stopped without an exit status",
+    }
+}
+
+priv fn decode_analysis_media(path: str, want_tempo: bool, want_key: bool, minimum: f64,
+        cancel: std.tasks.CancelSource) -> AnalysisMedia
+    needs { std.sys.Process }
+    fails { AnalysisAudioError, std.sys.IoError, MediaCancelled } {
+    check_analysis_cancel(cancel)?
+    let command = std.sys.command("ffmpeg")
+    command.args = ["-v", "error", "-nostdin", "-i", "file:$path", "-map", "0:a:0", "-ac", "1",
+        "-ar", "$ANALYSIS_RATE", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.own_group = true
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail AnalysisAudioError {
+            message: "starting audio decoder; install FFmpeg and retry: exec: \"ffmpeg\": executable file not found in $$PATH" },
+        std.sys.IoError { kind, .. } => fail AnalysisAudioError {
+            message: "starting audio decoder; install FFmpeg and retry: ${kind.message()}" },
+    }
+    defer std.sys.IoChild.abort(move child)
+    let pcm = AnalysisPcm {}
+    let chunk = std.bytes.Bytes.new()
+    let diagnostics = Vec<u8>.new()
+    let total: u64 = 0
+    let tempo = new_tempo_analyzer(minimum)
+    let key = new_key_analyzer()
+    let output_done = false
+    let errors_done = false
+    let status = loop {
+        check_analysis_cancel(cancel)?
+        if !output_done {
+            chunk.clear()
+            output_done = try { child.read_stdout_within(mut chunk, ANALYSIS_POLL_NS)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                std.sys.IoError { kind, .. } => fail AnalysisAudioError { message: "reading decoded audio: ${kind.message()}" },
+            }
+            read_analysis_pcm(mut pcm, chunk.view_of())?
+            total += pcm.samples.len()
+            if want_tempo { feed_tempo_analysis(mut tempo, pcm.samples[..]) }
+            check_analysis_cancel(cancel)?
+            if want_key { feed_key_analysis(mut key, pcm.samples[..]) }
+        }
+        if !errors_done {
+            chunk.clear()
+            errors_done = try {
+                child.read_stderr_within(mut chunk, if output_done { ANALYSIS_POLL_NS } else { 0 })? == 0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+            let limit = std.num.min(chunk.len(), 1024 - diagnostics.len())
+            for byte in chunk.view_of()[..limit] { diagnostics.push(byte) }
+        }
+        if output_done && errors_done {
+            if pcm.tail_size != 0 {
+                fail AnalysisAudioError { message: "decoded audio ends with an incomplete sample" }
+            }
+            if child.wait_within(ANALYSIS_POLL_NS)? is .Some(exit) { break exit }
+        }
+    }
+    check_analysis_cancel(cancel)?
+    if !(status is .Code { code: 0 }) {
+        let detail = tool_diagnostic(std.text.from_utf8_lossy(diagnostics[..]).trim())
+        let message = tool_diagnostic("decoding audio: $detail: ${analysis_process_status(status)}")
+        fail AnalysisAudioError { message: move message }
+    }
+    let tempo_error: Option<AnalysisIssue> = .None
+    let tempo_result: Option<AnalyzedTempo> = if want_tempo {
+        try { Option<AnalyzedTempo>.Some(finish_tempo_analysis(mut tempo)?) } catch {
+            TempoAudioTooShort {} => {
+                tempo_error = .Some(short_analysis())
+                .None
+            },
+            NoAnalysisBeat {} => {
+                tempo_error = .Some(AnalysisIssue { code: "no_beat", message: "No steady beat was detected." })
+                .None
+            },
+        }
+    } else { .None }
+    check_analysis_cancel(cancel)?
+    let key_error: Option<AnalysisIssue> = .None
+    let key_result: Option<AnalyzedKey> = if want_key {
+        try { Option<AnalyzedKey>.Some(finish_key_analysis(mut key)?) } catch {
+            KeyAudioTooShort {} => {
+                key_error = .Some(short_analysis())
+                .None
+            },
+            NoAnalysisKey {} => {
+                key_error = .Some(AnalysisIssue { code: "no_key", message: "No musical key was detected." })
+                .None
+            },
+        }
+    } else { .None }
+    check_analysis_cancel(cancel)?
+    AnalysisMedia { duration: total.to_f64() / ANALYSIS_RATE.to_f64(), tempo: move tempo_result,
+        tempo_error: move tempo_error, key: move key_result, key_error: move key_error }
+}
+
+@derive(std.Json)
+priv struct AnalysisStream { sample_rate: str = "" }
+
+@derive(std.Json)
+priv struct AnalysisProbe { streams: Vec<AnalysisStream> = Vec<AnalysisStream>.new() }
+
+priv fn analysis_native_rate(path: str, cancel: std.tasks.CancelSource) -> f64
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+    fails { AnalysisAudioError, MediaCancelled } {
+    let command = std.sys.command("ffprobe")
+    command.args = ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "json", "file:$path"]
+    let probe = try { capture_media_process(command, || -> Result<(), MediaCaptureInterrupt> {
+        if cancel.is_cancelled() { .Err(.Cancelled) } else { .Ok(()) }
+    }, false)? } catch {
+        MediaCancelled {} => fail MediaCancelled {},
+        std.sys.IoError { kind: .NotFound, .. } => fail AnalysisAudioError {
+            message: "reading the audio sample rate; install FFmpeg and retry: exec: \"ffprobe\": executable file not found in $$PATH" },
+        std.sys.IoError { kind, .. } => fail AnalysisAudioError {
+            message: "reading the audio sample rate; install FFmpeg and retry: ${kind.message()}" },
+    }
+    if !(probe.status is .Code { code: 0 }) || probe.truncated {
+        let detail = if probe.truncated { "decoder output is too large" } else { analysis_process_status(probe.status) }
+        fail AnalysisAudioError { message: "reading the audio sample rate; install FFmpeg and retry: $detail" }
+    }
+    let decoded = try { std.json.decode<AnalysisProbe>(std.text.from_utf8_lossy(probe.stdout[..]))? } catch {
+        std.json.Bad { .. } => fail AnalysisAudioError { message: "reading the audio sample rate: malformed ffprobe output" },
+    }
+    if decoded.streams.is_empty() { fail AnalysisAudioError { message: "the file has no audio stream" } }
+    let rate = try { std.num.parse_f64(decoded.streams[0].sample_rate)? } catch { std.Malformed {} => 0.0 }
+    if rate <= 0.0 || !rate.is_finite() { fail AnalysisAudioError { message: "the audio stream has no usable sample rate" } }
+    rate
+}

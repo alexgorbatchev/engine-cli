@@ -1,0 +1,57 @@
+namespace engine_cli
+
+test "Engine tempo distinguishes short and silent PCM at the correlation cutoff" {
+    let silence = Vec<f32>.filled(54044, 0.0)
+    assert tempo_fixture_status(silence[..0]) == "short"
+    assert tempo_fixture_status(silence[..54043]) == "short"
+    assert tempo_fixture_status(silence[..]) == "silent"
+}
+
+priv fn tempo_fixture_status(pcm: [f32]) -> str {
+    try {
+        let _ = window_tempo_candidates(pcm, 88.0)?
+        "beat"
+    } catch {
+        TempoAudioTooShort {} => "short",
+        NoAnalysisBeat {} => "silent",
+    }
+}
+
+// Compare ordered candidates from generated PCM against the released estimator.
+test "Engine tempo candidates match the released estimator on synthetic beats" {
+    verify_tempo_candidates(176400, 11025, 0, 88.0, [
+        TempoCandidate { bpm: 120.08288094671728, support: 1.0, confidence: 0.9265105425636996 },
+    ])?
+    verify_tempo_candidates(242550, 13781, 0, 75.0, [
+        TempoCandidate { bpm: 95.96383425456311, support: 1.0, confidence: 0.9222708992408584 },
+    ])?
+    verify_tempo_candidates(264600, 9973, 0, 118.0, [
+        TempoCandidate { bpm: 132.59744446219696, support: 1.0, confidence: 0.9400760449416208 },
+    ])?
+    verify_tempo_candidates(441000, 10795, 14911, 88.0, [
+        TempoCandidate { bpm: 122.61870561371387, support: 1.0, confidence: 0.7426501187701667 },
+    ])?
+    verify_tempo_candidates(661500, 13429, 6533, 70.0, [
+        TempoCandidate { bpm: 99.59827674774026, support: 1.0, confidence: 0.6967617928316446 },
+        TempoCandidate { bpm: 101.0625, support: 0.9987560019103422, confidence: 0.589097713500999 },
+        TempoCandidate { bpm: 135.05146614635592, support: 0.14051509130137868, confidence: 0.0 },
+    ])?
+}
+
+priv fn verify_tempo_candidates(size: u64, period: u64, second: u64, minimum: f64, expected: [TempoCandidate])
+    fails { TempoAudioTooShort, NoAnalysisBeat } {
+    let pcm = Vec.from_fn(size, |i| {
+        if i % period < 91 {
+            (((i * 17) % 101).to_i64() - 50).to_f32() / 64.0
+        } else if second > 0 && i % second < 140 {
+            (((i * 37) % 83).to_i64() - 41).to_f32() / 128.0
+        } else { 0.0f32 }
+    })
+    let candidates = window_tempo_candidates(pcm[..], minimum)?
+    assert candidates.len() == expected.len()
+    for i in 0..expected.len() {
+        assert (candidates[i].bpm - expected[i].bpm).abs() <= 1e-9
+        assert (candidates[i].support - expected[i].support).abs() <= 1e-9
+        assert (candidates[i].confidence - expected[i].confidence).abs() <= 1e-9
+    }
+}

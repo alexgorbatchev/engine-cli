@@ -1,0 +1,31 @@
+namespace engine_cli
+
+test "Engine onset analysis preserves hop alignment across PCM blocks" {
+    let tracker = analysis_test_onsets()
+    let envelope = onset_envelope(tracker)
+    assert tracker.broad.len() == 125
+    assert tracker.low.len() == 125
+    assert tracker.bands.len() == 32
+    assert tracker.broad[0] == 0.0 && tracker.low[0] == 0.0
+    assert (tracker.broad[15] - 184.82637).abs() < 0.0001
+    assert (tracker.low[15] - 0.18576506).abs() < 0.000001
+    assert (tracker.bands[15][9] - 6.248462).abs() < 0.000001
+    assert (envelope[15] - 3.8285562969587335).abs() < 0.0000001
+    assert (onset_frame_at(onset_frame_time(15.0)) - 15.0).abs() < 1e-12
+}
+
+priv fn analysis_test_onsets() -> OnsetTracker {
+    let pcm = Vec.from_fn(17003, |i| {
+        if i % 2701 < 70 { (((i * 17) % 101).to_i64() - 50).to_f32() / 64.0 }
+        else if i % 1573 < 380 { ((i % 137).to_i64() - 68).to_f32() / 256.0 }
+        else { 0.0f32 }
+    })
+    let tracker = new_onset_tracker()
+    let cursor: u64 = 0
+    while cursor < pcm.len() {
+        let end = std.num.min(cursor + 431, pcm.len())
+        feed_onset_tracker(mut tracker, pcm[cursor..end])
+        cursor = end
+    }
+    move tracker
+}

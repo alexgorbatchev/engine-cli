@@ -1,0 +1,369 @@
+namespace engine_cli
+
+priv const TEMPO_CHANGE_TOLERANCE: f64 = 0.02
+priv const GRID_FIT_SPAN: f64 = 0.01
+
+@derive(Copy, std.Json)
+priv struct AnalysisBeat {
+    time: f64,
+    index: i64,
+}
+
+@derive(std.Json)
+priv struct AnalyzedTempo {
+    bpm: f64,
+    anchors: Vec<AnalysisBeat>,
+    confidence: f64,
+}
+
+priv struct TempoWindow {
+    start: f64,
+    end: f64,
+    candidates: Vec<TempoCandidate>,
+    too_short: bool,
+}
+
+priv struct TempoAnalyzer {
+    minimum: f64,
+    window_start: u64,
+    window: Vec<f32>,
+    estimates: Vec<TempoWindow>,
+    onsets: OnsetTracker,
+}
+
+priv fn new_tempo_analyzer(minimum: f64) -> TempoAnalyzer {
+    TempoAnalyzer {
+        minimum: minimum, window_start: 0, window: Vec<f32>.new(),
+        estimates: Vec<TempoWindow>.new(), onsets: new_onset_tracker(),
+    }
+}
+
+priv fn feed_tempo_analysis(mut analyzer: TempoAnalyzer, pcm: [f32]) {
+    feed_onset_tracker(mut analyzer.onsets, pcm)
+    for sample in pcm {
+        analyzer.window.push(sample)
+        if analyzer.window.len() == ANALYSIS_WINDOW { close_tempo_window(mut analyzer) }
+    }
+}
+
+priv fn close_tempo_window(mut analyzer: TempoAnalyzer) {
+    if analyzer.window.is_empty() { return }
+    let too_short = false
+    let candidates = try {
+        window_tempo_candidates(analyzer.window[..], analyzer.minimum)?
+    } catch {
+        TempoAudioTooShort {} => {
+            too_short = true
+            Vec<TempoCandidate>.new()
+        },
+        NoAnalysisBeat {} => Vec<TempoCandidate>.new(),
+    }
+    let start = analyzer.window_start.to_f64() / ANALYSIS_RATE.to_f64()
+    let end = start + analyzer.window.len().to_f64() / ANALYSIS_RATE.to_f64()
+    analyzer.estimates.push(TempoWindow { start: start, end: end, candidates: move candidates, too_short: too_short })
+    analyzer.window_start += analyzer.window.len()
+    analyzer.window.clear()
+}
+
+priv fn finish_tempo_analysis(mut analyzer: TempoAnalyzer) -> AnalyzedTempo fails { TempoAudioTooShort, NoAnalysisBeat } {
+    let duration = (analyzer.window_start + analyzer.window.len()).to_f64() / ANALYSIS_RATE.to_f64()
+    if analyzer.window.len() >= ANALYSIS_TRAILING_WINDOW || analyzer.window_start == 0 {
+        close_tempo_window(mut analyzer)
+    }
+    let (bpm, confidence) = tempo_consensus(analyzer.estimates[..], analyzer.minimum)?
+    let envelope = onset_envelope(analyzer.onsets)
+    let spans = tempo_spans(analyzer.estimates[..], bpm)
+    let segments = Vec<FittedGridSegment>.new()
+    let window_seconds = ANALYSIS_WINDOW.to_f64() / ANALYSIS_RATE.to_f64()
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let fit = span
+        if i > 0 && fit.end - fit.start > window_seconds { fit.start += window_seconds / 2.0 }
+        if i + 1 < spans.len() && fit.end - fit.start > window_seconds { fit.end -= window_seconds / 2.0 }
+        let segment = fit_grid_segment(envelope[..], fit)
+        segment.start = span.start
+        segments.push(segment)
+    }
+    let beats = join_grid_segments(envelope[..], segments[..])
+    let phase = grid_bar_phase(beats[..], analyzer.onsets)
+    let anchors = grid_bar_anchors(beats[..], phase, duration)
+    let first = anchors[0]
+    let last = anchors[anchors.len() - 1]
+    let bpm = (last.index - first.index).to_f64() / (last.time - first.time) * 60.0
+    AnalyzedTempo { bpm: bpm, anchors: move anchors, confidence: confidence }
+}
+
+priv fn tempo_consensus(windows: [TempoWindow], minimum: f64) -> (f64, f64) fails { TempoAudioTooShort, NoAnalysisBeat } {
+    let all_short = for window in windows {
+        if !window.too_short { break false }
+    } else { true }
+    if all_short { fail TempoAudioTooShort {} }
+    let best = 0.0
+    let best_score = 0.0
+    let bpm = minimum
+    while bpm < 2.0 * minimum {
+        let score = 0.0
+        for window in windows {
+            for candidate in window.candidates[..] {
+                let delta = (candidate.bpm - bpm) / (0.003 * bpm)
+                score += candidate.confidence * candidate.support * (-0.5 * delta * delta).exp()
+            }
+        }
+        if score > best_score {
+            best = bpm
+            best_score = score
+        }
+        bpm += 0.01
+    }
+    let weight = 0.0
+    for window in windows {
+        if !window.candidates.is_empty() { weight += window.candidates[0].confidence }
+    }
+    if best_score <= 0.0 || weight <= 0.0 { fail NoAnalysisBeat {} }
+    (best, (best_score / weight).min(1.0))
+}
+
+@derive(Copy)
+priv struct TempoSpan {
+    start: f64,
+    end: f64,
+    bpm: f64,
+    windows: u64,
+}
+
+priv fn local_tempo(window: TempoWindow, consensus: f64) -> f64 {
+    let best = consensus
+    let distance = std.f64.INFINITY
+    for candidate in window.candidates[..] {
+        let delta = (candidate.bpm - consensus).abs()
+        if candidate.confidence >= 0.05 && delta < distance {
+            best = candidate.bpm
+            distance = delta
+        }
+    }
+    best
+}
+
+priv fn tempo_spans(windows: [TempoWindow], consensus: f64) -> Vec<TempoSpan> {
+    let spans = Vec<TempoSpan>.new()
+    for window in windows {
+        let bpm = local_tempo(window, consensus)
+        let n = spans.len()
+        if n > 0 && (bpm / spans[n - 1].bpm - 1.0).abs() <= TEMPO_CHANGE_TOLERANCE {
+            let previous = spans[n - 1]
+            spans[n - 1] = TempoSpan {
+                start: previous.start, end: window.end, windows: previous.windows + 1,
+                bpm: (previous.bpm * previous.windows.to_f64() + bpm) / (previous.windows + 1).to_f64(),
+            }
+        } else {
+            spans.push(TempoSpan { start: window.start, end: window.end, bpm: bpm, windows: 1 })
+        }
+    }
+    let merged = Vec<TempoSpan>.new()
+    for span in spans[..] {
+        let n = merged.len()
+        if n > 0 && (span.windows < 2 || (span.bpm / merged[n - 1].bpm - 1.0).abs() <= TEMPO_CHANGE_TOLERANCE) {
+            merged[n - 1].end = span.end
+            merged[n - 1].windows += span.windows
+        } else { merged.push(span) }
+    }
+    if merged.len() > 1 && merged[0].windows < 2 {
+        merged[1].start = merged[0].start
+        let _ = merged.remove(0) ?? merged[0]
+    }
+    if merged.len() == 1 { merged[0].bpm = consensus }
+    move merged
+}
+
+@derive(Copy)
+priv struct FittedGridSegment {
+    start: f64,
+    period: f64,
+    reference: f64,
+}
+
+@derive(Copy)
+priv struct GridFit {
+    period: f64,
+    phase: f64,
+    score: f64,
+}
+
+priv fn fit_grid_segment(envelope: [f64], span: TempoSpan) -> FittedGridSegment {
+    let low = onset_frame_at(span.start).floor().max(0.0)
+    let high = onset_frame_at(span.end).ceil().min(envelope.len().to_f64())
+    let nominal = 60.0 / span.bpm * ONSET_FRAME_RATE
+    let best = GridFit { period: nominal, phase: 0.0, score: -1.0 }
+    search_grid_fit(envelope, low, high, mut best,
+        (nominal * (1.0 - GRID_FIT_SPAN), nominal * (1.0 + GRID_FIT_SPAN), nominal * 0.0001),
+        (0.0, -1.0, 0.25))
+    let coarse = best
+    search_grid_fit(envelope, low, high, mut best,
+        (coarse.period * (1.0 - 0.00012), coarse.period * (1.0 + 0.00012), coarse.period * 0.000005),
+        (coarse.phase - 1.0, coarse.phase + 1.0, 0.05))
+    FittedGridSegment { start: span.start, period: best.period / ONSET_FRAME_RATE, reference: onset_frame_time(low + best.phase) }
+}
+
+priv fn search_grid_fit(envelope: [f64], low: f64, high: f64, mut best: GridFit,
+    periods: (f64, f64, f64), phases: (f64, f64, f64)) {
+    let (period_start, period_end, period_step) = periods
+    let (phase_start, phase_end, phase_step) = phases
+    let period = period_start
+    while period <= period_end {
+        let phase = phase_start
+        let limit = if phase_end < 0.0 { period } else { phase_end }
+        while phase < limit {
+            let score = grid_comb(envelope, low + phase, high, period)
+            if score > best.score { best = GridFit { period: period, phase: phase, score: score } }
+            phase += phase_step
+        }
+        period += period_step
+    }
+}
+
+priv fn grid_comb(envelope: [f64], start: f64, high: f64, period: f64) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0
+    let frame = start
+    while frame < high - 1.0 {
+        // The fine search can land exactly one frame before the envelope.
+        // Neighboring negative fractional frames extrapolate from frames 0 and 1.
+        if frame > -1.0 {
+            sum += interpolate_grid_frame(envelope, frame)
+            count += 1
+        }
+        frame += period
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() }
+}
+
+priv fn interpolate_grid_frame(envelope: [f64], frame: f64) -> f64 {
+    let index = frame.max(0.0).to_u64()
+    let fraction = frame - index.to_f64()
+    envelope[index] * (1.0 - fraction) + envelope[index + 1] * fraction
+}
+
+priv fn join_grid_segments(envelope: [f64], segments: [FittedGridSegment]) -> Vec<AnalysisBeat> {
+    let first = segments[0]
+    let start = first.reference - (first.reference / first.period).round() * first.period
+    let beats = Vec<AnalysisBeat>.new()
+    beats.push(AnalysisBeat { time: start, index: 0 })
+    for i in 1..segments.len() {
+        let previous = beats[beats.len() - 1]
+        let time = grid_change_point(envelope, segments[i - 1], segments[i], previous.time)
+        let count = ((time - previous.time) / segments[i - 1].period).round().max(1.0).to_i64()
+        beats.push(AnalysisBeat { time: time, index: previous.index + count })
+    }
+    // Carry the final segment's period into beat enumeration.
+    let last = beats[beats.len() - 1]
+    beats.push(AnalysisBeat { time: last.time + segments[segments.len() - 1].period, index: last.index + 1 })
+    move beats
+}
+
+priv fn grid_change_point(envelope: [f64], before: FittedGridSegment, after: FittedGridSegment, earliest: f64) -> f64 {
+    let mean = 0.0
+    for value in envelope { mean += value }
+    mean /= std.num.max(1, envelope.len()).to_f64()
+    let window_seconds = ANALYSIS_WINDOW.to_f64() / ANALYSIS_RATE.to_f64()
+    let from = (earliest + before.period).max(after.start - window_seconds)
+    let to = after.start + window_seconds
+    let crossing = first_grid_beat(after, from)
+    if crossing >= to { return first_grid_beat(after, after.start) }
+
+    let best = crossing
+    let best_score = -std.f64.INFINITY
+    let candidate = crossing
+    while candidate < to {
+        let before_score = grid_onset_sum(envelope, first_grid_beat(before, from), candidate - before.period / 2.0,
+            before.period, mean, 0.0)
+        let score = grid_onset_sum(envelope, candidate, to, after.period, mean, before_score)
+        if score > best_score {
+            best = candidate
+            best_score = score
+        }
+        candidate += after.period
+    }
+    best
+}
+
+priv fn first_grid_beat(segment: FittedGridSegment, at: f64) -> f64 {
+    segment.reference + ((at - segment.reference) / segment.period).ceil() * segment.period
+}
+
+priv fn grid_onset_sum(envelope: [f64], start: f64, end: f64, period: f64, mean: f64, initial: f64) -> f64 {
+    let sum = initial
+    let time = start
+    while time < end {
+        let frame = onset_frame_at(time)
+        if frame >= 0.0 && frame.to_u64() + 1 < envelope.len() {
+            sum += interpolate_grid_frame(envelope, frame) - mean
+        }
+        time += period
+    }
+    sum
+}
+
+priv fn enumerate_grid_beats(beats: [AnalysisBeat], limit: f64) -> Vec<f64> {
+    let times = Vec<f64>.new()
+    for i in 0..beats.len() - 1 {
+        let first = beats[i]
+        let next = beats[i + 1]
+        let count = next.index - first.index
+        let interval = (next.time - first.time) / count.to_f64()
+        let last = i + 2 == beats.len()
+        let offset: i64 = 0
+        while last || offset < count {
+            let time = first.time + offset.to_f64() * interval
+            if time > limit { break }
+            times.push(time)
+            offset += 1
+        }
+    }
+    move times
+}
+
+priv fn grid_bar_phase(beats: [AnalysisBeat], onsets: OnsetTracker) -> u64 {
+    let times = enumerate_grid_beats(beats, onset_frame_time(onsets.broad.len().to_f64()))
+    if times.len() < 8 || onsets.bands.is_empty() { return 0 }
+    let scores: [f64; 4] = [0.0; 4]
+    let previous: [f64; 12] = [0.0; 12]
+    for i in 0..times.len() - 1 {
+        let begin = onset_frame_at(times[i]).max(0.0).to_u64() / ONSET_BAND_HOP
+        if begin >= onsets.bands.len() { break }
+        let last = onset_frame_at(times[i + 1]).max(0.0).to_u64() / ONSET_BAND_HOP
+        let end = std.num.min(onsets.bands.len(), std.num.max(begin + 1, last))
+        let means: [f64; 12] = [0.0; 12]
+        for frame in begin..end {
+            for band in 0..ONSET_BANDS {
+                means[band] += onsets.bands[frame][band].to_f64() / (end - begin).to_f64()
+            }
+        }
+        if i > 0 {
+            let novelty = 0.0
+            for band in 0..ONSET_BANDS { novelty += (means[band] - previous[band]).abs() }
+            scores[i % 4] += novelty
+        }
+        previous = means
+    }
+    let best: u64 = 0
+    for i in 1..4 {
+        if scores[i] > scores[best] { best = i }
+    }
+    best
+}
+
+priv fn grid_bar_anchors(beats: [AnalysisBeat], phase: u64, duration: f64) -> Vec<AnalysisBeat> {
+    let period = (beats[1].time - beats[0].time) / (beats[1].index - beats[0].index).to_f64()
+    let downbeat = beats[0].time + phase.to_f64() * period
+    let anchors = Vec<AnalysisBeat>.new()
+    anchors.push(AnalysisBeat { time: downbeat - 4.0 * period, index: -4 })
+    for beat in beats[1..beats.len() - 1] {
+        anchors.push(AnalysisBeat { time: beat.time, index: beat.index - phase.to_i64() })
+    }
+    let tail = beats[beats.len() - 1]
+    let last = anchors[anchors.len() - 1]
+    let last_period = if anchors.len() == 1 { period } else { tail.time - beats[beats.len() - 2].time }
+    let count = ((duration + 1.0 - last.time) / last_period).ceil().max(1.0).to_i64()
+    anchors.push(AnalysisBeat { time: last.time + count.to_f64() * last_period, index: last.index + count })
+    move anchors
+}

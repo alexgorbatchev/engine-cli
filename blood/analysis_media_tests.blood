@@ -1,0 +1,34 @@
+namespace engine_cli
+
+test "analysis PCM preserves samples across arbitrary pipe reads" {
+    let pcm = AnalysisPcm {}
+    let bytes = std.bytes.Bytes.new()
+    for sample in [0.5f32, -0.25f32, 0.0f32, 1.0f32] {
+        bytes.push_u32_le(sample.to_bits())
+    }
+    let data = bytes.view_of()
+    read_analysis_pcm(mut pcm, data[..1])?
+    assert pcm.samples.is_empty()
+    assert pcm.tail_size == 1
+    read_analysis_pcm(mut pcm, data[1..7])?
+    assert pcm.samples[..] == [0.5f32]
+    assert pcm.tail_size == 3
+    read_analysis_pcm(mut pcm, data[7..12])?
+    assert pcm.samples[..] == [-0.25f32, 0.0f32]
+    assert pcm.tail_size == 0
+    read_analysis_pcm(mut pcm, data[12..])?
+    assert pcm.samples[..] == [1.0f32]
+    assert pcm.tail_size == 0
+}
+
+test "analysis PCM rejects invalid samples when they straddle reads" {
+    let pcm = AnalysisPcm {}
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0x7fc0_0000)
+    let data = bytes.view_of()
+    read_analysis_pcm(mut pcm, data[..3])?
+    let rejected = try { read_analysis_pcm(mut pcm, data[3..])?; false } catch {
+        AnalysisAudioError { .. } => true,
+    }
+    assert rejected
+}
