@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.26"
     entry: "engine_cli.main"
-    caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio, .Scheduler]
+    caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio, .Scheduler, .Net]
     ffi: Ffi {
         symbols: ["engine_discovery_locations"]
         common: Link { c_sources: ["native/discovery.c"] }
@@ -28,8 +28,12 @@ Package {
         }, caps: [.Env, .Fs, .Process] },
         Dep { name: "time", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "5e39bf1df33b6f948a10ad29dc8060682bf0233d", path: "pkg/time" }, caps: [.Fs] },
         Dep { name: "regex", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
     grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
         Grant { via: ["engine_library", "audio_metadata"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
         Grant { via: ["engine_library", "audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
     ]

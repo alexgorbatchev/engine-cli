@@ -1,0 +1,207 @@
+namespace engine_cli
+
+/// Immutable settings of one `api serve` process.
+priv struct ApiConfig {
+    /// Default library root; the directory may not exist yet.
+    library: str
+    origins: Vec<str>
+    state_path: str
+    no_backup: bool
+    /// Taken at startup so request and job tasks can share it.
+    environment: std.sys.EnvMap
+}
+
+@derive(Show, Eq)
+priv struct ApiLibrary {
+    /// Canonical path, which also names the library in URLs.
+    path: str
+    key: str
+    is_default: bool
+}
+
+/// Shared state of the server: the job board, opened libraries and settings.
+/// Every method holds its lock only for in-memory work.
+priv shareable service ApiState {
+    fn config() -> ApiConfig
+    fn specs() -> Map<str, OperationSpec>
+    fn submit(move request: ApiSubmission) -> Result<str, ApiFailure>
+    fn job(library: str, id: str) -> Option<str>
+    fn cancel(library: str, id: str, now: str) -> Option<str>
+    fn cancelled(id: str) -> bool
+    fn active_writes(library: str) -> str
+    fn stream(library: str, id: str, cursor: str) -> ApiStreamStart
+    fn events(id: str, after: u64, mut out: std.bytes.Bytes) -> (u64, bool)
+    /// Waits for work; `Stop` once the server is closing and none is left.
+    fn take() -> ApiTask
+    fn finish(id: str, now: str, move execution: ApiExecution)
+    /// Waits for a reader token; false once the server is closing.
+    fn begin_read() -> bool
+    fn end_read()
+    fn libraries() -> Vec<ApiLibrary>
+    /// Adds libraries unless that would exceed the limit.
+    fn add_libraries(entries: Vec<ApiLibrary>) -> bool
+    fn close(now: str)
+    /// The request epoch of this server, or an empty string.
+    fn epoch() -> str
+    /// Publishes `fresh` unless another request already replaced `known`.
+    fn replace_epoch(known: str, fresh: str) -> str
+    fn owns_request(library: str, job: str, request: str) -> bool
+}
+
+priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiState needs { std.sys.Clock } {
+    let board: std.sync.Mutex<ApiBoard> = new_board_lock()
+    defer drop_board(move board)
+    let opened: std.sync.Mutex<Vec<ApiLibrary>> = std.sync.Mutex.new([])
+    defer drop_libraries(move opened)
+    let epochs: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    defer drop_epochs(move epochs)
+    let catalog: Map<str, OperationSpec> = operation_specs()
+    let runnable: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let readers: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn config() -> ApiConfig { settings.clone() }
+    fn specs() -> Map<str, OperationSpec> { catalog.clone() }
+
+    fn submit(move request: ApiSubmission) -> Result<str, ApiFailure> {
+        let accepted: Result<ApiAccepted, ApiFailure> = std.sync.Mutex.with(board, { mut b =>
+            try board_submit(mut b, move request)
+        })
+        match move accepted {
+            .Ok(done) => {
+                wake_waiters(done.wake, runnable, readers)
+                server.wake()
+                .Ok(done.view.clone())
+            },
+            .Err(reason) => .Err(move reason),
+        }
+    }
+
+    fn job(library: str, id: str) -> Option<str> {
+        std.sync.Mutex.with(board, { mut b => board_job(b, library, id) })
+    }
+
+    fn cancel(library: str, id: str, now: str) -> Option<str> {
+        // The answer shows the job as it was when the request arrived.
+        let (view, wake) = std.sync.Mutex.with(board, { mut b =>
+            let before = board_job(b, library, id)
+            let released = if before.is_some() { board_cancel(mut b, id, now) } else { ApiWake { reads: 0, jobs: 0 } }
+            (move before, released)
+        })
+        wake_waiters(wake, runnable, readers)
+        server.wake()
+        move view
+    }
+
+    fn cancelled(id: str) -> bool {
+        std.sync.Mutex.with(board, { mut b =>
+            if id.is_empty() { b.closed } else {
+                match b.jobs.get_view(id) { .Some(job) => job.cancelled, .None => b.closed }
+            }
+        })
+    }
+
+    fn active_writes(library: str) -> str {
+        std.sync.Mutex.with(board, { mut b => board_active_writes(b, library) })
+    }
+
+    fn stream(library: str, id: str, cursor: str) -> ApiStreamStart {
+        std.sync.Mutex.with(board, { mut b => board_stream(b, library, id, cursor) })
+    }
+
+    fn events(id: str, after: u64, mut out: std.bytes.Bytes) -> (u64, bool) {
+        std.sync.Mutex.with(board, { mut b => board_events(b, id, after, mut out) })
+    }
+
+    fn take() -> ApiTask {
+        std.sync.Semaphore.acquire(runnable, 1)
+        let now = api_now()
+        std.sync.Mutex.with(board, { mut b => board_take(mut b, now) })
+    }
+
+    fn finish(id: str, now: str, move execution: ApiExecution) {
+        let wake = std.sync.Mutex.with(board, { mut b => board_finish(mut b, id, now, move execution) })
+        wake_waiters(wake, runnable, readers)
+        server.wake()
+    }
+
+    fn begin_read() -> bool {
+        let wake = std.sync.Mutex.with(board, { mut b => board_read_begin(mut b) })
+        wake_waiters(wake, runnable, readers)
+        std.sync.Semaphore.acquire(readers, 1)
+        !std.sync.Mutex.with(board, { mut b => b.closed })
+    }
+
+    fn end_read() {
+        let wake = std.sync.Mutex.with(board, { mut b => board_read_end(mut b) })
+        wake_waiters(wake, runnable, readers)
+    }
+
+    fn libraries() -> Vec<ApiLibrary> { std.sync.Mutex.with(opened, { mut list => list.clone() }) }
+
+    fn add_libraries(entries: Vec<ApiLibrary>) -> bool {
+        std.sync.Mutex.with(opened, { mut list =>
+            let fresh = Vec<ApiLibrary>.new()
+            for entry in entries { if !list.contains(entry) && !fresh.contains(entry) { fresh.push(entry.clone()) } }
+            if list.len() + fresh.len() > API_MAX_LIBRARIES { false } else {
+                for entry in move fresh { list.push(move entry) }
+                true
+            }
+        })
+    }
+
+    fn close(now: str) {
+        let wake = std.sync.Mutex.with(board, { mut b => board_close(mut b, now) })
+        wake_waiters(wake, runnable, readers)
+        // Release every task and request still waiting for a turn.
+        std.sync.Semaphore.release(runnable, API_JOB_TASKS + API_MAX_JOBS)
+        std.sync.Semaphore.release(readers, API_REQUEST_TASKS * 32)
+    }
+
+    fn epoch() -> str { std.sync.Mutex.with(epochs, { mut current => current.clone() }) }
+
+    fn replace_epoch(known: str, fresh: str) -> str {
+        std.sync.Mutex.with(epochs, { mut current =>
+            if current == known { current = fresh.clone() }
+            current.clone()
+        })
+    }
+
+    fn owns_request(library: str, job: str, request: str) -> bool {
+        std.sync.Mutex.with(board, { mut b =>
+            match b.jobs.get_view(job) {
+                .Some(found) => found.library == library && found.request_id == request,
+                .None => false,
+            }
+        })
+    }
+}
+
+priv fn wake_waiters(wake: ApiWake, runnable: std.sync.Semaphore, readers: std.sync.Semaphore) {
+    if wake.jobs > 0 { std.sync.Semaphore.release(runnable, wake.jobs) }
+    if wake.reads > 0 { std.sync.Semaphore.release(readers, wake.reads) }
+}
+
+priv fn new_board_lock() -> std.sync.Mutex<ApiBoard> { std.sync.Mutex.new(empty_board()) }
+priv fn drop_board(move board: std.sync.Mutex<ApiBoard>) { let _ = std.sync.Mutex.into_inner(move board) }
+priv fn drop_epochs(move epochs: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move epochs) }
+priv fn drop_libraries(move opened: std.sync.Mutex<Vec<ApiLibrary>>) { let _ = std.sync.Mutex.into_inner(move opened) }
+
+/// Lets commands written for the terminal observe a job's cancellation where
+/// they would otherwise see an interrupt.
+priv layer JobSignals(job: str): std.sys.Signals needs { ApiState } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        provide { std.sys.Signals.Test } { std.sys.Signals.open(signals)? }
+    }
+    fn poll_fd(_w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { .None }
+    fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if ApiState.cancelled(job) { .Some(.Int) } else { .None }
+    }
+    fn wait(_w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let _ = timeout_ns
+        if ApiState.cancelled(job) { .Some(.Int) } else { .None }
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        provide { std.sys.Signals.Test } { std.sys.Signals.close(move w)? }
+    }
+}
+

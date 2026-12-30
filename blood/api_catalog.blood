@@ -1,0 +1,5 @@
+namespace engine_cli
+
+priv const API_CATALOG: str = r#"[
+{"name":"system.check","mutates":false,"effect":"read","parameters":{"checks":"[]string"},"required":null}
+]"#

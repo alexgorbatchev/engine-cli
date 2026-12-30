@@ -1,0 +1,202 @@
+namespace engine_cli
+
+/// Blocking routes: file, database and process work runs here, off the reactor.
+priv layer ApiWork: http.WorkerHandler
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let response = match api_target(req, meta.route_id) {
+            .Err(refusal) => move refusal,
+            .Ok(target) => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, JobSignals("") } { answer_blocking(req, target) },
+        }
+        .Reply(finish_response(req, response))
+    }
+}
+
+priv fn answer_blocking(req: http.Request, target: ApiTarget) -> http.Response
+    needs { ApiState, DesktopProbe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match target.route {
+        ROUTE_SYSTEM_CHECK => system_check_response(req),
+        ROUTE_REQUESTS => capability_response(),
+        ROUTE_REQUEST_SUBMIT => keyed_submission(req, target),
+        ROUTE_REQUEST_CLOSE => close_response(req, target),
+        _ => {
+            // Collection reads wait for active collection writes.
+            if !ApiState.begin_read() {
+                return api_error(503, "cancelled", "The collection read could not be completed.")
+            }
+            let response = answer_read(req, target)
+            ApiState.end_read()
+            move response
+        },
+    }
+}
+
+priv fn answer_read(req: http.Request, target: ApiTarget) -> http.Response
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match target.route {
+        ROUTE_LIBRARIES => libraries_response(),
+        ROUTE_LIBRARIES_OPEN => open_libraries_response(req),
+        ROUTE_PREFERENCES => preferences_response(),
+        ROUTE_PREFERENCES_UPDATE => update_preferences_response(req),
+        _ => unmatched_response(req),
+    }
+}
+
+priv fn request_query(req: http.Request) -> Option<Vec<(str, str)>> {
+    try { Option<Vec<(str, str)>>.Some(http.parse_query_pairs(std.text.from_utf8_lossy(req.query()))?) } catch {
+        http.QueryError.MalformedQuery { .. } | http.QueryError.MissingField { .. }
+        | http.QueryError.DuplicateField { .. } | http.QueryError.InvalidField { .. } => .None,
+    }
+}
+
+priv fn unknown_check(names: Vec<str>) -> Option<str> {
+    for name in names {
+        if name != "engine_desktop" {
+            return .Some("unknown check ${std.json.encode(name)}; supported check: engine_desktop")
+        }
+    }
+    .None
+}
+
+priv fn system_check_response(req: http.Request) -> http.Response needs { DesktopProbe, std.sys.Clock } {
+    let names = Vec<str>.new()
+    for (key, value) in request_query(req) ?? [] {
+        if key != "checks" { return api_error(400, "invalid_checks", "Only the checks query parameter is supported.") }
+        for name in value.split(",") { names.push(name.clone()) }
+    }
+    if unknown_check(names) is .Some(message) { return api_error(400, "invalid_checks", message) }
+    api_json(200, system_check(true))
+}
+
+priv fn operation_problem(bound: BoundOperation) -> Option<ApiFailure> {
+    match bound.name {
+        "system.check" => match unknown_check(text_parameters(bound, "checks")) {
+            .Some(message) => .Some(invalid_parameters(message)), .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn api_catalog() -> str { std.text.from_utf8_lossy(compact_json(std.bytes.of_str(API_CATALOG)[..])[..]) }
+
+priv fn run_job(run: ApiRun) -> ApiExecution
+    needs { ApiState, std.sys.Process, std.sys.Clock } {
+    provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, JobSignals(run.id) } {
+        ApiExecution { result: system_check(true), history_id: "", failure: .None }
+    }
+}
+
+priv fn job_task() needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        match ApiState.take() {
+            .Run { run } => {
+                // A job cancelled between its turn and now never starts.
+                let execution = if ApiState.cancelled(run.id) { cancelled_execution() } else { run_job(run) }
+                ApiState.finish(run.id, api_now(), move execution)
+            },
+            .Record { end } => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()) } { record_request_end(end) },
+            .Idle => (),
+            .Stop => return,
+        }
+    }
+}
+
+priv struct ApiOptions { config: ApiConfig, port: u16, libraries: Vec<str> }
+
+/// Serves until SIGINT or SIGTERM, then cancels jobs and joins every task.
+priv fn serve_api(options: ApiOptions)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    let pool = try {
+        http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512 }, workers: API_REQUEST_TASKS })?
+    } catch { http.WorkerLimitExceeded { .. } => fail OperationError { message: "this computer allows too few threads for the HTTP API" } }
+    defer pool.release()
+    let bound = try {
+        http.BoundServer.bind(http.ServerConfig {
+            port: options.port, drain_ms: 100, tick_ms: .Some(1000),
+            config: http.Config { max_body: API_MAX_BODY * 2, max_head: 16384, max_headers: 100 },
+        })?
+    } catch { std.sys.IoError { kind, .. } => fail OperationError { message: "starting HTTP API: listen tcp 127.0.0.1:${options.port}: ${kind.message()}" } }
+    let (server, handle) = move bound
+    defer handle.release()
+    provide { LiveApiState(options.config, handle), http.SseHub.None } {
+        let opened: Result<(), OperationError> = try open_startup_libraries(options.config.library, options.libraries)
+        if opened is .Err(reason) {
+            http.BoundServer.close(move server)
+            fail reason.clone()
+        }
+        // A failed start is retried by the first request that needs the store.
+        let _ = current_epoch("")
+        std.sys.Stdio.write_out("http://127.0.0.1:${server.port()}\n") ?? ()
+        let healthy = true
+        scope {
+            provide { ApiWork } {
+                let requests = fork { pool.run() }
+                let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..API_JOB_TASKS { jobs.push_linear(fork { job_task() }) }
+                provide { ApiEdge, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None } {
+                    let served: Option<()> = try server.run_on_signals(signals)
+                    healthy = served.is_some()
+                }
+                ApiState.close(api_now())
+                pool.close()
+                std.tasks.Task.join_ok(move requests)
+                for task in move jobs { std.tasks.Task.join_ok(move task) }
+            }
+        }
+        seal_epoch()
+        if !healthy { fail OperationError { message: "the HTTP API stopped after a network error" } }
+    }
+}
+
+/// Opens the default library when it exists; every named library must exist.
+priv fn open_startup_libraries(library: str, paths: Vec<str>)
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    if (existing_library(library) ?? "") != "" { let _ = open_api_libraries([library.clone()].to_vec())? }
+    if !paths.is_empty() { let _ = open_api_libraries(paths)? }
+}
+
+priv fn api_port(text: str) -> u16 fails { OperationError } {
+    if text.is_empty() { return 8787 }
+    let port = try { std.text.parse_i64(text)? } catch { _ => fail OperationError { message: "invalid --port value ${std.json.encode(text)}: use a number" } }
+    if port < 0 || port > 65535 { fail OperationError { message: "port must be between 0 and 65535" } }
+    port.to_u16()
+}
+
+/// `api serve`: runs until interrupted, printing only the server's address.
+priv fn api_serve_command(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError } {
+    let port = api_port(value(matches, command, "port"))?
+    let libraries = cli.texts(matches, command, "library")
+    if libraries.is_empty() {
+        for entry in (std.sys.Env.var("ENGINE_LIBRARY_PATHS") ?? "").split(";") {
+            if !entry.trim().is_empty() { libraries.push(entry.trim().clone()) }
+        }
+    }
+    let origins = Vec<str>.new()
+    for list in cli.texts(matches, command, "allow-origin") {
+        for origin in list.split(",") {
+            if !is_exact_origin(origin) { fail OperationError { message: "allowed origin must be an exact http(s) origin" } }
+            origins.push(origin.clone())
+        }
+    }
+    let selected = value(matches, cli.ROOT_CMD, "lib-dir")
+    let library = if !selected.is_empty() { discovery_absolute(selected)? } else {
+        let .Some(home) = std.sys.home_dir() else { fail OperationError { message: "Select an Engine library with --lib-dir" } }
+        std.path.join(home, "Music/Engine Library")
+    }
+    let kind = try { Option<std.sys.FileKind>.Some(discovery_stat(library)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+    if kind is .Some(found) { if found != .Dir { fail OperationError { message: "library path must be a directory" } } }
+    let config = ApiConfig {
+        library: move library, origins: move origins, no_backup: enabled(matches, cli.ROOT_CMD, "no-backup"),
+        state_path: local_state_path(value(matches, command, "state-db"))?, environment: std.sys.Env.snapshot(),
+    }
+    serve_api(ApiOptions { config: move config, port, libraries: move libraries })?
+    cli_command_kit.success("")
+}

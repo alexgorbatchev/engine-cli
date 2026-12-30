@@ -1,0 +1,403 @@
+namespace engine_cli
+
+// The job board keeps accepted HTTP jobs and decides which of them may run.
+// It is plain data so its ordering rules can be tested without threads.
+
+priv const API_MAX_JOBS: u64 = 128
+priv const API_MAX_EVENTS: u64 = 1024
+priv const API_MAX_LIBRARIES: u64 = 64
+// Readers take one token and collection writers take them all.
+priv const API_COLLECTION_TOKENS: u64 = 8192
+
+@derive(Copy, Eq)
+priv enum ApiJobState { Queued, Running, Succeeded, Failed, Cancelled }
+
+pub fn ApiJobState.label(state: ApiJobState) -> str {
+    match state {
+        .Queued => "queued", .Running => "running", .Succeeded => "succeeded",
+        .Failed => "failed", .Cancelled => "cancelled",
+    }
+}
+
+pub fn ApiJobState.is_terminal(state: ApiJobState) -> bool { state != .Queued && state != .Running }
+
+priv struct ApiEvent { sequence: u64, json: str }
+
+priv struct ApiFailure { code: str, message: str }
+
+/// The outcome of running an operation: public result JSON plus its undo ID.
+priv struct ApiExecution { result: str, history_id: str, failure: Option<ApiFailure> }
+
+priv struct ApiSubmission {
+    id: str
+    /// Library root whose job list owns this job.
+    library: str
+    request_id: str
+    created_at: str
+    operation: BoundOperation
+}
+
+priv struct ApiJob {
+    library: str
+    request_id: str
+    activity_id: str
+    created_at: str
+    started_at: str
+    finished_at: str
+    operation: BoundOperation
+    state: ApiJobState
+    cancelled: bool
+    sequence: u64
+    events: Vec<ApiEvent>
+    result: str
+    history_id: str
+    failure: Option<ApiFailure>
+}
+
+priv struct TokenWaiter {
+    /// Empty for an HTTP read waiting on the reader semaphore.
+    job: str
+    weight: u64
+}
+
+priv struct ApiBoard {
+    jobs: Map<str, ApiJob>
+    /// Acceptance order, oldest first.
+    order: Vec<str>
+    /// The job holding the write gate, or an empty string.
+    gate: str
+    gate_waiters: Vec<str>
+    tokens_used: u64
+    token_waiters: Vec<TokenWaiter>
+    ready: Vec<str>
+    /// Ends of jobs with request IDs, waiting for a task to store them.
+    endings: Vec<RequestEnd>
+    closed: bool
+}
+
+priv fn empty_board() -> ApiBoard {
+    ApiBoard {
+        jobs: Map.new(), order: [], gate: "", gate_waiters: [], tokens_used: 0,
+        token_waiters: [], ready: [], endings: [], closed: false,
+    }
+}
+
+/// How many blocked HTTP reads and queued jobs an update released.
+@derive(Copy, Eq, Show)
+priv struct ApiWake { reads: u64, jobs: u64 }
+
+priv fn job_weight(operation: BoundOperation) -> u64 {
+    if operation.effect == "collection" || operation.effect == "filesystem" { API_COLLECTION_TOKENS } else { 1 }
+}
+
+/// Grants the write gate and collection tokens strictly in arrival order, so a
+/// waiting writer also holds back later readers.
+priv fn board_advance(mut board: ApiBoard) -> ApiWake {
+    let wake = ApiWake { reads: 0, jobs: 0 }
+    loop {
+        if board.gate.is_empty() && !board.gate_waiters.is_empty() {
+            let id = board.gate_waiters.try_remove(0) ?? ""
+            if board.jobs.get_view(id) is .Some(job) {
+                board.token_waiters.push(TokenWaiter { job: id.clone(), weight: job_weight(job.operation) })
+            }
+            board.gate = move id
+        }
+        let granted = false
+        while board.token_waiters.get_cloned(0) is .Some(next) {
+            if board.tokens_used + next.weight > API_COLLECTION_TOKENS { break }
+            let _ = board.token_waiters.try_remove(0)
+            board.tokens_used += next.weight
+            granted = true
+            if next.job.is_empty() { wake.reads += 1 } else {
+                board.ready.push(next.job.clone())
+                wake.jobs += 1
+            }
+        }
+        if !granted { return wake }
+    }
+}
+
+priv fn board_read_begin(mut board: ApiBoard) -> ApiWake {
+    board.token_waiters.push(TokenWaiter { job: "", weight: 1 })
+    board_advance(mut board)
+}
+
+priv fn board_read_end(mut board: ApiBoard) -> ApiWake {
+    board.tokens_used = board.tokens_used.saturating_sub(1)
+    board_advance(mut board)
+}
+
+/// Finished dry runs go before every other finished job, oldest first.
+priv fn board_evict(mut board: ApiBoard, library: str) -> bool {
+    let victim: Option<u64> = .None
+    for index in 0..board.order.len() {
+        let .Some(job) = board.jobs.get_view(board.order[index]) else { continue }
+        if job.library != library || !job.state.is_terminal() { continue }
+        if job.operation.preview {
+            victim = .Some(index)
+            break
+        }
+        if victim.is_none() { victim = .Some(index) }
+    }
+    let .Some(index) = victim else { return false }
+    let id = board.order.try_remove(index) ?? ""
+    let _ = board.jobs.remove(id)
+    true
+}
+
+priv struct ApiAccepted { view: str, wake: ApiWake }
+
+priv fn board_submit(mut board: ApiBoard, move request: ApiSubmission) -> ApiAccepted fails { ApiFailure } {
+    if board.closed { fail ApiFailure { code: "unavailable", message: "server is shutting down" } }
+    let owned = 0u64
+    for id in board.order {
+        if board.jobs.get_view(id) is .Some(job) {
+            if job.library == request.library { owned += 1 }
+        }
+    }
+    if owned >= API_MAX_JOBS && !board_evict(mut board, request.library) {
+        fail ApiFailure { code: "unavailable", message: "job capacity reached; retry later" }
+    }
+    let ApiSubmission { id, library, request_id, created_at, operation } = move request
+    let writes = operation.writes
+    let weight = job_weight(operation)
+    let observed = !operation.preview && (operation.effect == "collection" || operation.effect == "filesystem")
+    let job = ApiJob {
+        library: move library, request_id: move request_id,
+        // The observation ID cannot be used to fetch or cancel the job.
+        activity_id: if observed { sha256_hex(id) } else { "" },
+        created_at: created_at.clone(), started_at: "", finished_at: "",
+        operation: move operation, state: .Queued, cancelled: false, sequence: 0,
+        events: [], result: "", history_id: "", failure: .None,
+    }
+    job_event(mut job, id, created_at, "queued", .None)
+    let view = job_json(job, id)
+    job_event(mut job, id, created_at, "phase_start", .None)
+    board.jobs.insert(id.clone(), move job)
+    board.order.push(id.clone())
+    if writes { board.gate_waiters.push(move id) } else { board.token_waiters.push(TokenWaiter { job: move id, weight }) }
+    ApiAccepted { view: move view, wake: board_advance(mut board) }
+}
+
+/// Appends one public progress event. These operations report their start and
+/// end; `percent` is therefore 0 until completion.
+priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option<ApiFailure>) {
+    job.sequence += 1
+    let percent = if kind == "complete" { "100" } else { "0" }
+    let json = "{\"job_id\":${api_string(id)},\"sequence\":${job.sequence},\"timestamp\":${api_string(now)},\"type\":\"$kind\",\"phase\":${api_string(job.operation.name)},\"percent\":$percent"
+    if failure is .Some(reason) {
+        json.push(",\"error\":${api_string(reason.message)},\"error_code\":${api_string(reason.code)}")
+    }
+    json.push("}")
+    if job.events.len() >= API_MAX_EVENTS { let _ = job.events.try_remove(0) }
+    job.events.push(ApiEvent { sequence: job.sequence, json: move json })
+}
+
+priv fn job_end(mut job: ApiJob, id: str, now: str, move execution: ApiExecution) {
+    job.finished_at = now.clone()
+    job.result = execution.result.clone()
+    job.history_id = execution.history_id.clone()
+    if execution.failure.clone() is .Some(reason) {
+        job.state = if job.cancelled { .Cancelled } else { .Failed }
+        job.failure = .Some(reason.clone())
+        job_event(mut job, id, now, if job.cancelled { "cancelled" } else { "error" }, .Some(reason))
+    } else {
+        // A committed change stays a success even when a late cancel arrived.
+        job.state = .Succeeded
+        job_event(mut job, id, now, "complete", .None)
+    }
+}
+
+/// What a job task does next.
+priv enum ApiTask { Run { run: ApiRun }, Record { end: RequestEnd }, Idle, Stop }
+
+/// Takes a finished request to store, or the next runnable job, which it marks
+/// running.
+priv fn board_take(mut board: ApiBoard, now: str) -> ApiTask {
+    if board.endings.try_remove(0) is .Some(end) { return .Record { end: end.clone() } }
+    match board_run(mut board, now) {
+        .Some(run) => .Run { run: move run },
+        .None => if board.closed { .Stop } else { .Idle },
+    }
+}
+
+priv fn board_run(mut board: ApiBoard, now: str) -> Option<ApiRun> {
+    if board.ready.is_empty() { return .None }
+    let id = board.ready.try_remove(0) ?? ""
+    let .Some(job) = board.jobs.remove(id) else { return .None }
+    job.state = .Running
+    job.started_at = now.clone()
+    let run = ApiRun { id: id.clone(), library: job.library.clone(), request_id: job.request_id.clone(), operation: job.operation.clone() }
+    board.jobs.insert(move id, move job)
+    .Some(move run)
+}
+
+priv struct ApiRun { id: str, library: str, request_id: str, operation: BoundOperation }
+
+priv fn board_finish(mut board: ApiBoard, id: str, now: str, move execution: ApiExecution) -> ApiWake {
+    let .Some(job) = board.jobs.remove(id) else { return board_advance(mut board) }
+    board.tokens_used = board.tokens_used.saturating_sub(job_weight(job.operation))
+    if board.gate == id { board.gate = "" }
+    job_end(mut job, id, now, move execution)
+    let stored = board_ending(mut board, job, id)
+    board.jobs.insert(id.clone(), move job)
+    let wake = board_advance(mut board)
+    wake.jobs += stored
+    wake
+}
+
+/// Queues the end of a job that carries a request ID; answers how many tasks
+/// that needs.
+priv fn board_ending(mut board: ApiBoard, job: ApiJob, id: str) -> u64 {
+    if job.request_id.is_empty() { return 0 }
+    let code = if job.failure.clone() is .Some(reason) { reason.code.clone() } else { "" }
+    board.endings.push(RequestEnd { request_id: job.request_id.clone(), job: id.clone(), state: job.state,
+        history_id: job.history_id.clone(), error_code: move code })
+    1
+}
+
+priv fn cancelled_execution() -> ApiExecution {
+    ApiExecution { result: "", history_id: "", failure: .Some(ApiFailure { code: "cancelled", message: "context canceled" }) }
+}
+
+/// Requests cancellation. A queued job ends at once; a running one stops at its
+/// next safe point.
+priv fn board_cancel(mut board: ApiBoard, id: str, now: str) -> ApiWake {
+    let .Some(job) = board.jobs.remove(id) else { return ApiWake { reads: 0, jobs: 0 } }
+    if !job.state.is_terminal() { job.cancelled = true }
+    let waiting = board.gate_waiters.contains(id) || waits_for_token(board, id)
+    if waiting {
+        remove_id(mut board.gate_waiters, id)
+        let kept = Vec<TokenWaiter>.new()
+        for entry in board.token_waiters { if entry.job != id { kept.push(entry.clone()) } }
+        board.token_waiters = move kept
+        if board.gate == id { board.gate = "" }
+        job_end(mut job, id, now, cancelled_execution())
+    }
+    let stored = if waiting { board_ending(mut board, job, id) } else { 0 }
+    board.jobs.insert(id.clone(), move job)
+    let wake = board_advance(mut board)
+    wake.jobs += stored
+    wake
+}
+
+priv fn waits_for_token(board: ApiBoard, id: str) -> bool {
+    for entry in board.token_waiters { if entry.job == id { return true } }
+    false
+}
+
+priv fn remove_id(mut ids: Vec<str>, id: str) {
+    let kept = Vec<str>.new()
+    for entry in ids { if entry != id { kept.push(entry.clone()) } }
+    ids = move kept
+}
+
+/// Rejects new jobs and cancels every accepted one.
+priv fn board_close(mut board: ApiBoard, now: str) -> ApiWake {
+    board.closed = true
+    let total = ApiWake { reads: 0, jobs: 0 }
+    for id in board.order.clone() {
+        let wake = board_cancel(mut board, id, now)
+        total.reads += wake.reads
+        total.jobs += wake.jobs
+    }
+    total
+}
+
+priv fn job_json(job: ApiJob, id: str) -> str {
+    let out = "{\"created_at\":${api_string(job.created_at)}"
+    if !job.started_at.is_empty() { out.push(",\"started_at\":${api_string(job.started_at)}") }
+    if !job.finished_at.is_empty() { out.push(",\"finished_at\":${api_string(job.finished_at)}") }
+    let (parameters, omitted) = public_parameters(job.operation)
+    out.push(",\"parameters\":$parameters")
+    if !omitted.is_empty() { out.push(",\"parameters_omitted\":${std.json.encode(omitted)}") }
+    out.push(",\"id\":${api_string(id)}")
+    if !job.activity_id.is_empty() { out.push(",\"activity_id\":${api_string(job.activity_id)}") }
+    if !job.request_id.is_empty() { out.push(",\"request_id\":${api_string(job.request_id)}") }
+    let progress = if job.events.is_empty() { "null" } else { job.events[job.events.len() - 1].json.clone() }
+    out.push(",\"operation\":${api_string(job.operation.name)},\"state\":\"${job.state.label()}\",\"progress\":$progress")
+    if !job.result.is_empty() && job.result != "null" { out.push(",\"result\":${job.result}") }
+    if job.failure.clone() is .Some(reason) { out.push(",\"error\":${failure_json(reason)}") }
+    if !job.history_id.is_empty() { out.push(",\"history_id\":${api_string(job.history_id)}") }
+    out.push("}")
+    move out
+}
+
+priv fn failure_json(reason: ApiFailure) -> str {
+    "{\"code\":${api_string(reason.code)},\"message\":${api_string(reason.message)}}"
+}
+
+priv fn board_job(board: ApiBoard, library: str, id: str) -> Option<str> {
+    let .Some(job) = board.jobs.get_view(id) else { return .None }
+    if job.library != library { return .None }
+    .Some(job_json(job, id))
+}
+
+/// Unfinished collection writes, without job IDs, parameters or results.
+priv fn board_active_writes(board: ApiBoard, library: str) -> str {
+    let writes = Vec<str>.new()
+    for id in board.order {
+        let .Some(job) = board.jobs.get_view(id) else { continue }
+        if job.library != library || job.activity_id.is_empty() || job.state.is_terminal() { continue }
+        let started = if job.started_at.is_empty() { "" } else { ",\"started_at\":${api_string(job.started_at)}" }
+        writes.push("{\"activity_id\":${api_string(job.activity_id)},\"operation\":${api_string(job.operation.name)},\"state\":\"${job.state.label()}\",\"created_at\":${api_string(job.created_at)}$started}")
+    }
+    "[${std.text.join(writes, ",")}]"
+}
+
+@derive(Eq, Show)
+priv enum ApiStreamStart {
+    Unknown,
+    BadCursor { message: str },
+    Expired,
+    UpToDate,
+    Stream { after: u64 },
+}
+
+/// Decides how `GET /v1/jobs/{id}/events` answers for a `Last-Event-ID`.
+priv fn board_stream(board: ApiBoard, library: str, id: str, cursor: str) -> ApiStreamStart {
+    let after = 0u64
+    if !cursor.is_empty() {
+        let .Some(parsed) = decimal(cursor) else {
+            return .BadCursor { message: "Last-Event-ID must be a nonnegative integer" }
+        }
+        after = parsed
+    }
+    let .Some(job) = board.jobs.get_view(id) else { return .Unknown }
+    if job.library != library { return .Unknown }
+    if after > job.sequence { return .BadCursor { message: "cursor is ahead of the job" } }
+    if after > 0 && !job.events.is_empty() && after + 1 < job.events[0].sequence { return .Expired }
+    if job.state.is_terminal() && after == job.sequence { return .UpToDate }
+    .Stream { after }
+}
+
+/// Writes the events after `after` and answers the new cursor and whether the
+/// stream has delivered the terminal event.
+priv fn board_events(board: ApiBoard, id: str, after: u64, mut out: std.bytes.Bytes) -> (u64, bool) {
+    // A finished job can be evicted while a slow client is still reading.
+    let .Some(job) = board.jobs.get_view(id) else { return (after, true) }
+    let cursor = after
+    for event in job.events {
+        if event.sequence <= cursor { continue }
+        // The client reconnects with its cursor after a gap in a trimmed history.
+        if cursor != 0 && event.sequence != cursor + 1 { return (cursor, true) }
+        out.push_str("id: ${event.sequence}\nevent: progress\ndata: ${event.json}\n\n")
+        cursor = event.sequence
+    }
+    (cursor, job.state.is_terminal())
+}
+
+/// Unsigned decimal digits only, without overflow.
+priv fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte < '0' || byte > '9' { return .None }
+    }
+    try { Option<u64>.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow => .None }
+}
+
+priv fn sha256_hex(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)[..])) }
+
+/// A JSON string with the Go encoder's HTML-safe escapes.
+priv fn api_string(text: str) -> str { escape_go_json(std.json.encode(text)) }

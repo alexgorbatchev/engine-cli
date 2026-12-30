@@ -1,0 +1,212 @@
+namespace engine_cli
+
+// The request store records which write requests this server admitted, so a
+// client that lost a response can find the job or close the request for good.
+// Each function is one immediate transaction in the shared state database.
+
+priv const REQUEST_CAPACITY: u64 = 200000
+priv const REQUEST_RETENTION_SECONDS: i64 = 2592000
+
+priv const REQUEST_SCHEMA: str = "CREATE TABLE IF NOT EXISTS request_epochs(
+        epoch BLOB PRIMARY KEY CHECK(length(epoch)=8),
+        started_at INTEGER NOT NULL,
+        active_at INTEGER NOT NULL,
+        sealed_at INTEGER,
+        row_count INTEGER NOT NULL DEFAULT 0 CHECK(row_count>=0)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS requests(
+        id BLOB PRIMARY KEY CHECK(length(id)=24),
+        state INTEGER NOT NULL CHECK(state BETWEEN 1 AND 5),
+        job_id TEXT,
+        history_id TEXT,
+        error_code TEXT
+    ) STRICT, WITHOUT ROWID;"
+
+@derive(std.Json)
+priv struct RequestAnswer {
+    outcome: str
+    state: Option<i64>
+    job_id: Option<str>
+    history_id: Option<str>
+    error_code: Option<str>
+}
+
+/// The stored end of a job that was submitted with a request ID.
+priv struct RequestEnd { request_id: str, job: str, state: ApiJobState, history_id: str, error_code: str }
+
+priv fn is_request_id(text: str) -> bool { is_lower_hex(text, 48) }
+
+priv fn is_lower_hex(text: str, length: u64) -> bool {
+    if text.len() != length { return false }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) { return false }
+    }
+    true
+}
+
+/// Runs one store transaction. `None` means nothing is known about its effect.
+priv fn request_transaction(statements: Vec<str>) -> Option<str>
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let all = [REQUEST_SCHEMA.clone()].to_vec()
+    for statement in statements { all.push(statement.clone()) }
+    try { Option<str>.Some(local_state_transaction(ApiState.config().state_path, all)?) } catch { OperationError { .. } | std.sys.IoError { .. } => .None }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// Starts an epoch when the server has none and answers the current one, or
+/// `None` when the store is unavailable or the server is closing.
+priv fn current_epoch(lost: str) -> Option<str>
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if ApiState.cancelled("") { return .None }
+    let known = ApiState.epoch()
+    if !known.is_empty() && known != lost { return .Some(move known) }
+    let fresh = try { std.enc.hex_str(std.sys.Random.bytes(8)?[..]) } catch { std.os.Errno { .. } => return .None }
+    let now = unix_now()
+    let expired = "SELECT epoch FROM request_epochs WHERE COALESCE(sealed_at,active_at)<=${now - REQUEST_RETENTION_SECONDS}"
+    let _ = request_transaction([
+        "INSERT INTO request_epochs(epoch,started_at,active_at) VALUES(x'$fresh',$now,$now);",
+        "DELETE FROM requests WHERE substr(id,1,8) IN ($expired);",
+        "DELETE FROM request_epochs WHERE epoch IN ($expired);",
+    ].to_vec()) ?? return .None
+    .Some(ApiState.replace_epoch(known, fresh))
+}
+
+priv fn seal_epoch() needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let epoch = ApiState.epoch()
+    if epoch.is_empty() { return }
+    let _ = request_transaction([
+        "UPDATE request_epochs SET sealed_at=${unix_now()} WHERE epoch=x'$epoch' AND sealed_at IS NULL;",
+    ].to_vec())
+}
+
+/// SQL that classifies an ID, inserts it when allowed, and reports the row.
+priv fn request_step(id: str, epoch: str, insert_state: i64, job: str, now: i64) -> Vec<str> {
+    let own = id[0..16] == epoch
+    let job_sql = if job.is_empty() { "NULL" } else { engine_library.sql_text(job) }
+    let foreign = if insert_state == 1 { "'mismatch'" } else { "'unverifiable'" }
+    let sealed = if insert_state == 1 { "'sealed'" } else { "'closed'" }
+    [
+        "CREATE TEMP TABLE answer(outcome TEXT NOT NULL);",
+        "INSERT INTO answer SELECT CASE
+            WHEN EXISTS(SELECT 1 FROM requests WHERE id=x'$id') THEN 'exists'
+            WHEN NOT EXISTS(SELECT 1 FROM request_epochs WHERE epoch=x'${id[0..16]}') THEN 'lost'
+            WHEN (SELECT sealed_at FROM request_epochs WHERE epoch=x'${id[0..16]}') IS NOT NULL THEN $sealed
+            WHEN $own=0 THEN $foreign
+            WHEN (SELECT COALESCE(SUM(row_count),0) FROM request_epochs)>=$REQUEST_CAPACITY THEN 'full'
+            ELSE 'inserted' END;",
+        "INSERT INTO requests(id,state,job_id) SELECT x'$id',$insert_state,$job_sql FROM answer WHERE outcome='inserted';",
+        "UPDATE request_epochs SET row_count=row_count+1,active_at=max(active_at,$now)
+            WHERE epoch=x'${id[0..16]}' AND (SELECT outcome FROM answer)='inserted';",
+        "SELECT json_object('outcome',(SELECT outcome FROM answer),
+            'state',(SELECT state FROM requests WHERE id=x'$id'),'job_id',(SELECT job_id FROM requests WHERE id=x'$id'),
+            'history_id',(SELECT history_id FROM requests WHERE id=x'$id'),'error_code',(SELECT error_code FROM requests WHERE id=x'$id'));",
+    ].to_vec()
+}
+
+priv fn request_answer(statements: Vec<str>) -> Option<RequestAnswer>
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw = request_transaction(statements) ?? return .None
+    try { Option<RequestAnswer>.Some(std.json.decode<RequestAnswer>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Stores how an admitted request ended. A failed write leaves it admitted, so
+/// clients read it as unknown instead of guessing.
+priv fn record_request_end(end: RequestEnd) needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let state: i64 = match end.state { .Succeeded => 3, .Cancelled => 5, _ => 4 }
+    let history = if end.history_id.is_empty() { "NULL" } else { engine_library.sql_text(end.history_id) }
+    let code = if end.error_code.is_empty() { "NULL" } else { engine_library.sql_text(end.error_code) }
+    let _ = request_transaction([
+        "UPDATE requests SET state=$state,history_id=$history,error_code=$code
+            WHERE id=x'${end.request_id}' AND state=1 AND job_id=${engine_library.sql_text(end.job)};",
+    ].to_vec())
+}
+
+priv fn record_json(id: str, library: str, answer: RequestAnswer) -> str needs { ApiState } {
+    let job = answer.job_id.clone().unwrap_or("")
+    let status = match answer.state.unwrap_or(0) {
+        2 => "closed", 3 => "succeeded", 4 => "failed", 5 => "cancelled",
+        _ => if ApiState.owns_request(library, job, id) { "active" } else { "unknown" },
+    }
+    let out = "{\"id\":\"$id\",\"status\":\"$status\""
+    if !job.is_empty() { out.push(",\"job_id\":${api_string(job)}") }
+    if answer.history_id.clone() is .Some(history) { out.push(",\"history_id\":${api_string(history)}") }
+    if answer.error_code.clone() is .Some(code) { out.push(",\"error_code\":${api_string(code)}") }
+    out.push("}")
+    move out
+}
+
+priv fn store_unavailable() -> http.Response {
+    api_error(503, "request_store_unavailable", "the request store is unavailable")
+}
+
+priv fn store_full() -> http.Response { api_error(503, "request_store_full", "the request store is full") }
+
+priv fn invalid_request_id() -> http.Response {
+    api_error(400, "invalid_request_id", "request ID must be 48 lowercase hex characters")
+}
+
+priv fn epoch_mismatch(epoch: str) -> http.Response {
+    api_json(409, "{\"epoch\":\"$epoch\",\"error\":${failure_json(ApiFailure { code: "request_epoch_mismatch", message: "the request ID belongs to another epoch" })}}")
+}
+
+priv fn capability_response() -> http.Response
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let epoch = current_epoch("") ?? return store_unavailable()
+    // Track uploads are not served yet, so none can carry a request ID.
+    api_json(200, "{\"epoch\":\"$epoch\",\"track_upload\":false,\"version\":1}")
+}
+
+priv fn keyed_submission(req: http.Request, target: ApiTarget) -> http.Response
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let id = req.param(target.offset) ?? ""
+    if !is_request_id(id) { return invalid_request_id() }
+    let epoch = current_epoch("") ?? return store_unavailable()
+    if id[0..16] != epoch { return epoch_mismatch(epoch) }
+    let operation = match bind_submission(req, req.param(target.offset + 1) ?? "") {
+        .Ok(bound) => move bound,
+        .Err(refusal) => return move refusal,
+    }
+    if !operation.writes { return api_error(400, "request_not_a_write", "only scheduled writes accept a request ID") }
+    let job = new_job_id() ?? return api_error(503, "unavailable", "could not allocate a job")
+    let answer = request_answer(request_step(id, epoch, 1, job, unix_now())) ?? return store_unavailable()
+    match answer.outcome {
+        "inserted" => match accept_job(target, job, id, operation) {
+            .Ok(accepted) => move accepted,
+            .Err(reason) => {
+                let _ = request_transaction([
+                    "UPDATE requests SET state=2,job_id=NULL WHERE id=x'$id' AND state=1 AND job_id=${engine_library.sql_text(job)};",
+                ].to_vec())
+                api_refusal(503, reason)
+            },
+        },
+        "exists" => {
+            let reason = if answer.state == .Some(2) {
+                ApiFailure { code: "request_closed", message: "the request was already closed" }
+            } else { ApiFailure { code: "request_already_admitted", message: "the request was already admitted" } }
+            api_json(409, "{\"error\":${failure_json(reason)},\"record\":${record_json(id, target.library.path, answer)}}")
+        },
+        "sealed" => api_error(503, "unavailable", "server is shutting down"),
+        "full" => store_full(),
+        "lost" => match current_epoch(epoch) { .Some(fresh) => epoch_mismatch(fresh), .None => store_unavailable() },
+        _ => epoch_mismatch(epoch),
+    }
+}
+
+priv fn close_response(req: http.Request, target: ApiTarget) -> http.Response
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let id = req.param(target.offset) ?? ""
+    if !is_request_id(id) { return invalid_request_id() }
+    let epoch = current_epoch("") ?? ""
+    let answer = request_answer(request_step(id, epoch, 2, "", unix_now())) ?? return store_unavailable()
+    match answer.outcome {
+        "exists" => api_json(200, record_json(id, target.library.path, answer)),
+        "inserted" | "closed" => api_json(200, "{\"id\":\"$id\",\"status\":\"closed\"}"),
+        "full" => store_full(),
+        _ => {
+            if answer.outcome == "lost" && !epoch.is_empty() && id[0..16] == epoch { let _ = current_epoch(epoch) }
+            api_error(409, "request_unverifiable", "the request could not be verified")
+        },
+    }
+}

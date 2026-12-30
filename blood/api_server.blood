@@ -1,0 +1,326 @@
+namespace engine_cli
+
+priv const API_JOB_TASKS: u64 = 16
+priv const API_REQUEST_TASKS: u64 = 32
+priv const API_MAX_BODY: u64 = 1048576
+priv const API_HEARTBEAT_NS: u64 = 15000000000
+
+// Route IDs. Library-scoped copies add `API_SCOPED`.
+priv const API_SCOPED: u32 = 100
+priv const ROUTE_CATALOG: u32 = 1
+priv const ROUTE_SUBMIT: u32 = 2
+priv const ROUTE_ACTIVE: u32 = 3
+priv const ROUTE_JOB: u32 = 4
+priv const ROUTE_CANCEL: u32 = 5
+priv const ROUTE_EVENTS: u32 = 6
+priv const ROUTE_REQUESTS: u32 = 7
+priv const ROUTE_REQUEST_SUBMIT: u32 = 8
+priv const ROUTE_REQUEST_CLOSE: u32 = 9
+priv const ROUTE_SYSTEM_CHECK: u32 = 10
+priv const ROUTE_PREFERENCES: u32 = 11
+priv const ROUTE_PREFERENCES_UPDATE: u32 = 12
+priv const ROUTE_LIBRARIES: u32 = 13
+priv const ROUTE_LIBRARIES_OPEN: u32 = 14
+
+priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
+
+priv fn api_routes() -> Vec<ApiRoute> {
+    [
+        ApiRoute { method: .Get, pattern: "/v1/operations", id: ROUTE_CATALOG, worker: false },
+        ApiRoute { method: .Post, pattern: "/v1/operations/{operation}", id: ROUTE_SUBMIT, worker: false },
+        ApiRoute { method: .Get, pattern: "/v1/jobs/active-writes", id: ROUTE_ACTIVE, worker: false },
+        ApiRoute { method: .Get, pattern: "/v1/jobs/{id}", id: ROUTE_JOB, worker: false },
+        ApiRoute { method: .Post, pattern: "/v1/jobs/{id}/cancel", id: ROUTE_CANCEL, worker: false },
+        ApiRoute { method: .Get, pattern: "/v1/jobs/{id}/events", id: ROUTE_EVENTS, worker: false },
+        ApiRoute { method: .Get, pattern: "/v1/requests", id: ROUTE_REQUESTS, worker: true },
+        ApiRoute { method: .Post, pattern: "/v1/requests/{id}/operations/{operation}", id: ROUTE_REQUEST_SUBMIT, worker: true },
+        ApiRoute { method: .Post, pattern: "/v1/requests/{id}/close", id: ROUTE_REQUEST_CLOSE, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/system/check", id: ROUTE_SYSTEM_CHECK, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/library-preferences", id: ROUTE_PREFERENCES, worker: true },
+        ApiRoute { method: .Patch, pattern: "/v1/library-preferences", id: ROUTE_PREFERENCES_UPDATE, worker: true },
+    ].to_vec()
+}
+
+priv fn api_error(status: u16, code: str, message: str) -> http.Response {
+    api_json(status, "{\"error\":${failure_json(ApiFailure { code: code.clone(), message: message.clone() })}}")
+}
+
+priv fn api_json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, "$body\n").with_content_type("application/json")
+}
+
+priv fn api_refusal(status: u16, reason: ApiFailure) -> http.Response { api_error(status, reason.code, reason.message) }
+
+/// The host part of a Host header, without its port.
+priv fn host_name(host: str) -> str {
+    if host.starts_with("[") {
+        let end = host.find("]") ?? return host.clone()
+        return host[1..end]
+    }
+    let first = host.find(":") ?? return host.clone()
+    // More than one colon without brackets is a bare IPv6 address.
+    if (host.find_from(":", first + 1) ?? 0) > 0 { return host.clone() }
+    host[0..first]
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let name = host_name(host).clone()
+    if name == "localhost" || name.ends_with(".localhost") || name == "::1" { return true }
+    let parts = name.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts {
+        let value = decimal(part) ?? 256
+        if value > 255 || (part.len() > 1 && part.starts_with("0")) { return false }
+    }
+    true
+}
+
+/// Whether an `--allow-origin` value is an exact http(s) origin.
+priv fn is_exact_origin(origin: str) -> bool {
+    let rest = if origin.starts_with("http://") { origin[7..origin.len()] }
+        else if origin.starts_with("https://") { origin[8..origin.len()] } else { return false }
+    if rest.is_empty() || rest.starts_with(":") { return false }
+    for index in 0..rest.len() {
+        let byte = rest.byte(index)
+        if byte == '/' || byte == '?' || byte == '#' || byte == '@' || byte <= ' ' || byte == '\\' || byte == '%' { return false }
+    }
+    true
+}
+
+/// Host, Origin and preflight handling shared by every route.
+priv fn api_gate(host: str, origin: str, method: http.Method, origins: Vec<str>) -> Option<http.Response> {
+    if !is_loopback_host(host) { return .Some(api_error(403, "invalid_host", "use a loopback address")) }
+    if !origin.is_empty() && origin != "http://$host" && !origins.contains(origin) {
+        return .Some(api_error(403, "origin_denied", "browser origin is not allowed"))
+    }
+    if method == .Options {
+        return .Some(http.Response.empty(204)
+            .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Content-Type, Last-Event-ID"))
+    }
+    .None
+}
+
+priv fn cors_headers(origin: str, origins: Vec<str>, host: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")]
+    if is_loopback_host(host) && !origin.is_empty() && (origin == "http://$host" || origins.contains(origin)) {
+        headers.push(("Access-Control-Allow-Origin", origin.clone()))
+        headers.push(("Access-Control-Expose-Headers", "Location, X-PCM-Generation, X-PCM-Sample-Rate, X-PCM-Channels, X-PCM-Start-Frame, X-PCM-Frame-Count, X-PCM-Length-Frames, ETag, X-Waveform-Sample-Rate, X-Waveform-Block-Frames, X-Waveform-Frames"))
+        headers.push(("Vary", "Origin"))
+    }
+    move headers
+}
+
+priv fn finish_response(req: http.Request, move response: http.Response) -> http.Response needs { ApiState } {
+    let out = move response
+    for (name, value) in cors_headers(req.header("Origin") ?? "", ApiState.config().origins, req.header("Host") ?? "") {
+        out = http.Response.with_header(move out, name, value)
+    }
+    move out
+}
+
+priv fn media_type_is_json(req: http.Request) -> bool {
+    let value = req.header("Content-Type") ?? ""
+    let end = value.find(";") ?? value.len()
+    std.text.ascii_lower_str(value[0..end].trim()) == "application/json"
+}
+
+priv struct ApiTarget { library: ApiLibrary, prefix: str, offset: u64, route: u32 }
+
+/// Resolves the library a route addresses, or the refusal the pin answers.
+priv fn api_target(req: http.Request, route: u32) -> Result<ApiTarget, http.Response> needs { ApiState } {
+    let config = ApiState.config()
+    if route < API_SCOPED {
+        return .Ok(ApiTarget { library: ApiLibrary { path: config.library, key: "", is_default: true }, prefix: "/v1", offset: 0, route })
+    }
+    let key = req.param(0) ?? ""
+    for library in ApiState.libraries() {
+        if library.key == key {
+            let path = if library.is_default { config.library.clone() } else { library.path.clone() }
+            return .Ok(ApiTarget {
+                library: ApiLibrary { path: move path, key: key.clone(), is_default: library.is_default },
+                prefix: "/v1/libraries/$key", offset: 1, route: route - API_SCOPED,
+            })
+        }
+    }
+    .Err(api_error(404, "unknown_library", "library is not open"))
+}
+
+/// Path-level refusals: unknown routes, wrong methods and library scoping.
+priv fn unmatched_response(req: http.Request) -> http.Response needs { ApiState } {
+    let path = std.text.from_utf8_lossy(req.path())
+    if path.starts_with("/v1/libraries/") {
+        let rest = path[14..path.len()]
+        let slash = rest.find("/") ?? rest.len()
+        if slash < rest.len() {
+            let resource = rest[slash + 1..rest.len()]
+            if resource == "libraries" || resource.starts_with("libraries/") {
+                return api_error(404, "unknown_resource", "manage opened libraries at /v1/libraries")
+            }
+            let open = false
+            for library in ApiState.libraries() { if library.key == rest[0..slash] { open = true } }
+            if !open { return api_error(404, "unknown_library", "library is not open") }
+        }
+    }
+    if req.match_status == 405 {
+        return http.Response.text(405, "Method Not Allowed\n").with_content_type("text/plain; charset=utf-8")
+            .with_header("Allow", req.allow)
+    }
+    http.Response.text(404, "404 page not found\n").with_content_type("text/plain; charset=utf-8")
+}
+
+/// Validates a submission in the pinned order: operation, content type, body.
+priv fn bind_submission(req: http.Request, name: str) -> Result<BoundOperation, http.Response> needs { ApiState } {
+    let .Some(spec) = ApiState.specs().get_cloned(name) else {
+        return .Err(api_error(404, "unknown_operation", "operation not found"))
+    }
+    if !media_type_is_json(req) { return .Err(api_error(415, "invalid_content_type", "use application/json")) }
+    if req.body_bytes().len() > API_MAX_BODY { return .Err(api_error(400, "invalid_request", "http: request body too large")) }
+    let decoded: Result<str, ApiFailure> = try decode_request(req.body_bytes())
+    match move decoded {
+        .Err(reason) => .Err(api_refusal(400, reason)),
+        .Ok(document) => {
+            let bound: Result<BoundOperation, ApiFailure> = try bind_operation(spec, document)
+            match move bound { .Ok(operation) => .Ok(move operation), .Err(reason) => .Err(api_refusal(400, reason)) }
+        },
+    }
+}
+
+priv fn accept_job(target: ApiTarget, id: str, request_id: str, move operation: BoundOperation) -> Result<http.Response, ApiFailure>
+    needs { ApiState, std.sys.Clock } {
+    let accepted = ApiState.submit(ApiSubmission {
+        id: id.clone(), library: target.library.path.clone(), request_id: request_id.clone(),
+        created_at: api_now(), operation: move operation,
+    })
+    match move accepted {
+        .Ok(view) => .Ok(api_json(202, view).with_header("Location", "${target.prefix}/jobs/$id")),
+        .Err(reason) => .Err(move reason),
+    }
+}
+
+priv fn api_now() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+/// A new unguessable job ID, or `None` when the system has no randomness.
+priv fn new_job_id() -> Option<str> needs { std.sys.Random } {
+    try { Option<str>.Some(std.enc.hex_str(std.sys.Random.bytes(16)?[..])) } catch { std.os.Errno { .. } => .None }
+}
+
+priv struct ApiStreamState { job: str, after: u64, written_at: u64 }
+
+priv layer ApiEdge: http.Exchange needs { ApiState, std.sys.Clock, std.sys.Random } {
+    let streams: std.sync.Mutex<Map<u64, ApiStreamState>> = std.sync.Mutex.new(Map.new())
+    defer drop_streams(move streams)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for route in api_routes() {
+            for scoped in [false, true] {
+                let pattern = "${if scoped { "/v1/libraries/{library}" } else { "/v1" }}${route.pattern[3..route.pattern.len()]}"
+                let id = if scoped { route.id + API_SCOPED } else { route.id }
+                if route.worker { b.add_with_plan(route.method, pattern, id, http.BodyPlan.Worker {})? }
+                else { b.add(route.method, pattern, id)? }
+            }
+        }
+        b.add_with_plan(.Get, "/v1/libraries", ROUTE_LIBRARIES, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/v1/libraries", ROUTE_LIBRARIES_OPEN, http.BodyPlan.Worker {})?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let refused = api_gate(req.header("Host") ?? "", req.header("Origin") ?? "", req.method(), ApiState.config().origins)
+        if refused is .Some(response) { return .Reply(finish_response(req, response)) }
+        // Refuse an oversized body before it is buffered.
+        let length = decimal(req.header("Content-Length") ?? "0") ?? 0
+        if length > API_MAX_BODY { return .Reply(finish_response(req, oversized_response(req, meta.route_id))) }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == http.NO_ROUTE || meta.route_id == 0 { return .Reply(finish_response(req, unmatched_response(req))) }
+        let target = match api_target(req, meta.route_id) {
+            .Ok(found) => move found,
+            .Err(response) => return .Reply(finish_response(req, response)),
+        }
+        let id = req.param(target.offset) ?? ""
+        let library = target.library.path.clone()
+        let response = match target.route {
+            ROUTE_CATALOG => api_json(200, api_catalog()),
+            ROUTE_ACTIVE => api_json(200, ApiState.active_writes(library)),
+            ROUTE_JOB => match ApiState.job(library, id) { .Some(view) => api_json(200, view), .None => unknown_job() },
+            ROUTE_CANCEL => match ApiState.cancel(library, id, api_now()) { .Some(view) => api_json(202, view), .None => unknown_job() },
+            ROUTE_SUBMIT => match bind_submission(req, id) {
+                .Err(refusal) => move refusal,
+                .Ok(operation) => match new_job_id() {
+                    .None => api_error(503, "unavailable", "could not allocate a job"),
+                    .Some(job) => match accept_job(target, job, "", operation) {
+                        .Ok(accepted) => move accepted,
+                        .Err(reason) => api_refusal(503, reason),
+                    },
+                },
+            },
+            ROUTE_EVENTS => match ApiState.stream(library, id, req.header("Last-Event-ID") ?? "") {
+                .Unknown => unknown_job(),
+                .BadCursor { message } => api_error(400, "invalid_cursor", message),
+                .Expired => api_error(409, "expired_cursor", "events expired; retrieve job status and reconnect without a cursor"),
+                .UpToDate => http.Response.empty(204),
+                .Stream { after } => {
+                    std.sync.Mutex.with(streams, { mut m =>
+                        m.insert(meta.request_id, ApiStreamState { job: id.clone(), after, written_at: std.perf.now_ns() })
+                    })
+                    return .Pull { head: stream_head(req), flight: http.FlightId.new(meta.request_id) }
+                },
+            },
+            _ => unmatched_response(req),
+        }
+        .Reply(finish_response(req, response))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = flight.raw()
+        let .Some(state) = std.sync.Mutex.with(streams, { mut m => m.lookup(key) }) else { return .Done }
+        let now = std.perf.now_ns()
+        let before = out.len()
+        let (after, done) = ApiState.events(state.job, state.after, mut out)
+        let written = out.len() > before
+        if done { return .Done }
+        let beat = !written && now.saturating_sub(state.written_at) >= API_HEARTBEAT_NS
+        if beat { out.push_str(": heartbeat\n\n") }
+        if written || beat {
+            std.sync.Mutex.with(streams, { mut m =>
+                m.insert(key, ApiStreamState { job: state.job.clone(), after, written_at: now })
+            })
+        }
+        .Wait
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Mutex.with(streams, { mut m => { let _ = m.remove(meta.request_id) } })
+    }
+}
+
+priv fn drop_streams(move streams: std.sync.Mutex<Map<u64, ApiStreamState>>) { let _ = std.sync.Mutex.into_inner(move streams) }
+
+priv fn unknown_job() -> http.Response { api_error(404, "unknown_job", "job not found or expired") }
+
+priv fn oversized_response(req: http.Request, route: u32) -> http.Response needs { ApiState } {
+    let target = match api_target(req, route) { .Ok(found) => move found, .Err(response) => return move response }
+    if target.route == ROUTE_SUBMIT || target.route == ROUTE_REQUEST_SUBMIT {
+        let name = req.param(target.offset + (if target.route == ROUTE_SUBMIT { 0 } else { 1 })) ?? ""
+        if !ApiState.specs().contains(name) { return api_error(404, "unknown_operation", "operation not found") }
+    }
+    if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
+    match target.route {
+        ROUTE_LIBRARIES_OPEN => api_error(400, "invalid_paths", "provide paths for 1 to 64 existing Engine libraries"),
+        ROUTE_PREFERENCES_UPDATE => api_error(400, "invalid_parameters", "The library preference could not be saved."),
+        _ => api_error(400, "invalid_request", "http: request body too large"),
+    }
+}
+
+priv fn stream_head(req: http.Request) -> http.ResponseHead needs { ApiState } {
+    let head = http.ResponseHead.new(200)
+    let headers = cors_headers(req.header("Origin") ?? "", ApiState.config().origins, req.header("Host") ?? "")
+    headers.push(("Content-Type", "text/event-stream"))
+    headers.push(("X-Accel-Buffering", "no"))
+    for (name, value) in headers {
+        head = try { http.ResponseHead.with_header(head.clone(), name, value)? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => head.clone() }
+    }
+    move head
+}

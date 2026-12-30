@@ -1,6 +1,6 @@
 # Engine CLI in Blood
 
-This review build is based on Engine CLI v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`. It runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
+This review build targets Engine CLI at `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, the revision Engine UI uses. The HTTP API was compared with that revision. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
 
 ## Build
 
@@ -86,6 +86,7 @@ just build
 | `library restore SNAPSHOT` | Supply an existing collection with `--lib-dir PATH`. Replaces the standard files present in the snapshot. Use `--dry-run` to read and validate the proposed destinations and `--json` for structured results. |
 | `library history` | Lists durable Blood single-track metadata, batch metadata, color, custom-tag, cue, grid, playlist and registration receipts. Restore receipts are stored separately. Also lists portable staging removals and file undo receipts from the Go and Blood CLIs. |
 | `library undo [HISTORY-ID]` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to review it. Supply an explicit ID for collection edits, or omit it to undo the latest staging removal. Use `--force` to recover an interrupted staging operation or replace changed staging files after review. |
+| `api serve` | Starts the [HTTP API](#http-api) on 127.0.0.1. |
 | `ai list`, `ai inspect PROVIDER` | Reads provider information from fetch-mix 2.1.4 or newer. Use `--json` for compact output. Requires no selected Engine library. |
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh, Fish and PowerShell. The skill links to this reference for the Blood build. |
@@ -139,6 +140,42 @@ its predecessor link. Review tokens and undo receipts are specific to this imple
 Export accepts a numeric playlist ID or a stable reference. Review reports unresolved and unavailable media. To omit those entries, include `--skip-unavailable` in both review and apply. Supply `--path-mode relative` for paths relative to the destination directory. M3U and M3U8 use UTF-8 by default. M3U also accepts `--encoding windows-1252` and `--encoding iso-8859-1`.
 
 Apply checks the Blood preview token against the current source and destination. The destination directory must exist and the destination file must be new. A new file may be visible during the write. Export reads the collection and creates only the requested file.
+
+## HTTP API
+
+`api serve` prints its address and runs until SIGINT or SIGTERM. Stopping it cancels jobs, waits for running work to reach a safe point and exits with status 0. Job status is kept in memory only.
+
+| Option | Behavior |
+| --- | --- |
+| `--port PORT` | Listens on 127.0.0.1 at this port. The default is 8787, and 0 selects a free port. |
+| `--allow-origin ORIGIN` | Permits a browser origin. Repeat it or separate origins with commas. |
+| `--library PATH` | Opens another library at startup. Repeat it for several. `ENGINE_LIBRARY_PATHS` holds a semicolon-separated default. |
+| `--state-db PATH` | Selects the database that keeps library preferences and write request IDs. |
+
+The global `--lib-dir` and `--no-backup` options apply to the server's default library and writes. Every request needs a loopback `Host`, and a browser request needs an allowed `Origin`. Request bodies are limited to 1 MiB.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/operations` | Lists the supported operations and their parameters. |
+| `POST /v1/operations/{operation}` | Submits a job and answers 202 with its status and `Location`. |
+| `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` | Reads or cancels a job. |
+| `GET /v1/jobs/{id}/events` | Streams progress as server-sent events and resumes from `Last-Event-ID`. |
+| `GET /v1/jobs/active-writes` | Lists unfinished collection writes without job IDs. |
+| `GET /v1/requests`, `POST /v1/requests/{id}/operations/{operation}`, `POST /v1/requests/{id}/close` | Submits a write at most once and finds its outcome after a lost response. |
+| `GET /v1/libraries`, `POST /v1/libraries` | Lists or opens libraries. Each open library repeats the routes in this table under `/v1/libraries/{key}`. |
+| `GET /v1/library-preferences`, `PATCH /v1/library-preferences` | Reads or changes sidebar names and visibility. |
+| `GET /v1/system/check` | Reports whether Engine DJ Desktop is running. |
+
+Collection writes run one at a time across all open libraries, in the order they arrive. Reads that arrive after a waiting write run after it.
+
+Differences from the target revision:
+
+- The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
+- `GET /v1/requests` reports `track_upload: false` because track uploads are unavailable.
+- Jobs report `queued`, `phase_start` and their final event. They send no intermediate phases or percentages.
+- At most 16 jobs run at the same time. Others wait in the queue.
+- Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
+- A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.
 
 ## Write safety
 
@@ -205,7 +242,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 
 | Area | Command paths relative to the area |
 | --- | --- |
-| `api` | `serve` |
+| `api` | `companion` commands and the browsing options of `serve` |
 | `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
 | `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |

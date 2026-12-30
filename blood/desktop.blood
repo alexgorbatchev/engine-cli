@@ -90,7 +90,7 @@ priv service DesktopProbe default DesktopProbe.Live {
     fn status() -> DesktopStatus
 }
 
-priv layer DesktopProbe.Live: DesktopProbe needs { std.sys.Process } {
+pub layer DesktopProbe.Live: DesktopProbe needs { std.sys.Process } {
     fn status() -> DesktopStatus { host_desktop_status() }
 }
 

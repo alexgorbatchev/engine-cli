@@ -11,6 +11,13 @@ priv fn commands() -> Commands {
     let _ = cli.default_sub(mut tree.spec, cli.ROOT_CMD, "")
     option(mut tree, cli.ROOT_CMD, "lib-dir", "l", "Engine Library directory")
     flag(mut tree, cli.ROOT_CMD, "no-backup", "Skip the automatic snapshot before an edit")
+    let api = subcommand(mut tree, cli.ROOT_CMD, "api", "Access your library through a local HTTP API")
+    let _ = cli.default_sub(mut tree.spec, api, "")
+    let serve = subcommand(mut tree, api, "serve", "Start the HTTP API on this machine")
+    option(mut tree, serve, "port", "", "Local HTTP port (0 selects an available port, default 8787)")
+    option(mut tree, serve, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
+    repeat_option(mut tree, serve, "library", "Open an existing library; repeat for multiple paths (overrides semicolon-separated ENGINE_LIBRARY_PATHS)")
+    repeat_option(mut tree, serve, "allow-origin", "Exact browser origins permitted to access the API, such as http://localhost:3000")
     let ai = subcommand(mut tree, cli.ROOT_CMD, "ai", "Inspect tracklist AI providers")
     let _ = cli.default_sub(mut tree.spec, ai, "")
     let inspect_provider = subcommand(mut tree, ai, "inspect", "Inspect an AI provider")
@@ -673,7 +680,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
     let mode = cli_command_kit.mode_from_env()
     let help = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
     let response = try {
@@ -709,7 +716,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             } => cli_command_kit.parse(app, ["tool", "dependencies", "--help"].to_vec(), mode, help),
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
-                (matches.spec.command_name(group) is "session" | "staging" | "mix") &&
+                (matches.spec.command_name(group) is "session" | "staging" | "mix" | "api") &&
                     matches.spec.command_name(cli.chosen(matches, group)).is_empty()
             } => {
                 let name = matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD))
@@ -778,6 +785,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     shell_completion(app, matches, domain, tree.routes, mode, help)
                 } else if matches.spec.command_name(domain) == "ai" {
                     provider_command(matches, command, mode)?
+                } else if matches.spec.command_name(domain) == "api" {
+                    provide { std.tasks.PoolTasks } { api_serve_command(matches, command)? }
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {

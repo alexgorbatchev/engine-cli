@@ -1,0 +1,254 @@
+namespace engine_cli
+
+/// One entry of the operation catalog, decoded from the published JSON so the
+/// catalog and the request decoder describe the same contract.
+@derive(std.Json)
+priv struct OperationSpec {
+    name: str
+    effect: str
+    parameters: Map<str, str>
+    required: Option<Vec<str>>
+    limits: Option<Map<str, u64>>
+    history_parameters: Option<Vec<str>>
+}
+
+/// A validated request. `parameters` holds each supplied field as compact JSON.
+priv struct BoundOperation {
+    name: str
+    effect: str
+    writes: bool
+    preview: bool
+    parameters: Map<str, str>
+    admitted: Vec<str>
+}
+
+priv fn operation_specs() -> Map<str, OperationSpec> {
+    let specs = Map<str, OperationSpec>.new()
+    let decoded = try { std.json.decode<Vec<OperationSpec>>(API_CATALOG)? } catch { std.json.Bad { .. } => [] }
+    for spec in move decoded { specs.insert(spec.name.clone(), move spec) }
+    move specs
+}
+
+priv fn invalid_parameters(message: str) -> ApiFailure { ApiFailure { code: "invalid_parameters", message: message.clone() } }
+
+/// Reads one JSON document as the pinned decoder does and returns it compactly.
+priv fn decode_request(body: [u8]) -> str fails { ApiFailure } {
+    let cursor = std.json.Cursor.new(body)
+    let first = try { cursor.next_doc()? } catch {
+        std.json.Bad { .. } => fail ApiFailure { code: "invalid_request", message: "request body is not valid JSON" },
+    }
+    let .Some(document) = first else { fail ApiFailure { code: "invalid_request", message: "EOF" } }
+    let raw = try { document.raw()?.to_vec() } catch {
+        std.json.Bad { .. } => fail ApiFailure { code: "invalid_request", message: "request body is not valid JSON" },
+    }
+    let extra = try { cursor.next_doc()?.is_some() } catch { std.json.Bad { .. } => true }
+    if extra { fail ApiFailure { code: "invalid_request", message: "provide exactly one JSON object" } }
+    // A full parse also refuses malformed nested values the cursor would skip.
+    try { let _ = std.json.Doc.parse_bytes(raw[..])? } catch {
+        std.json.Bad { .. } => fail ApiFailure { code: "invalid_request", message: "request body is not valid JSON" },
+    }
+    try { std.text.from_utf8(compact_json(raw[..]))? } catch {
+        std.Malformed { .. } => fail ApiFailure { code: "invalid_request", message: "request body is not valid UTF-8" },
+    }
+}
+
+/// Drops insignificant whitespace and keeps number and string spelling.
+priv fn compact_json(source: [u8]) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(source.len())
+    let quoted = false
+    let escaped = false
+    for byte in source {
+        if quoted {
+            if escaped { escaped = false } else if byte == '\\' { escaped = true } else if byte == '"' { quoted = false }
+        } else if byte == '"' { quoted = true }
+        else if byte == ' ' || byte == '\n' || byte == '\t' || byte == '\r' { continue }
+        out.push(byte)
+    }
+    move out
+}
+
+/// Top-level fields of a JSON object; the last of repeated fields wins.
+priv fn object_fields(document: str) -> Option<Map<str, str>> {
+    let fields = Map<str, str>.new()
+    try {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(document)[..])
+        if cursor.kind()? != .Object { return .None }
+        while cursor.next_field()? is .Some(field) {
+            fields.insert(field.key_str()?, std.text.from_utf8_lossy(field.value.raw()?))
+        }
+        Option<Map<str, str>>.Some(move fields)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_items(document: str) -> Option<Vec<str>> {
+    let items = Vec<str>.new()
+    try {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(document)[..])
+        if cursor.kind()? != .Array { return .None }
+        while cursor.next_elem()? is .Some(item) { items.push(std.text.from_utf8_lossy(item.raw()?)) }
+        Option<Vec<str>>.Some(move items)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_text(raw: str) -> Option<str> {
+    if !raw.starts_with("\"") { return .None }
+    try { Option<str>.Some(std.json.decode<str>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_integer(raw: str) -> Option<i64> {
+    try { Option<i64>.Some(std.num.parse_i64(raw)?) } catch { std.Malformed { .. } | std.Overflow => .None }
+}
+
+priv fn json_number(raw: str) -> Option<f64> {
+    if raw.is_empty() || raw.starts_with("\"") { return .None }
+    try { Option<f64>.Some(std.json.decode<f64>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Whether a value has the catalog's parameter type. `null` means not supplied.
+priv fn accepts_type(kind: str, raw: str) -> bool {
+    if raw == "null" { return true }
+    if kind.starts_with("*") { return accepts_type(kind[1..kind.len()], raw) }
+    if kind.starts_with("[]") {
+        let .Some(items) = json_items(raw) else { return false }
+        let item_kind = kind[2..kind.len()]
+        for item in items { if !accepts_type(item_kind, item) { return false } }
+        return true
+    }
+    match kind {
+        "string" => json_text(raw).is_some(),
+        "bool" => raw == "true" || raw == "false",
+        "int" | "int64" => json_integer(raw).is_some(),
+        "float64" => json_number(raw).is_some(),
+        // Structured values are decoded by the operation that owns them.
+        _ => raw.starts_with("{"),
+    }
+}
+
+priv fn type_label(kind: str) -> str {
+    let name = if kind.starts_with("*") { kind[1..kind.len()] } else { kind }
+    match name {
+        "string" => "a string", "bool" => "true or false", "int" | "int64" => "an integer",
+        "float64" => "a number", "[]string" => "a list of strings", "[]int" | "[]int64" => "a list of integers",
+        _ => if name.starts_with("[]") { "a list of objects" } else { "an object" },
+    }
+}
+
+priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fails { ApiFailure } {
+    let .Some(values) = object_fields(document) else { fail invalid_parameters("request must be a JSON object") }
+    if spec.limits.clone() is .Some(limits) {
+        for name in limits.keys_view() {
+            let limit = limits.get_cloned(name) ?? 0
+            let count = match json_items(values.get_cloned(name) ?? "null") { .Some(items) => items.len(), .None => 0 }
+            if count > limit {
+                fail ApiFailure { code: "batch_limit_exceeded", message: "$name accepts at most $limit items in one job" }
+            }
+        }
+    }
+    for key in spec.history_parameters.clone() ?? [] {
+        let .Some(raw) = values.remove(key) else { continue }
+        let text = if raw == "null" { "" } else {
+            let .Some(value) = json_text(raw) else { fail invalid_parameters("$key must be a string") }
+            move value
+        }
+        if text.trim().len() > 200 { fail invalid_parameters("$key must be at most 200 characters") }
+    }
+    for key in values.keys_view() {
+        let .Some(kind) = spec.parameters.get_view(key) else {
+            fail invalid_parameters("json: unknown field ${std.json.encode(key)}")
+        }
+        if !accepts_type(kind, values.get_cloned(key) ?? "null") {
+            fail invalid_parameters("$key must be ${type_label(kind)}")
+        }
+    }
+    let bound = BoundOperation {
+        name: spec.name.clone(), effect: spec.effect.clone(), writes: false, preview: false,
+        parameters: move values, admitted: spec.parameters.keys_view().to_vec(),
+    }
+    if operation_problem(bound) is .Some(problem) { fail move problem }
+    for key in spec.required.clone() ?? [] { require_parameter(bound, key)? }
+    bound.preview = operation_previews(bound)
+    // A dry run only reads, so it never waits behind writes.
+    if bound.preview { bound.effect = "read" }
+    bound.writes = bound.effect != "read" || flag_parameter(bound, "auto_install") || bound.name == "library.backup"
+        || (bound.name == "playlist.export" && !bound.preview)
+    move bound
+}
+
+priv fn require_parameter(bound: BoundOperation, key: str) fails { ApiFailure } {
+    let raw = bound.parameters.get_cloned(key) ?? "null"
+    if raw == "null" { fail invalid_parameters("$key is required") }
+    let allow_empty = bound.name == "track.color.update" && key == "color"
+    if json_text(raw) is .Some(text) {
+        if text.trim().is_empty() && !allow_empty { fail invalid_parameters("$key must not be empty") }
+    }
+    if json_items(raw) is .Some(items) {
+        if items.is_empty() && !allow_empty { fail invalid_parameters("$key must not be empty") }
+        for item in items {
+            if json_text(item) is .Some(text) {
+                if text.trim().is_empty() { fail invalid_parameters("$key contains an empty item") }
+            }
+        }
+    }
+}
+
+priv fn operation_previews(bound: BoundOperation) -> bool { flag_parameter(bound, "dry_run") }
+
+priv fn raw_parameter(bound: BoundOperation, key: str) -> str { bound.parameters.get_cloned(key) ?? "null" }
+priv fn flag_parameter(bound: BoundOperation, key: str) -> bool { raw_parameter(bound, key) == "true" }
+priv fn text_parameter(bound: BoundOperation, key: str) -> str { json_text(raw_parameter(bound, key)) ?? "" }
+priv fn integer_parameter(bound: BoundOperation, key: str) -> i64 { json_integer(raw_parameter(bound, key)) ?? 0 }
+
+priv fn text_parameters(bound: BoundOperation, key: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    for item in json_items(raw_parameter(bound, key)) ?? [] { out.push(json_text(item) ?? "") }
+    move out
+}
+
+priv fn integer_parameters(bound: BoundOperation, key: str) -> Vec<i64> {
+    let out = Vec<i64>.new()
+    for item in json_items(raw_parameter(bound, key)) ?? [] { out.push(json_integer(item) ?? 0) }
+    move out
+}
+
+/// Published job parameters as a JSON object, plus the names withheld because
+/// their name or content can carry credentials.
+priv fn public_parameters(bound: BoundOperation) -> (str, Vec<str>) {
+    let keys = bound.parameters.keys_view().to_vec()
+    keys.sort()
+    let shown = Vec<str>.new()
+    let omitted = Vec<str>.new()
+    for key in keys {
+        if !bound.admitted.contains(key) { continue }
+        let raw = raw_parameter(bound, key)
+        if private_value(key, raw, 0) { omitted.push(key.clone()) } else { shown.push("${api_string(key)}:${escape_go_json(raw)}") }
+    }
+    ("{${std.text.join(shown, ",")}}", move omitted)
+}
+
+priv fn private_value(name: str, raw: str, depth: u64) -> bool {
+    if depth > 64 { return true }
+    let key = std.text.ascii_lower_str(name)
+    for separator in ["_", "-", "."] { key = std.text.replace(key, separator, "") }
+    for word in ["token", "secret", "password", "passphrase", "credential", "authorization", "cookie", "header", "apikey"] {
+        if key.contains(word) { return true }
+    }
+    if object_fields(raw) is .Some(fields) {
+        for nested in fields.keys_view() {
+            if private_value(nested, fields.get_cloned(nested) ?? "null", depth + 1) { return true }
+        }
+        return false
+    }
+    if json_items(raw) is .Some(items) {
+        for item in items { if private_value("", item, depth + 1) { return true } }
+        return false
+    }
+    let .Some(text) = json_text(raw) else { return false }
+    for word in text.split_whitespace() {
+        // Credentials can sit in a URL's user info, query or fragment.
+        let start = word.find("://") ?? continue
+        let rest = word[start + 3..word.len()]
+        let end = rest.find("/") ?? rest.len()
+        if rest[0..end].contains("@") || rest.contains("?") || rest.contains("#") { return true }
+    }
+    false
+}

@@ -58,7 +58,11 @@ priv fn has_preference_name(name: str) -> bool {
     false
 }
 
-priv fn library_preferences(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>, json: bool) -> str
+/// Every remembered library with its absolute path, after an optional preference
+/// edit. `extra` names opened libraries whose identities take part in conflicts
+/// even when no database remembers them.
+priv fn known_libraries(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>, extra: Vec<str>)
+    -> Vec<KnownLibraryPreference>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let statements = Vec<str>.new()
@@ -85,21 +89,39 @@ priv fn library_preferences(state: str, path: Option<str>, name: Option<str>, hi
         FROM (SELECT path,name,hidden,retired FROM libraries ORDER BY path);")
     let raw = local_state_transaction(state, statements)?
     let saved = std.json.decode<Vec<SavedLibraryPreference>>(raw)?
+    let pending = Vec<SavedLibraryPreference>.new()
+    for row in move saved { pending.push(move row) }
+    for opened in extra {
+        let present = false
+        for row in pending { if row.path == opened { present = true } }
+        if !present { pending.push(SavedLibraryPreference { path: opened.clone(), name: "", hidden: false, retired: false }) }
+    }
     let entries = Vec<KnownLibraryPreference>.new()
     let counts = Map<str, u64>.new()
-    for row in move saved {
+    for row in move pending {
         let entry = describe_known_library(move row)
         if entry.instance is .Some(instance) {
             counts.insert(instance.clone(), (counts.get_cloned(instance) ?? 0) + 1)
         }
         entries.push(move entry)
     }
-    let home = std.sys.home_dir() ?? ""
-    let display = Vec<KnownLibraryPreference>.new()
+    let judged = Vec<KnownLibraryPreference>.new()
     for entry in move entries {
         if entry.instance is .Some(instance) {
             if (counts.get_cloned(instance) ?? 0) > 1 { entry.registration = "identity_conflict" }
         }
+        judged.push(move entry)
+    }
+    move judged
+}
+
+priv fn library_preferences(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let home = std.sys.home_dir() ?? ""
+    let display = Vec<KnownLibraryPreference>.new()
+    let known = known_libraries(state, path, name, hidden, [])?
+    for entry in move known {
         entry.path = discovery_display_path(entry.path, home)
         display.push(move entry)
     }

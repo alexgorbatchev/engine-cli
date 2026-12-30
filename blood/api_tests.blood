@@ -1,0 +1,190 @@
+namespace engine_cli
+
+priv fn test_operation(name: str, effect: str, preview: bool) -> BoundOperation {
+    let shown = if preview { "read" } else { effect }
+    BoundOperation { name: name.clone(), effect: shown.clone(), writes: shown != "read", preview,
+        parameters: Map.new(), admitted: [] }
+}
+
+priv fn test_submit(mut board: ApiBoard, id: str, library: str, effect: str, preview: bool = false, request: str = "") -> ApiWake fails { ApiFailure } {
+    board_submit(mut board, ApiSubmission { id: id.clone(), library: library.clone(), request_id: request.clone(),
+        created_at: "2026-01-01T00:00:00Z", operation: test_operation("fake.operation", effect, preview) })?.wake
+}
+
+priv fn test_take(mut board: ApiBoard) -> str {
+    match board_take(mut board, "2026-01-01T00:00:01Z") {
+        .Run { run } => run.id.clone(), .Record { end } => "record:${end.request_id}", .Idle => "idle", .Stop => "stop",
+    }
+}
+
+priv fn test_success() -> ApiExecution { ApiExecution { result: "{}", history_id: "undo", failure: .None } }
+
+test "only one library write runs at a time, in arrival order" {
+    let board = empty_board()
+    assert test_submit(mut board, "a", "/one", "collection")?.jobs == 1
+    // Libraries share one gate, because operations can span them.
+    assert test_submit(mut board, "b", "/two", "collection")?.jobs == 0
+    assert test_submit(mut board, "c", "/one", "staging")?.jobs == 0
+    assert test_take(mut board) == "a"
+    assert test_take(mut board) == "idle"
+    let wake = board_finish(mut board, "a", "now", test_success())
+    assert wake.jobs == 1
+    assert test_take(mut board) == "b"
+    assert board_finish(mut board, "b", "now", test_success()).jobs == 1
+    assert test_take(mut board) == "c"
+}
+
+test "a waiting collection write holds back later reads but not previews already running" {
+    let board = empty_board()
+    assert board_read_begin(mut board).reads == 1
+    assert test_submit(mut board, "preview", "/one", "collection", true)?.jobs == 1
+    assert test_submit(mut board, "write", "/one", "collection")?.jobs == 0
+    let late = board_read_begin(mut board)
+    assert late.reads == 0 && late.jobs == 0
+    assert board_read_end(mut board).jobs == 0
+    assert test_take(mut board) == "preview"
+    assert board_finish(mut board, "preview", "now", test_success()).jobs == 1
+    assert test_take(mut board) == "write"
+    assert board_finish(mut board, "write", "now", test_success()).reads == 1
+}
+
+test "cancelling a queued write ends it and lets the next one run" {
+    let board = empty_board()
+    let _ = test_submit(mut board, "a", "/one", "collection")?
+    let _ = test_submit(mut board, "b", "/one", "collection", false, "keyed")?
+    let _ = test_submit(mut board, "c", "/one", "collection")?
+    // One task is needed to store the cancelled request's end.
+    assert board_cancel(mut board, "b", "now").jobs == 1
+    assert (board_job(board, "/one", "b") ?? "").contains("\"state\":\"cancelled\"")
+    assert test_take(mut board) == "record:keyed"
+    assert test_take(mut board) == "a"
+    assert board_finish(mut board, "a", "now", test_success()).jobs == 1
+    assert test_take(mut board) == "c"
+}
+
+test "a running job ends as cancelled only when it did not commit" {
+    let board = empty_board()
+    let _ = test_submit(mut board, "a", "/one", "collection")?
+    assert test_take(mut board) == "a"
+    let _ = board_cancel(mut board, "a", "now")
+    assert (board_job(board, "/one", "a") ?? "").contains("\"state\":\"running\"")
+    let _ = board_finish(mut board, "a", "now", test_success())
+    let view = board_job(board, "/one", "a") ?? ""
+    assert view.contains("\"state\":\"succeeded\"") && view.contains("\"history_id\":\"undo\"")
+    let _ = test_submit(mut board, "b", "/one", "collection")?
+    assert test_take(mut board) == "b"
+    let _ = board_cancel(mut board, "b", "now")
+    let _ = board_finish(mut board, "b", "now", cancelled_execution())
+    assert (board_job(board, "/one", "b") ?? "").contains("\"type\":\"cancelled\"")
+}
+
+test "active writes hide job IDs and other libraries" {
+    let board = empty_board()
+    let _ = test_submit(mut board, "secret", "/one", "collection")?
+    let _ = test_submit(mut board, "read", "/one", "read")?
+    let _ = test_submit(mut board, "other", "/two", "collection")?
+    let listed = board_active_writes(board, "/one")
+    assert !listed.contains("secret") && listed.contains(sha256_hex("secret"))
+    assert (json_items(listed) ?? []).len() == 1
+    assert board_job(board, "/two", "secret").is_none()
+}
+
+test "finished previews are evicted before other jobs, and running jobs never are" {
+    let board = empty_board()
+    for index in 0..API_MAX_JOBS {
+        let _ = test_submit(mut board, "job$index", "/one", "collection", index == 5)?
+    }
+    let refused: Result<ApiWake, ApiFailure> = try test_submit(mut board, "more", "/one", "read")
+    assert refused is .Err(reason) && reason.message == "job capacity reached; retry later"
+    assert test_submit(mut board, "elsewhere", "/two", "read")?.jobs == 0
+    assert test_take(mut board) == "job0"
+    let _ = board_cancel(mut board, "job5", "now")
+    let _ = board_finish(mut board, "job0", "now", test_success())
+    let _ = test_submit(mut board, "more", "/one", "read")?
+    assert board_job(board, "/one", "job5").is_none()
+    assert board_job(board, "/one", "job0").is_some()
+}
+
+test "closing cancels queued jobs, refuses new ones and stops the tasks" {
+    let board = empty_board()
+    let _ = test_submit(mut board, "a", "/one", "collection")?
+    let _ = test_submit(mut board, "b", "/one", "collection")?
+    assert test_take(mut board) == "a"
+    let _ = board_close(mut board, "now")
+    assert (board_job(board, "/one", "b") ?? "").contains("\"state\":\"cancelled\"")
+    let refused: Result<ApiWake, ApiFailure> = try test_submit(mut board, "c", "/one", "read")
+    assert refused is .Err(reason) && reason.code == "unavailable"
+    let _ = board_finish(mut board, "a", "now", cancelled_execution())
+    assert test_take(mut board) == "stop"
+}
+
+test "event streams resume from a cursor" {
+    let board = empty_board()
+    let _ = test_submit(mut board, "a", "/one", "read")?
+    let first = std.bytes.Bytes.new()
+    assert board_events(board, "a", 0, mut first) == (2, false)
+    assert first.to_str()?.contains("id: 1\nevent: progress\ndata: {")
+    assert test_take(mut board) == "a"
+    let _ = board_finish(mut board, "a", "now", test_success())
+    let rest = std.bytes.Bytes.new()
+    assert board_events(board, "a", 2, mut rest) == (3, true)
+    assert !rest.to_str()?.contains("id: 2\n")
+    assert board_stream(board, "/one", "a", "") == .Stream { after: 0 }
+    assert board_stream(board, "/one", "a", "3") == .UpToDate
+    assert board_stream(board, "/one", "a", "4") is .BadCursor { .. }
+    assert board_stream(board, "/one", "a", "x") is .BadCursor { .. }
+    assert board_stream(board, "/two", "a", "") == .Unknown
+}
+
+test "hosts must be loopback names or addresses" {
+    for host in ["localhost", "localhost:80", "app.localhost:1", "127.0.0.1:8787", "127.9.8.7", "[::1]:80"] { assert is_loopback_host(host) }
+    for host in ["", "example.com", "127.0.0.1.example.com", "127.0.0.256", "127.0.0.01", "127.1", "10.0.0.1", "[::2]:80", "localhost.example.com"] {
+        assert !is_loopback_host(host)
+    }
+}
+
+test "browser origins must match exactly" {
+    let allowed = ["https://ui.example:3000"].to_vec()
+    assert api_gate("127.0.0.1:1", "", .Get, allowed).is_none()
+    assert api_gate("127.0.0.1:1", "http://127.0.0.1:1", .Get, allowed).is_none()
+    assert api_gate("127.0.0.1:1", "https://ui.example:3000", .Get, allowed).is_none()
+    for origin in ["http://ui.example:3000", "https://ui.example", "null", "http://127.0.0.1:2"] {
+        assert api_gate("127.0.0.1:1", origin, .Get, allowed) is .Some(refused) && refused.status == 403
+    }
+    for origin in ["https://ui.example", "http://localhost:3000"] { assert is_exact_origin(origin) }
+    for origin in ["", "*", "ui.example", "https://", "https://a/b", "https://a?b", "https://a#b", "https://u@a", "ftp://a"] {
+        assert !is_exact_origin(origin)
+    }
+}
+
+test "requests are decoded strictly and shown without credentials" {
+    let spec = std.json.decode<OperationSpec>("{\"name\":\"fake.operation\",\"effect\":\"collection\",\"required\":[\"id\"],\"limits\":{\"ids\":2},
+        \"parameters\":{\"id\":\"string\",\"ids\":\"[]int64\",\"dry_run\":\"bool\",\"plan_token\":\"string\"},\"history_parameters\":[\"note\"]}")?
+    let bound = bind_operation(spec, "{\"id\":\"a<b\",\"ids\":[1,2],\"plan_token\":\"x\",\"note\":\"why\"}")?
+    assert bound.writes && text_parameter(bound, "id") == "a<b" && integer_parameters(bound, "ids") == [1, 2]
+    let (shown, omitted) = public_parameters(bound)
+    assert shown == "{\"id\":\"a\\u003cb\",\"ids\":[1,2]}" && omitted == ["plan_token"]
+    let preview = bind_operation(spec, "{\"id\":\"a\",\"dry_run\":true}")?
+    assert preview.preview && !preview.writes && preview.effect == "read"
+    for (body, code) in [("{}", "invalid_parameters"), ("{\"id\":\" \"}", "invalid_parameters"), ("{\"id\":1}", "invalid_parameters"),
+        ("{\"id\":\"a\",\"more\":1}", "invalid_parameters"), ("[]", "invalid_parameters"), ("{\"id\":\"a\",\"ids\":[1,2,3]}", "batch_limit_exceeded"),
+        ("{\"id\":\"a\",\"ids\":[1.5]}", "invalid_parameters")] {
+        let refused: Result<BoundOperation, ApiFailure> = try bind_operation(spec, body)
+        assert refused is .Err(reason) && reason.code == code
+    }
+    for body in ["", "{", "{} {}", "{\"a\":}", "nope"] {
+        let refused: Result<str, ApiFailure> = try decode_request(std.bytes.of_str(body)[..])
+        assert refused is .Err(reason) && reason.code == "invalid_request"
+    }
+}
+
+test "request IDs are 48 lowercase hexadecimal characters" {
+    let id = std.text.repeat("0a", 24)
+    assert is_request_id(id)
+    for bad in ["", "0a", std.text.repeat("0A", 24), std.text.repeat("0g", 24), "${id}0"] { assert !is_request_id(bad) }
+}
+
+test "the published catalog decodes and its operations are unique" {
+    let items = json_items(api_catalog()) ?? []
+    assert !items.is_empty() && operation_specs().len() == items.len()
+}

@@ -1,0 +1,229 @@
+namespace engine_cli
+
+/// The drive that holds a library, as `df` and the mounted volumes report it.
+priv struct LibraryVolume { label: str, removable: bool, free_bytes: Option<u64> }
+
+/// The name Finder shows for the system drive: the `/Volumes` entry linking to `/`.
+priv fn system_volume_name() -> str needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/Volumes") ?? []
+    for entry in entries {
+        let target = std.sys.Fs.resolve("/Volumes/${entry.name}") ?? ""
+        if target == "/" { return entry.name.clone() }
+    }
+    "This computer"
+}
+
+priv fn library_volume(path: str) -> LibraryVolume needs { std.sys.Fs, std.sys.Process } {
+    let volume = LibraryVolume { label: "", removable: false, free_bytes: .None }
+    if std.os.target() != .MacOs { return move volume }
+    if path.starts_with("/Volumes/") {
+        let rest = path[9..path.len()]
+        volume.label = rest[0..rest.find("/") ?? rest.len()].clone()
+        volume.removable = true
+    } else { volume.label = system_volume_name() }
+    // An absent library still reports the space of the drive it was on.
+    let mount = if volume.removable { "/Volumes/${volume.label}" } else { "/" }
+    volume.free_bytes = free_bytes(path)
+    if volume.free_bytes.is_none() { volume.free_bytes = free_bytes(mount) }
+    move volume
+}
+
+priv fn free_bytes(path: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/df")
+    cmd.args = ["-Pk", path.clone()].to_vec()
+    cmd.timeout_ns = 5000000000
+    let response = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => return .None }
+    if !(response.status is .Code { code: 0 }) { return .None }
+    // The device name can contain spaces, so count columns from the percentage.
+    let lines = std.text.from_utf8_lossy(response.stdout[..]).lines()
+    let words = (lines.get_cloned(1) ?? "").split_whitespace()
+    for index in 1..words.len() {
+        if words[index].ends_with("%") { return decimal(words[index - 1]).map({ move blocks => blocks.saturating_mul(1024) }) }
+    }
+    .None
+}
+
+priv fn volume_fields(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let volume = library_volume(path)
+    let out = ""
+    if !volume.label.is_empty() { out.push(",\"volume_label\":${api_string(volume.label)}") }
+    if volume.removable { out.push(",\"removable\":true") }
+    if volume.free_bytes is .Some(free) { out.push(",\"free_bytes\":$free") }
+    move out
+}
+
+/// Validates an existing collection and answers its canonical path.
+priv fn existing_library(path: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    if path.trim().is_empty() { fail OperationError { message: "library path must not be empty" } }
+    try {
+        let canonical = std.sys.Fs.resolve(discovery_absolute(path)?)?
+        let database = std.path.join(canonical, "Database2/m.db")
+        if discovery_stat(database)?.kind != .File {
+            fail OperationError { message: "library database must be a regular file" }
+        }
+        let db = engine_library.open_database(database, false, sqlite_program())?
+        let _ = engine_library.query_json(db, "SELECT json_array((SELECT count(*) FROM (SELECT id FROM Track LIMIT 0)),
+            (SELECT count(*) FROM (SELECT id FROM Playlist LIMIT 0)));")?
+        move canonical
+    } catch {
+        OperationError { message } => fail OperationError { message },
+        std.sys.IoError { kind, path: failed } => fail OperationError { message: "$failed: ${kind.message()}" },
+        engine_library.Error.Invalid { message } => fail OperationError { message },
+        engine_library.Error.Sqlite { message } => fail OperationError { message },
+        engine_library.Error.Collision { path: failed } => fail OperationError { message: "$failed: already exists" },
+        engine_library.Error.Cleanup { operation, .. } => fail OperationError { message: move operation },
+        std.json.Bad { .. } => fail OperationError { message: "library database is not readable" },
+    }
+}
+
+/// Opens every path or none, remembers new ones, and answers the opened entries
+/// in request order.
+priv fn open_api_libraries(paths: Vec<str>) -> Vec<ApiLibrary>
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let config = ApiState.config()
+    let default_path = std.sys.Fs.resolve(config.library) ?? ""
+    let entries = Vec<ApiLibrary>.new()
+    for path in paths {
+        let canonical = existing_library(path)?
+        let is_default = canonical == default_path
+        let entry = ApiLibrary { key: sha256_hex(canonical), path: move canonical, is_default }
+        if !entries.contains(entry) { entries.push(move entry) }
+    }
+    let known = ApiState.libraries()
+    let statements = Vec<str>.new()
+    let fresh = 0u64
+    for entry in entries {
+        if known.contains(entry) { continue }
+        fresh += 1
+        statements.push("INSERT INTO libraries(path) VALUES(${engine_library.sql_text(entry.path)}) ON CONFLICT(path) DO UPDATE SET retired=0;")
+    }
+    if known.len() + fresh > API_MAX_LIBRARIES { fail OperationError { message: "at most 64 libraries can be open" } }
+    if fresh > 0 {
+        let _ = try { local_state_transaction(config.state_path, statements)? } catch {
+            OperationError { message } => fail OperationError { message },
+            std.sys.IoError { kind, path } => fail OperationError { message: "$path: ${kind.message()}" },
+        }
+    }
+    if !ApiState.add_libraries(entries) { fail OperationError { message: "at most 64 libraries can be open" } }
+    move entries
+}
+
+@derive(Copy, std.Json)
+priv struct TrackTotal { total: i64 }
+
+priv fn library_track_count(path: str) -> Option<i64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let db = engine_library.open_database(std.path.join(path, "Database2/m.db"), false, sqlite_program())?
+        let rows = engine_library.query_json(db, "SELECT count(*) AS total FROM Track;")?
+        std.json.decode<Vec<TrackTotal>>(rows)?.get_cloned(0).map({ move row => row.total })
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+        | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => .None,
+    }
+}
+
+/// JSON listings of opened libraries. Identities are judged across every known
+/// library so opened and known listings agree about conflicts.
+priv fn library_listings(opened: Vec<ApiLibrary>) -> str
+    needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let extra = Vec<str>.new()
+    for entry in opened { extra.push(entry.path.clone()) }
+    let known = Map<str, KnownLibraryPreference>.new()
+    let described = known_libraries(ApiState.config().state_path, .None, .None, .None, extra)?
+    for entry in move described { known.insert(entry.path.clone(), move entry) }
+    let items = Vec<str>.new()
+    for entry in opened {
+        let text = "{\"path\":${api_string(entry.path)},\"url\":\"/v1/libraries/${entry.key}\",\"key\":\"${entry.key}\",\"default\":${entry.is_default}"
+        if known.get_view(entry.path) is .Some(details) { text.push(identity_fields(details)) }
+        if library_track_count(entry.path) is .Some(count) { text.push(",\"track_count\":$count") }
+        text.push(volume_fields(entry.path))
+        text.push("}")
+        items.push(move text)
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn identity_fields(details: KnownLibraryPreference) -> str {
+    let out = ""
+    if details.instance.clone() is .Some(instance) { out.push(",\"instance\":${api_string(instance)}") }
+    if details.engine_uuid.clone() is .Some(uuid) { out.push(",\"engine_uuid\":${api_string(uuid)}") }
+    out.push(",\"registration\":${api_string(details.registration)}")
+    move out
+}
+
+/// JSON listings of every remembered library, after an optional preference edit.
+priv fn preference_listings(state: str, path: Option<str>, name: Option<str>, hidden: Option<bool>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let items = Vec<str>.new()
+    for entry in known_libraries(state, path, name, hidden, [])? {
+        items.push("{\"path\":${api_string(entry.path)},\"name\":${api_string(entry.name)},\"hidden\":${entry.hidden},\"retired\":${entry.retired}${identity_fields(entry)}${volume_fields(entry.path)}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn libraries_response() -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let opened = ApiState.libraries()
+    opened.sort_by(|left, right| left.path.cmp(right.path))
+    listed_response(opened)
+}
+
+priv fn listed_response(opened: Vec<ApiLibrary>) -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try { api_json(200, library_listings(opened)?) } catch {
+        OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } =>
+            api_error(500, "state_unavailable", "Library identities could not be read."),
+    }
+}
+
+/// The JSON object of a route that is not a cataloged operation.
+priv fn request_fields(req: http.Request) -> Option<Map<str, str>> {
+    if req.body_bytes().len() > API_MAX_BODY { return .None }
+    let decoded: Result<str, ApiFailure> = try decode_request(req.body_bytes())
+    match move decoded { .Ok(document) => object_fields(document), .Err(_) => .None }
+}
+
+priv fn open_libraries_response(req: http.Request) -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
+    let fields = request_fields(req) ?? Map.new()
+    let paths = Vec<str>.new()
+    let raw = fields.get_cloned("paths") ?? "null"
+    let valid = fields.len() == 1 && accepts_type("[]string", raw)
+    for item in json_items(raw) ?? [] { paths.push(json_text(item) ?? "") }
+    if !valid || paths.is_empty() || paths.len() > API_MAX_LIBRARIES {
+        return api_error(400, "invalid_paths", "provide paths for 1 to 64 existing Engine libraries")
+    }
+    if ApiState.cancelled("") { return api_error(503, "unavailable", "server is closed") }
+    let opened: Result<Vec<ApiLibrary>, OperationError> = try open_api_libraries(paths)
+    match move opened {
+        .Ok(entries) => listed_response(entries),
+        .Err(reason) => api_error(400, "invalid_library", reason.message),
+    }
+}
+
+priv fn preferences_response() -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try { api_json(200, preference_listings(ApiState.config().state_path, .None, .None, .None)?) } catch {
+        OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } =>
+            api_error(500, "state_unavailable", "Library preferences could not be read."),
+    }
+}
+
+priv fn update_preferences_response(req: http.Request) -> http.Response needs { ApiState, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
+    let invalid = api_error(400, "invalid_parameters", "The library preference could not be saved.")
+    let .Some(fields) = request_fields(req) else { return move invalid }
+    for key in fields.keys_view() { if !(key is "path" | "name" | "hidden") { return move invalid } }
+    let path = fields.get_cloned("path") ?? "null"
+    let name = fields.get_cloned("name") ?? "null"
+    let hidden = fields.get_cloned("hidden") ?? "null"
+    if !accepts_type("string", path) || !accepts_type("*string", name) || !accepts_type("*bool", hidden) { return move invalid }
+    let visibility: Option<bool> = if hidden == "null" { .None } else { .Some(hidden == "true") }
+    try {
+        api_json(200, preference_listings(ApiState.config().state_path, .Some(json_text(path) ?? ""), json_text(name), visibility)?)
+    } catch {
+        OperationError { message } if message.starts_with("invalid library preference") || message.starts_with("provide an absolute path") => move invalid,
+        OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } =>
+            api_error(500, "state_unavailable", "Library preferences could not be saved."),
+    }
+}
