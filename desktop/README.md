@@ -14,6 +14,10 @@ When **Download companion** is available in the hosted web app's Settings, downl
 
 ## Connect
 
+**Test connection** checks whether the web app address responds. You can run it before choosing a library folder. To give Chrome access to your library, use **Pair a browser**.
+
+![Engine Companion showing a successful web app address check](../glossary/site/screens/web-app-address-checked.webp)
+
 On macOS, choose what the next browser can do under **Browsers**, then select **Pair a browser**. New browsers can only browse and play unless you choose **Browse, play and rate tracks**. Select **Open web app**, then **Connect** in the browser tab. If the browser asks to access other apps and services on this device, choose **Allow**. If Chrome isn't your default browser, select **Copy link** and paste the link into Chrome. Each code works for one browser and expires after five minutes.
 
 Use Chrome, the only supported browser. Safari blocks web pages from connecting to apps on the same device, so it can't pair with Engine Companion.

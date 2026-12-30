@@ -1,6 +1,6 @@
 {
   "B01": {
-    "desktop/src/main.rs#fn browsers_section(": "e6de43f4c4d7"
+    "desktop/src/main.rs#fn browsers_section(": "f76041aed12d"
   },
   "B02": {
     "desktop/src/main.rs#for (index, browser) in self.browsers.iter()": "16b83cfd6a11"
@@ -10,14 +10,14 @@
     "desktop/src/main.rs#fn access_label(": "a6befe46fa27"
   },
   "B04": {
-    "desktop/src/main.rs#.when(choosing, |actions| {": "2bfba7caab6a"
+    "desktop/src/main.rs#.when(choosing, |actions| {": "1c35c76897e3"
   },
   "B05": {
-    "desktop/src/main.rs#.when(choosing, |actions| {": "2bfba7caab6a",
+    "desktop/src/main.rs#.when(choosing, |actions| {": "1c35c76897e3",
     "desktop/src/main.rs#let ready = self.library.is_some()": "ebdc6e8a3245"
   },
   "B06": {
-    "desktop/src/main.rs#fn show_browsers(": "9c14cae042db",
+    "desktop/src/main.rs#fn show_browsers(": "1674d50df86e",
     "desktop/src/main.rs#if connected && !self.connection.is_empty() {": "62087f116e78"
   },
   "C01": {
@@ -29,7 +29,7 @@
   "C03": {
     "desktop/src/main.rs#Button::new(\"library\", \"Choose folder…\")": "46445c6160f0",
     "desktop/src/main.rs#Button::new(\"save\", \"Save settings\")": "6eac7df4b52b",
-    "desktop/src/main.rs#Button::new(\"test\", \"Test connection\")": "ed320c2aac6b"
+    "desktop/src/main.rs#Button::new(\"test\", label)": "099edc62b339"
   },
   "C04": {
     "desktop/src/main.rs#|| \"No folder selected\".into()": "2f4ff47475b4",
@@ -44,28 +44,30 @@
     "desktop/src/service.rs#pub fn library_problem(": "d52aee3d4577"
   },
   "C07": {
-    "desktop/src/main.rs#if self.service.is_some() && !self.testing_connection {": "22f2bc6affb5"
+    "desktop/src/main.rs#Your library is ready for approved browsers.": "906804978608",
+    "desktop/src/main.rs#Button::new(\"disconnect\", \"Disconnect\")": "bd6d555a6c68"
   },
-  "C08": {
-    "desktop/src/main.rs#Button::new(\"end-test\", \"End test\")": "d94e22dbe038"
+  "C09": {
+    "desktop/src/main.rs#fn check_web_app(": "3d615d08e0c4",
+    "desktop/src/main.rs#&& origin.as_deref() == Some(check.origin.as_str())": "09b37633b3e9"
   },
   "P01": {
-    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
   },
   "P02": {
-    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
   },
   "P03": {
     "desktop/src/main.rs#let copy_button = |id": "0d8d41f96337"
   },
   "P04": {
-    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
   },
   "P05": {
     "desktop/src/main.rs#fn show_code_button(": "e82e7ce1cf92"
   },
   "P06": {
-    "desktop/src/main.rs#fn pairing_dialog(": "508c4a178907"
+    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
   },
   "R01": {
     "desktop/src/remote.rs#fn remote_section(": "b793e5bdce6d"
@@ -96,7 +98,7 @@
   },
   "U04": {
     "desktop/src/main.rs#let updates_note = if": "f3fbe59a9cd4",
-    "desktop/src/main.rs#fn check_updates(": "cc9800a4fe3a"
+    "desktop/src/main.rs#fn check_updates(": "bcd31ab8cdf6"
   },
   "U05": {
     "desktop/src/main.rs#let updates_note = if": "f3fbe59a9cd4",
@@ -106,7 +108,7 @@
     "desktop/src/main.rs#fn release_link(": "7b82e2cbcd0b"
   },
   "W01": {
-    "desktop/src/main.rs#impl Render for Desktop {": "bd12a8ec211a"
+    "desktop/src/main.rs#impl Render for Desktop {": "1538bce1df24"
   },
   "W02": {
     "desktop/src/main.rs#.child(img(APP_ICON.clone())": "a6daf426af34",
@@ -128,6 +130,6 @@
   "shared": {
     "desktop/src/main.rs#fn initialize_ui": "fc893b1f693d",
     "desktop/src/main.rs#fn section(": "9387d865a639",
-    "desktop/examples/screenshots.rs#fn fixture(": "da0ed94f8851"
+    "desktop/examples/screenshots.rs#fn fixture(": "0bb697f06fc5"
   }
 }

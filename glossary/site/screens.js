@@ -87,6 +87,21 @@ export const screens = [
     ]
   },
   {
+    "name": "Web app address checked",
+    "file": "web-app-address-checked.webp",
+    "width": 580,
+    "height": 705,
+    "parts": [
+      {
+        "code": "C09",
+        "x": 37,
+        "y": 295,
+        "width": 278,
+        "height": 22
+      }
+    ]
+  },
+  {
     "name": "Browsers connected",
     "file": "browsers-connected.webp",
     "width": 580,

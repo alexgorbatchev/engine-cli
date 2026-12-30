@@ -22,7 +22,7 @@ export const groups = {
 };
 
 // Codes of removed entries. Never give one to something else.
-export const retired = [];
+export const retired = ["C08"];
 
 const unreleased = "Not in the released app yet";
 
@@ -112,7 +112,7 @@ export const entries = [
   {
     code: "C03",
     name: "Connection buttons",
-    description: "The row that chooses the library folder, saves the settings and tests the connection.",
+    description: "The row that chooses the library folder, saves the settings and checks whether the web app address responds.",
     adjustments: [
       ["Order", "Choosing the folder comes first and testing last; saving could come last."],
       ["Save button", "Saving is a separate step; changes could save themselves."],
@@ -162,14 +162,14 @@ export const entries = [
     keywords: "online running locked settings disconnect stop ready",
   },
   {
-    code: "C08",
-    name: "Connection test",
+    code: "C09",
+    name: "Web app address check result",
     description:
-      "The Connection panel during a test, with Show pairing code and End test in place of the usual buttons.",
+      "The message under Test connection that reports whether the web app address responded.",
     adjustments: [
-      ["Progress", "Nothing says that the test waits for a browser; a line or spinner could."],
+      ["Position", "Under the connection buttons; it could sit beside the web app address."],
     ],
-    keywords: "testing trial end test check",
+    keywords: "test connection ping server reachability status error",
   },
   {
     code: "B01",
@@ -239,12 +239,12 @@ export const entries = [
     code: "P01",
     name: "Pairing dialog",
     description:
-      "Opens over the dimmed window with a one-use code and the steps for pairing. A connection test uses the same dialog with the title Test the connection.",
+      "Opens over the dimmed window with a one-use code and the steps for pairing.",
     adjustments: [
       ["Instructions", "A paragraph above the code and another below; they could be numbered steps."],
       ["Width", "It leaves a margin of the window on each side; it could be narrower."],
     ],
-    keywords: "popup modal overlay pair a browser test the connection",
+    keywords: "popup modal overlay pair a browser",
   },
   {
     code: "P02",

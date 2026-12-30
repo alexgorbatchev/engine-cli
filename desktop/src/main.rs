@@ -52,6 +52,12 @@ struct PairingPrompt {
     issued: Instant,
     copied: Option<Copied>,
 }
+
+struct AddressCheck {
+    origin: String,
+    message: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Copied {
     Code,
@@ -80,7 +86,7 @@ struct Desktop {
     checking: bool,
     starting: bool,
     service: Option<SharedService>,
-    testing_connection: bool,
+    address_check: Option<AddressCheck>,
     browsers: Vec<service::Browser>,
     browser_labels: Vec<(String, String)>,
     allow_edits: bool,
@@ -112,6 +118,24 @@ fn hosted_origin(value: &str) -> Option<String> {
         && url.query().is_none()
         && url.fragment().is_none())
     .then(|| url.origin().ascii_serialization())
+}
+
+fn check_web_app(origin: &str) -> String {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    match agent.head(origin).call() {
+        Ok(response) if response.status().is_success() => "The web app address responded.".into(),
+        Ok(response) => format!(
+            "The web app address returned HTTP {}.",
+            response.status().as_u16()
+        ),
+        Err(ureq::Error::Timeout(_)) => "The web app address took too long to respond.".into(),
+        Err(_) => "Could not reach the web app address.".into(),
+    }
 }
 
 impl Desktop {
@@ -239,9 +263,7 @@ impl Desktop {
                 };
                 if app.required() {
                     app.browsers.clear();
-                    if let Some(service) = app.service.take()
-                        && !app.testing_connection
-                    {
+                    if let Some(service) = app.service.take() {
                         match stop_for_update(&service) {
                             Ok(state) => app.restart = Some(state),
                             Err(error) => {
@@ -283,7 +305,40 @@ impl Desktop {
         cx.notify();
     }
 
-    fn connect(&mut self, test: bool, cx: &mut Context<Self>) {
+    fn checking_address(&self) -> bool {
+        self.address_check
+            .as_ref()
+            .is_some_and(|check| check.message.is_none())
+    }
+
+    fn test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.checking_address() {
+            return;
+        }
+        let Some(origin) = hosted_origin(self.hosted_address.read(cx).text()) else {
+            return;
+        };
+        self.address_check = Some(AddressCheck {
+            origin: origin.clone(),
+            message: None,
+        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { check_web_app(&origin) });
+        cx.spawn(async move |this, cx| {
+            let message = work.await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(check) = &mut app.address_check {
+                    check.message = Some(message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
         if self.service.is_some() {
             self.end_connection("");
             cx.notify();
@@ -297,24 +352,17 @@ impl Desktop {
         {
             return;
         }
-        let (origin, library) = if test {
-            (
-                hosted_origin(self.hosted_address.read(cx).text()),
-                self.library.clone(),
-            )
-        } else {
-            if !self.save_connection(cx) {
-                return;
-            }
+        if !self.save_connection(cx) {
+            return;
+        }
+        let (Some(origin), Some(library)) =
             (self.settings.origin.clone(), self.settings.library.clone())
-        };
-        let (Some(origin), Some(library)) = (origin, library) else {
+        else {
             return;
         };
         self.starting = true;
-        let restart = if test { None } else { self.restart.take() };
-        // A connection test never needs to change the library.
-        let allow_edits = self.allow_edits && !test;
+        let restart = self.restart.take();
+        let allow_edits = self.allow_edits;
         let work = cx.background_executor().spawn(async move {
             let result = service::start(&origin, &library, allow_edits, restart.as_ref());
             (result, restart)
@@ -324,14 +372,11 @@ impl Desktop {
             let _ = this.update(cx, |app, cx| {
                 app.starting = false;
                 if app.required() {
-                    if !test {
-                        app.restart = restart;
-                    }
+                    app.restart = restart;
                 } else {
                     match result {
                         Ok((service, invitation)) => {
                             app.service = Some(Arc::new(Mutex::new(service)));
-                            app.testing_connection = test;
                             if let Some(invitation) = invitation {
                                 app.show_invitation(invitation, allow_edits);
                             } else {
@@ -340,9 +385,7 @@ impl Desktop {
                             app.watch_browsers(cx);
                         }
                         Err(message) => {
-                            if !test {
-                                app.restart = restart;
-                            }
+                            app.restart = restart;
                             app.connection = message;
                             app.dependency = service::check();
                         }
@@ -360,7 +403,6 @@ impl Desktop {
 
     fn end_connection(&mut self, message: impl Into<String>) {
         self.service = None;
-        self.testing_connection = false;
         self.inviting = false;
         self.browsers.clear();
         self.pairing = None;
@@ -464,11 +506,7 @@ impl Desktop {
             // The code works once, so it has nothing left to offer.
             self.pairing = None;
             self.pairing_open = false;
-            self.connection = if self.testing_connection {
-                format!("The test worked. {name} connected.")
-            } else {
-                format!("{name} is now approved.")
-            };
+            self.connection = format!("{name} is now approved.");
             cx.notify();
         } else if self
             .pairing
@@ -535,7 +573,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut section = section(colors, IconName::Globe, "Browsers");
-        let connected = self.service.is_some() && !self.testing_connection;
+        let connected = self.service.is_some();
         if connected && !self.connection.is_empty() {
             section = section.child(self.status(colors));
         } else if connected && self.browsers.is_empty() {
@@ -573,7 +611,7 @@ impl Desktop {
                     ),
             );
         }
-        let choosing = !self.testing_connection && self.pairing.is_none();
+        let choosing = self.pairing.is_none();
         if choosing {
             section = section.child(
                 div()
@@ -637,20 +675,13 @@ impl Desktop {
                             if app.service.is_some() {
                                 app.invite(cx);
                             } else {
-                                app.connect(false, cx);
+                                app.connect(cx);
                             }
                         })),
                     )
                 })
                 .when(connected && self.pairing.is_some(), |actions| {
                     actions.child(self.show_code_button(cx))
-                })
-                .when(self.testing_connection, |actions| {
-                    actions.child(
-                        div()
-                            .text_color(colors.fg_muted)
-                            .child("End the connection test to pair a browser."),
-                    )
                 }),
         )
     }
@@ -704,15 +735,9 @@ impl Desktop {
         let browser_url = prompt.browser_url.clone();
         let colors = cx.theme().colors.clone();
         Some(
-            Dialog::new(
-                "pair-browser",
-                if self.testing_connection {
-                    "Test the connection"
-                } else {
-                    "Pair a browser"
-                },
-                move |window, cx| close(&(), window, cx),
-            )
+            Dialog::new("pair-browser", "Pair a browser", move |window, cx| {
+                close(&(), window, cx)
+            })
             .detail(
                 "Open the web app in Chrome and select Connect on that page. \
                  The code is filled in for you. Choose Allow if the browser asks.",
@@ -773,9 +798,7 @@ impl Desktop {
                     use std::io::Write;
 
                     app.browsers.clear();
-                    if let Some(service) = app.service.take()
-                        && !app.testing_connection
-                    {
+                    if let Some(service) = app.service.take() {
                         app.restart = Some(stop_for_update(&service)?);
                     }
                     app.remote.stop();
@@ -919,26 +942,22 @@ impl Render for Desktop {
                     },
                 )));
         }
-        if self.testing_connection {
-            actions = actions
-                .when(self.pairing.is_some(), |actions| {
-                    actions.child(self.show_code_button(cx))
-                })
-                .child(
-                    Button::new("end-test", "End test")
-                        .on_click(cx.listener(|app, _, _, cx| app.connect(true, cx))),
-                );
-        } else if can_edit && !self.required() && self.dependency.is_ok() {
-            let configured = self.library.is_some()
-                && hosted_origin(self.hosted_address.read(cx).text()).is_some();
+        let origin = hosted_origin(self.hosted_address.read(cx).text());
+        if can_edit {
+            let checking = self.checking_address();
+            let label = if checking {
+                "Testing…"
+            } else {
+                "Test connection"
+            };
             actions = actions.child(
-                Button::new("test", "Test connection")
-                    .disabled(!configured || self.checking)
-                    .on_click(cx.listener(|app, _, _, cx| app.connect(true, cx))),
+                Button::new("test", label)
+                    .disabled(origin.is_none() || checking)
+                    .on_click(cx.listener(|app, _, _, cx| app.test_connection(cx))),
             );
         }
 
-        if self.service.is_some() && !self.testing_connection {
+        if self.service.is_some() {
             connection =
                 connection.child(
                     div()
@@ -950,16 +969,23 @@ impl Render for Desktop {
                         ))
                         .child(
                             Button::new("disconnect", "Disconnect")
-                                .on_click(cx.listener(|app, _, _, cx| app.connect(false, cx))),
+                                .on_click(cx.listener(|app, _, _, cx| app.connect(cx))),
                         ),
                 );
-        } else if can_edit || self.testing_connection {
+        } else if can_edit {
             connection = connection.child(actions);
         }
 
         let browsers = self.browsers_section(&colors, can_edit, cx);
-        if (self.service.is_none() || self.testing_connection) && !self.connection.is_empty() {
+        if self.service.is_none() && !self.connection.is_empty() {
             connection = connection.child(self.status(&colors));
+        }
+        if can_edit
+            && let Some(check) = &self.address_check
+            && origin.as_deref() == Some(check.origin.as_str())
+            && let Some(message) = &check.message
+        {
+            connection = connection.child(div().text_color(colors.fg_muted).child(message.clone()));
         }
 
         let update_actions = div()
@@ -1282,7 +1308,7 @@ fn main() {
                             checking: false,
                             starting: false,
                             service: None,
-                            testing_connection: false,
+                            address_check: None,
                             browsers: Vec::new(),
                             browser_labels: Vec::new(),
                             allow_edits: false,
@@ -1298,7 +1324,7 @@ fn main() {
                         };
                         app.remote_request(serde_json::json!({"action": "status"}), cx);
                         if app.restart.is_some() {
-                            app.connect(false, cx);
+                            app.connect(cx);
                         }
                         if app.settings.due(now()) {
                             app.check_updates(cx);
@@ -1345,9 +1371,61 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        hosted_origin, newly_approved, quit_keys, saved_note, service::Browser, update_needed,
+        check_web_app, hosted_origin, newly_approved, quit_keys, saved_note, service::Browser,
+        update_needed,
     };
     use semver::Version;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    #[test]
+    fn connection_test_reports_the_servers_response_to_one_head_request() {
+        for (response, expected) in [
+            ("204 No Content", "The web app address responded."),
+            ("303 See Other", "The web app address returned HTTP 303."),
+            (
+                "503 Service Unavailable",
+                "The web app address returned HTTP 503.",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = std::thread::spawn(move || check_web_app(&format!("http://{address}")));
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            let mut connection = loop {
+                match listener.accept() {
+                    Ok((connection, _)) => break connection,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("no connection test request: {error}"),
+                }
+            };
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut headers = BufReader::new(&connection).lines();
+            assert_eq!(headers.next().unwrap().unwrap(), "HEAD / HTTP/1.1");
+            assert!(headers.any(|line| line.unwrap().is_empty()));
+            write!(
+                connection,
+                "HTTP/1.1 {response}\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            assert_eq!(client.join().unwrap(), expected);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
 
     #[test]
     fn quit_shortcuts_use_the_platform_key() {

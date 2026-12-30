@@ -100,7 +100,7 @@ mod companion {
             checking: false,
             starting: false,
             service: connected.then(idle_service),
-            testing_connection: false,
+            address_check: None,
             browsers: if matches!(state, State::Approved) {
                 browsers()
             } else {
@@ -161,7 +161,7 @@ mod companion {
         serde_json::from_value(release).expect("fixture release")
     }
 
-    fn state_scenes() -> [Scene<tempfile::TempDir, Desktop>; 13] {
+    fn state_scenes() -> [Scene<tempfile::TempDir, Desktop>; 14] {
         let pairing = State::Pairing { allow_edits: false };
         [
             scene("settings-dark", 670.0, State::Settings).dark(),
@@ -176,9 +176,17 @@ mod companion {
             seeded("folder-problem", 750.0, State::Settings, |app, _| {
                 app.connection = saved_note(app.library.as_deref());
             }),
-            seeded("testing", 567.0, pairing, |app, _| {
-                app.testing_connection = true;
-                app.pairing_open = false;
+            seeded("address-responded", 705.0, State::Settings, |app, _| {
+                app.address_check = Some(AddressCheck {
+                    origin: "https://music.example.com".into(),
+                    message: Some("The web app address responded.".into()),
+                });
+            }),
+            seeded("address-unreachable", 705.0, State::Settings, |app, _| {
+                app.address_check = Some(AddressCheck {
+                    origin: "https://music.example.com".into(),
+                    message: Some("Could not reach the web app address.".into()),
+                });
             }),
             seeded("approved", 873.0, State::Approved, |app, _| {
                 app.connection = "Chrome is now approved.".into();
