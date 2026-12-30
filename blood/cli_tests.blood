@@ -126,6 +126,38 @@ test "entity listing preserves saved lineage and rejects missing or foreign regi
     }
 }
 
+/// A terminal with the given number of columns, or none for 0.
+priv layer TerminalOf(columns: u16): std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        if columns == 0 { fail std.sys.io_of(std.os.ENOTTY, "") }
+        std.sys.Winsize { rows: 24, cols: columns, x_pixels: 0, y_pixels: 0 }
+    }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "") }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}
+
+test "help wraps to COLUMNS, then to the terminal, and is not wrapped without either" {
+    provide { TerminalOf(132) } {
+        assert help_width("70") == 70
+        for unset in ["", "0", "wide", "-5"] { assert help_width(unset) == 132 }
+    }
+    provide { TerminalOf(0) } { assert help_width("70") == 70 && help_width("") == 0 }
+
+    let tree = commands()
+    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
+    let widest = Vec<u64>.new()
+    for width in [60u64, 140, 0] {
+        let .Print { response } = cli_command_kit.parse(app, ["api", "serve", "--help"].to_vec(), .Human, cli_command_kit.HelpOptions { width }) else {
+            assert false
+            return
+        }
+        let most: u64 = 0
+        for line in response.text.lines() { most = std.num.max(most, std.text.str_width(line)) }
+        widest.push(most)
+    }
+    assert widest[0] <= 60 && widest[1] > 100 && widest[1] <= 140 && widest[2] >= widest[1]
+}
+
 pub layer DesktopProbe.Closed: DesktopProbe {
     fn status() -> DesktopStatus {
         DesktopStatus { status: "ok", running: .Some(false), pids: [], error: .None }

@@ -559,9 +559,20 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+/// The width that help wraps to: `COLUMNS` when it holds one, then the terminal
+/// that standard output goes to. Output that goes elsewhere is not wrapped (0).
+priv fn help_width(columns: str) -> u64 needs { std.sys.Tty } {
+    let asked = try { std.num.parse_u64(columns)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+    if asked > 0 { return asked }
+    let output = std.os.from_raw(1)
+    let width = try { std.sys.Tty.winsize(output)?.cols.to_u64() } catch { std.sys.IoError { .. } => 0u64 }
+    let _ = std.os.into_raw(move output)
+    width
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll } {
     let mode = cli_command_kit.mode_from_env()
-    let help = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
+    let help = cli_command_kit.HelpOptions { width: help_width(std.sys.Env.var("COLUMNS") ?? "") }
     let response = try {
         let tree = commands()
         let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options {
