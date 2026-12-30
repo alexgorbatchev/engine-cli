@@ -1,0 +1,96 @@
+namespace engine_cli
+
+test "staging selection expands mix order and rejects an intake-owned child" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-import-selection")?
+        defer std.r#test.TempDir.close(move temp)?
+        let mix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let first = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let second = "cccccccccccccccccccccccccccccccc"
+        for id in [mix.clone(), first.clone(), second.clone()] {
+            std.sys.Fs.create_dir_mode(temp.join(id)?, 0o700)?
+        }
+        let mix_item = StagedMedia { id: mix.clone(), kind: "mix", status: "ready" }
+        let first_item = StagedMedia { id: first.clone(), kind: "track", parent_id: mix.clone(), status: "ready", index: .Some(1) }
+        let second_item = StagedMedia { id: second.clone(), kind: "track", parent_id: mix.clone(), status: "failed", index: .Some(2) }
+        std.sys.write_text(temp.join("$mix/item.json")?, std.json.encode(mix_item))?
+        std.sys.write_text(temp.join("$first/item.json")?, std.json.encode(first_item))?
+        std.sys.write_text(temp.join("$second/item.json")?, std.json.encode(second_item))?
+
+        let selection = select_staged_items(temp.path(), [mix.clone(), first.clone(), mix.clone()].to_vec())?
+        let ids = Vec<str>.new()
+        for item in selection { ids.push(item.id.clone()) }
+        assert std.text.join(ids, ",") == "$mix,$first,$second"
+
+        second_item.owner = "intake"
+        std.sys.write_text(temp.join("$second/item.json")?, std.json.encode(second_item))?
+        assert try { let _ = select_staged_items(temp.path(), [mix.clone()].to_vec())?; false } catch {
+            OperationError { message } => message == "staged item $second belongs to the incoming queue",
+            error => fail error,
+        }
+    }
+}
+
+test "staging import derives collection metadata from FFprobe tags and filename" {
+    let filename = "Pülsé.WAV"
+    let (fallback_title, extension) = import_filename_parts(filename)
+    assert extension == .Some("wav")
+    assert import_filename_parts(".WAV") == ("", .Some("wav"))
+    assert import_filename_parts("Pulse.") == ("Pulse", .None)
+    assert import_filename_parts("Pulse") == ("Pulse", .None)
+    assert import_filename_parts("Pülsé.İ") == ("Pülsé", .Some("i"))
+    let track = StagedImportTrack { source: filename.clone(), path: filename.clone(), filename: move filename,
+        file_type: move extension, file_bytes: 88244 }
+    let probe = "{\"format\":{\"duration\":\"1.999\",\"bit_rate\":\"705952\",\"tags\":{\"TITLE\":\"\",\"Artist\":\"Performer\",\"album\":\"Fixture\",\"Genre\":\"House\",\"date\":\"2026-12-30\",\"TBPM\":\"124.5\"}}}"
+    read_staged_import_metadata(mut track, move fallback_title, .Some(probe))
+    assert track.title == .Some("Pülsé")
+    assert track.artist == .Some("Performer")
+    assert track.album == .Some("Fixture")
+    assert track.genre == .Some("House")
+    assert track.year == .Some(2026)
+    assert track.bpm == .Some(124.5)
+    assert track.length == .Some(1)
+    assert track.bitrate == .Some(705)
+}
+
+test "staging database fingerprint matches Go for logical SQLite state" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-fingerprint")?
+        defer std.r#test.TempDir.close(move temp)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        let database = temp.join("fixture.db")?
+        let empty = temp.join("empty.db")?
+        let backup = temp.join("backup.db")?
+        let sqlite = std.sys.command("sqlite3")
+        sqlite.args = ["-batch", "-bail", empty.clone(), "VACUUM;"]
+        assert std.sys.run_bytes(sqlite, 4096)?.status is .Code { code: 0 }
+        assert staging_database_fingerprint(empty, "sqlite3", signals)? ==
+            "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
+
+        sqlite.args = ["-batch", "-bail", database.clone(), "CREATE TABLE \"Types<&\" (id INTEGER PRIMARY KEY AUTOINCREMENT, \"cell\"\"value\", contents BLOB,
+              scaled REAL GENERATED ALWAYS AS (id * 0.25) STORED);
+            CREATE TABLE \"Sort\" (label TEXT COLLATE NOCASE, marker INTEGER, PRIMARY KEY(label,marker)) WITHOUT ROWID;
+            CREATE VIEW \"A&B\" AS SELECT 'line\u{2028}break\u{2029}here';
+            INSERT INTO \"Types<&\" (\"cell\"\"value\",contents) VALUES
+              (NULL,X''),(9223372036854775807,X'000102FAFF'),
+              (CAST(X'00C3A90AFF' AS TEXT),NULL),(CAST(X'' AS TEXT),X''),
+              (1000000.125,NULL),(1000000.0,NULL),(999999.875,NULL),
+              (0.0001,NULL),(0.00001,NULL),(-0.0000000000012345,NULL),
+              (1e-320,NULL),(5e-324,NULL),(1e400,NULL),(-1e400,NULL),
+              (-0.0,NULL),(0.00009999999999999999,NULL),(1.7976931348623157e308,NULL),
+              (X'CAFF',zeroblob(65536));
+            INSERT INTO \"Sort\" VALUES ('Zulu',2),('Cafe',1),('cafe',0),('Ångström',4);"]
+        assert std.sys.run_bytes(sqlite, 4096)?.status is .Code { code: 0 }
+        // Go's history.DatabaseFingerprint on this fixture.
+        let expected = "69a71a6acc32dd085e05c624e3e96d7d86cb01fab68ef2eb239992c8e174e17c"
+        assert staging_database_fingerprint(database, "sqlite3", signals)? == expected
+
+        let db = engine_library.open_database(database, true)?
+        engine_library.snapshot(db, backup)?
+        assert staging_database_fingerprint(backup, "sqlite3", signals)? == expected
+        engine_library.transaction(db, "UPDATE Sort SET marker=3 WHERE label='Zulu';")?
+        assert staging_database_fingerprint(database, "sqlite3", signals)? != expected
+        assert staging_database_fingerprint(backup, "sqlite3", signals)? == expected
+    }
+}

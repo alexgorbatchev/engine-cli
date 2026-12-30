@@ -1,0 +1,154 @@
+namespace engine_cli
+
+priv fn staging_import_fence(history: str, id: str) -> str {
+    std.path.join(history, "$id.staging-import-start")
+}
+
+priv fn staging_import_receipt_path(history: str, entry: StagingOperation) -> str {
+    std.path.join(history, "${entry.id}.json")
+}
+
+priv fn staging_import_receipt(entry: StagingOperation) -> str {
+    "${std.json.encode(entry)}\n"
+}
+
+priv fn require_pending_staging_import(history: str, entry: StagingOperation)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let expected = std.bytes.of_str(staging_import_receipt(entry))
+    let path = staging_import_receipt_path(history, entry)
+    let current = std.sys.Fs.read_regular_bounded_nofollow(path, expected.len() + 1)?
+    if current.view_of() != expected.view_of() {
+        fail OperationError { message: "The staged import receipt changed during database publication." }
+    }
+}
+
+priv fn require_staging_import_clear(history: str)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    for file in std.sys.Fs.list(history)? {
+        if !file.name.ends_with(".staging-import-start") { continue }
+        let id = file.name[..file.name.len - ".staging-import-start".len]
+        let recovery = OperationError { message: "Staged import $id was interrupted. Recover it before writing to the library." }
+        if file.kind != .File || !valid_staged_id(id) { fail recovery }
+        let base = try { std.path.parent(history)? } catch { std.NotFound { .. } => fail recovery }
+        let receipts = std.path.join(base, "history")
+        if !real_directory(receipts, false)? { fail recovery }
+        let path = std.path.join(receipts, "$id.json")
+        let .Some(info) = stat_if_present(path)? else { fail recovery }
+        if info.kind != .File { fail recovery }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67_108_864)?
+        let receipt = try { std.json.decode_bytes<StagingOperation>(bytes.view_of())? }
+            catch { std.json.Bad { .. } => fail recovery }
+        if receipt.id != id || !staging_collection_operation(receipt) ||
+                !(receipt.state is "complete" | "recovered") || receipt.after.is_none() {
+            fail recovery
+        }
+        // The completed receipt is durable even if the original process died
+        // before deleting the marker.
+        std.sys.Fs.remove(staging_import_fence(history, id))?
+        sync_directory(history)?
+    }
+}
+
+// Acquire the collection writer lock before the publisher and staging locks.
+priv fn begin_staging_import_history(library: str, history: str, operations: Vec<StagingOperation>,
+        paths: Vec<str>, no_backup: bool, signals: std.sys.SignalWatcher) -> StagingOperation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    for operation in operations {
+        if operation.state == "pending" && operation.after.is_none() {
+            fail OperationError { message: "Operation ${operation.id} was interrupted. Recover it before importing staged media." }
+        }
+    }
+    let entry = new_staging_operation(operations, "staging.import", "")?
+    entry.scope = "collection"
+    let objects = std.path.join(history, "objects")
+    let _ = real_directory(objects, true)?
+    let scratch = std.path.join(objects, "pending-${entry.id}")
+    for relative in paths {
+        if entry.before.files.get_cloned(relative).is_some() { continue }
+        let path = staged_file_path(library, relative, false, true)?
+        entry.before.files.insert(relative.clone(), save_staging_file(path, objects, scratch, signals)?)
+    }
+    let databases = capture_staging_databases(library, entry.id, false, signals)?
+    entry.before.databases = std.json.encode(databases)
+    if !no_backup { snapshot_staging_undo(library, entry.id)? }
+    // After this point an uncertain outcome must leave the pending receipt intact.
+    write_pending_staging_collection(library, history, entry)?
+    move entry
+}
+
+priv fn write_pending_staging_collection(library: str, history: str, entry: StagingOperation)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    write_history_file(staging_import_receipt_path(history, entry), staging_import_receipt(entry))?
+    let .Some(writer_history) = storage(library, "blood-history", true)? else {
+        fail OperationError { message: "Cannot record the staged import writer fence." }
+    }
+    write_history_file(staging_import_fence(writer_history, entry.id), "")?
+}
+
+priv fn install_staging_import_media(library: str, history: str, entry: StagingOperation, source_relative: str,
+        destination_relative: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let source = staged_file_path(library, source_relative, false)?
+    let destination = staged_file_path(library, destination_relative, false, true)?
+    let source_parts = source_relative.split("/")
+    let destination_parts = destination_relative.split("/")
+    if !source_relative.starts_with(".engine-cli/staging/") || !destination_relative.starts_with("Music/staging/") ||
+            source_parts[2] != destination_parts[2] || source_parts[source_parts.len() - 1] != destination_parts[3] {
+        fail OperationError { message: "The recorded source does not match its staged import destination." }
+    }
+    let .Some(input) = entry.before.files.get_cloned(source_relative) else {
+        fail OperationError { message: "Staged media is missing from the import receipt." }
+    }
+    let .Some(previous) = entry.before.files.get_cloned(destination_relative) else {
+        fail OperationError { message: "The installed media destination is missing from the import receipt." }
+    }
+    if !valid_staging_hex(input.hash, 64) || staging_file(source, signals)? != input ||
+            staging_file(destination, signals)? != previous {
+        fail OperationError { message: "Source or destination changed after the import was recorded." }
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let _ = staged_file_path(library, destination_relative, true, true)?
+    let parent = try { std.path.parent(destination)? } catch {
+        std.NotFound { .. } => fail OperationError { message: "The staged import destination has no parent." },
+    }
+    let object = std.path.join(history, "objects/${input.hash}")
+    let scratch = std.path.join(parent, ".engine-cli-install-${entry.id}")
+    let absent = previous.hash.is_empty()
+    let mode = if absent { 0o600u16 } else { previous.mode }
+    restore_staging_file(destination, object, StagingFile { hash: input.hash.clone(), mode }, absent, scratch, signals)?
+    sync_directory(parent)?
+    sync_directory(std.path.join(library, "Music/staging"))?
+    sync_directory(std.path.join(library, "Music"))?
+    sync_directory(library)?
+}
+
+priv fn finish_staging_import_history(library: str, history: str, mut entry: StagingOperation,
+        signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let objects = std.path.join(history, "objects")
+    let scratch = std.path.join(objects, "pending-${entry.id}")
+    let after = StagingSnapshot {}
+    let changed_before = std.Map<str, StagingFile>.new()
+    for relative in entry.before.files.keys() {
+        let previous = entry.before.files.get_cloned(relative) ?? StagingFile {}
+        let path = staged_file_path(library, relative, false, true)?
+        let current = save_staging_file(path, objects, scratch, signals)?
+        if previous == current { continue }
+        changed_before.insert(relative.clone(), move previous)
+        after.files.insert(relative.clone(), move current)
+    }
+    let databases = capture_staging_databases(library, entry.id, true, signals)?
+    after.databases = std.json.encode(databases)
+    entry.before.files = move changed_before
+    entry.after = .Some(move after)
+    entry.state = "complete"
+    let receipt = std.path.join(history, "${entry.id}.json")
+    write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+    if storage(library, "blood-history", false)? is .Some(writer_history) {
+        std.sys.Fs.remove(staging_import_fence(writer_history, entry.id))?
+        sync_directory(writer_history)?
+    }
+}

@@ -123,3 +123,9 @@ priv fn track_analysis_live(matches: cli.Matches, command: cli.CmdId, mode: cli_
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     provide { DesktopProbe.Live } { track_analysis_command(matches, command, mode)? }
 }
+
+priv fn staging_import_live(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    provide { DesktopProbe.Live } { staging_import_command(matches, command)? }
+}

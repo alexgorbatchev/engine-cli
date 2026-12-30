@@ -33,6 +33,38 @@ priv struct StagingOperation {
     after: Option<StagingSnapshot> = .None
 }
 
+priv fn staging_collection_operation(entry: StagingOperation) -> bool {
+    entry.scope == "collection" && (entry.operation is "staging.import" | "library.undo")
+}
+
+priv fn staging_collection_undo_parents(operations: Vec<StagingOperation>) -> std.Map<str, str> {
+    let parents = std.Map<str, str>.new()
+    for entry in operations {
+        if staging_collection_operation(entry) && (entry.operation == "staging.import" || valid_staged_id(entry.undo_of)) {
+            let parent = if entry.operation == "staging.import" { "" } else { entry.undo_of.clone() }
+            parents.insert(entry.id.clone(), parent)
+        }
+    }
+    move parents
+}
+
+priv fn staging_collection_undo_target(parents: std.Map<str, str>, target: StagingOperation) -> bool {
+    if !staging_collection_operation(target) { return false }
+    if target.operation == "staging.import" { return true }
+    let id = target.undo_of.clone()
+    for _ in 0..parents.len() {
+        if !valid_staged_id(id) { return false }
+        let .Some(parent) = parents.get_cloned(id) else { return false }
+        if parent.is_empty() { return true }
+        id = parent
+    }
+    false
+}
+
+priv fn staging_write_interrupted(entry: StagingOperation) -> bool {
+    (entry.scope == "files" || staging_collection_operation(entry)) && entry.state == "pending" && entry.after.is_none()
+}
+
 priv fn staging_operations(history: str) -> Vec<StagingOperation>
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     let operations = Vec<(i64, i64, StagingOperation)>.new()
@@ -58,9 +90,12 @@ priv fn staging_operations(history: str) -> Vec<StagingOperation>
 priv fn append_staging_history(library: str, mut rows: Vec<str>, mut lines: Vec<str>)
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     let .Some(history) = storage(library, "history", false)? else { return () }
-    for entry in move staging_operations(history)? {
-        if entry.scope != "files" || !(entry.operation is "staging.rm" | "staging.retry" | "library.undo"
-                | "track.fetch" | "mix.fetch" | "track.candidates" | "mix.candidates") { continue }
+    let operations = staging_operations(history)?
+    let parents = staging_collection_undo_parents(operations)
+    for entry in move operations {
+        let staging_files = entry.scope == "files" && (entry.operation is "staging.rm" | "staging.retry" | "library.undo"
+            | "track.fetch" | "mix.fetch" | "track.candidates" | "mix.candidates")
+        if !staging_files && !staging_collection_undo_target(parents, entry) { continue }
         let id = std.json.encode(entry.id)
         let operation = std.json.encode(entry.operation)
         let state = std.json.encode(entry.state)
@@ -157,24 +192,8 @@ priv fn staging_inventory(library: str, relative: str, mut files: Vec<str>, mut 
 
 priv fn select_staging_removal(root: str, ids: Vec<str>) -> Vec<str>
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
-    if ids.is_empty() { fail OperationError { message: "select at least one staged item" } }
     let selected = Vec<str>.new()
-    let seen = std.Map<str, bool>.new()
-    for id in ids {
-        if seen.get_cloned(id).is_some() { continue }
-        let item = inspect_staged_item(root, id)?
-        let batch = Vec<(str, str)>.new()
-        batch.push((item.id.clone(), item.owner.clone()))
-        for child in item.items { batch.push((child.id.clone(), child.owner.clone())) }
-        for candidate in batch {
-            if seen.get_cloned(candidate.0).is_some() { continue }
-            if candidate.1 == "intake" {
-                fail OperationError { message: "staged item ${candidate.0} belongs to the incoming queue" }
-            }
-            seen.insert(candidate.0.clone(), true)
-            selected.push(candidate.0.clone())
-        }
-    }
+    for item in move select_staged_items(root, ids)? { selected.push(move item.id) }
     move selected
 }
 
@@ -197,13 +216,13 @@ priv fn remove_staging(library: str, ids: Vec<str>) -> str
     require_repair_clear(library)?
     let staging = hold_publication_lock(root, signals)?
     defer std.sys.IoChild.abort(move staging)
-    let selected = select_staging_removal(root, ids)?
     let operations = staging_operations(history)?
     for operation in operations {
-        if operation.scope == "files" && operation.state == "pending" && operation.after.is_none() {
+        if staging_write_interrupted(operation) {
             fail OperationError { message: "Operation ${operation.id} was interrupted. Recover it with library undo --force before removing more staged files." }
         }
     }
+    let selected = select_staging_removal(root, ids)?
     let entry = new_staging_operation(operations, "staging.rm", "")?
     let objects = std.path.join(history, "objects")
     let _ = real_directory(objects, true)?
@@ -264,13 +283,15 @@ priv fn staging_undo_target(operations: Vec<StagingOperation>, id: str) -> Stagi
     move entry
 }
 
-priv fn staged_file_path(library: str, relative: str, create: bool) -> str
+priv fn staged_file_path(library: str, relative: str, create: bool, collection: bool = false) -> str
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let parts = relative.split("/")
     let staging = parts.len() >= 4 && parts[0] == ".engine-cli" && parts[1] == "staging" && valid_staged_id(parts[2])
     let selection = parts.len() == 3 && parts[0] == ".engine-cli" && parts[1] == "acquisition-selections" &&
         parts[2].len() == 69 && parts[2].ends_with(".json") && valid_staging_hex(parts[2][0..64].clone(), 64)
-    if !staging && !selection {
+    let imported = collection && parts.len() == 4 && parts[0] == "Music" && parts[1] == "staging" &&
+        valid_staged_id(parts[2])
+    if !staging && !selection && !imported {
         fail OperationError { message: "The recorded path is outside staging or candidate selections." }
     }
     let path = library.clone()
@@ -368,11 +389,29 @@ priv fn undo_staging(library: str, id: str, dry_run: bool, force: bool, json: bo
     }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
+    let observed = staging_operations(history)?
+    let target = staging_undo_target(observed, id)?
+    if staging_collection_undo_target(staging_collection_undo_parents(observed), target) {
+        if dry_run {
+            return undo_staging_collection(library, history, id, target, dry_run, force, json, no_backup, signals)?
+        }
+        let .Some(writer_history) = storage(library, "blood-history", true)? else {
+            fail OperationError { message: "Cannot open the collection writer directory." }
+        }
+        let writer = lock_edits(writer_history)?
+        defer std.sys.Fs.Lock.release(move writer)
+        return undo_staging_collection(library, history, id, target, dry_run, force, json, no_backup, signals)?
+    }
     let publisher = hold_publication_lock(history, signals, false)?
     defer std.sys.IoChild.abort(move publisher)
     require_repair_clear(library)?
     let operations = staging_operations(history)?
     let target = staging_undo_target(operations, id)?
+    for entry in operations {
+        if entry.id != target.id && staging_collection_operation(entry) && staging_write_interrupted(entry) {
+            fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it before undoing another operation." }
+        }
+    }
     let recovered = target.after.is_none()
     if target.scope != "files" || !target.relocation_from.is_empty() ||
         !(target.moves is "" | "[]") || target.before.databases != "{}" ||
@@ -382,12 +421,7 @@ priv fn undo_staging(library: str, id: str, dry_run: bool, force: bool, json: bo
     if recovered && !force {
         fail OperationError { message: "operation ${target.id} was interrupted; --force recovers changes since its snapshot" }
     }
-    let prior = target.after ?? StagingSnapshot {}
-    let paths = std.Map<str, bool>.new()
-    for path in target.before.files.keys() { paths.insert(path.clone(), true) }
-    for path in prior.files.keys() { paths.insert(path.clone(), true) }
-    let keys = paths.keys()
-    keys.sort()
+    let keys = staging_undo_files_keys(target)
     let lock_staging = keys.is_empty() && !(target.operation is "track.candidates" | "mix.candidates")
     for path in keys {
         if path.starts_with(".engine-cli/staging/") { lock_staging = true }
@@ -398,23 +432,38 @@ priv fn undo_staging(library: str, id: str, dry_run: bool, force: bool, json: bo
         }
         let staging = hold_publication_lock(root, signals)?
         defer std.sys.IoChild.abort(move staging)
-        let response = undo_staging_files(library, history, operations, target, keys, dry_run, force, json, no_backup, signals)?
+        let (response, _) = undo_staging_files(library, history, operations, target, keys, dry_run, force, json, no_backup, signals)?
         release_publication_lock(mut staging)?
         move response
     } else {
-        undo_staging_files(library, history, operations, target, keys, dry_run, force, json, no_backup, signals)?
+        let (response, _) = undo_staging_files(library, history, operations, target, keys, dry_run, force, json, no_backup, signals)?
+        move response
     }
     release_publication_lock(mut publisher)?
     move result
 }
 
+priv fn staging_undo_files_keys(target: StagingOperation) -> Vec<str> {
+    let prior = target.after ?? StagingSnapshot {}
+    let paths = std.Map<str, bool>.new()
+    for path in target.before.files.keys() { paths.insert(path.clone(), true) }
+    for path in prior.files.keys() { paths.insert(path.clone(), true) }
+    let keys = paths.keys()
+    keys.sort()
+    move keys
+}
+
+// Collection undo returns its pending receipt. The caller still has to apply the
+// database changes and complete the receipt.
 priv fn undo_staging_files(library: str, history: str, operations: Vec<StagingOperation>, target: StagingOperation,
-        keys: Vec<str>, dry_run: bool, force: bool, json: bool, no_backup: bool, signals: std.sys.SignalWatcher) -> str
+        keys: Vec<str>, dry_run: bool, force: bool, json: bool, no_backup: bool, signals: std.sys.SignalWatcher,
+        databases: Vec<StagingDatabaseUndoPlan> = Vec<StagingDatabaseUndoPlan>.new()) -> (str, Option<StagingOperation>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let objects = std.path.join(history, "objects")
     let _ = real_directory(objects, false)?
     let recovered = target.after.is_none()
+    let collection = staging_collection_operation(target)
     let prior = target.after ?? StagingSnapshot {}
     let current = StagingSnapshot {}
     let desired = StagingSnapshot {}
@@ -422,7 +471,7 @@ priv fn undo_staging_files(library: str, history: str, operations: Vec<StagingOp
         let before = target.before.files.get_cloned(relative) ?? StagingFile {}
         let after = prior.files.get_cloned(relative) ?? StagingFile {}
         if !recovered && before == after { continue }
-        let path = staged_file_path(library, relative, false)?
+        let path = staged_file_path(library, relative, false, collection)?
         let actual = staging_file(path, signals)?
         if !force && actual != after {
             fail OperationError { message: "undo conflict: file $path changed after this operation; inspect before using --force" }
@@ -435,16 +484,17 @@ priv fn undo_staging_files(library: str, history: str, operations: Vec<StagingOp
         current.files.insert(relative.clone(), actual)
         desired.files.insert(relative.clone(), before)
     }
-    if dry_run { return staging_undo_reply(target.id, true, json) }
+    if dry_run { return (staging_undo_reply(target.id, true, json), .None) }
     require_desktop_closed(DesktopProbe.status())?
     let entry = new_staging_operation(operations, "library.undo", target.id)?
+    if collection { entry.scope = "collection" }
     if !no_backup { snapshot_staging_undo(library, entry.id)? }
     let scratch = std.path.join(objects, "pending-${entry.id}")
     let changes = desired.files.keys()
     changes.sort()
     let _ = real_directory(objects, true)?
     for relative in changes {
-        let path = staged_file_path(library, relative, false)?
+        let path = staged_file_path(library, relative, false, collection)?
         let actual = save_staging_file(path, objects, scratch, signals)?
         if actual != (current.files.get_cloned(relative) ?? StagingFile {}) {
             fail OperationError { message: "File changed while preparing undo: $path" }
@@ -452,24 +502,60 @@ priv fn undo_staging_files(library: str, history: str, operations: Vec<StagingOp
     }
     entry.before = move current
     let receipt = std.path.join(history, "${entry.id}.json")
-    write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    if collection {
+        let saved_databases = capture_staging_databases(library, entry.id, false, signals)?
+        let sqlite = sqlite_program()
+        for database in databases {
+            let .Some(saved) = saved_databases.get_view(database.relative) else {
+                fail OperationError { message: "Database disappeared while preparing undo: ${database.path}" }
+            }
+            if staging_database_fingerprint(database.images.current, sqlite, signals)? != saved.hash {
+                fail OperationError { message: "Database changed while preparing undo: ${database.path}" }
+            }
+        }
+        entry.before.databases = std.json.encode(saved_databases)
+        write_pending_staging_collection(library, history, entry)?
+    } else {
+        write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    }
     for relative in changes {
         let before = desired.files.get_cloned(relative) ?? StagingFile {}
         let existing = entry.before.files.get_cloned(relative) ?? StagingFile {}
-        let path = staged_file_path(library, relative, !before.hash.is_empty())?
+        let path = staged_file_path(library, relative, !before.hash.is_empty(), collection)?
         if staging_file(path, signals)? != existing {
             fail OperationError { message: "File changed while preparing undo: $path" }
         }
         if existing == before { continue }
-        if before.hash.is_empty() {
-            std.sys.Fs.remove(path)?
-        } else {
-            restore_staging_file(path, std.path.join(objects, before.hash), before, existing.hash.is_empty(), scratch, signals)?
-        }
         let parent = try { std.path.parent(path)? } catch {
             std.NotFound { .. } => fail OperationError { message: "Restored staging path has no parent." },
         }
+        if before.hash.is_empty() {
+            std.sys.Fs.remove(path)?
+        } else {
+            let object = std.path.join(objects, before.hash)
+            let absent = existing.hash.is_empty()
+            if collection {
+                restore_staging_file(path, object, before, absent, std.path.join(parent, ".engine-cli-undo-${entry.id}"), signals)?
+            } else {
+                restore_staging_file(path, object, before, absent, scratch, signals)?
+            }
+        }
         sync_directory(parent)?
+        if collection && existing.hash.is_empty() {
+            // Undo can recreate removed staging directories. Persist each
+            // directory entry before the receipt records the restored file.
+            let paths = relative.split("/")
+            let ancestor = library.clone()
+            sync_directory(ancestor)?
+            for component in paths[..paths.len() - 2] {
+                ancestor = std.path.join(ancestor, component)
+                sync_directory(ancestor)?
+            }
+        }
+    }
+    if collection {
+        let response = staging_undo_reply(entry.id, false, json)
+        return (move response, .Some(move entry))
     }
     entry.after = .Some(move desired)
     entry.state = "complete"
@@ -480,5 +566,5 @@ priv fn undo_staging_files(library: str, history: str, operations: Vec<StagingOp
         resolved.state = "recovered"
         write_edit_status(std.path.join(history, "${target.id}.json"), "${std.json.encode(resolved)}\n")?
     }
-    staging_undo_reply(entry.id, false, json)
+    (staging_undo_reply(entry.id, false, json), .None)
 }

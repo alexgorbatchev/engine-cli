@@ -197,6 +197,29 @@ priv fn inspect_staged_item(root: str, id: str) -> StagedMedia
     move item
 }
 
+priv fn select_staged_items(root: str, ids: Vec<str>) -> Vec<StagedMedia>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if ids.is_empty() { fail OperationError { message: "select at least one staged item" } }
+    let selected = Vec<StagedMedia>.new()
+    let seen = Map<str, bool>.new()
+    for id in ids {
+        if seen.get_cloned(id).is_some() { continue }
+        let item = inspect_staged_item(root, id)?
+        let children = std.mem.replace(mut item.items, Vec<StagedMedia>.new())
+        let batch = [move item].to_vec()
+        for child in move children { batch.push(move child) }
+        for candidate in move batch {
+            if seen.get_cloned(candidate.id).is_some() { continue }
+            if candidate.owner == "intake" {
+                fail OperationError { message: "staged item ${candidate.id} belongs to the incoming queue" }
+            }
+            seen.insert(candidate.id.clone(), true)
+            selected.push(move candidate)
+        }
+    }
+    move selected
+}
+
 priv fn staging_read(library: str, inspect: bool, id: str, json: bool) -> str
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     if inspect && !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }

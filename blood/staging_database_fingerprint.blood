@@ -1,0 +1,174 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct FingerprintSchemaValue { value: str }
+
+@derive(std.Json)
+priv struct FingerprintColumn { name: str, hidden: i64 }
+
+priv fn fingerprint_identifier(name: str) -> str {
+    "\"${std.text.replace(name, "\"", "\"\"")}\""
+}
+
+// Go hashes the shortest round-trip decimal with strconv's 'g' notation.
+priv fn fingerprint_real(value: f64) -> str {
+    if !value.is_finite() { return if value < 0.0 { "-Inf" } else { "+Inf" } }
+    let fixed = verification_decimal(value, true)
+    let sign = if fixed.starts_with("-") { "-" } else { "" }
+    let unsigned = fixed[sign.len()..].clone()
+    let parts = try { unsigned.split_once(".")? } catch { std.NotFound {} => return if unsigned.len() < 7 {
+        move fixed
+    } else {
+        fingerprint_scientific(sign, unsigned, unsigned.len().to_i64() - 1)
+    } }
+    if parts.before.len() >= 7 {
+        return fingerprint_scientific(sign, "${parts.before}${parts.after}", parts.before.len().to_i64() - 1)
+    }
+    if parts.before != "0" { return move fixed }
+    let bytes = std.bytes.of_str(parts.after)
+    let first: u64 = 0
+    while first < parts.after.len() && bytes[first] == 48 { first += 1 }
+    if first < 4 || first == parts.after.len() { return move fixed }
+    fingerprint_scientific(sign, parts.after[first..].clone(), -1 - first.to_i64())
+}
+
+priv fn fingerprint_scientific(sign: str, digits: str, exponent: i64) -> str {
+    let bytes = std.bytes.of_str(digits)
+    let end = digits.len()
+    while end > 1 && bytes[end - 1] == 48 { end -= 1 }
+    let mantissa = if end == 1 { digits[0..1].clone() } else { "${digits[0..1]}.${digits[1..end]}" }
+    let direction = if exponent < 0 { "-" } else { "+" }
+    let magnitude = if exponent < 0 { -exponent } else { exponent }
+    let padding = if magnitude < 10 { "0" } else { "" }
+    "$sign${mantissa}e$direction$padding$magnitude"
+}
+
+priv fn fingerprint_cell(cell: str) -> str fails { OperationError } {
+    if cell == "n" { return "null" }
+    if cell.starts_with("i") { return std.json.encode(["SQLITE_INTEGER", cell[1..].clone()].to_vec()) }
+    if cell.starts_with("t") {
+        return std.json.encode(["SQLITE_TEXT", std.text.ascii_lower_str(cell[1..].clone())].to_vec())
+    }
+    if cell.starts_with("r") || cell.starts_with("b") {
+        let bytes = try { std.enc.hex_decode_vec(cell[1..].clone())? } catch {
+            _ => fail OperationError { message: "SQLite returned invalid fingerprint bytes." },
+        }
+        if cell.starts_with("b") { return std.json.encode(std.enc.base64_str(bytes[..], .Standard)) }
+        if bytes.len() == 8 {
+            let value = std.f64.from_bits(std.bytes.load_u64_be(bytes[..], 0))
+            return std.json.encode(["SQLITE_FLOAT", fingerprint_real(value)].to_vec())
+        }
+    }
+    fail OperationError { message: "SQLite returned an invalid fingerprint value." }
+}
+
+priv fn fingerprint_row(mut digest: std.crypto.Sha256, bytes: [u8], width: u64)
+    fails { OperationError } {
+    let fields = std.text.from_utf8_lossy(bytes).split(",")
+    if fields.len() != width {
+        fail OperationError { message: "SQLite returned an incomplete fingerprint row." }
+    }
+    let cells = Vec<str>.new()
+    for field in fields { cells.push(fingerprint_cell(field)?) }
+    let row = "[${std.text.join(cells, ",")}]\n"
+    std.crypto.Sha256.update(mut digest, std.bytes.of_str(row)[..])
+}
+
+priv fn fingerprint_read_table(sqlite: str, path: str, sql: str, width: u64,
+        signals: std.sys.SignalWatcher, mut digest: std.crypto.Sha256)
+    needs { std.sys.Process, std.sys.Signals }
+    fails { OperationError, std.sys.IoError, PublicationWaitCancelled } {
+    check_publication_signal(signals)?
+    let command = std.sys.command(sqlite)
+    command.args = ["-noinit", "-batch", "-bail", "-list", "-separator", ",", "-cmd", ".timeout 5000",
+        "-safe", "-ifexists", "-nofollow", "-readonly", "--", path.clone(), sql.clone()]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let diagnostics = std.bytes.Bytes.new()
+    let output_done = false
+    let errors_done = false
+    let status = loop {
+        check_publication_signal(signals)?
+        if !output_done {
+            chunk.clear()
+            output_done = try { child.read_stdout_within(mut chunk, 25_000_000)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+            let bytes = chunk.view_of()
+            let start: u64 = 0
+            for i in 0..chunk.len() {
+                if bytes[i] != 10 { continue }
+                line.push_bytes(bytes[start..i])
+                fingerprint_row(mut digest, line.view_of(), width)?
+                line.clear()
+                start = i + 1
+            }
+            line.push_bytes(bytes[start..])
+        }
+        if !errors_done {
+            chunk.clear()
+            errors_done = try {
+                child.read_stderr_within(mut chunk, if output_done { 25_000_000 } else { 0 })? == 0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+            diagnostics.push_bytes(chunk.view_of()[..std.num.min(chunk.len(), 1024 - diagnostics.len())])
+        }
+        if output_done && errors_done && child.wait_within(25_000_000)? is .Some(exit) { break exit }
+    }
+    check_publication_signal(signals)?
+    if !(status is .Code { code: 0 }) {
+        let detail = tool_diagnostic(std.text.from_utf8_lossy(diagnostics.view_of()).trim())
+        fail OperationError { message: "Cannot fingerprint database: ${analysis_process_status(status)} $detail" }
+    }
+    if !line.is_empty() { fail OperationError { message: "SQLite truncated a fingerprint row." } }
+}
+
+// All queries must see the same state. The caller supplies a private online backup.
+priv fn staging_database_fingerprint(path: str, sqlite: str, signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
+    check_publication_signal(signals)?
+    let db = engine_library.open_database(path, false, sqlite)?
+    let encoding = engine_library.query_json(db, "PRAGMA encoding;")?
+    if !encoding.contains("\"UTF-8\"") {
+        fail OperationError { message: "Cannot fingerprint a collection with non-UTF-8 encoding." }
+    }
+    let schema = std.json.decode<Vec<FingerprintSchemaValue>>(engine_library.query_json(db,
+        "SELECT type||':'||name||':'||COALESCE(sql,'') AS value FROM sqlite_schema
+        WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name;")?)?
+    let definitions = Vec<str>.new()
+    for definition in move schema { definitions.push(move definition.value) }
+    let first = if definitions.is_empty() { "null\n" } else { "${escape_go_json(std.json.encode(definitions))}\n" }
+    let digest = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut digest, std.bytes.of_str(first)[..])
+    let tables = std.json.decode<Vec<FingerprintSchemaValue>>(engine_library.query_json(db,
+        "SELECT name AS value FROM sqlite_schema WHERE type='table' ORDER BY name;")?)?
+    for table in tables {
+        check_publication_signal(signals)?
+        let name = fingerprint_identifier(table.value)
+        let columns = std.json.decode<Vec<FingerprintColumn>>(engine_library.query_json(db,
+            "SELECT name,hidden FROM pragma_table_xinfo(${engine_library.sql_text(table.value)}) ORDER BY cid;")?)?
+        let values = Vec<str>.new()
+        let order = Vec<str>.new()
+        for column in columns {
+            let field = "row.${fingerprint_identifier(column.name)}"
+            if column.hidden == 1 { continue }
+            if column.hidden == 0 { order.push(field.clone()) }
+            // ASCII tags preserve NULs, binary values and F64 bits across the CLI stream.
+            values.push("CASE typeof($field) WHEN 'null' THEN 'n' WHEN 'integer' THEN 'i'||$field
+                WHEN 'real' THEN 'r'||hex(ieee754_to_blob($field)) WHEN 'text' THEN 't'||hex($field)
+                WHEN 'blob' THEN 'b'||hex($field) END")
+        }
+        let sql = "SELECT ${std.text.join(values, ",")} FROM $name AS row ORDER BY ${std.text.join(order, ",")};"
+        fingerprint_read_table(sqlite, db.path(), sql, values.len(), signals, mut digest)?
+    }
+    std.enc.hex_32(std.crypto.Sha256.finish(mut digest))
+}

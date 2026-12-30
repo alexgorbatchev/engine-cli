@@ -1,0 +1,98 @@
+namespace engine_cli
+
+priv struct StagingDatabaseUndoPlan {
+    relative: str
+    path: str
+    images: StagingDatabaseUndoImages
+}
+
+priv fn undo_staging_collection(library: str, history: str, requested: str, observed: StagingOperation, dry_run: bool, force: bool, json: bool,
+        no_backup: bool, signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let operations = staging_operations(history)?
+    let target = staging_undo_target(operations, requested)?
+    let id = observed.id
+    if target.id != id {
+        fail OperationError { message: "The latest operation changed while preparing undo. Review history and retry." }
+    }
+    if !staging_collection_undo_target(staging_collection_undo_parents(operations), target) ||
+        !target.relocation_from.is_empty() || !(target.moves is "" | "[]") {
+        fail OperationError { message: "Operation $id has no supported staged collection undo." }
+    }
+    for entry in operations {
+        if staging_write_interrupted(entry) {
+            fail OperationError { message: "Operation ${entry.id} was interrupted. Review its saved preimages before undoing collection changes." }
+        }
+    }
+    let .Some(after) = target.after else {
+        fail OperationError { message: "Operation $id has no completed collection snapshot." }
+    }
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
+    }
+    let staging = hold_publication_lock(root, signals, false)?
+    defer std.sys.IoChild.abort(move staging)
+    if !dry_run { require_desktop_closed(DesktopProbe.status())? }
+    let before_images = std.json.decode<std.Map<str, StagingDatabaseImage>>(target.before.databases)?
+    let after_images = std.json.decode<std.Map<str, StagingDatabaseImage>>(after.databases)?
+    if before_images.len() != after_images.len() {
+        fail OperationError { message: "The operation added or removed databases. Restore a compatible snapshot instead." }
+    }
+    let available = staging_database_paths(library)?
+    let temp = std.sys.Fs.resolve(std.sys.temp_dir())?
+    let scratch = std.path.join(temp, "engine-cli-staging-undo-${edit_id()?}")
+    std.sys.Fs.create_dir_mode(scratch, 0o700)?
+    defer std.sys.Fs.remove_tree(scratch)?
+    let databases = Vec<StagingDatabaseUndoPlan>.new()
+    let paths = before_images.keys()
+    paths.sort()
+    let sqlite = sqlite_program()
+    for relative in paths {
+        let .Some(before) = before_images.get_cloned(relative) else { continue }
+        let .Some(recorded) = after_images.get_cloned(relative) else {
+            fail OperationError { message: "The operation added or removed databases. Restore a compatible snapshot instead." }
+        }
+        if before.hash == recorded.hash { continue }
+        if !available.contains(relative) {
+            fail OperationError { message: "A saved collection database cannot be found: $relative" }
+        }
+        let path = std.path.join(library, relative)
+        let original = verified_staging_database_image(library, id, false, before, sqlite, signals)?
+        let updated = verified_staging_database_image(library, id, true, recorded, sqlite, signals)?
+        let images = prepare_staging_database_undo(StagingDatabaseUndoInput {
+            current: path.clone(), before: move original, after: move updated,
+            work: std.path.join(scratch, "${databases.len()}"),
+        }, sqlite, force, signals)?
+        databases.push(StagingDatabaseUndoPlan { relative: relative.clone(), path: move path, images: move images })
+    }
+    let (response, pending) = undo_staging_files(library, history, operations, target, staging_undo_files_keys(target),
+        dry_run, force, json, no_backup, signals, databases)?
+    match move pending {
+        .Some(entry) => {
+            // Each database writer takes both locks itself, as staged import does.
+            release_publication_lock(mut staging)?
+            release_publication_lock(mut publisher)?
+            for database in databases {
+                require_desktop_closed(DesktopProbe.status())?
+                let admission = staging_admission_sql(history, root, entry)?
+                apply_staging_database_undo(database.path, database.images, sqlite, signals, admission)?
+            }
+            let next_publisher = hold_publication_lock(history, signals)?
+            let previous_publisher = std.mem.replace(mut publisher, move next_publisher)
+            std.sys.IoChild.abort(move previous_publisher)
+            let next_staging = hold_publication_lock(root, signals)?
+            let previous_staging = std.mem.replace(mut staging, move next_staging)
+            std.sys.IoChild.abort(move previous_staging)
+            require_pending_staging_import(history, entry)?
+            finish_staging_import_history(library, history, mut entry, signals)?
+        },
+        .None => (),
+    }
+    release_publication_lock(mut staging)?
+    release_publication_lock(mut publisher)?
+    move response
+}

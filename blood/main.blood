@@ -113,6 +113,10 @@ priv fn commands() -> Commands {
     let inspect_staged = subcommand(mut tree, staging, "inspect", "Inspect a staged track or mix")
     let remove_staged = subcommand(mut tree, staging, "rm", "Remove staged tracks and mixes")
     let retry_staged = subcommand(mut tree, staging, "retry", "Retry a staged acquisition or its failed mix tracks")
+    let import_staged = subcommand(mut tree, staging, "import", "Import selected staged tracks into your collection")
+    operands(mut tree, import_staged, "ids", "ids", .Many)
+    option(mut tree, import_staged, "to-playlist", "", "Assign imported tracks to an existing playlist ID")
+    flag(mut tree, import_staged, "json", "Print structured results")
     operands(mut tree, retry_staged, "id", "id", .One)
     flag(mut tree, retry_staged, "auto-install", "Install missing or outdated tools when retrying")
     flag(mut tree, retry_staged, "json", "Print compact structured results")
@@ -782,6 +786,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     inspect_mix_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "retry" {
                     staging_retry_command(matches, command, mode)?
+                } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "import" {
+                    staging_import_live(matches, command)?
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
                     mix_fetch_command(matches, command, mode)?
                 } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {

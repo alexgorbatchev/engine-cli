@@ -164,6 +164,7 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
     try {
         require_restore_clear(history)?
         require_import_clear(history)?
+        require_staging_import_clear(history)?
         require_batch_clear(history)?
         require_color_clear(history)?
         require_tag_clear(history)?

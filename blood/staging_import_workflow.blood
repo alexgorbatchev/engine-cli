@@ -1,0 +1,246 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct StagedImportSuccess { id: str, track_id: i64 }
+
+@derive(std.Json)
+priv struct StagedImportFailure { id: str, error: str, error_code: str }
+
+@derive(std.Json)
+priv struct StagedImportReport {
+    imported: Vec<StagedImportSuccess> = Vec<StagedImportSuccess>.new()
+    failed: Vec<StagedImportFailure> = Vec<StagedImportFailure>.new()
+}
+
+priv struct ReviewedStagedImport {
+    track: StagedImportTrack,
+    source_relative: str,
+    source: StagingFile,
+    files: Vec<str>,
+    directories: Vec<str>,
+}
+
+priv enum StagedImportPlan {
+    Mix { id: str },
+    Track { id: str, review: ReviewedStagedImport },
+    Failure { failure: StagedImportFailure },
+}
+
+priv fn review_staging_import(library: str, root: str, item: StagedMedia, signals: std.sys.SignalWatcher) -> ReviewedStagedImport
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { AcquisitionError, OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let source = if item.status == "ready" {
+        staging_file(checked_staged_audio(root, item)?, signals)?
+    } else { StagingFile {} }
+    let track = try { review_staged_import_track(root, item, signals)? } catch {
+        MediaCancelled {} => fail PublicationWaitCancelled {},
+        error => fail error,
+    }
+    let files = Vec<str>.new()
+    let directories = Vec<str>.new()
+    staging_inventory(library, ".engine-cli/staging/${item.id}", mut files, mut directories)?
+    let source_relative = ".engine-cli/staging/${item.audio_path}"
+    if source.hash.is_empty() || !files.contains(source_relative) || staging_file(track.source, signals)? != source {
+        fail OperationError { message: "Staged audio changed during import review." }
+    }
+    ReviewedStagedImport { track: move track, source_relative: move source_relative, source: move source,
+        files: move files, directories: move directories }
+}
+
+priv fn staging_import_playlist(db: engine_library.Database, library: str, selector: str) -> Option<MembershipState>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { AcquisitionError, OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    if selector.is_empty() { return .None }
+    let id = if selector.starts_with("eng:") {
+        let index = reference_index(db, library, "playlist")?
+        try { reference_id(index, selector)? } catch {
+            OperationError { message } => fail AcquisitionError { message: move message, code: "operation_failed" },
+        }
+    } else {
+        let .Some(id) = import_positive_int(selector) else {
+            fail AcquisitionError { message: "playlist identifier must be a positive numeric ID; list playlists to choose an ID",
+                code: "operation_failed" }
+        }
+        id
+    }
+    let found = try { read_membership_state(db, id, "staging_import")? } catch {
+        OperationError { message } => {
+            if message == "staging_import: No playlist with ID $id" {
+                let label = if selector.starts_with("eng:") { "$id" } else { selector.clone() }
+                fail AcquisitionError { message: "playlist ID $label not found", code: "operation_failed" }
+            }
+            fail OperationError { message: move message }
+        },
+        error => fail error,
+    }
+    let .Some(state) = move found.state else {
+        fail OperationError { message: "The playlist changed during staged import." }
+    }
+    .Some(std.json.decode<MembershipState>(state)?)
+}
+
+priv fn remove_imported_staging(library: str, root: str, id: str, files: Vec<str>, directories: Vec<str>,
+        entry: StagingOperation, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let current_files = Vec<str>.new()
+    let current_directories = Vec<str>.new()
+    staging_inventory(library, ".engine-cli/staging/$id", mut current_files, mut current_directories)?
+    if current_files.len() != files.len() || current_directories.len() != directories.len() {
+        fail OperationError { message: "Staging contents changed during import." }
+    }
+    for relative in current_files {
+        if !files.contains(relative) { fail OperationError { message: "Staging contents changed during import." } }
+        let .Some(previous) = entry.before.files.get_view(relative) else {
+            fail OperationError { message: "Staged file is missing from the import receipt." }
+        }
+        let path = staged_file_path(library, relative, false)?
+        if previous.hash.is_empty() || staging_file(path, signals)? != previous {
+            fail OperationError { message: "Staged file changed during import: $path" }
+        }
+    }
+    for relative in current_directories {
+        if !directories.contains(relative) { fail OperationError { message: "Staging contents changed during import." } }
+    }
+    for relative in current_files { std.sys.Fs.remove(staged_file_path(library, relative, false)?)? }
+    for relative in current_directories {
+        let path = std.path.join(library, relative)
+        sync_directory(path)?
+        std.sys.Fs.remove(path)?
+    }
+    sync_directory(root)?
+}
+
+priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, no_backup: bool,
+        signals: std.sys.SignalWatcher) -> (StagedImportReport, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    for id in ids {
+        if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    }
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
+    }
+    let .Some(writer_history) = storage(library, "blood-history", true)? else {
+        fail OperationError { message: "Cannot open the collection writer directory." }
+    }
+    let writer = lock_edits(writer_history)?
+    defer std.sys.Fs.Lock.release(move writer)
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    require_desktop_closed(DesktopProbe.status())?
+    let stage_lock = hold_publication_lock(root, signals, false)?
+    defer std.sys.IoChild.abort(move stage_lock)
+
+    let db = open_collection(library, true)?
+    let uuid = database_identity(db)?
+    let operations = staging_operations(history)?
+    let selected = select_staged_items(root, ids)?
+    let paths = Vec<str>.new()
+    let plans = Vec<StagedImportPlan>.new()
+    for item in selected {
+        check_publication_signal(signals)?
+        if item.kind == "mix" {
+            let files = Vec<str>.new()
+            let directories = Vec<str>.new()
+            staging_inventory(library, ".engine-cli/staging/${item.id}", mut files, mut directories)?
+            for relative in move files { paths.push(move relative) }
+            plans.push(.Mix { id: item.id.clone() })
+            continue
+        }
+        let review = try { review_staging_import(library, root, item, signals)? } catch {
+            AcquisitionError { message, code } => {
+                plans.push(.Failure { failure: StagedImportFailure { id: item.id.clone(), error: move message, error_code: move code } })
+                continue
+            },
+            std.sys.IoError { kind, path } => {
+                let code = if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
+                plans.push(.Failure { failure: StagedImportFailure { id: item.id.clone(), error: "$path: ${kind.message()}", error_code: code } })
+                continue
+            },
+            error => fail error,
+        }
+        paths.push(review.track.path.clone())
+        for relative in review.files { paths.push(relative.clone()) }
+        plans.push(.Track { id: item.id.clone(), review: move review })
+    }
+
+    let entry = begin_staging_import_history(library, history, operations, paths, no_backup, signals)?
+    let report = StagedImportReport {}
+    let selector = playlist_selector_text.trim()
+    for plan in plans {
+        check_publication_signal(signals)?
+        match plan {
+            .Mix { .. } => (),
+            .Failure { failure } => report.failed.push(failure.clone()),
+            .Track { id, review } => {
+                let track = review.track
+                if entry.before.files.get_cloned(review.source_relative) != .Some(review.source.clone()) {
+                    fail OperationError { message: "Staged audio changed before import publication." }
+                }
+                install_staging_import_media(library, history, entry, review.source_relative, track.path, signals)?
+                let playlist = try { staging_import_playlist(db, library, selector)? } catch {
+                    AcquisitionError { message, code } => {
+                        report.failed.push(StagedImportFailure { id: id.clone(), error: move message, error_code: move code })
+                        continue
+                    },
+                    error => fail error,
+                }
+                let existing = staged_import_existing_row(db, track.path)?
+                let sql = staged_import_sql(uuid, track, existing, playlist)?
+                // The SQLite writer must own both locks while it can still
+                // commit, even if this process dies after it starts.
+                release_publication_lock(mut stage_lock)?
+                release_publication_lock(mut publisher)?
+                publish_staged_import_track(db, history, root, entry, sql, signals)?
+                let next_publisher = hold_publication_lock(history, signals)?
+                let previous_publisher = std.mem.replace(mut publisher, move next_publisher)
+                std.sys.IoChild.abort(move previous_publisher)
+                let next_stage_lock = hold_publication_lock(root, signals)?
+                let previous_stage_lock = std.mem.replace(mut stage_lock, move next_stage_lock)
+                std.sys.IoChild.abort(move previous_stage_lock)
+                require_pending_staging_import(history, entry)?
+                let .Some(saved) = staged_import_existing_row(db, track.path)? else {
+                    fail OperationError { message: "Cannot verify the imported track in the collection." }
+                }
+                report.imported.push(StagedImportSuccess { id: id.clone(), track_id: saved.id })
+                remove_imported_staging(library, root, id, review.files, review.directories, entry, signals)?
+            },
+        }
+    }
+    for plan in plans {
+        if plan is .Mix { id } {
+            let current = inspect_staged_item(root, id)?
+            if !current.items.is_empty() { continue }
+            let files = Vec<str>.new()
+            let directories = Vec<str>.new()
+            staging_inventory(library, ".engine-cli/staging/$id", mut files, mut directories)?
+            remove_imported_staging(library, root, id, files, directories, entry, signals)?
+        }
+    }
+    finish_staging_import_history(library, history, mut entry, signals)?
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    (move report, entry.id.clone())
+}
+
+priv fn staging_import_command(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    let library = library_path(matches)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let (report, receipt) = stage_import(library, cli.texts(matches, command, "ids"),
+        value(matches, command, "to-playlist"), enabled(matches, cli.ROOT_CMD, "no-backup"), signals)?
+    let payload = escape_go_json(std.json.encode(report))
+    if enabled(matches, command, "json") {
+        std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")?
+        cli_command_kit.success("$payload\n")
+    } else {
+        cli_command_kit.success("operation_id: $receipt\n$payload\n")
+    }
+}

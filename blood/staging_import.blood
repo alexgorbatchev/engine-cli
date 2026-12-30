@@ -1,0 +1,143 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct ImportStream { codec_type: str = "" }
+
+@derive(std.Json)
+priv struct ImportFrame { media_type: str = "" }
+
+@derive(std.Json)
+priv struct ImportAudioProbe {
+    streams: Vec<ImportStream> = Vec<ImportStream>.new()
+    frames: Vec<ImportFrame> = Vec<ImportFrame>.new()
+}
+
+@derive(std.Json)
+priv struct ImportFormat {
+    duration: str = ""
+    bit_rate: str = ""
+    tags: Map<str, str> = Map<str, str>.new()
+}
+
+@derive(std.Json)
+priv struct ImportMetadataProbe { format: ImportFormat = ImportFormat {} }
+
+priv struct StagedImportTrack {
+    source: str,
+    path: str,
+    filename: str,
+    file_type: Option<str>,
+    file_bytes: u64,
+    length: Option<i64> = .None,
+    bitrate: Option<i64> = .None,
+    bpm: Option<f64> = .None,
+    year: Option<i64> = .None,
+    title: Option<str> = .None,
+    artist: Option<str> = .None,
+    album: Option<str> = .None,
+    genre: Option<str> = .None,
+}
+
+priv fn import_tag(tags: Map<str, str>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (key, value) in tags.entries() {
+        if std.text.ascii_lower_str(key) == name {
+            found = if value.is_empty() { .None } else { .Some(value.clone()) }
+        }
+    }
+    move found
+}
+
+priv fn import_positive_real(raw: str) -> Option<f64> {
+    let value = try { std.num.parse_f64(raw)? } catch { std.Malformed {} => return .None }
+    if value.is_finite() && value > 0.0 && value < 9_223_372_036_854_775_808.0 { .Some(value) } else { .None }
+}
+
+priv fn import_positive_int(raw: str) -> Option<i64> {
+    let digits = if raw.starts_with("+") { raw[1..] } else { raw }
+    if digits.is_empty() { return .None }
+    for ch in digits.chars() { if ch < '0' || ch > '9' { return .None } }
+    let value = try { std.text.parse_i64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if value > 0 { .Some(value) } else { .None }
+}
+
+priv fn import_filename_parts(filename: str) -> (str, Option<str>) {
+    let split: Option<u64> = .None
+    for (index, ch) in std.text.char_indices(filename) {
+        if ch == '.' { split = .Some(index) }
+    }
+    let .Some(dot) = split else { return (filename.clone(), .None) }
+    let extension = filename[dot + 1..]
+    let file_type: Option<str> = if extension.is_empty() { .None } else { .Some(std.text.lower(extension)) }
+    (filename[..dot].clone(), move file_type)
+}
+
+priv fn read_staged_import_metadata(mut track: StagedImportTrack, move fallback_title: str, move probe: Option<str>) {
+    let .Some(payload) = move probe else { track.title = .Some(move fallback_title); return }
+    let metadata = try { std.json.decode<ImportMetadataProbe>(payload)? } catch { std.json.Bad { .. } => return }
+    let format = metadata.format
+    let tags = format.tags
+    track.title = .Some(import_tag(tags, "title") ?? move fallback_title)
+    track.artist = import_tag(tags, "artist")
+    track.album = import_tag(tags, "album")
+    track.genre = import_tag(tags, "genre")
+    let date = import_tag(tags, "date") ?? import_tag(tags, "year") ?? ""
+    if date.len >= 4 && date.byte(0) < 128 && date.byte(1) < 128 && date.byte(2) < 128 && date.byte(3) < 128 {
+        track.year = import_positive_int(date[..4])
+    }
+    track.bpm = import_positive_real(import_tag(tags, "bpm") ?? import_tag(tags, "tbpm") ?? "")
+    if import_positive_real(format.duration) is .Some(duration) { track.length = .Some(duration.to_i64()) }
+    if import_positive_int(format.bit_rate) is .Some(rate) { track.bitrate = .Some(rate / 1000) }
+}
+
+priv fn staged_import_probe(path: str, move args: Vec<str>, signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { std.sys.IoError, MediaCancelled } {
+    let command = std.sys.command("ffprobe")
+    let arguments = ["-v", "error", "-protocol_whitelist", "file"].to_vec()
+    for arg in move args { arguments.push(move arg) }
+    arguments.push("-of")
+    arguments.push("json")
+    arguments.push(path.clone())
+    command.args = move arguments
+    capture_media_with_signals(command, signals)?
+}
+
+priv fn require_staged_import_audio(path: str, filename: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { AcquisitionError, std.sys.IoError, MediaCancelled } {
+    let frames = staged_import_probe(path,
+        ["-select_streams", "a", "-read_intervals", "%+1", "-show_frames",
+         "-show_entries", "stream=codec_type:frame=media_type"].to_vec(), signals)?
+    if !frames.truncated && !frames.timed_out && frames.status is .Code { code: 0 } {
+        let audio = try { std.json.decode_bytes<ImportAudioProbe>(frames.stdout.view_of())? }
+            catch { std.json.Bad { .. } => ImportAudioProbe {} }
+        let stream = for value in audio.streams { if value.codec_type == "audio" { break true } } else { false }
+        if stream { for frame in audio.frames { if frame.media_type == "audio" { return } } }
+    }
+    fail AcquisitionError { message: "${std.json.encode(filename)} has no readable audio", code: "track_not_audio" }
+}
+
+priv fn review_staged_import_track(root: str, item: StagedMedia, signals: std.sys.SignalWatcher) -> StagedImportTrack
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { AcquisitionError, OperationError, std.sys.IoError, MediaCancelled } {
+    if item.status != "ready" {
+        fail AcquisitionError { message: "staged track is ${item.status}; retry acquisition first", code: "operation_failed" }
+    }
+    let source = checked_staged_audio(root, item)?
+    let filename = try { std.path.file_name(source)? } catch {
+        std.NotFound {} => fail OperationError { message: "staged media filename is unavailable" },
+    }
+    let (fallback_title, extension) = import_filename_parts(filename)
+    let info = std.sys.Fs.lstat(source)?
+    require_staged_import_audio(source, filename, signals)?
+    let metadata = staged_import_probe(source,
+        ["-show_entries", "format=duration,bit_rate:format_tags=title,artist,album,genre,date,year,bpm,TBPM"].to_vec(), signals)?
+    let raw: Option<str> = if !metadata.truncated && !metadata.timed_out && metadata.status is .Code { code: 0 } && metadata.stdout.len() > 0 {
+        .Some(std.text.from_utf8_lossy(metadata.stdout.view_of()))
+    } else { .None }
+    let track = StagedImportTrack { source: move source, path: "Music/staging/${item.id}/$filename",
+        filename: move filename, file_type: move extension, file_bytes: info.len }
+    read_staged_import_metadata(mut track, move fallback_title, move raw)
+    move track
+}

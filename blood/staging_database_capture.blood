@@ -1,0 +1,118 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct StagingDatabaseImage {
+    snapshot: str
+    hash: str
+}
+
+priv fn verified_staging_database_image(library: str, id: str, after: bool, image: StagingDatabaseImage, sqlite: str,
+        signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
+    let phase = if after { "after" } else { "before" }
+    let prefix = ".engine-cli/history/$id/$phase/"
+    if !valid_staged_id(id) || !valid_staging_hex(image.hash, 64) || !image.snapshot.starts_with(prefix) {
+        fail OperationError { message: "Invalid saved database reference for operation $id." }
+    }
+    let filename = image.snapshot[prefix.len..].clone()
+    if filename.len != 67 || !filename.ends_with(".db") || !valid_staging_hex(filename[..64].clone(), 64) {
+        fail OperationError { message: "Invalid saved database filename for operation $id." }
+    }
+    let .Some(history) = storage(library, "history", false)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let operation = std.path.join(history, id)
+    let directory = std.path.join(operation, phase)
+    if !real_directory(operation, false)? || !real_directory(directory, false)? {
+        fail OperationError { message: "Saved database directory is missing for operation $id." }
+    }
+    let path = std.path.join(directory, filename)
+    let .Some(info) = stat_if_present(path)? else {
+        fail OperationError { message: "Saved database is missing for operation $id." }
+    }
+    if info.kind != .File || staging_database_fingerprint(path, sqlite, signals)? != image.hash ||
+            stat_if_present(path)? != .Some(info) {
+        fail OperationError { message: "Saved database is damaged for operation $id." }
+    }
+    move path
+}
+
+priv fn staging_database_paths(library: str) -> Vec<str>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let paths = Vec<str>.new()
+    for section in ["", "Database2"] {
+        let directory = std.path.join(library, section)
+        if !real_directory(directory, false)? { continue }
+        let listing = std.sys.Fs.list_lossless(directory)?
+        if !listing.invalid.is_empty() {
+            fail OperationError { message: "Cannot capture databases in a directory with invalid file names: $directory" }
+        }
+        for child in listing.entries {
+            if child.kind == .Dir || !child.name.ends_with(".db") { continue }
+            let relative = if section.is_empty() { child.name.clone() } else { std.path.join(section, child.name) }
+            paths.push(move relative)
+        }
+    }
+    let companion = std.path.join(library, ".engine-cli")
+    if real_directory(companion, false)? {
+        for name in ["tags.db", "imports.db", "colors.db", "intake.db", "watch.db"] {
+            let path = std.path.join(companion, name)
+            let .Some(info) = stat_if_present(path)? else { continue }
+            if info.kind != .File {
+                fail OperationError { message: "Cannot capture non-regular companion database: $path" }
+            }
+            // Intake and watch journals survive ordinary collection undo.
+            if name is "intake.db" | "watch.db" { continue }
+            paths.push(std.path.join(".engine-cli", name))
+        }
+    }
+    move paths
+}
+
+// The caller holds the publisher and collection writer locks through capture and publication.
+priv fn capture_staging_databases(library: str, id: str, after: bool, signals: std.sys.SignalWatcher)
+    -> std.Map<str, StagingDatabaseImage>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    if !valid_staged_id(id) { fail OperationError { message: "Invalid staging history ID." } }
+    check_publication_signal(signals)?
+    require_desktop_closed(DesktopProbe.status())?
+    let paths = staging_database_paths(library)?
+    let .Some(history) = storage(library, "history", false)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let operation = std.path.join(history, id)
+    let _ = real_directory(operation, true)?
+    let phase = if after { "after" } else { "before" }
+    let directory = std.path.join(operation, phase)
+    std.sys.Fs.create_dir_mode(directory, 0o700)?
+    let sqlite = sqlite_program()
+    let images = std.Map<str, StagingDatabaseImage>.new()
+    try {
+        for relative in paths {
+            check_publication_signal(signals)?
+            require_desktop_closed(DesktopProbe.status())?
+            let path = std.path.join(library, relative)
+            let name = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path)[..]))
+            let snapshot = ".engine-cli/history/$id/$phase/$name.db"
+            let backup = std.path.join(library, snapshot)
+            let database = engine_library.open_database(path, false, sqlite)?
+            engine_library.snapshot(database, backup)?
+            let hash = staging_database_fingerprint(backup, sqlite, signals)?
+            images.insert(relative.clone(), StagingDatabaseImage { snapshot: move snapshot, hash: move hash })
+        }
+        check_publication_signal(signals)?
+        require_desktop_closed(DesktopProbe.status())?
+        sync_directory(directory)?
+        sync_directory(operation)?
+        sync_directory(history)?
+    } catch {
+        error => {
+            std.sys.Fs.remove_tree(directory)?
+            sync_directory(operation)?
+            fail error
+        },
+    }
+    move images
+}

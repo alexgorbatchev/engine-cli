@@ -166,7 +166,7 @@ priv fn stage_retry(library: str, id: str, compact: bool, auto_install: bool, mo
     require_repair_clear(library)?
     let operations = staging_operations(history)?
     for entry in operations {
-        if entry.scope == "files" && entry.state == "pending" && entry.after.is_none() {
+        if staging_write_interrupted(entry) {
             fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before retrying staged media." }
         }
     }

@@ -40,6 +40,8 @@ just build
 | `staging list` | Lists staged tracks and mixes in creation order, oldest first. Supports `--json`. |
 | `staging inspect ID` | Reads a staged track or mix, including the ordered children of a mix. Supports `--json`. |
 | `staging rm ID...` | Removes the selected staged tracks and mixes. Removing a mix also removes its staged children. A queue-owned item blocks the whole request. Use `library history` to find the undo receipt. |
+| `staging retry ID` | Retries a failed staged track, or the failed tracks of a staged mix, through the installed companion. Supports `--json`. |
+| `staging import ID...` | Installs ready staged audio under the library's `Music/staging` folder and adds it to the collection. Use `--to-playlist ID\|REF` to append the imported tracks to an existing playlist and `--json` for structured results. |
 | `mix inspect QUERY` | Previews a mix and its tracklist through an installed Blood `fetch-mix` build. Accepts a search query or URL and supports `--json`. The preview neither downloads tracks nor stages them in the Engine library. |
 | `mix candidates QUERY` | Returns a candidate list through an installed Blood `fetch-mix` build and saves a selection token. |
 | `mix fetch QUERY` | Downloads a tracklist through Blood `fetch-mix`. Staging retains the ordered tracks, including failed downloads. A mix with usable audio returns an operation ID even if some tracks failed. |
@@ -101,6 +103,10 @@ Run `track fetch QUERY --json` to download into the library's staging area. For 
 Successful downloads report an operation ID for `library undo ID`. Failed or cancelled downloads remain visible in `staging list` without a completed undo receipt. Use `staging inspect ID` to see the error. This build accepts staging downloads only and refuses `--import` before downloading.
 
 Run `mix fetch QUERY --json` to stage the mix and its tracks. `mix candidates` provides a selection token for the same `--selection-token` and `--candidate-url` workflow. A mix returns success when at least one track stages successfully. Check the mix and each track's status to see which downloads failed. The undo receipt covers the mix's working files and staged tracks. A mix with no usable tracks returns an error and retains staging for inspection.
+
+Close Desktop, then run `staging import ID... --to-playlist ID --json` to add staged audio to the collection. Passing a mix imports each ready track once. Failed tracks stay staged and appear under `failed` with an error code. The command prints one operation ID covering the whole import. `library undo ID` removes the imported tracks and installed audio, restores the staged files, and keeps later unrelated edits. Undo refuses if the installed audio has changed. The Go and Blood CLIs can undo each other's completed imports.
+
+An interrupted import, or an interrupted undo of one, leaves a pending receipt that blocks further edits from the Blood CLI. Blood refuses to recover it, including with `--force`. Run `library undo ID --force` with a Go build that supports `staging import`.
 
 ## Embedded track tags
 
@@ -203,7 +209,6 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
 | `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
-| `staging` | `import`, `retry` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |
 | `track` | `add`, `artwork embed`, `artwork normalize`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `move`, `relocate`, `rm`, `suggest`, `tags update`, `upgrade` |

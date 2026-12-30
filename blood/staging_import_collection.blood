@@ -1,0 +1,186 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct StagedImportExistingTrack { id: i64, state: str }
+
+// Capture the native identity and the fields AddTrack replaces on an existing row.
+priv fn staged_import_track_state() -> str {
+    "json_array(id,originTrackId,originDatabaseUuid,path,filename,fileBytes,title,artist,
+        album,genre,year,comment,albumArtId,typeof(albumArt),hex(albumArt),albumArtSourceHash,
+        typeof(lastEditTime),lastEditTime)"
+}
+
+priv fn staged_import_existing_row(db: engine_library.Database, path: str) -> Option<StagedImportExistingTrack>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let stored_path = engine_library.sql_text(path.trim())
+    let rows = std.json.decode<Vec<StagedImportExistingTrack>>(engine_library.query_json(db,
+        "SELECT id,${staged_import_track_state()} AS state FROM Track WHERE path=$stored_path;")?)?
+    rows.get_cloned(0)
+}
+
+priv fn staged_import_track_guard(path: str, existing: Option<StagedImportExistingTrack>) -> str {
+    let stored_path = engine_library.sql_text(path.trim())
+    if existing is .Some(row) {
+        let state = engine_library.sql_text(row.state)
+        "EXISTS(SELECT 1 FROM Track WHERE path=$stored_path AND ${staged_import_track_state()}=$state)"
+    } else {
+        "NOT EXISTS(SELECT 1 FROM Track WHERE path=$stored_path)"
+    }
+}
+
+priv fn staged_import_track_sql(track: StagedImportTrack, existing: Option<StagedImportExistingTrack>) -> str {
+    let fields = [
+        ("path", std.json.encode(track.path)), ("filename", std.json.encode(track.filename)),
+        ("fileBytes", std.json.encode(track.file_bytes)), ("title", std.json.encode(track.title)),
+        ("artist", std.json.encode(track.artist)), ("album", std.json.encode(track.album)),
+        ("genre", std.json.encode(track.genre)), ("year", std.json.encode(track.year)),
+    ].to_vec()
+    let stamp = "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+    if existing is .Some(row) {
+        let assignments = Vec<str>.new()
+        for (column, value) in fields {
+            assignments.push("$column=json_extract(${engine_library.sql_text(value)},'$')")
+        }
+        assignments.push("comment=NULL,albumArtId=NULL,albumArt=NULL,albumArtSourceHash=NULL,lastEditTime=$stamp")
+        let id = row.id
+        let timestamp = track_timestamp_trigger("Track", "trigger_after_update_only_Track_timestamp", "rowid=new.rowid")
+        return "UPDATE blood_stage_import SET expected=1+$timestamp+
+            (SELECT IFNULL(originTrackId,0)=0 OR IFNULL(originDatabaseUuid,'')='' FROM Track WHERE id=$id);
+            UPDATE blood_stage_import SET previous=total_changes()+1;
+            UPDATE Track SET ${std.text.join(assignments, ",")} WHERE id=$id;
+            INSERT INTO blood_stage_import_check SELECT changes()=1 AND
+                total_changes()-previous=expected FROM blood_stage_import;
+            UPDATE blood_stage_import SET track_id=$id;"
+    }
+    let columns = Vec<str>.new()
+    let values = Vec<str>.new()
+    for (column, value) in fields {
+        columns.push(column.clone())
+        values.push("json_extract(${engine_library.sql_text(value)},'$')")
+    }
+    let bpm = engine_library.sql_text(std.json.encode(track.bpm))
+    let file_type = engine_library.sql_text(std.json.encode(track.file_type))
+    columns.push("length,bitrate,bpm,bpmAnalyzed,fileType,isAnalyzed,isAvailable,lastEditTime")
+    values.push("${analysis_sql_int(track.length)},${analysis_sql_int(track.bitrate)},CAST(json_extract($bpm,'$') AS INTEGER),
+        json_extract($bpm,'$'),json_extract($file_type,'$'),0,1,$stamp")
+    // The native origin update and PerformanceData insert count alongside the track.
+    "UPDATE blood_stage_import SET previous=total_changes()+1;
+    INSERT INTO Track(${std.text.join(columns, ",")}) VALUES(${std.text.join(values, ",")});
+    UPDATE blood_stage_import SET track_id=CASE WHEN changes()=1 THEN last_insert_rowid() ELSE 0 END;
+    INSERT INTO blood_stage_import_check SELECT track_id>0 AND total_changes()-previous=4 AND EXISTS(
+        SELECT 1 FROM Track t JOIN PerformanceData p ON p.trackId=t.id
+        WHERE t.id=track_id AND t.originTrackId=t.id
+        AND t.originDatabaseUuid=(SELECT uuid FROM Information WHERE id=1)
+    ) FROM blood_stage_import;"
+}
+
+priv fn append_staged_import_membership(state: MembershipState) -> str fails { OperationError } {
+    let order = membership_order(state)?
+    let tail = if order.is_empty() { 0 } else { order[order.len()-1] }
+    let id = state.id
+    "INSERT INTO blood_stage_import_check
+        SELECT EXISTS(SELECT 1 FROM Track WHERE id=track_id AND originTrackId>0 AND originDatabaseUuid<>'')
+        FROM blood_stage_import;
+    UPDATE blood_stage_import SET previous=total_changes()+1;
+    INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference)
+        SELECT $id,originTrackId,originDatabaseUuid,0,0
+        FROM Track WHERE id=(SELECT track_id FROM blood_stage_import)
+        AND NOT EXISTS(SELECT 1 FROM PlaylistEntity
+            WHERE listId=$id AND trackId=Track.originTrackId AND databaseUuid=Track.originDatabaseUuid);
+    UPDATE blood_stage_import SET member_id=CASE WHEN changes()=1 THEN last_insert_rowid() ELSE 0 END;
+    INSERT INTO blood_stage_import_check SELECT total_changes()-previous=1+(member_id<>0) FROM blood_stage_import;
+    UPDATE blood_stage_import SET previous=total_changes()+1;
+    UPDATE PlaylistEntity SET nextEntityId=(SELECT member_id FROM blood_stage_import)
+        WHERE id=$tail AND (SELECT member_id FROM blood_stage_import)>0;
+    INSERT INTO blood_stage_import_check SELECT total_changes()-previous=($tail>0 AND member_id>0)
+        AND EXISTS(SELECT 1 FROM PlaylistEntity e JOIN Track t
+            ON e.trackId=t.originTrackId AND e.databaseUuid=t.originDatabaseUuid
+            WHERE t.id=track_id AND e.listId=$id AND (member_id=0 OR e.id=member_id))
+        FROM blood_stage_import;"
+}
+
+priv fn staged_import_sql(uuid: str, track: StagedImportTrack, existing: Option<StagedImportExistingTrack>,
+        playlist: Option<MembershipState>) -> str fails { OperationError } {
+    let playlists: Vec<MembershipState> = Vec<MembershipState>.new()
+    if playlist is .Some(state) { playlists.push(state.clone()) }
+    let guard = membership_condition(uuid, playlists)
+    let track_guard = staged_import_track_guard(track.path, existing)
+    let track_sql = staged_import_track_sql(track, existing)
+    let playlist_sql = if playlist is .Some(state) { append_staged_import_membership(state)? } else { "" }
+    "CREATE TEMP TABLE blood_stage_import_check(ok INT NOT NULL CHECK(ok=1));
+        INSERT INTO blood_stage_import_check VALUES (($guard) AND ($track_guard));
+        CREATE TEMP TABLE blood_stage_import(previous INTEGER, expected INTEGER, track_id INTEGER, member_id INTEGER);
+        INSERT INTO blood_stage_import VALUES(0,0,0,0);
+        $track_sql
+        $playlist_sql"
+}
+
+// Native fixtures exercise the same statements against the collection as main.
+priv fn write_staged_import_track(db: engine_library.Database, uuid: str, track: StagedImportTrack,
+        existing: Option<StagedImportExistingTrack>, playlist: Option<MembershipState>)
+    needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, OperationError } {
+    require_desktop_closed(DesktopProbe.status())?
+    engine_library.transaction(db, staged_import_sql(uuid, track, existing, playlist)?)?
+}
+
+priv fn staging_writable_attach(path: str, alias: str) -> str {
+    let encoded = std.text.replace(std.text.replace(std.text.replace(path, "%", "%25"), "?", "%3F"), "#", "%23")
+    "ATTACH DATABASE ${engine_library.sql_text("file:$encoded?mode=rw")} AS $alias;"
+}
+
+// SQLite shell input that makes the writer process itself hold the publisher
+// and staging locks, and refuse to write unless its receipt is still pending.
+// The writer can outlive this process, so locks held here cannot protect it.
+priv fn staging_admission_sql(history: str, root: str, entry: StagingOperation) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let receipt = engine_library.sql_text(staging_import_receipt_path(history, entry))
+    let expected = engine_library.sql_blob(std.bytes.of_str(staging_import_receipt(entry))[..])
+    let publisher_lock = std.path.join(history, "lock.db")
+    let staging_lock = std.path.join(root, "lock.db")
+    if std.sys.Fs.lstat(publisher_lock)?.kind != .File || std.sys.Fs.lstat(staging_lock)?.kind != .File {
+        fail OperationError { message: "Expected regular publisher and staging locks for the import." }
+    }
+    // The lock-only transaction stays open on a separate connection until the
+    // writer exits. The collection commit must leave both lock files empty.
+    ".connection 1
+.timeout 5000
+        ${staging_writable_attach(publisher_lock, "publisher")}
+        ${staging_writable_attach(staging_lock, "staging")}
+        BEGIN IMMEDIATE;
+        CREATE TEMP TABLE blood_staging_admission(ok INT NOT NULL CHECK(ok=1));
+        INSERT INTO blood_staging_admission VALUES (readfile($receipt)=$expected
+            AND NOT EXISTS(SELECT 1 FROM publisher.sqlite_schema)
+            AND NOT EXISTS(SELECT 1 FROM staging.sqlite_schema));
+.connection 0
+"
+}
+
+priv fn publish_staged_import_track(db: engine_library.Database, history: str, root: str, entry: StagingOperation,
+        sql: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
+    let admission = staging_admission_sql(history, root, entry)?
+    let input = "$admission
+        PRAGMA trusted_schema=OFF;
+        PRAGMA foreign_keys=ON;
+        BEGIN IMMEDIATE;
+        $sql
+        COMMIT;\n"
+    let command = std.sys.command(sqlite_program())
+    command.timeout_ns = 120_000_000_000
+    command.args = ["-noinit", "-batch", "-bail", "-json", "-ifexists", "-nofollow", "-cmd", ".timeout 5000",
+        "--", db.path()]
+    check_publication_signal(signals)?
+    require_desktop_closed(DesktopProbe.status())?
+    let child = std.sys.spawn_stdin(command)?
+    try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str(input)[..])? } catch {
+        error => {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+    }
+    let output = std.sys.PipeChild.close(move child)?
+    if !(output.status is .Code { code: 0 }) {
+        fail engine_library.Error.Sqlite { message: output.stderr.clone() }
+    }
+}

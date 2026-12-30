@@ -78,6 +78,11 @@ priv fn staged_media_path(library: str, id: str) -> str
         fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
     }
     let item = read_staged_item(root, id)?
+    checked_staged_audio(root, item)?
+}
+
+priv fn checked_staged_audio(root: str, item: StagedMedia) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     if item.audio_path.is_empty() { fail OperationError { message: "staged media is unavailable" } }
     let path = root.clone()
     let last = item.audio_path.split("/")
