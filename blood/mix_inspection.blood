@@ -47,14 +47,14 @@ priv struct MixInspection {
 
 @derive(std.Json)
 priv struct MixLookupOptions {
-    extractor: str
-    llm_provider: str
-    llm_model: str
-    sources: str
-    no_cache: bool
-    auto_install: bool
-    skip_verify: bool
-    skip_metadata: bool
+    extractor: str = ""
+    llm_provider: str = ""
+    llm_model: str = ""
+    sources: str = ""
+    no_cache: bool = false
+    auto_install: bool = false
+    skip_verify: bool = false
+    skip_metadata: bool = false
 }
 
 priv fn mix_lookup_options(matches: cli.Matches, cmd: cli.CmdId) -> MixLookupOptions {
@@ -71,6 +71,10 @@ priv fn validate_mix_lookup(query: str, options: MixLookupOptions, query_error: 
     if query.trim().is_empty() {
         fail OperationError { message: query_error.clone() }
     }
+    validate_mix_lookup_options(options)?
+}
+
+priv fn validate_mix_lookup_options(options: MixLookupOptions) fails { OperationError } {
     if !(options.extractor is "" | "auto" | "youtube-comments") {
         fail OperationError { message: "extractor must be auto or youtube-comments" }
     }

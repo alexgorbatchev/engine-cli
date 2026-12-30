@@ -118,29 +118,38 @@ priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
     defer std.sys.IoChild.abort(move stage_lock)
     let entry = new_staging_operation(operations, "mix.fetch", "")?
     let id = std.text.replace(edit_id()?, "-", "")
-    let base = ".engine-cli/staging/$id"
-    let path = std.path.join(library, base)
-    let manifest = "$base/item.json"
-    let manifest_path = std.path.join(library, manifest)
-    let work_relative = "$base/download-1"
-    let work = std.path.join(library, work_relative)
-    let receipt = std.path.join(history, "${entry.id}.json")
-    let item = StagedMedia { id: id.clone(), kind: "mix", title: query.clone(), query: query.clone(),
+    let item = StagedMedia { id: move id, kind: "mix", title: query.clone(), query: query.clone(),
         status: "pending", created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
         request: acquisition_request_json("mix", query, encoded_options, .Some(request.selection.url.clone())) }
+    let (report, failure) = attempt_staged_mix(library, history, move item, request, mut entry, mode, signals)?
+    let receipt_id = finish_acquisition(library, history, mut entry, failure.is_empty(), signals)?
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    (move report, receipt_id, move failure)
+}
+
+priv fn attempt_staged_mix(library: str, history: str, move item: StagedMedia, request: MixFetchRequest,
+        mut entry: StagingOperation, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
+        retry: bool = false) -> (MixFetchReport, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let (_, work_relative, manifest_path, receipt) =
+        prepare_acquisition(library, history, item, mut entry, retry, signals)?
+    let work = std.path.join(library, work_relative)
+    let query = request.query
+    let options = request.options
+    let id = item.id.clone()
     let result = MixInspection {}
     let children = Vec<StagedMedia>.new()
-    let after = StagingSnapshot {}
     let failure = ""
     let no_download_detail = true
-    check_publication_signal(signals)?
-    entry.before.files.insert(manifest.clone(), StagingFile {})
-    write_history_file(receipt, "${std.json.encode(entry)}\n")?
-    std.sys.Fs.create_dir_mode(path, 0o700)?
-    write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
-    std.sys.Fs.create_dir_mode(work, 0o700)?
+    let previous_error = item.error.clone()
+    let previous_code = item.error_code.clone()
+    item.error = ""
+    item.error_code = ""
     try {
         item.title = ""
+        if query.trim().is_empty() { fail AcquisitionError { message: "query is required" } }
         let args = mix_lookup_args(query, options, false, work, request.selection.url)
         let child = capture_acquisition_download("fetch-mix", "mixes", options.auto_install, move args, mode, signals)?
         if child.truncated { fail AcquisitionError { message: "fetch-mix download output exceeded 1 MiB" } }
@@ -198,11 +207,6 @@ priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
             }
             fail AcquisitionError { message: "mix did not download any tracks" }
         }
-        for file in entry.before.files.keys() {
-            if file == manifest { continue }
-            let absolute = staged_file_path(library, file, false)?
-            after.files.insert(file.clone(), staging_file(absolute, signals)?)
-        }
         check_publication_signal(signals)?
     } catch {
         MediaCancelled {} | PublicationWaitCancelled {} => {
@@ -226,28 +230,16 @@ priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
         item.status = "failed"
         item.error = failure.clone()
     }
-    let content = escape_go_json(std.json.encode(item))
-    write_edit_status(manifest_path, content)?
-    let receipt_id = if failure.is_empty() {
-        after.files.insert(move manifest, StagingFile {
-            hash: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)[..])), mode: 0o600,
-        })
-        entry.after = .Some(move after)
-        entry.state = "complete"
-        write_edit_status(receipt, "${std.json.encode(entry)}\n")?
-        entry.id.clone()
-    } else {
-        std.sys.Fs.remove(receipt)?
-        sync_directory(history)?
-        ""
+    if retry && failure.is_empty() && item.error.is_empty() {
+        item.error = move previous_error
+        item.error_code = move previous_code
     }
-    release_publication_lock(mut stage_lock)?
-    release_publication_lock(mut publisher)?
+    write_edit_status(manifest_path, escape_go_json(std.json.encode(item)))?
     if !failure.is_empty() && no_download_detail && item.error_code != "cancelled" {
         failure = "$failure\nmix did not download any tracks"
     }
     item.items = move children
-    (MixFetchReport { item: move item, result: move result }, receipt_id, move failure)
+    (MixFetchReport { item: move item, result: move result }, move failure)
 }
 
 priv fn mix_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response

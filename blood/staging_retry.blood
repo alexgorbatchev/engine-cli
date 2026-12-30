@@ -1,0 +1,237 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SavedAcquisitionRequest {
+    query: str = ""
+    @std.Json(raw)
+    options: str = "{}"
+}
+
+@derive(std.Json)
+priv struct SavedAcquisitionCandidate {
+    candidate_url: str = ""
+}
+
+priv fn preserve_acquisition_item(library: str, history: str, id: str, mut entry: StagingOperation,
+        signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let relative = ".engine-cli/staging/$id/item.json"
+    let path = staged_file_path(library, relative, false)?
+    let objects = std.path.join(history, "objects")
+    let _ = real_directory(objects, true)?
+    let preimage = save_staging_file(path, objects, std.path.join(objects, "pending-${entry.id}"), signals)?
+    if preimage.hash.is_empty() { fail OperationError { message: "Staged item disappeared before retry" } }
+    entry.before.files.insert(relative, move preimage)
+    move path
+}
+
+priv fn prepare_acquisition(library: str, history: str, item: StagedMedia, mut entry: StagingOperation,
+        retry: bool, signals: std.sys.SignalWatcher) -> (str, str, str, str)
+    needs { std.sys.Fs, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let base = ".engine-cli/staging/${item.id}"
+    let manifest = "$base/item.json"
+    let manifest_path = std.path.join(library, manifest)
+    let receipt = std.path.join(history, "${entry.id}.json")
+    let suffix = if retry { entry.id.clone() } else { "1" }
+    let work_relative = "$base/download-$suffix"
+    check_publication_signal(signals)?
+    if retry {
+        let _ = preserve_acquisition_item(library, history, item.id, mut entry, signals)?
+        if stat_if_present(receipt)?.is_some() { write_edit_status(receipt, "${std.json.encode(entry)}\n")? }
+        else { write_history_file(receipt, "${std.json.encode(entry)}\n")? }
+    } else {
+        entry.before.files.insert(manifest, StagingFile {})
+        write_history_file(receipt, "${std.json.encode(entry)}\n")?
+        std.sys.Fs.create_dir_mode(std.path.join(library, base), 0o700)?
+        write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
+    }
+    std.sys.Fs.create_dir_mode(std.path.join(library, work_relative), 0o700)?
+    (move base, move work_relative, move manifest_path, move receipt)
+}
+
+priv fn finish_acquisition(library: str, history: str, mut entry: StagingOperation,
+        keep: bool, signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let receipt = std.path.join(history, "${entry.id}.json")
+    if !keep {
+        std.sys.Fs.remove(receipt)?
+        sync_directory(history)?
+        return ""
+    }
+    let after = StagingSnapshot {}
+    for file in entry.before.files.keys() {
+        let absolute = staged_file_path(library, file, false)?
+        after.files.insert(file.clone(), staging_file(absolute, signals)?)
+    }
+    entry.after = .Some(move after)
+    entry.state = "complete"
+    write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+    entry.id.clone()
+}
+
+priv fn saved_acquisition(move source: str) -> SavedAcquisitionRequest
+    fails { OperationError, std.json.Bad } {
+    if source.is_empty() {
+        fail OperationError { message: "staged item has no valid acquisition request: unexpected end of JSON input" }
+    }
+    let text = if source == "null" { "{}" } else { move source }
+    let result = std.json.decode<SavedAcquisitionRequest>(text)?
+    if result.options == "null" { result.options = "{}" }
+    move result
+}
+
+priv fn saved_track_acquisition(item: StagedMedia, auto_install: bool) -> TrackFetchRequest
+    fails { OperationError, std.json.Bad } {
+    let stored = saved_acquisition(item.request.clone())?
+    let options = std.json.decode<TrackLookupOptions>(stored.options)?
+    if auto_install { options.auto_install = true }
+    validate_track_lookup_options(options.min_bandwidth_khz.value, options.js_runtime, options.sources)?
+    let candidate = std.json.decode<SavedAcquisitionCandidate>(stored.options)?
+    TrackFetchRequest { query: move stored.query, options: move options,
+        selection: AcquisitionSelection { token: "", url: move candidate.candidate_url } }
+}
+
+priv fn saved_mix_acquisition(item: StagedMedia, auto_install: bool) -> MixFetchRequest
+    fails { OperationError, std.json.Bad } {
+    let stored = saved_acquisition(item.request.clone())?
+    let options = std.json.decode<MixLookupOptions>(stored.options)?
+    if auto_install { options.auto_install = true }
+    validate_mix_lookup_options(options)?
+    let candidate = std.json.decode<SavedAcquisitionCandidate>(stored.options)?
+    MixFetchRequest { query: move stored.query, options: move options,
+        selection: AcquisitionSelection { token: "", url: move candidate.candidate_url } }
+}
+
+priv fn retry_mix_children(library: str, history: str, root: str, move item: StagedMedia,
+        mut entry: StagingOperation, auto_install: bool, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> (StagedMedia, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let path = preserve_acquisition_item(library, history, item.id, mut entry, signals)?
+    write_history_file(std.path.join(history, "${entry.id}.json"), "${std.json.encode(entry)}\n")?
+    let children = std.mem.replace(mut item.items, Vec<StagedMedia>.new())
+    item.status = "ready"
+    item.error = ""
+    item.error_code = ""
+    let errors = Vec<str>.new()
+    let any_ready = false
+    let cancelled = for child in move children {
+        if child.status == "ready" {
+            any_ready = true
+            continue
+        }
+        let (status, diagnostic, code) = try {
+            let request = saved_track_acquisition(child, auto_install)?
+            let report = attempt_staged_track(library, history, move child, request, mut entry, mode, signals, true)?
+            (move report.item.status, move report.item.error, move report.item.error_code)
+        } catch {
+            PublicationWaitCancelled {} => ("failed", "context canceled", "cancelled"),
+            OperationError { message } => ("failed", move message, "operation_failed"),
+            std.json.Bad { .. } => ("failed", "staged item has no valid acquisition request", "operation_failed"),
+            error => fail error,
+        }
+        if status == "ready" { any_ready = true }
+        else { item.status = "failed" }
+        if !diagnostic.is_empty() {
+            errors.push(move diagnostic)
+            if item.error_code.is_empty() { item.error_code = code.clone() }
+        }
+        if code == "cancelled" { break true }
+    } else { false }
+    item.error = std.text.join(errors, "\n")
+    write_edit_status(path, escape_go_json(std.json.encode(item)))?
+    let refreshed = inspect_staged_item(root, item.id)?
+    let failure = if cancelled { "context canceled" } else if any_ready { "" }
+        else if item.error.is_empty() { "mix did not download any tracks" }
+        else { "${item.error}\nmix did not download any tracks" }
+    (move refreshed, move failure)
+}
+
+priv fn stage_retry(library: str, id: str, compact: bool, auto_install: bool, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> (str, str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging/$id"))
+    }
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let operations = staging_operations(history)?
+    for entry in operations {
+        if entry.scope == "files" && entry.state == "pending" && entry.after.is_none() {
+            fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before retrying staged media." }
+        }
+    }
+    let stage_lock = hold_publication_lock(root, signals, false)?
+    defer std.sys.IoChild.abort(move stage_lock)
+    let item = inspect_staged_item(root, id)?
+    let entry = new_staging_operation(operations, "staging.retry", "")?
+    let (output, failure, keep) = if item.kind == "track" {
+        let request = saved_track_acquisition(item, auto_install)?
+        let report = attempt_staged_track(library, history, move item, request, mut entry, mode, signals, true)?
+        let output = if compact { std.json.encode(report) } else { std.json.encode_pretty(report) }
+        (move output, report.item.error.clone(), report.item.status == "ready")
+    } else if item.items.is_empty() {
+        let request = saved_mix_acquisition(item, auto_install)?
+        let (report, failure) = attempt_staged_mix(library, history, move item, request, mut entry, mode, signals, true)?
+        let output = if compact { std.json.encode(report) } else { std.json.encode_pretty(report) }
+        let keep = failure.is_empty()
+        (move output, move failure, keep)
+    } else {
+        let (report, failure) = retry_mix_children(library, history, root, move item, mut entry, auto_install, mode, signals)?
+        let output = if compact { std.json.encode(report) } else { std.json.encode_pretty(report) }
+        let keep = failure != "context canceled"
+        (move output, move failure, keep)
+    }
+    let receipt = finish_acquisition(library, history, mut entry, keep, signals)?
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    (move output, receipt, move failure)
+}
+
+priv fn staging_retry_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { OperationError, std.sys.IoError } {
+    let library = library_path(matches)?
+    let id = value(matches, cmd, "id")
+    let auto_install = enabled(matches, cmd, "auto-install")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let operation = "staging.retry"
+    media_phase(mode, operation, "phase_start")?
+    let (output, receipt, failure) = try {
+        stage_retry(library, id, enabled(matches, cmd, "json"), auto_install, mode, signals)?
+    } catch {
+        PublicationWaitCancelled {} => {
+            media_phase(mode, operation, "cancelled")?
+            return tool_failure(mode, "context canceled")
+        },
+        OperationError { message } => {
+            media_phase(mode, operation, "error")?
+            return tool_failure(mode, message)
+        },
+        std.json.Bad { .. } => {
+            media_phase(mode, operation, "error")?
+            return tool_failure(mode, "staged item has no valid acquisition request")
+        },
+        error => {
+            media_phase(mode, operation, "error")?
+            fail error
+        },
+    }
+    let phase = if failure.is_empty() { "complete" }
+        else if failure == "context canceled" { "cancelled" } else { "error" }
+    media_phase(mode, operation, phase)?
+    if !receipt.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")? }
+    std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+    if failure.is_empty() { cli_command_kit.success("") }
+    else { tool_failure(mode, failure) }
+}

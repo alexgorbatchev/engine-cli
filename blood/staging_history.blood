@@ -59,7 +59,7 @@ priv fn append_staging_history(library: str, mut rows: Vec<str>, mut lines: Vec<
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     let .Some(history) = storage(library, "history", false)? else { return () }
     for entry in move staging_operations(history)? {
-        if entry.scope != "files" || !(entry.operation is "staging.rm" | "library.undo"
+        if entry.scope != "files" || !(entry.operation is "staging.rm" | "staging.retry" | "library.undo"
                 | "track.fetch" | "mix.fetch" | "track.candidates" | "mix.candidates") { continue }
         let id = std.json.encode(entry.id)
         let operation = std.json.encode(entry.operation)

@@ -138,7 +138,7 @@ priv fn extract_track_artwork(audio: str, artwork: str, signals: std.sys.SignalW
 }
 
 priv fn prepare_track_media(library: str, work_relative: str, child: std.sys.BytesOutput, parsed: bool,
-        result: TrackLookup, mut item: StagedMedia, mut files: Vec<str>) -> str
+        result: TrackLookup, mut item: StagedMedia, files: Vec<str>, inventory_error: str) -> str
     needs { std.sys.Fs } fails { AcquisitionError, std.sys.IoError } {
     if child.truncated { fail AcquisitionError { message: "fetch-track download output exceeded 1 MiB" } }
     if !(child.status is .Code { code: 0 }) {
@@ -150,16 +150,10 @@ priv fn prepare_track_media(library: str, work_relative: str, child: std.sys.Byt
     }
     let diagnostic = media_status_error(result.status, result.error)
     if !diagnostic.is_empty() { fail AcquisitionError { message: move diagnostic, code: "tool_failed" } }
-    let directories = Vec<str>.new()
-    try { staging_inventory(library, work_relative, mut files, mut directories)? } catch {
-        OperationError { message } => {
-            if message == "Staged item contains a symbolic link or other non-regular file." {
-                fail AcquisitionError { message: "tool created a symbolic link in its workspace" }
-            }
-            fail AcquisitionError { message: move message }
-        },
-        error => fail error,
+    if inventory_error == "Staged item contains a symbolic link or other non-regular file." {
+        fail AcquisitionError { message: "tool created a symbolic link in its workspace" }
     }
+    if !inventory_error.is_empty() { fail AcquisitionError { message: inventory_error.clone() } }
     let work = std.path.join(library, work_relative)
     let relative = acquisition_file_path(work, result.output_file)?
     let prefix = ".engine-cli/staging/"
@@ -206,46 +200,55 @@ priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
     defer std.sys.IoChild.abort(move stage_lock)
     let entry = new_staging_operation(operations, "track.fetch", "")?
     let id = std.text.replace(edit_id()?, "-", "")
-    let base = ".engine-cli/staging/$id"
-    let path = std.path.join(library, base)
-    let manifest = "$base/item.json"
-    let manifest_path = std.path.join(library, manifest)
-    let work_relative = "$base/download-1"
-    let work = std.path.join(library, work_relative)
-    let artwork_file = "$base/artwork-1/cover.png"
-    let receipt = std.path.join(history, "${entry.id}.json")
-    let item = StagedMedia { id: id.clone(), kind: "track", title: query.clone(), query: query.clone(),
+    let item = StagedMedia { id: move id, kind: "track", title: query.clone(), query: query.clone(),
         status: "pending", created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
         request: acquisition_request_json("track", query, encoded_options, .Some(request.selection.url.clone())) }
+    let report = attempt_staged_track(library, history, move item, request, mut entry, mode, signals)?
+    let receipt_id = finish_acquisition(library, history, mut entry, report.item.status == "ready", signals)?
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    (move report, receipt_id)
+}
+
+priv fn attempt_staged_track(library: str, history: str, move item: StagedMedia, request: TrackFetchRequest,
+        mut entry: StagingOperation, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
+        retry: bool = false) -> TrackFetchReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let (base, work_relative, manifest_path, receipt) =
+        prepare_acquisition(library, history, item, mut entry, retry, signals)?
+    let suffix = if retry { entry.id.clone() } else { "1" }
+    let artwork_file = "$base/artwork-$suffix/cover.png"
+    let work = std.path.join(library, work_relative)
+    let query = request.query
     let result = TrackLookup {}
     let files = [artwork_file.clone()].to_vec()
-    check_publication_signal(signals)?
-    entry.before.files.insert(manifest.clone(), StagingFile {})
-    entry.before.files.insert(artwork_file.clone(), StagingFile {})
-    write_history_file(receipt, "${std.json.encode(entry)}\n")?
-    std.sys.Fs.create_dir_mode(path, 0o700)?
-    write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
-    std.sys.Fs.create_dir_mode(work, 0o700)?
-    std.sys.Fs.create_dir_mode(std.path.join(path, "artwork-1"), 0o700)?
-    let after = StagingSnapshot {}
+    item.error = ""
+    item.error_code = ""
     try {
+        if query.trim().is_empty() { fail AcquisitionError { message: "query is required" } }
         let args = track_lookup_args(query, request.options, work, request.selection.url)
         let child = capture_acquisition_download("fetch-track", "tracks", request.options.auto_install, move args, mode, signals)?
         let decoded = try { Option<TrackLookup>.Some(track_lookup_result(std.text.from_utf8_lossy(child.stdout.view_of()))?) }
             catch { std.json.Bad { .. } => .None }
         let parsed = decoded.is_some()
         if decoded.take() is .Some(report) { result = move report }
-        let audio = prepare_track_media(library, work_relative, child, parsed, result, mut item, mut files)?
+        let directories = Vec<str>.new()
+        let inventory_error = try {
+            staging_inventory(library, work_relative, mut files, mut directories)?
+            ""
+        } catch {
+            OperationError { message } => move message,
+            error => fail error,
+        }
         for file in files { entry.before.files.insert(file.clone(), StagingFile {}) }
         write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+        let audio = prepare_track_media(library, work_relative, child, parsed, result, mut item, files, inventory_error)?
+        std.sys.Fs.create_dir_mode(std.path.join(library, "$base/artwork-$suffix"), 0o700)?
         let artwork = std.path.join(library, artwork_file)
-        if extract_track_artwork(audio, artwork, signals)? {
-            item.artwork_path = artwork_file[".engine-cli/staging/".len()..].clone()
-        }
-        for file in files {
-            let absolute = staged_file_path(library, file, false)?
-            after.files.insert(file.clone(), staging_file(absolute, signals)?)
-        }
+        item.artwork_path = if extract_track_artwork(audio, artwork, signals)? {
+            artwork_file[".engine-cli/staging/".len()..].clone()
+        } else { "" }
         check_publication_signal(signals)?
         item.status = "ready"
     } catch {
@@ -257,35 +260,14 @@ priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
             item.error = move message
             item.error_code = move code
         },
-        OperationError { message } => {
-            item.error = move message
-            item.error_code = "operation_failed"
-        },
         std.sys.IoError { kind, path: failed_path } => {
             item.error = "$failed_path: ${kind.message()}"
             item.error_code = if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
         },
     }
     if !item.error.is_empty() { item.status = "failed" }
-    let content = escape_go_json(std.json.encode(item))
-    write_edit_status(manifest_path, content)?
-    let receipt_id = if item.status == "ready" {
-        after.files.insert(move manifest, StagingFile {
-            hash: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)[..])), mode: 0o600,
-        })
-        entry.after = .Some(move after)
-        entry.state = "complete"
-        write_edit_status(receipt, "${std.json.encode(entry)}\n")?
-        entry.id.clone()
-    } else {
-        // A completed failure is itself a reviewable staging record.
-        std.sys.Fs.remove(receipt)?
-        sync_directory(history)?
-        ""
-    }
-    release_publication_lock(mut stage_lock)?
-    release_publication_lock(mut publisher)?
-    (TrackFetchReport { item: move item, result: move result }, receipt_id)
+    write_edit_status(manifest_path, escape_go_json(std.json.encode(item)))?
+    TrackFetchReport { item: move item, result: move result }
 }
 
 priv fn track_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response

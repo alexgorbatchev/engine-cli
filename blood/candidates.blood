@@ -2,14 +2,14 @@ namespace engine_cli
 
 @derive(std.Json)
 priv struct TrackLookupOptions {
-    sources: str
-    skip_verify: bool
-    skip_metadata: bool
-    no_cache: bool
-    auto_install: bool
-    min_bandwidth_khz: VerificationNumber
-    confirm_fingerprint: Option<bool>
-    js_runtime: str
+    sources: str = ""
+    skip_verify: bool = false
+    skip_metadata: bool = false
+    no_cache: bool = false
+    auto_install: bool = false
+    min_bandwidth_khz: VerificationNumber = VerificationNumber { value: 0.0 }
+    confirm_fingerprint: Option<bool> = .None
+    js_runtime: str = ""
 }
 
 @derive(std.Json)
@@ -108,21 +108,25 @@ priv fn lookup_string_arg(mut args: Vec<str>, name: str, selected: str) {
     args.push(selected.clone())
 }
 
+priv fn validate_track_lookup_options(minimum: f64, runtime: str, sources: str) fails { OperationError } {
+    if !std.f64.is_finite(minimum) || minimum < 0.0 || minimum > 100.0 {
+        fail OperationError { message: "min_bandwidth_khz must be between 0 and 100" }
+    }
+    if !(runtime is "" | "auto" | "deno" | "node" | "bun" | "quickjs" | "none") {
+        fail OperationError { message: "unsupported JavaScript runtime ${std.json.encode(runtime)}" }
+    }
+    validate_lookup_sources(sources)?
+}
+
 priv fn track_lookup_options(matches: cli.Matches, cmd: cli.CmdId) -> TrackLookupOptions
     fails { OperationError } {
     let bandwidth = value(matches, cmd, "min-bandwidth-khz")
     let minimum = if bandwidth.is_empty() { 0.0 } else {
         try { std.num.parse_f64(bandwidth)? } catch { std.Malformed {} => -1.0 }
     }
-    if !std.f64.is_finite(minimum) || minimum < 0.0 || minimum > 100.0 {
-        fail OperationError { message: "min_bandwidth_khz must be between 0 and 100" }
-    }
     let runtime = value(matches, cmd, "js-runtime")
-    if !(runtime is "" | "auto" | "deno" | "node" | "bun" | "quickjs" | "none") {
-        fail OperationError { message: "unsupported JavaScript runtime ${std.json.encode(runtime)}" }
-    }
     let sources = value(matches, cmd, "sources")
-    validate_lookup_sources(sources)?
+    validate_track_lookup_options(minimum, runtime, sources)?
     let confirm: Option<bool> = match value(matches, cmd, "confirm-fingerprint") {
         "true" => .Some(true),
         "false" => .Some(false),

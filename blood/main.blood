@@ -112,6 +112,10 @@ priv fn commands() -> Commands {
     let list_staged = subcommand(mut tree, staging, "list", "List staged tracks and mixes")
     let inspect_staged = subcommand(mut tree, staging, "inspect", "Inspect a staged track or mix")
     let remove_staged = subcommand(mut tree, staging, "rm", "Remove staged tracks and mixes")
+    let retry_staged = subcommand(mut tree, staging, "retry", "Retry a staged acquisition or its failed mix tracks")
+    operands(mut tree, retry_staged, "id", "id", .One)
+    flag(mut tree, retry_staged, "auto-install", "Install missing or outdated tools when retrying")
+    flag(mut tree, retry_staged, "json", "Print compact structured results")
     operands(mut tree, inspect_staged, "id", "id", .One)
     operands(mut tree, remove_staged, "ids", "ids", .Many)
     for leaf in [list_staged, inspect_staged, remove_staged] { flag(mut tree, leaf, "json", "Print structured results") }
@@ -776,6 +780,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     provide { std.tasks.PoolTasks } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
                     inspect_mix_command(matches, command, mode)?
+                } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "retry" {
+                    staging_retry_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
                     mix_fetch_command(matches, command, mode)?
                 } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
