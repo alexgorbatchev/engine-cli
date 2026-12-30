@@ -1,0 +1,293 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct MixFetchReport {
+    item: StagedMedia
+    result: MixInspection
+}
+
+priv struct MixFetchRequest {
+    query: str
+    options: MixLookupOptions
+    selection: AcquisitionSelection
+}
+
+priv fn copy_mix_audio(source: str, destination: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals }
+    fails { AcquisitionError, PublicationWaitCancelled, std.sys.IoError } {
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    if std.sys.Fs.stat_fd(input)?.kind != .File {
+        fail AcquisitionError { message: "tool output is not a regular file" }
+    }
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(destination), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move output)
+    let copied = false
+    defer {
+        if !copied { std.sys.Fs.remove(destination)? }
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        check_publication_signal(signals)?
+        if std.sys.Fs.read_some_max(input, mut bytes, 262_144)? == 0 { break }
+        std.sys.Fs.write_all(output, bytes.view_of())?
+        std.bytes.Bytes.clear(mut bytes)
+    }
+    std.sys.Fs.sync(output, .Stable)?
+    copied = true
+}
+
+priv fn stage_mix_track(library: str, parent: str, track: MixInspectionTrack, options: TrackLookupOptions,
+        work: str, receipt: str, mut entry: StagingOperation, signals: std.sys.SignalWatcher) -> StagedMedia
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, OperationError } {
+    check_publication_signal(signals)?
+    let id = std.text.replace(edit_id()?, "-", "")
+    let base = ".engine-cli/staging/$id"
+    let path = std.path.join(library, base)
+    let manifest = "$base/item.json"
+    let manifest_path = std.path.join(library, manifest)
+    let query = "${track.artist} - ${track.title}"
+    let item = StagedMedia {
+        id: id.clone(), kind: "track", parent_id: parent.clone(),
+        index: if track.index == 0 { .None } else { .Some(track.index) },
+        title: track.title.clone(), artist: track.artist.clone(), query: query.clone(),
+        status: "failed", error: track.error.clone(), error_code: track.error_code.clone(),
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        request: acquisition_request_json("track", query, std.json.encode(options)),
+    }
+    entry.before.files.insert(manifest, StagingFile {})
+    write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
+
+    if track.status != "completed" || track.output_file.is_empty() || !track.error.is_empty() {
+        if item.error.is_empty() {
+            item.error = "track download did not produce audio"
+            item.error_code = "tool_failed"
+        }
+    } else {
+        let relative = acquisition_file_path(work, track.output_file)?
+        let name = try { std.path.file_name(relative)? } catch {
+            std.NotFound {} => fail AcquisitionError { message: "tool output is not a regular file" },
+        }
+        let source = std.path.join(work, relative)
+        let audio = std.path.join(path, name)
+        let artwork = std.path.join(path, "artwork-1/cover.png")
+        entry.before.files.insert("$base/$name", StagingFile {})
+        entry.before.files.insert("$base/artwork-1/cover.png", StagingFile {})
+        write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+        copy_mix_audio(source, audio, signals)?
+        item.status = "ready"
+        item.audio_path = "$id/$name"
+        write_edit_status(manifest_path, escape_go_json(std.json.encode(item)))?
+        std.sys.Fs.create_dir_mode(std.path.join(path, "artwork-1"), 0o700)?
+        if extract_track_artwork(audio, artwork, signals)? {
+            item.artwork_path = "$id/artwork-1/cover.png"
+        }
+    }
+    write_edit_status(manifest_path, escape_go_json(std.json.encode(item)))?
+    move item
+}
+
+priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
+        mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> (MixFetchReport, str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let query = request.query
+    let options = request.options
+    let encoded_options = std.json.encode(options)
+    create_state_directory(library)?
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let operations = staging_operations(history)?
+    for entry in operations {
+        if entry.scope == "files" && entry.state == "pending" && entry.after.is_none() {
+            fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before fetching more mixes." }
+        }
+    }
+    validate_acquisition_selection(library, request.selection, "mix", acquisition_request_json("mix", query, encoded_options))?
+    let .Some(staging) = storage(library, "staging", true)? else {
+        fail OperationError { message: "Cannot open the library staging directory." }
+    }
+    let stage_lock = hold_publication_lock(staging, signals, false)?
+    defer std.sys.IoChild.abort(move stage_lock)
+    let entry = new_staging_operation(operations, "mix.fetch", "")?
+    let id = std.text.replace(edit_id()?, "-", "")
+    let base = ".engine-cli/staging/$id"
+    let path = std.path.join(library, base)
+    let manifest = "$base/item.json"
+    let manifest_path = std.path.join(library, manifest)
+    let work_relative = "$base/download-1"
+    let work = std.path.join(library, work_relative)
+    let receipt = std.path.join(history, "${entry.id}.json")
+    let item = StagedMedia { id: id.clone(), kind: "mix", title: query.clone(), query: query.clone(),
+        status: "pending", created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        request: acquisition_request_json("mix", query, encoded_options, .Some(request.selection.url.clone())) }
+    let result = MixInspection {}
+    let children = Vec<StagedMedia>.new()
+    let after = StagingSnapshot {}
+    let failure = ""
+    let no_download_detail = true
+    check_publication_signal(signals)?
+    entry.before.files.insert(manifest.clone(), StagingFile {})
+    write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
+    std.sys.Fs.create_dir_mode(work, 0o700)?
+    try {
+        item.title = ""
+        let args = mix_lookup_args(query, options, false, work, request.selection.url)
+        let child = capture_acquisition_download("fetch-mix", "mixes", options.auto_install, move args, mode, signals)?
+        if child.truncated { fail AcquisitionError { message: "fetch-mix download output exceeded 1 MiB" } }
+        if !(child.status is .Code { code: 0 }) {
+            let stderr = tool_diagnostic(std.text.from_utf8_lossy(child.stderr.view_of()))
+            item.error = "fetch-mix failed: fetch-mix: ${analysis_process_status(child.status)}; $stderr"
+            item.error_code = "tool_failed"
+        }
+        result = try { decode_mix_inspection(std.text.from_utf8_lossy(child.stdout.view_of()))? } catch {
+            std.json.Bad { .. } => {
+                if !item.error.is_empty() {
+                    fail AcquisitionError { message: item.error.clone(), code: item.error_code.clone() }
+                }
+                fail AcquisitionError { message: "fetch-mix did not return its machine JSON result; install a version supporting --json" }
+            },
+        }
+        no_download_detail = false
+        item.title = result.title.clone()
+        item.source_url = result.source_url.clone()
+        if item.error.is_empty() {
+            item.error = media_status_error(result.status, result.error)
+            if !item.error.is_empty() { item.error_code = "tool_failed" }
+        }
+        item.status = if item.error.is_empty() { "ready" } else { "failed" }
+        let files = Vec<str>.new()
+        let directories = Vec<str>.new()
+        let inventory_error = try {
+            staging_inventory(library, work_relative, mut files, mut directories)?
+            ""
+        } catch {
+            OperationError { message } => move message,
+            error => fail error,
+        }
+        for file in files { entry.before.files.insert(file.clone(), StagingFile {}) }
+        write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+        let any_ready = false
+        let child_options = TrackLookupOptions {
+            sources: options.sources.clone(), skip_verify: options.skip_verify, skip_metadata: options.skip_metadata,
+            no_cache: options.no_cache, auto_install: options.auto_install,
+            min_bandwidth_khz: VerificationNumber { value: 0.0 }, confirm_fingerprint: .None, js_runtime: "",
+        }
+        if result.tracks is .Some(tracks) {
+            for track in tracks {
+                let child_item = stage_mix_track(library, id, track, child_options, work, receipt, mut entry, signals)?
+                if child_item.status == "ready" { any_ready = true }
+                else { item.status = "failed" }
+                children.push(move child_item)
+            }
+        }
+        if !inventory_error.is_empty() { fail AcquisitionError { message: move inventory_error } }
+        if !any_ready {
+            if !item.error.is_empty() {
+                no_download_detail = true
+                fail AcquisitionError { message: item.error.clone(), code: item.error_code.clone() }
+            }
+            fail AcquisitionError { message: "mix did not download any tracks" }
+        }
+        for file in entry.before.files.keys() {
+            if file == manifest { continue }
+            let absolute = staged_file_path(library, file, false)?
+            after.files.insert(file.clone(), staging_file(absolute, signals)?)
+        }
+        check_publication_signal(signals)?
+    } catch {
+        MediaCancelled {} | PublicationWaitCancelled {} => {
+            failure = "context canceled"
+            item.error_code = "cancelled"
+        },
+        AcquisitionError { message, code } => {
+            failure = move message
+            item.error_code = move code
+        },
+        OperationError { message } => {
+            failure = move message
+            item.error_code = "operation_failed"
+        },
+        std.sys.IoError { kind, path: failed_path } => {
+            failure = "$failed_path: ${kind.message()}"
+            item.error_code = if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
+        },
+    }
+    if !failure.is_empty() {
+        item.status = "failed"
+        item.error = failure.clone()
+    }
+    let content = escape_go_json(std.json.encode(item))
+    write_edit_status(manifest_path, content)?
+    let receipt_id = if failure.is_empty() {
+        after.files.insert(move manifest, StagingFile {
+            hash: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)[..])), mode: 0o600,
+        })
+        entry.after = .Some(move after)
+        entry.state = "complete"
+        write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+        entry.id.clone()
+    } else {
+        std.sys.Fs.remove(receipt)?
+        sync_directory(history)?
+        ""
+    }
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    if !failure.is_empty() && no_download_detail && item.error_code != "cancelled" {
+        failure = "$failure\nmix did not download any tracks"
+    }
+    item.items = move children
+    (MixFetchReport { item: move item, result: move result }, receipt_id, move failure)
+}
+
+priv fn mix_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let query = value(matches, cmd, "query")
+    let options = mix_lookup_options(matches, cmd)
+    try { validate_mix_lookup(query, options, "query must not be empty")? } catch {
+        OperationError { message } => return tool_failure(mode, message),
+    }
+    let importing = enabled(matches, cmd, "import")
+    if !value(matches, cmd, "to-playlist").is_empty() && !importing { return tool_failure(mode, "to_playlist requires import") }
+    if importing { return tool_failure(mode, "Importing a fetched mix into the collection is unavailable in this Blood build") }
+    let request = MixFetchRequest { query: move query, options: move options,
+        selection: AcquisitionSelection { token: value(matches, cmd, "selection-token"), url: value(matches, cmd, "candidate-url") } }
+    let library = library_path(matches)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let operation = "mix.fetch"
+    media_phase(mode, operation, "phase_start")?
+    let (report, receipt, failure) = try { stage_mix_fetch(library, request, mode, signals)? } catch {
+        PublicationWaitCancelled {} => {
+            media_phase(mode, operation, "cancelled")?
+            return tool_failure(mode, "context canceled")
+        },
+        OperationError { message } => {
+            media_phase(mode, operation, "error")?
+            return tool_failure(mode, message)
+        },
+        error => {
+            media_phase(mode, operation, "error")?
+            fail error
+        },
+    }
+    let phase = if failure.is_empty() { "complete" }
+        else if report.item.error_code == "cancelled" { "cancelled" } else { "error" }
+    media_phase(mode, operation, phase)?
+    if !receipt.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")? }
+    let output = if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) }
+    std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+    if failure.is_empty() { cli_command_kit.success("") }
+    else { tool_failure(mode, failure) }
+}

@@ -42,6 +42,7 @@ just build
 | `staging rm ID...` | Removes the selected staged tracks and mixes. Removing a mix also removes its staged children. A queue-owned item blocks the whole request. Use `library history` to find the undo receipt. |
 | `mix inspect QUERY` | Previews a mix and its tracklist through an installed Blood `fetch-mix` build. Accepts a search query or URL and supports `--json`. The preview neither downloads tracks nor stages them in the Engine library. |
 | `mix candidates QUERY` | Returns a candidate list through an installed Blood `fetch-mix` build and saves a selection token. |
+| `mix fetch QUERY` | Downloads a tracklist through Blood `fetch-mix`. Staging retains the ordered tracks, including failed downloads. A mix with usable audio returns an operation ID even if some tracks failed. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track duplicate list` | Lists possible duplicates by artist and title, filename and duration, or both. Select a rule with `--type metadata` or `--type filename-len`. Overlapping matches share one group. Use `--json` for structured results. |
 | `track duplicate inspect ID\|REF...` | Compares track format, bitrate, duration, file size, saved cues, loops, play status and direct playlist memberships in request order. Stable references require a registered collection. |
@@ -93,11 +94,13 @@ Custom-tag inspection opens the released CLI’s companion store read-only and l
 
 Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments if the color state still matches the edit.
 
-## Staged track downloads
+## Staged track and mix downloads
 
 Run `track fetch QUERY --json` to download into the library's staging area. For a reviewed choice, run `track candidates QUERY --json` first, then repeat the query and search options with `--selection-token TOKEN --candidate-url URL`. The URL must appear in the saved candidate set. Fetch uses local FFprobe and extracts any attached image with FFmpeg.
 
 Successful downloads report an operation ID for `library undo ID`. Failed or cancelled downloads remain visible in `staging list` without a completed undo receipt. Use `staging inspect ID` to see the error. This build accepts staging downloads only and refuses `--import` before downloading.
+
+Run `mix fetch QUERY --json` to stage the mix and its tracks. `mix candidates` provides a selection token for the same `--selection-token` and `--candidate-url` workflow. A mix returns success when at least one track stages successfully. Check the mix and each track's status to see which downloads failed. The undo receipt covers the mix's working files and staged tracks. A mix with no usable tracks returns an error and retains staging for inspection.
 
 ## Embedded track tags
 
@@ -200,7 +203,6 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
 | `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
-| `mix` | `fetch` |
 | `staging` | `import`, `retry` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |

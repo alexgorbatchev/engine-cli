@@ -23,12 +23,17 @@ priv fn commands() -> Commands {
     let _ = cli.default_sub(mut tree.spec, mix, "")
     let inspect_mix = subcommand(mut tree, mix, "inspect", "Inspect a mix tracklist without downloading audio")
     let mix_candidates = subcommand(mut tree, mix, "candidates", "Find mixes and save the candidate selection")
-    for leaf in [inspect_mix, mix_candidates] {
+    let mix_fetch = subcommand(mut tree, mix, "fetch", "Download an ordered mix to library staging")
+    for leaf in [inspect_mix, mix_candidates, mix_fetch] {
         option(mut tree, leaf, "extractor", "", "Tracklist extractor: auto or youtube-comments")
         option(mut tree, leaf, "llm-provider", "", "AI provider used to extract tracklists")
         option(mut tree, leaf, "llm-model", "", "AI model used to extract tracklists")
         lookup_options(mut tree, leaf)
     }
+    option(mut tree, mix_fetch, "selection-token", "", "Use a saved candidate selection")
+    option(mut tree, mix_fetch, "candidate-url", "", "Download this URL from the saved candidate selection")
+    flag(mut tree, mix_fetch, "import", "Import the staged tracks into the collection")
+    option(mut tree, mix_fetch, "to-playlist", "", "Import into this destination playlist")
     let tool = subcommand(mut tree, cli.ROOT_CMD, "tool", "Manage tools and their dependencies")
     let _ = cli.default_sub(mut tree.spec, tool, "")
     let inspect_tool = subcommand(mut tree, tool, "inspect", "Inspect a managed tool and its native dependency interface")
@@ -771,6 +776,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     provide { std.tasks.PoolTasks } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
                     inspect_mix_command(matches, command, mode)?
+                } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
+                    mix_fetch_command(matches, command, mode)?
                 } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
                     candidates_command(matches, command, matches.spec.command_name(domain), mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "fetch" {

@@ -57,23 +57,22 @@ priv fn validate_acquisition_selection(library: str, selection: AcquisitionSelec
     fail OperationError { message: "candidate_url is not present in the selected candidate set" }
 }
 
-priv fn capture_track_download(query: str, options: TrackLookupOptions, work: str, url: str, mode: cli_command_kit.Mode,
-        signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
+priv fn capture_acquisition_download(name: str, subject: str, auto_install: bool, move args: Vec<str>,
+        mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { AcquisitionError, MediaCancelled } {
-    let (tool, found) = inspect_tool_requirement("fetch-track", mode)
+    let (tool, found) = inspect_tool_requirement(name, mode)
     if !tool.satisfied {
-        let message = if options.auto_install { "Install a Blood fetch-track build before downloading tracks" } else { tool.error.clone() }
+        let message = if auto_install { "Install a Blood $name build before downloading $subject" } else { tool.error.clone() }
         fail AcquisitionError { message: move message, code: tool.error_code.clone() }
     }
     let .Some(executable) = found else {
-        fail AcquisitionError { message: "Could not resolve fetch-track", code: "tool_unavailable" }
+        fail AcquisitionError { message: "Could not resolve $name", code: "tool_unavailable" }
     }
-    let args = track_lookup_args(query, options, work, url)
-    try { capture_companion("fetch-track", executable, move args, 0, signals)? } catch {
+    try { capture_companion(name, executable, move args, 0, signals)? } catch {
         MediaCancelled {} => fail MediaCancelled {},
-        std.sys.IoError { kind, .. } => fail AcquisitionError { message: "Could not run fetch-track: ${kind.message()}", code: "tool_failed" },
-        error => fail AcquisitionError { message: "Could not resolve managed fetch-track directories: $error" },
+        std.sys.IoError { kind, .. } => fail AcquisitionError { message: "Could not run $name: ${kind.message()}", code: "tool_failed" },
+        error => fail AcquisitionError { message: "Could not resolve managed $name directories: $error" },
     }
 }
 
@@ -230,7 +229,8 @@ priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
     std.sys.Fs.create_dir_mode(std.path.join(path, "artwork-1"), 0o700)?
     let after = StagingSnapshot {}
     try {
-        let child = capture_track_download(query, request.options, work, request.selection.url, mode, signals)?
+        let args = track_lookup_args(query, request.options, work, request.selection.url)
+        let child = capture_acquisition_download("fetch-track", "tracks", request.options.auto_install, move args, mode, signals)?
         let decoded = try { Option<TrackLookup>.Some(track_lookup_result(std.text.from_utf8_lossy(child.stdout.view_of()))?) }
             catch { std.json.Bad { .. } => .None }
         let parsed = decoded.is_some()

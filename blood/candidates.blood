@@ -220,7 +220,8 @@ priv fn run_track_lookup(move args: Vec<str>, auto_install: bool, mode: cli_comm
 
 priv fn acquisition_request_json(kind: str, query: str, encoded_options: str, candidate_url: Option<str> = .None) -> str {
     let fields = encoded_options[1..encoded_options.len() - 1]
-    let prefix = if kind == "track" { "\"candidate_url\":${std.json.encode(candidate_url ?? "")}," } else { "" }
+    let url = candidate_url ?? ""
+    let prefix = if kind == "track" || !url.is_empty() { "\"candidate_url\":${std.json.encode(url)}," } else { "" }
     escape_go_json("{\"query\":${std.json.encode(query)},\"options\":{$prefix$fields}}")
 }
 

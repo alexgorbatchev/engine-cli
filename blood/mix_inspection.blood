@@ -67,16 +67,26 @@ priv fn mix_lookup_options(matches: cli.Matches, cmd: cli.CmdId) -> MixLookupOpt
     }
 }
 
-priv fn mix_inspection_args(query: str, options: MixLookupOptions, candidates: bool = false) -> Vec<str> fails { OperationError } {
+priv fn validate_mix_lookup(query: str, options: MixLookupOptions, query_error: str) fails { OperationError } {
     if query.trim().is_empty() {
-        fail OperationError { message: if candidates { "query is required" } else { "query must not be empty" } }
+        fail OperationError { message: query_error.clone() }
     }
     if !(options.extractor is "" | "auto" | "youtube-comments") {
         fail OperationError { message: "extractor must be auto or youtube-comments" }
     }
     validate_lookup_sources(options.sources)?
+}
+
+priv fn mix_inspection_args(query: str, options: MixLookupOptions, candidates: bool = false) -> Vec<str> fails { OperationError } {
+    validate_mix_lookup(query, options, if candidates { "query is required" } else { "query must not be empty" })?
+    mix_lookup_args(query, options, candidates, "", "")
+}
+
+priv fn mix_lookup_args(query: str, options: MixLookupOptions, candidates: bool, work: str, url: str) -> Vec<str> {
     let args = ["--json"].to_vec()
     if options.extractor == "youtube-comments" { args.push("youtube") }
+    lookup_string_arg(mut args, "out-dir", work)
+    lookup_string_arg(mut args, "candidate-url", url)
     lookup_string_arg(mut args, "llm-provider", options.llm_provider)
     lookup_string_arg(mut args, "llm-model", options.llm_model)
     lookup_string_arg(mut args, "sources", options.sources)
@@ -84,7 +94,7 @@ priv fn mix_inspection_args(query: str, options: MixLookupOptions, candidates: b
     if options.auto_install { args.push("--auto-install") }
     if options.skip_verify { args.push("--skip-verify") }
     if options.skip_metadata { args.push("--skip-metadata") }
-    args.push("--dry-run")
+    if work.is_empty() { args.push("--dry-run") }
     if candidates { args.push("--list-candidates") }
     args.push("--")
     args.push(query.clone())
