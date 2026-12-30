@@ -123,6 +123,10 @@ priv fn spec() -> cli.Spec {
         option(mut tree, update, field, "", "Set $field")
     }
     let library = cli.sub(mut tree, cli.ROOT_CMD, "library", "Check and recover collection data")
+    let entity = cli.sub(mut tree, library, "entity", "Read stable library entity references")
+    let _ = cli.default_sub(mut tree, entity, "")
+    let entity_list = cli.sub(mut tree, entity, "list", "List stable track and playlist references")
+    flag(mut tree, entity_list, "json", "Return entity references as JSON")
     let verify = cli.sub(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
     let backup = cli.sub(mut tree, library, "backup", "Save Engine databases and artwork to a snapshot")
     operands(mut tree, backup, "path", "PATH", .Maybe)
@@ -339,6 +343,10 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         ("track", "update") => update_track(db, library, id_from(value(matches, command, "id"))?,
             track_changes(matches, command)?, no_backup, json)?,
         ("library", "verify") => verify_library(db, library, json)?,
+        ("library", "entity") => {
+            let leaf = cli.chosen(matches, command)
+            list_entities(db, library, enabled(matches, leaf, "json"))?
+        },
         ("library", "history") => history_list(db, library, json)?,
         ("library", "undo") => undo(db, library, value(matches, command, "history-id"),
             enabled(matches, command, "dry-run"), no_backup, json)?,
@@ -362,6 +370,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
                 matches.spec.command_name(group) == "session" &&
                     matches.spec.command_name(cli.chosen(matches, group)).is_empty()
             } => cli_command_kit.parse(app, ["session", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "entity" &&
+                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
+            } => cli_command_kit.parse(app, ["library", "entity", "--help"].to_vec(), mode, help),
             other => move other,
         }
         match move routed {
@@ -369,7 +383,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
                 let result = run_live(matches, mode)?
-                cli_command_kit.success("$result\n")
+                cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
             },
         }
     } catch {

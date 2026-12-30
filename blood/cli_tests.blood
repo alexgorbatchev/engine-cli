@@ -1,5 +1,38 @@
 namespace engine_cli
 
+test "entity listing preserves saved lineage and rejects missing or foreign registration" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-references")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let db = engine_library.create(temp.join("m.db")?)?
+        assert try { list_entities(db, root, true)?; false }
+            catch { OperationError { message } => message.contains("not registered"), error => fail error }
+        let uuid = database_identity(db)?
+        let registry = temp.join(".engine-cli/identity.json")?
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli")?, 0o700)?
+        std.sys.write_text(registry, "{\"version\":1,\"id\":\"test\",\"engine_uuid\":\"$uuid\",\"playlists\":{\"1\":\"late-set\"}}")?
+        assert list_entities(db, root, false)?.is_empty()
+        assert list_entities(db, root, true)? == "[]"
+        let track = engine_library.insert_track(db, "../Audio/test.wav", "test.wav", .None)?
+        let playlist = engine_library.create_playlist(db, "Late Set", 0)?
+        let rows = std.json.decode<Vec<StableEntity>>(list_entities(db, root, true)?)?
+        assert rows.len() == 2
+        assert rows[0].kind == "track" && rows[0].id == track
+        assert rows[1].kind == "playlist" && rows[1].id == playlist && rows[1].entity_id == "late-set"
+        assert rows[1].ref == "eng:test:playlist:bGF0ZS1zZXQ"
+        assert reference_id(reference_index(db, root, "track")?, rows[0].ref)? == track
+        assert playlist_selector(db, root, rows[1].ref)? == playlist
+        engine_library.transaction(db, "DROP TRIGGER trigger_after_update_Track_fix_origin;
+            UPDATE Track SET originTrackId=NULL WHERE id=$track;")?
+        assert try { list_entities(db, root, true)?; false }
+            catch { OperationError { message } => message == "track $track has no origin identity", error => fail error }
+        std.sys.write_text(registry, "{\"version\":1,\"id\":\"test\",\"engine_uuid\":\"foreign\",\"playlists\":{}}")?
+        assert try { list_entities(db, root, true)?; false }
+            catch { OperationError { message } => message.contains("different Engine library"), error => fail error }
+    }
+}
+
 priv layer DesktopProbe.Closed: DesktopProbe {
     fn status() -> DesktopStatus {
         DesktopStatus { status: "ok", running: .Some(false), pids: [], error: .None }

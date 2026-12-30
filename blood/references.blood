@@ -11,41 +11,89 @@ priv struct RegisteredLibrary {
 @derive(std.Json)
 priv struct RefCandidate { id: i64, origin_id: Option<i64>, origin_uuid: Option<str> }
 
+@derive(std.Json)
+priv struct StableEntity { kind: str, id: i64, ref: str, entity_id: str }
+
+priv fn read_registration(library: str) -> Option<RegisteredLibrary>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let base = std.path.join(library, ".engine-cli")
+    let path = std.path.join(base, "identity.json")
+    if !real_directory(base, false)? { return .None }
+    let .Some(stat) = stat_if_present(path)? else { return .None }
+    if stat.kind != .File {
+        fail OperationError { message: "Expected a regular library identity file." }
+    }
+    .Some(std.json.decode<RegisteredLibrary>(std.sys.Fs.read_text(path)?)?)
+}
+
+priv fn reference_candidates(db: engine_library.Database, kind: str) -> Vec<RefCandidate>
+    needs { std.sys.Process } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let projection = if kind == "playlist" { "SELECT id,NULL AS origin_id,NULL AS origin_uuid FROM Playlist" }
+        else { "SELECT id,originTrackId AS origin_id,originDatabaseUuid AS origin_uuid FROM Track" }
+    std.json.decode<Vec<RefCandidate>>(engine_library.query_json(db, "$projection ORDER BY id;")?)?
+}
+
+priv fn stable_entity(registry: RegisteredLibrary, kind: str, row: RefCandidate) -> Option<StableEntity> {
+    let id = row.id
+    let key = if kind == "playlist" {
+        let mapped = registry.playlists.get_cloned("$id") ?? ""
+        if mapped.is_empty() { reference_key("${registry.id}\0playlist", id) } else { mapped }
+    } else {
+        let uuid = row.origin_uuid.clone().unwrap_or("")
+        let native_id = row.origin_id.unwrap_or(0)
+        if uuid.is_empty() || native_id <= 0 { return .None }
+        reference_key(uuid, native_id)
+    }
+    let encoded = std.enc.base64_str(std.bytes.of_str(key)[..], .UrlNoPad)
+    .Some(StableEntity { kind: kind.clone(), id, ref: "eng:${registry.id}:$kind:$encoded", entity_id: move key })
+}
+
 priv fn reference_index(db: engine_library.Database, library: str, kind: str) -> Map<str, i64>
     needs { std.sys.Process, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
-    let base = std.path.join(library, ".engine-cli")
-    let path = std.path.join(base, "identity.json")
-    if !real_directory(base, false)? || !std.sys.Fs.exists(path)? {
+    let .Some(registry) = read_registration(library)? else {
         fail OperationError { message: "This library is not registered. Select a numeric ID or register it with the released CLI." }
     }
-    if std.sys.Fs.lstat(path)?.kind != .File {
-        fail OperationError { message: "Expected a regular library identity file." }
-    }
-    let registry = std.json.decode<RegisteredLibrary>(std.sys.Fs.read_text(path)?)?
     if registry.version != 1 || registry.id.is_empty() || registry.engine_uuid != database_identity(db)? {
         fail OperationError { message: "The library registration is invalid or belongs to another library." }
     }
-    let projection = if kind == "playlist" { "SELECT id,NULL AS origin_id,NULL AS origin_uuid FROM Playlist" }
-        else { "SELECT id,originTrackId AS origin_id,originDatabaseUuid AS origin_uuid FROM Track" }
     let result = Map<str, i64>.new()
-    for row in std.json.decode<Vec<RefCandidate>>(engine_library.query_json(db, "$projection;")?)? {
-        let id = row.id
-        let key = if kind == "playlist" {
-            let mapped = registry.playlists.get_cloned("$id") ?? ""
-            if mapped.is_empty() { reference_key("${registry.id}\0playlist", id) } else { mapped }
-        } else {
-            let uuid = row.origin_uuid.clone().unwrap_or("")
-            let native_id = row.origin_id.unwrap_or(0)
-            if uuid.is_empty() || native_id <= 0 { continue }
-            reference_key(uuid, native_id)
-        }
-        let encoded = std.enc.base64_str(std.bytes.of_str(key)[..], .UrlNoPad)
-        let reference = "eng:${registry.id}:$kind:$encoded"
-        let match_id = if result.contains(reference) { 0 } else { id }
-        result.insert(reference, match_id)
+    for row in reference_candidates(db, kind)? {
+        let .Some(entity) = stable_entity(registry, kind, row) else { continue }
+        let match_id = if result.contains(entity.ref) { 0 } else { entity.id }
+        result.insert(entity.ref.clone(), match_id)
     }
     move result
+}
+
+priv fn list_entities(db: engine_library.Database, library: str, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let .Some(registry) = read_registration(library)? else {
+        fail OperationError { message: "library is not registered; run library register with the released CLI" }
+    }
+    if registry.version != 1 || registry.id.is_empty() || registry.engine_uuid.is_empty() {
+        fail OperationError { message: "unsupported or damaged library identity" }
+    }
+    if registry.engine_uuid != database_identity(db)? {
+        fail OperationError { message: "identity belongs to a different Engine library" }
+    }
+    let entities = Vec<StableEntity>.new()
+    for kind in ["track", "playlist"] {
+        for row in reference_candidates(db, kind)? {
+            let id = row.id
+            let .Some(entity) = stable_entity(registry, kind, row) else {
+                fail OperationError { message: "track $id has no origin identity" }
+            }
+            entities.push(move entity)
+        }
+    }
+    if json { return std.json.encode(entities) }
+    let lines = Vec<str>.new()
+    for entity in entities {
+        lines.push("kind: ${entity.kind} id: ${entity.id} ref: ${entity.ref}")
+    }
+    std.text.join(lines, "\n")
 }
 
 priv fn reference_key(uuid: str, id: i64) -> str {
