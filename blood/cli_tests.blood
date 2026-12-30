@@ -1663,3 +1663,68 @@ test "custom-tag taxonomy writes preserve checked revisions and undo exact edits
         assert tag_revision(read_tag_state(root)?) == initial
     }
 }
+
+test "custom-tag assignment review binds track order and undo preserves unrelated origins" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tag-assignments")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let main = temp.join("Database2/m.db")?
+        let db = engine_library.create(main)?
+        let first = engine_library.insert_track(db, "first.wav", "first.wav", .None)?
+        let second = engine_library.insert_track(db, "second.wav", "second.wav", .None)?
+        engine_library.transaction(db, "
+            UPDATE Track SET originDatabaseUuid='grid-collection',originTrackId=1 WHERE id=$first;
+            UPDATE Track SET originDatabaseUuid='grid-collection',originTrackId=2 WHERE id=$second;
+        ")?
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli")?, 0o700)?
+        let path = tag_store_path(root)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("")[..])?
+        let store = engine_library.open_database(path, true, sqlite_program())?
+        engine_library.transaction(store, "$TAG_SCHEMA
+            INSERT INTO Category VALUES ('mood','Mood','mood'), ('time','Time & Place','time & place');
+            INSERT INTO Value VALUES ('deep','mood','Deep','deep'), ('warm','mood','Warm','warm'), ('late','time','Late Night','late night');
+            INSERT INTO Assignment VALUES ('grid-collection',1,'deep'),('grid-collection',1,'warm'),
+                ('grid-collection',2,'deep'),('foreign',20,'deep'),('foreign',20,'late');
+        ")?
+        let main_bytes = std.sys.Fs.read(main)?
+        let initial = read_tag_store(root)?
+        let revision = tag_revision(initial.state)
+        let before = std.sys.Fs.read(path)?
+        let request = TagAssignmentRequest { selectors: ["$second", "first.wav", "$second"].to_vec(),
+            revision: revision.clone(), change: .Batch { add: ["late"].to_vec(), remove: ["warm"].to_vec(), token: "" } }
+        let preview = std.json.decode<TagBatchReview>(preview_tag_assignments(root, request, true)?)?
+        assert preview.track_ids == [second, first].to_vec()
+        assert preview.changed_tracks == 2 && preview.added_assignments == 2 && preview.removed_assignments == 1
+        assert std.sys.Fs.read(path)? == before
+        assert !std.sys.Fs.exists(temp.join(".engine-cli/blood-history")?)?
+        let checked = TagAssignmentChange.Batch { add: ["late"].to_vec(), remove: ["warm"].to_vec(),
+            token: preview.plan_token.clone() }
+        let reordered = TagAssignmentRequest { selectors: ["$first", "$second"].to_vec(),
+            revision: revision.clone(), change: checked.clone() }
+        assert try { let _ = edit_tag_assignments(root, reordered, true, true)?; false }
+            catch { OperationError { message } => message.starts_with("tag_plan_stale"), _ => ? }
+
+        let reviewed = TagAssignmentRequest { selectors: request.selectors.clone(),
+            revision: move revision, change: move checked }
+        let applied = edit_tag_assignments(root, reviewed, false, false)?
+        let id = applied.split("\nUndo ID: ")[1].clone()
+        let saved = read_tag_store(root)?
+        assert saved.state.assignments[0].origin_uuid == "foreign"
+        assert saved.state.assignments[1].value_id == "late"
+        assert saved.state.categories[1].values[0].track_count == 3
+        assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$id/.engine-cli/tags.db")?)?
+
+        let clear = TagAssignmentRequest { selectors: ["$first"].to_vec(),
+            revision: tag_revision(saved.state), change: .Replace { values: Vec<str>.new() } }
+        let cleared = edit_tag_assignments(root, clear, true, false)?
+        let second_id = cleared.split("\nUndo ID: ")[1].clone()
+        assert inspect_custom_tags(root, "$first", true)?.contains("\"values\":[]")
+        assert undo(db, root, id, true, true, true)?.contains("\"can_undo\":false")
+        let _ = undo(db, root, second_id, false, true, true)?
+        let _ = undo(db, root, id, false, true, true)?
+        assert tag_stores_equal(read_tag_store(root)?, initial)
+        assert std.sys.Fs.read(main)? == main_bytes
+    }
+}

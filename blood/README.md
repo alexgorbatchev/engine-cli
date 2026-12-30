@@ -50,6 +50,8 @@ just build
 | `track custom-tags list` | Reads the same taxonomy and revision with saved assignments in local track order. |
 | `track custom-tags inspect ID\|REF\|PATH` | Reads a track's assigned values and the current taxonomy revision. |
 | `track custom-tags batch-inspect --tracks SELECTORS` | Reads per-value counts across up to 500 track selectors. Repeat `--tracks` or separate selectors with commas. Quote CSV fields containing commas. |
+| `track custom-tags update ID\|REF\|PATH --values VALUES --revision HASH` | Replaces all values on one track using the revision from inspection. Use `--values=` to clear them. |
+| `track custom-tags batch-update --tracks SELECTORS --add VALUES --remove VALUES --revision HASH` | Add `--dry-run` to review the counts and plan token. Repeat with `--plan-token` in place of `--dry-run` to apply. Use explicit empty lists for any action you want to omit. Both assignment commands take a backup by default and report an undo ID when they change assignments. |
 | `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. Returns the Go-compatible revision when stored beat data exists. |
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
@@ -153,7 +155,7 @@ A changed apply creates a safety snapshot by default and returns a Blood undo ID
 
 The default parent for `library backup` is `<lib-dir>/.engine-cli/backups`. It creates a `backup_*` snapshot containing `Database2`, `Root` and `Artwork` sections as applicable. SQLite online backup includes committed WAL data. Each database is captured independently. Only the standard Engine files and the flat artwork cache are covered. Keep the released CLI and other collection writers closed during backup and restore. They use different locks.
 
-`library restore` requires a distinct snapshot and an explicit existing target with `Database2/m.db`. It overwrites files recorded in the snapshot and keeps other target files. Go v2.12.2 snapshots are accepted only when the Go companion section is absent or its supported manifest explicitly records all companion stores absent. Blood refuses backup and restore against live Go companion databases and refuses unsupported snapshot layouts, symbolic-link destinations and aliased restore files. Use the released Go CLI to edit tags, manage imports, intake and watched-folder state, and for its cross-process restore undo.
+`library restore` requires a distinct snapshot and an explicit existing target with `Database2/m.db`. It overwrites files recorded in the snapshot and keeps other target files. Go v2.12.2 snapshots are accepted only when the Go companion section is absent or its supported manifest explicitly records all companion stores absent. Blood refuses backup and restore against live Go companion databases and refuses unsupported snapshot layouts, symbolic-link destinations and aliased restore files. Use the released Go CLI for custom-tag deletion and reconciliation, imports, intake and watched-folder state, and cross-process restore undo.
 
 Dry-run reads and checks the proposed inputs and destinations without taking the write lock, writing a receipt, creating a safety backup or replacing collection files. SQLite may use WAL sidecars when opening a database read-only. Apply revalidates under the same per-library lock as other Blood writes and requires Desktop to be closed. The result reports standard files restored. An operation ID identifies the restore receipt and does not enable automatic undo. The default pre-restore safety snapshot includes standard files and artwork. `--no-backup` skips that snapshot and retains the restore receipt and the standalone library's staging behavior.
 
@@ -173,7 +175,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
-| `tag` | `category create`, `category delete`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |
+| `tag` | `category delete`, `reconcile`, `value delete` |
 | `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update`, `inspect` |
-| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `candidates`, `color reconcile`, `color update`, `custom-tags batch-update`, `custom-tags update`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |
+| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |

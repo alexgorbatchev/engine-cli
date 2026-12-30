@@ -1,0 +1,260 @@
+namespace engine_cli
+
+priv struct TagAssignmentRequest {
+    selectors: Vec<str>
+    revision: str
+    change: TagAssignmentChange
+}
+
+priv enum TagAssignmentChange {
+    Replace { values: Vec<str> },
+    Batch { add: Vec<str>, remove: Vec<str>, token: str },
+}
+
+@derive(std.Json)
+priv struct TagAssignmentHistory { batch: bool, track_ids: Vec<i64> }
+
+@derive(std.Json)
+priv struct TagBatchReview {
+    revision: str
+    track_ids: Vec<i64>
+    add: Vec<str>
+    remove: Vec<str>
+    plan_token: str
+    changed_tracks: u64
+    added_assignments: u64
+    removed_assignments: u64
+    applied: bool
+}
+
+priv fn tag_action_values(flags: Vec<str>, flag: str) -> Vec<str> fails { OperationError } {
+    let values = Vec<str>.new()
+    for raw in flags {
+        if !raw.is_empty() { read_tag_selector_record(raw, mut values, flag)? }
+    }
+    values.sort_by(|a, b| std.text.cmp(a, b))
+    let seen = Set<str>.new()
+    for value in values {
+        if !seen.insert(value.clone()) {
+            let detail = if flag == "values" { "A custom-tag value may be assigned only once." }
+                else { "Each custom-tag action may name a value only once." }
+            fail OperationError { message: "tag_value_duplicate: $detail" }
+        }
+    }
+    move values
+}
+
+priv fn require_known_tag_values(store: TagStore, values: Vec<str>) fails { OperationError } {
+    let known = Set<str>.new()
+    for row in store.names {
+        if row.kind == 1 { known.insert(row.id.clone()) }
+    }
+    for id in values {
+        if !known.contains(id) {
+            fail OperationError { message: "tag_not_found: A selected custom-tag value no longer exists in this library." }
+        }
+    }
+}
+
+priv fn sort_tag_assignments(mut rows: Vec<TagAssignment>) {
+    rows.sort_by(|a, b| {
+        if a.origin_uuid != b.origin_uuid { return std.text.cmp(a.origin_uuid, b.origin_uuid) }
+        if a.origin_track_id != b.origin_track_id { return a.origin_track_id.cmp(b.origin_track_id) }
+        std.text.cmp(a.value_id, b.value_id)
+    })
+}
+
+priv fn replace_tag_assignments(store: TagStore, track: ColorTrackOrigin, values: Vec<str>) -> TagStore {
+    if !store.present { return store.clone() }
+    let rows = Vec<TagAssignment>.new()
+    for row in store.state.assignments {
+        if row.origin_uuid != track.origin_uuid || row.origin_track_id != track.origin_track_id { rows.push(row.clone()) }
+    }
+    for value in values {
+        rows.push(TagAssignment { origin_uuid: track.origin_uuid.clone(), origin_track_id: track.origin_track_id,
+            value_id: value.clone() })
+    }
+    sort_tag_assignments(mut rows)
+    build_tag_store(store.names.clone(), move rows)
+}
+
+priv fn plan_tag_batch(store: TagStore, tracks: Vec<ColorTrackOrigin>, revision: str, add: Vec<str>, remove: Vec<str>)
+    -> (TagBatchReview, Vec<TagAssignment>) fails { OperationError } {
+    if tag_revision(store.state) != revision { fail tag_stale() }
+    require_known_tag_values(store, add)?
+    require_known_tag_values(store, remove)?
+    let removals = Set<str>.new()
+    for id in remove { removals.insert(id.clone()) }
+    for id in add {
+        if removals.contains(id) {
+            fail OperationError { message: "tag_actions_overlap: A value cannot be added and removed in the same change." }
+        }
+    }
+
+    let selected = Set<str>.new()
+    let track_ids = Vec<i64>.new()
+    let identities = Vec<str>.new()
+    for track in tracks {
+        track_ids.push(track.id)
+        selected.insert(tag_origin_key(track.origin_track_id, track.origin_uuid))
+        identities.push("{\"id\":${track.id},\"origin\":{\"UUID\":${std.json.encode(track.origin_uuid)},\"ID\":${track.origin_track_id}}}")
+    }
+    let rows = Vec<TagAssignment>.new()
+    let assigned = Map<str, Set<str>>.new()
+    let changed = Set<str>.new()
+    let removed_assignments = 0u64
+    for row in store.state.assignments {
+        let key = tag_origin_key(row.origin_track_id, row.origin_uuid)
+        if selected.contains(key) {
+            if removals.contains(row.value_id) {
+                removed_assignments += 1
+                changed.insert(move key)
+                continue
+            }
+            let ids = assigned.remove(key).unwrap_or(Set<str>.new())
+            ids.insert(row.value_id.clone())
+            assigned.insert(move key, move ids)
+        }
+        rows.push(row.clone())
+    }
+    let added_assignments = 0u64
+    for track in tracks {
+        let key = tag_origin_key(track.origin_track_id, track.origin_uuid)
+        if !selected.remove(key) { continue }
+        let ids = assigned.remove(key).unwrap_or(Set<str>.new())
+        for id in add {
+            if ids.contains(id) { continue }
+            rows.push(TagAssignment { origin_uuid: track.origin_uuid.clone(), origin_track_id: track.origin_track_id, value_id: id.clone() })
+            added_assignments += 1
+            changed.insert(key.clone())
+        }
+    }
+    let changed_tracks = 0u64
+    for track in tracks {
+        if changed.contains(tag_origin_key(track.origin_track_id, track.origin_uuid)) { changed_tracks += 1 }
+    }
+    // These names and their order are part of the released review-token format.
+    let input = escape_go_json("{\"Revision\":${std.json.encode(revision)},\"Tracks\":[${std.text.join(identities, ",")}],\"Add\":${std.json.encode(add)},\"Remove\":${std.json.encode(remove)}}")
+    let plan_token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(input)[..]))
+    sort_tag_assignments(mut rows)
+    (TagBatchReview { revision: revision.clone(), track_ids: move track_ids, add: add.clone(), remove: remove.clone(),
+        plan_token: move plan_token, changed_tracks, added_assignments, removed_assignments, applied: false }, move rows)
+}
+
+priv fn tag_plan_stale() -> OperationError {
+    OperationError { message: "tag_plan_stale: Review the selected tracks and custom-tag changes before applying them." }
+}
+
+priv fn tag_assignment_change(rows: Vec<TagAssignment>) -> str {
+    let encoded = engine_library.sql_text(std.json.encode(rows))
+    "CREATE TEMP TABLE blood_tag_target (uuid TEXT, track INTEGER, val TEXT, PRIMARY KEY(uuid,track,val)) WITHOUT ROWID;
+     INSERT INTO temp.blood_tag_target SELECT json_extract(value,'$.origin_uuid'),json_extract(value,'$.origin_track_id'),
+        json_extract(value,'$.value_id') FROM json_each($encoded);
+     DELETE FROM Assignment WHERE NOT EXISTS (SELECT 1 FROM temp.blood_tag_target t
+        WHERE t.uuid=Assignment.originUUID AND t.track=Assignment.originTrackId AND t.val=Assignment.valueId);
+     INSERT INTO Assignment (originUUID,originTrackId,valueId) SELECT uuid,track,val FROM temp.blood_tag_target t
+        WHERE NOT EXISTS (SELECT 1 FROM Assignment a WHERE a.originUUID=t.uuid AND a.originTrackId=t.track AND a.valueId=t.val);"
+}
+
+priv fn render_tag_inspection(result: TagInspection, json: bool, undo_id: str = "") -> str {
+    if json { return tag_result_json(std.json.encode(result), undo_id) }
+    "Track: ${result.track_id}\nCustom values: ${std.text.join(result.values, ", ")}\nRevision: ${result.revision}${undo_hint(undo_id)}"
+}
+
+priv fn tag_result_json(raw: str, undo_id: str) -> str {
+    let encoded = escape_go_json(raw)
+    if undo_id.is_empty() { return encoded }
+    "${encoded[0..encoded.len - 1]},\"undo_id\":${std.json.encode(undo_id)}}"
+}
+
+priv fn render_tag_batch(result: TagBatchReview, json: bool, undo_id: str = "") -> str {
+    if json { return tag_result_json(std.json.encode(result), undo_id) }
+    let ids = Vec<str>.new()
+    for id in result.track_ids { ids.push("$id") }
+    "Selected tracks: [${std.text.join(ids, " ")}]
+Add values: ${std.text.join(result.add, ", ")}
+Remove values: ${std.text.join(result.remove, ", ")}
+Changed tracks: ${result.changed_tracks}
+Added assignments: ${result.added_assignments}
+Removed assignments: ${result.removed_assignments}
+Applied: ${result.applied}
+Revision: ${result.revision}
+Plan token: ${result.plan_token}${undo_hint(undo_id)}"
+}
+
+priv fn preview_tag_assignments(library: str, request: TagAssignmentRequest, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let .Batch { add, remove, .. } = request.change else { fail tag_plan_stale() }
+    let tracks = select_tag_tracks(library, request.selectors)?
+    let (review, _) = plan_tag_batch(read_tag_store(library)?, tracks, request.revision, add, remove)?
+    render_tag_batch(review, json)
+}
+
+priv fn edit_tag_assignments(library: str, request: TagAssignmentRequest, no_backup: bool, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    require_repair_clear(library)?
+    let tracks = select_tag_tracks(library, request.selectors)?
+    let before = read_tag_store(library)?
+    if tag_revision(before.state) != request.revision { fail tag_stale() }
+    let review: Option<TagBatchReview> = .None
+    let inspection: Option<TagInspection> = .None
+    let after = match request.change {
+        .Replace { values } => {
+            require_known_tag_values(before, values)?
+            let .Some(track) = tracks.get_cloned(0) else { fail tag_plan_stale() }
+            let next = replace_tag_assignments(before, track, values)
+            inspection = .Some(TagInspection { track_id: track.id, revision: tag_revision(next.state), values: values.clone() })
+            next
+        },
+        .Batch { add, remove, token } => {
+            let (result, rows) = plan_tag_batch(before, tracks, request.revision, add, remove)?
+            if result.plan_token != token { fail tag_plan_stale() }
+            if result.changed_tracks == 0 {
+                fail OperationError { message: "tag_no_changes: The selected tracks already have the reviewed custom-tag assignments." }
+            }
+            let next = build_tag_store(before.names.clone(), move rows)
+            result.applied = true
+            result.revision = tag_revision(next.state)
+            review = .Some(move result)
+            next
+        },
+    }
+
+    require_desktop_closed(DesktopProbe.status())?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let publisher = storage(library, "history", true)?.unwrap_or("")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let child = hold_publication_lock(publisher, signals, false)?
+    defer std.sys.IoChild.abort(move child)
+    require_repair_clear(library)?
+    let db = open_collection(library, false)?
+    let uuid = database_identity(db)?
+    let identities = std.json.encode(tracks)
+    if !tag_stores_equal(read_tag_store(library)?, before) { fail tag_stale() }
+    if std.json.encode(select_tag_tracks(library, request.selectors)?) != identities { fail tag_plan_stale() }
+    let undo_id = ""
+    if !tag_stores_equal(before, after) {
+        undo_id = edit_id()?
+        if !no_backup { snapshot_edit(db, library, undo_id, false, before.present)? }
+        require_desktop_closed(DesktopProbe.status())?
+        if database_identity(db)? != uuid || !tag_stores_equal(read_tag_store(library)?, before) { fail tag_stale() }
+        if std.json.encode(select_tag_tracks(library, request.selectors)?) != identities { fail tag_plan_stale() }
+        check_publication_signal(signals)?
+        let track_ids = Vec<i64>.new()
+        for track in tracks { track_ids.push(track.id) }
+        let receipt = TagReceipt { history_id: undo_id.clone(), library_uuid: move uuid,
+            created_at: std.time.format_rfc3339(std.sys.Clock.wall()), before: move before, after: move after,
+            previous: .None, replacement: .None,
+            assignment: .Some(TagAssignmentHistory { batch: review.is_some(), track_ids: move track_ids }) }
+        record_tag_write(library, history, receipt, false)?
+    }
+    release_publication_lock(mut child)?
+    if inspection is .Some(result) { return render_tag_inspection(result, json, undo_id) }
+    let .Some(result) = review else { fail tag_plan_stale() }
+    render_tag_batch(result, json, undo_id)
+}

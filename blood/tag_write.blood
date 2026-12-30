@@ -8,7 +8,8 @@ priv struct TagReceipt {
     before: TagStore
     after: TagStore
     previous: Option<TagName>
-    replacement: TagName
+    replacement: Option<TagName>
+    assignment: Option<TagAssignmentHistory> = .None
 }
 
 @derive(std.Json)
@@ -77,8 +78,12 @@ priv fn replace_tag_name(store: TagStore, next: TagName) -> TagStore {
     }
     names.push(next.clone())
     names.sort_by(|a, b| if a.kind == b.kind { std.text.cmp(a.id, b.id) } else { a.kind.cmp(b.kind) })
+    build_tag_store(move names, store.state.assignments.clone())
+}
+
+priv fn build_tag_store(move names: Vec<TagName>, move assignments: Vec<TagAssignment>) -> TagStore {
     let counts = Map<str, u64>.new()
-    for assignment in store.state.assignments {
+    for assignment in assignments {
         counts.insert(assignment.value_id.clone(), counts.get_cloned(assignment.value_id).unwrap_or(0) + 1)
     }
     let values = Map<str, Vec<TagValue>>.new()
@@ -96,7 +101,7 @@ priv fn replace_tag_name(store: TagStore, next: TagName) -> TagStore {
             values: values.remove(row.id).unwrap_or(Vec<TagValue>.new()) })
     }
     TagStore { present: true, names: move names, state: TagState { categories: move categories,
-        assignments: store.state.assignments.clone() } }
+        assignments: move assignments } }
 }
 
 priv const TAG_SCHEMA: str = "CREATE TABLE Metadata (id INTEGER NOT NULL PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
@@ -153,16 +158,19 @@ priv fn write_tag_change(library: str, receipt: TagReceipt, reversing: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let path = tag_store_path(library)
-    let sql = tag_row_change(receipt.previous, receipt.replacement, reversing)
     if receipt.before.present {
         let before = if reversing { receipt.after.clone() } else { receipt.before.clone() }
         let after = if reversing { receipt.before.clone() } else { receipt.after.clone() }
+        let sql = if receipt.replacement is .Some(name) { tag_row_change(receipt.previous, name, reversing) }
+            else { tag_assignment_change(after.state.assignments) }
         let db = engine_library.open_database(path, true, sqlite_program())?
         // Triggers could mutate unrelated data beyond the tag revision.
         let check = "INSERT INTO temp.blood_tag_check VALUES (NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger'));"
         engine_library.transaction(db, "$TAG_CHECK $check ${tag_guard(before)} $sql ${tag_guard(after)}")?
         return
     }
+    let .Some(replacement) = receipt.replacement else { fail tag_recovery(receipt.history_id) }
+    let sql = tag_row_change(receipt.previous, replacement, reversing)
     require_tag_sidecars_absent(path)?
     let directory = std.path.join(library, ".engine-cli")
     if reversing {
@@ -234,8 +242,11 @@ priv fn read_tag_receipt(path: str, id: str) -> TagReceipt
     validate_history_id(id)?
     if std.sys.Fs.lstat(path)?.kind != .File { fail tag_recovery(id) }
     let receipt = std.json.decode<TagReceipt>(std.sys.Fs.read_text(path)?)?
+    let expected = if receipt.replacement is .Some(name) { replace_tag_name(receipt.before, name) }
+        else { build_tag_store(receipt.before.names.clone(), receipt.after.state.assignments.clone()) }
     if receipt.history_id != id || receipt.library_uuid.is_empty() || !receipt.after.present ||
-        !tag_stores_equal(receipt.after, replace_tag_name(receipt.before, receipt.replacement)) {
+        (receipt.replacement.is_none() && (!receipt.before.present || receipt.previous.is_some() || receipt.assignment.is_none())) ||
+        !tag_stores_equal(receipt.after, expected) {
         fail tag_recovery(id)
     }
     receipt
@@ -269,11 +280,7 @@ priv fn record_tag_write(library: str, history: str, edit: TagReceipt, reversing
 }
 
 priv fn render_tag_mutation(result: TagMutation, json: bool, undo_id: str = "") -> str {
-    if json {
-        let encoded = escape_go_json(std.json.encode(result))
-        if undo_id.is_empty() { return encoded }
-        return "${encoded[0..encoded.len - 1]},\"undo_id\":${std.json.encode(undo_id)}}"
-    }
+    if json { return tag_result_json(std.json.encode(result), undo_id) }
     "Custom tag: ${result.id}\nChanged: ${result.changed}\nRevision: ${result.revision}${undo_hint(undo_id)}"
 }
 
@@ -314,7 +321,7 @@ priv fn edit_tag_name(library: str, request: TagNameEdit, no_backup: bool, json:
     let tag_id = replacement.id.clone()
     let edit = TagReceipt { history_id: history_id.clone(), library_uuid: move uuid,
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()), before: move before, after: move after,
-        previous: move previous, replacement: move replacement }
+        previous: move previous, replacement: .Some(move replacement) }
     record_tag_write(library, history, edit, false)?
     release_publication_lock(mut child)?
     render_tag_mutation(TagMutation { id: move tag_id, changed, revision: move next_revision }, json, history_id)

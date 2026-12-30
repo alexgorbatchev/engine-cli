@@ -492,11 +492,18 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
                 if tag_status(history, id, false)? == "rolled back\n" { continue }
                 let edit = read_tag_receipt(std.path.join(history, file), id)?
                 let state = tag_receipt_state(db, library, history, edit)?
-                let subject = if edit.replacement.kind == 0 { "category" } else { "value" }
-                let action = if edit.previous.is_none() { "create" } else { "update" }
-                let name = edit.replacement.id
-                rows.push("{\"id\":\"$id\",\"operation\":\"tag.$subject.$action\",\"entity_id\":${std.json.encode(name)},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$id tag.$subject.$action $name $state")
+                let created = std.json.encode(edit.created_at)
+                if edit.replacement is .Some(tag) {
+                    let subject = if tag.kind == 0 { "category" } else { "value" }
+                    let action = if edit.previous.is_none() { "create" } else { "update" }
+                    rows.push("{\"id\":\"$id\",\"operation\":\"tag.$subject.$action\",\"entity_id\":${std.json.encode(tag.id)},\"status\":\"$state\",\"created_at\":$created}")
+                    lines.push("$id tag.$subject.$action ${tag.id} $state")
+                } else if edit.assignment is .Some(assignment) {
+                    let action = if assignment.batch { "batch-update" } else { "update" }
+                    let tracks = std.json.encode(assignment.track_ids)
+                    rows.push("{\"id\":\"$id\",\"operation\":\"track.custom-tags.$action\",\"track_ids\":$tracks,\"status\":\"$state\",\"created_at\":$created}")
+                    lines.push("$id track.custom-tags.$action $tracks $state")
+                }
                 continue
             }
             if file.ends_with(".batch.json") {

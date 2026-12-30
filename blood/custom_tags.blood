@@ -245,8 +245,7 @@ priv fn inspect_custom_tags(library: str, selector: str, json: bool) -> str
             values.push(entry.value_id.clone())
         }
     }
-    if json { return escape_go_json(std.json.encode(TagInspection { track_id: track.id, revision: move revision, values: move values })) }
-    "Track: ${track.id}\nCustom values: ${std.text.join(values, ", ")}\nRevision: $revision"
+    render_tag_inspection(TagInspection { track_id: track.id, revision: move revision, values: move values }, json)
 }
 
 priv fn batch_inspect_custom_tags(library: str, selectors: Vec<str>, json: bool) -> str
@@ -300,16 +299,17 @@ priv fn tag_batch_selectors(flags: Vec<str>) -> Vec<str> fails { OperationError 
     move selectors
 }
 
-priv fn tag_selector_csv_error() -> OperationError {
-    OperationError { message: "Invalid CSV for --tracks. Quote exact paths that contain a comma." }
+priv fn tag_selector_csv_error(flag: str) -> OperationError {
+    let hint = if flag == "tracks" { " Quote exact paths that contain a comma." } else { "" }
+    OperationError { message: "Invalid CSV for --$flag.$hint" }
 }
 
-priv fn read_tag_selector_record(raw: str, mut selectors: Vec<str>) fails { OperationError } {
+priv fn read_tag_selector_record(raw: str, mut selectors: Vec<str>, flag: str = "tracks") fails { OperationError } {
     let text = std.text.replace(raw, "\r\n", "\n")
     let bytes = std.bytes.of_str(text)
     let cursor = 0u64
     while cursor < bytes.len() && bytes[cursor] == 10 { cursor += 1 }
-    if cursor == bytes.len() { fail tag_selector_csv_error() }
+    if cursor == bytes.len() { fail tag_selector_csv_error(flag) }
     // A repeated string-slice flag contributes the first CSV record. Quoted
     // fields may contain commas, newlines and escaped double quotes.
     loop {
@@ -318,10 +318,10 @@ priv fn read_tag_selector_record(raw: str, mut selectors: Vec<str>) fails { Oper
             cursor += 1
             let value = std.text.Builder.new()
             loop {
-                if cursor >= bytes.len() { fail tag_selector_csv_error() }
+                if cursor >= bytes.len() { fail tag_selector_csv_error(flag) }
                 let next = std.bytes.find_byte(bytes[..], cursor, bytes.len(), 34)
                 value.push_str_range(text, cursor, next - cursor)
-                if next == bytes.len() { fail tag_selector_csv_error() }
+                if next == bytes.len() { fail tag_selector_csv_error(flag) }
                 cursor = next + 1
                 if cursor == bytes.len() || bytes[cursor] != 34 { break }
                 value.push_byte(34)
@@ -330,15 +330,15 @@ priv fn read_tag_selector_record(raw: str, mut selectors: Vec<str>) fails { Oper
             value.finish()
         } else {
             while cursor < bytes.len() && bytes[cursor] != 10 && bytes[cursor] != 44 {
-                if bytes[cursor] == 34 { fail tag_selector_csv_error() }
+                if bytes[cursor] == 34 { fail tag_selector_csv_error(flag) }
                 cursor += 1
             }
             text[start..cursor].clone()
         }
-        if field.trim().is_empty() { fail OperationError { message: "tracks contains an empty item" } }
+        if flag == "tracks" && field.trim().is_empty() { fail OperationError { message: "tracks contains an empty item" } }
         selectors.push(move field)
         if cursor == bytes.len() || bytes[cursor] == 10 { break }
-        if bytes[cursor] != 44 { fail tag_selector_csv_error() }
+        if bytes[cursor] != 44 { fail tag_selector_csv_error(flag) }
         cursor += 1
     }
 }

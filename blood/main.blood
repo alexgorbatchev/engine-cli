@@ -99,14 +99,28 @@ priv fn commands() -> Commands {
         }
     }
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
-    let custom_tags = subcommand(mut tree, track, "custom-tags", "Inspect library-local custom values for selected tracks")
+    let custom_tags = subcommand(mut tree, track, "custom-tags", "Inspect and change library-local custom values for selected tracks")
     let _ = cli.default_sub(mut tree.spec, custom_tags, "")
     let list_tags = subcommand(mut tree, custom_tags, "list", "List library taxonomy and current track assignments in one revision")
     let inspect_tags = subcommand(mut tree, custom_tags, "inspect", "Inspect assigned custom values and current taxonomy revision")
     operands(mut tree, inspect_tags, "track", "ID|REF|PATH", .One)
     let batch_tags = subcommand(mut tree, custom_tags, "batch-inspect", "Inspect mixed custom-tag assignments on selected tracks")
     repeat_option(mut tree, batch_tags, "tracks", "Selected track IDs or selectors, in selection order (1–500)")
-    for leaf in [list_tags, inspect_tags, batch_tags] { flag(mut tree, leaf, "json", "Print structured results") }
+    let update_tags = subcommand(mut tree, custom_tags, "update", "Replace all custom values on one track; --values= clears them")
+    operands(mut tree, update_tags, "track", "ID|REF|PATH", .One)
+    repeat_option(mut tree, update_tags, "values", "Complete value ID list; repeat or use commas, explicit empty clears all")
+    let update_batch_tags = subcommand(mut tree, custom_tags, "batch-update", "Review and atomically add or remove selected custom-tag values")
+    repeat_option(mut tree, update_batch_tags, "tracks", "Selected track IDs or selectors, in selection order (1–500)")
+    repeat_option(mut tree, update_batch_tags, "add", "Value IDs to add; explicit empty preserves all other assignments")
+    repeat_option(mut tree, update_batch_tags, "remove", "Value IDs to remove; explicit empty preserves all other assignments")
+    flag(mut tree, update_batch_tags, "dry-run", "Review exact assignment impact without changing the library")
+    option(mut tree, update_batch_tags, "plan-token", "", "Exact batch review token; required without --dry-run")
+    for leaf in [update_tags, update_batch_tags] {
+        option(mut tree, leaf, "revision", "", "Current custom-tag revision from inspection or category list")
+    }
+    for leaf in [list_tags, inspect_tags, batch_tags, update_tags, update_batch_tags] {
+        flag(mut tree, leaf, "json", "Print structured results")
+    }
     let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
     let color = subcommand(mut tree, track, "color", "Inspect and edit library-local track colors")
@@ -369,7 +383,34 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     }
     if (domain == "tag" && action == "category") || (domain == "track" && action == "custom-tags") {
         let leaf = cli.chosen(matches, command)
-        let request = match matches.spec.command_name(leaf) {
+        let route = matches.spec.command_name(leaf)
+        let as_json = enabled(matches, leaf, "json")
+        if route == "update" || route == "batch-update" {
+            let selectors = if route == "update" { [value(matches, leaf, "track")].to_vec() }
+                else { tag_batch_selectors(cli.texts(matches, leaf, "tracks"))? }
+            let change = if route == "update" {
+                let flags = cli.texts(matches, leaf, "values")
+                if flags.is_empty() {
+                    fail OperationError { message: "tag_values_required: Provide the complete value list, or an empty list to clear custom tags." }
+                }
+                TagAssignmentChange.Replace { values: tag_action_values(flags, "values")? }
+            } else {
+                let add_flags = cli.texts(matches, leaf, "add")
+                let remove_flags = cli.texts(matches, leaf, "remove")
+                if add_flags.is_empty() || remove_flags.is_empty() {
+                    fail OperationError { message: "tag_values_required: Provide explicit add and remove lists; empty lists preserve assignments." }
+                }
+                TagAssignmentChange.Batch { add: tag_action_values(add_flags, "add")?,
+                    remove: tag_action_values(remove_flags, "remove")?, token: trim_tag_name(value(matches, leaf, "plan-token")) }
+            }
+            let request = TagAssignmentRequest { selectors: move selectors, change: move change,
+                revision: trim_tag_name(value(matches, leaf, "revision")) }
+            if route == "batch-update" && enabled(matches, leaf, "dry-run") {
+                return read_with_history(library, HistoryRead.TagAssignmentPreview { request: move request }, as_json)?
+            }
+            return edit_tag_assignments(library, request, no_backup, as_json)?
+        }
+        let request = match route {
             "list" => HistoryRead.TagList { collection: domain == "track" },
             "inspect" => HistoryRead.TagInspection { track: value(matches, leaf, "track") },
             "batch-inspect" => HistoryRead.TagBatch { tracks: tag_batch_selectors(cli.texts(matches, leaf, "tracks"))? },
