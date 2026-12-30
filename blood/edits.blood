@@ -418,6 +418,14 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
         }
         files.sort()
         for file in files {
+            if file.ends_with(".registration.json") {
+                let token = file[0..file.len - 18].clone()
+                let receipt = read_registration_receipt(std.path.join(history, file), token)?
+                let state = registration_receipt_state(db, library, history, receipt)?
+                rows.push("{\"id\":\"$token\",\"operation\":\"library.register\",\"status\":\"$state\",\"created_at\":${std.json.encode(receipt.created_at)}}")
+                lines.push("$token library.register $state")
+                continue
+            }
             if file.ends_with(".cue.json") {
                 let name = file[0..file.len - 9].clone()
                 let edit = read_cue_receipt(std.path.join(history, file), name)?
@@ -485,6 +493,11 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     validate_history_id(token)?
     if stat_if_present(std.path.join(history, "$token.restore-start"))? is .Some(_) {
         fail OperationError { message: "Restore receipts do not support automatic undo. Inspect the restore receipt and its safety backup." }
+    }
+    let registration = registration_receipt_path(history, token)
+    if stat_if_present(registration)? is .Some(_) {
+        let receipt = read_registration_receipt(registration, token)?
+        return undo_registration(db, library, history, receipt, dry_run, no_backup, json)?
     }
     let cue_path = std.path.join(history, "$token.cue.json")
     if std.sys.Fs.exists(cue_path)? {

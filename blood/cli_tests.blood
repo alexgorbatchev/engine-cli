@@ -49,6 +49,54 @@ priv layer DesktopProbe.Unavailable: DesktopProbe {
     fn status() -> DesktopStatus { unknown_desktop() }
 }
 
+test "library registration preserves copied playlist lineage and restores exact identity bytes on undo" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-register")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let directory = temp.join("Database2")?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let db = engine_library.create(std.path.join(directory, "m.db"))?
+        let playlist = engine_library.create_playlist(db, "Late Set", 0)?
+        provide { DesktopProbe.Running } {
+            assert try { register_library(db, root, false, true, true)?; false }
+                catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
+        }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+        let sync = storage(root, "sync", true)?.unwrap_or("")
+        std.sys.write_text(std.path.join(sync, "state.json"), "{\"Playlists\":{\"$playlist\":\"playlist:copied-lineage\"}}")?
+        let first = register_library(db, root, false, true, false)?
+        let first_token = first.split("\nUndo ID: ")[1].clone()
+        let path = identity_path(root)
+        let original = std.sys.Fs.read_text(path)?
+        let saved = std.json.decode<RegisteredLibrary>(original)?
+        assert saved.id.len == 26 && saved.engine_uuid == database_identity(db)?
+        assert saved.playlists.get_cloned("$playlist") == .Some("copied-lineage")
+        assert register_library(db, root, false, false, true)? == original
+        assert !std.sys.Fs.exists(temp.join(".engine-cli/backups")?)?
+        let preimage = "$original\n"
+        std.sys.write_text(path, preimage)?
+        let fork = register_library(db, root, true, false, false)?
+        let fork_lines = fork.split("\nUndo ID: ")
+        assert fork_lines.len() == 2
+        let fork_token = fork_lines[1].clone()
+        let forked = std.sys.Fs.read_text(path)?
+        let decoded = std.json.decode<RegisteredLibrary>(forked)?
+        assert decoded.id != saved.id && decoded.playlists == saved.playlists
+        assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$fork_token/Database2/m.db")?)?
+        assert undo(db, root, fork_token, true, true, true)?.contains("\"can_undo\":true")
+        std.sys.write_text(path, "$forked\n")?
+        assert undo(db, root, fork_token, true, true, true)?.contains("\"can_undo\":false")
+        std.sys.write_text(path, forked)?
+        assert undo(db, root, fork_token, false, true, true)?.contains("\"undone\":true")
+        assert std.sys.Fs.read_text(path)? == preimage
+        std.sys.write_text(path, original)?
+        assert undo(db, root, first_token, false, true, true)?.contains("\"undone\":true")
+        assert !std.sys.Fs.exists(path)?
+        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
+    }
+}
+
 test "desktop process parser recognizes macOS name and fails closed on missing or malformed output" {
     let state = parse_desktop_processes("    7 Engine DJ\n    2 Engine DJ\n  1 launchd\n")
     assert state.running == .Some(true)

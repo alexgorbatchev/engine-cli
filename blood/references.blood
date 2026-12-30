@@ -17,13 +17,9 @@ priv struct StableEntity { kind: str, id: i64, ref: str, entity_id: str }
 priv fn read_registration(library: str) -> Option<RegisteredLibrary>
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed } {
     let base = std.path.join(library, ".engine-cli")
-    let path = std.path.join(base, "identity.json")
     if !real_directory(base, false)? { return .None }
-    let .Some(stat) = stat_if_present(path)? else { return .None }
-    if stat.kind != .File {
-        fail OperationError { message: "Expected a regular library identity file." }
-    }
-    .Some(std.json.decode<RegisteredLibrary>(std.sys.Fs.read_text(path)?)?)
+    let .Some(content) = identity_source(identity_path(library))? else { return .None }
+    .Some(std.json.decode<RegisteredLibrary>(content)?)
 }
 
 priv fn reference_candidates(db: engine_library.Database, kind: str) -> Vec<RefCandidate>
@@ -52,7 +48,7 @@ priv fn reference_index(db: engine_library.Database, library: str, kind: str) ->
     needs { std.sys.Process, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let .Some(registry) = read_registration(library)? else {
-        fail OperationError { message: "This library is not registered. Select a numeric ID or register it with the released CLI." }
+        fail OperationError { message: "This library is not registered. Select a numeric ID or run library register." }
     }
     if registry.version != 1 || registry.id.is_empty() || registry.engine_uuid != database_identity(db)? {
         fail OperationError { message: "The library registration is invalid or belongs to another library." }
@@ -70,14 +66,9 @@ priv fn list_entities(db: engine_library.Database, library: str, json: bool) -> 
     needs { std.sys.Process, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let .Some(registry) = read_registration(library)? else {
-        fail OperationError { message: "library is not registered; run library register with the released CLI" }
+        fail OperationError { message: "library is not registered; run library register" }
     }
-    if registry.version != 1 || registry.id.is_empty() || registry.engine_uuid.is_empty() {
-        fail OperationError { message: "unsupported or damaged library identity" }
-    }
-    if registry.engine_uuid != database_identity(db)? {
-        fail OperationError { message: "identity belongs to a different Engine library" }
-    }
+    check_registration(registry, database_identity(db)?)?
     let entities = Vec<StableEntity>.new()
     for kind in ["track", "playlist"] {
         for row in reference_candidates(db, kind)? {

@@ -1,0 +1,180 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SyncedPlaylistMappings {
+    @std.Json(rename: "Playlists", alias: "playlists")
+    playlists: Option<Map<str, str>>
+}
+
+@derive(std.Json)
+priv struct RegistrationReceipt {
+    version: i64
+    history_id: str
+    created_at: str
+    library_uuid: str
+    before: Option<str>
+    after: str
+}
+
+priv fn identity_path(library: str) -> str {
+    std.path.join(std.path.join(library, ".engine-cli"), "identity.json")
+}
+
+priv fn identity_source(path: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError, std.Malformed } {
+    let .Some(stat) = stat_if_present(path)? else { return .None }
+    if stat.kind != .File {
+        fail OperationError { message: "Expected a regular library identity file at $path." }
+    }
+    .Some(std.sys.Fs.read_text(path)?)
+}
+
+priv fn synced_playlist_mappings(library: str) -> Map<str, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, OperationError, std.json.Bad, std.Malformed } {
+    let .Some(sync) = storage(library, "sync", false)? else { return Map<str, str>.new() }
+    let .Some(content) = identity_source(std.path.join(sync, "state.json"))? else { return Map<str, str>.new() }
+    std.json.decode<SyncedPlaylistMappings>(content)?.playlists.unwrap_or(Map<str, str>.new())
+}
+
+priv fn new_registration_id() -> str needs { std.sys.Random } fails { OperationError } {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    let bytes = try { std.sys.Random.bytes(26)? } catch {
+        _ => fail OperationError { message: "Could not allocate a library instance ID" },
+    }
+    let chars = Vec<str>.new()
+    for byte in bytes {
+        let index = (byte % 32u8).to_u64()
+        chars.push(alphabet[index..index + 1].clone())
+    }
+    std.text.join(chars, "")
+}
+
+priv fn check_registration(registry: RegisteredLibrary, uuid: str) fails { OperationError } {
+    if registry.version != 1 || registry.id.is_empty() || registry.engine_uuid.is_empty() {
+        fail OperationError { message: "unsupported or damaged library identity" }
+    }
+    if registry.engine_uuid != uuid {
+        fail OperationError { message: "identity belongs to a different Engine library" }
+    }
+}
+
+priv fn registration_receipt_path(history: str, token: str) -> str {
+    std.path.join(history, "$token.registration.json")
+}
+
+priv fn register_library(db: engine_library.Database, library: str, new_copy: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    require_desktop_closed(DesktopProbe.status())?
+    require_repair_clear(library)?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let uuid = database_identity(db)?
+    let path = identity_path(library)
+    let before = identity_source(path)?
+    let dirty = before.is_none()
+    let registry = if before.clone() is .Some(content) {
+        let saved = std.json.decode<RegisteredLibrary>(content)?
+        check_registration(saved, uuid)?
+        move saved
+    } else {
+        RegisteredLibrary { version: 1, id: new_registration_id()?, engine_uuid: uuid.clone(), playlists: Map<str, str>.new() }
+    }
+    let mappings = synced_playlist_mappings(library)?
+    for row in reference_candidates(db, "playlist")? {
+        let id = row.id
+        if (registry.playlists.get_cloned("$id") ?? "").is_empty() {
+            let mapping = mappings.get_cloned("$id") ?? ""
+            let lineage = if mapping.is_empty() { reference_key("${registry.id}\0playlist", id) }
+                else if mapping.starts_with("playlist:") { mapping[9..mapping.len].clone() }
+                else { mapping.clone() }
+            registry.playlists.insert("$id", move lineage)
+            dirty = true
+        }
+    }
+    // Seed missing lineage using the old instance, even when registering a copy.
+    if new_copy {
+        registry.id = new_registration_id()?
+        dirty = true
+    }
+    let encoded = std.json.encode(registry)
+    let output = if json { encoded.clone() } else { "library_id: ${registry.id}" }
+    if !dirty { return move output }
+    let token = edit_id()?
+    if !no_backup { snapshot_edit(db, library, token)? }
+    require_desktop_closed(DesktopProbe.status())?
+    require_repair_clear(library)?
+    if identity_source(path)? != before {
+        fail OperationError { message: "The library identity changed during registration. Run library register again." }
+    }
+    let receipt = RegistrationReceipt {
+        version: 1, history_id: token.clone(), created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        library_uuid: move uuid, before: move before, after: encoded.clone(),
+    }
+    write_history_file(registration_receipt_path(history, token), std.json.encode(receipt))?
+    write_edit_status(path, encoded)?
+    if json { move output } else { "$output${undo_hint(token)}" }
+}
+
+priv fn read_registration_receipt(path: str, token: str) -> RegistrationReceipt
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    validate_history_id(token)?
+    let .Some(content) = identity_source(path)? else {
+        fail OperationError { message: "The library registration receipt is missing" }
+    }
+    let receipt = std.json.decode<RegistrationReceipt>(content)?
+    if receipt.history_id != token || receipt.version != 1 || receipt.before == .Some(receipt.after.clone()) {
+        fail OperationError { message: "Invalid library registration receipt" }
+    }
+    check_registration(std.json.decode<RegisteredLibrary>(receipt.after)?, receipt.library_uuid)?
+    if receipt.before.clone() is .Some(before) {
+        check_registration(std.json.decode<RegisteredLibrary>(before)?, receipt.library_uuid)?
+    }
+    move receipt
+}
+
+priv fn registration_receipt_state(db: engine_library.Database, library: str, history: str, receipt: RegistrationReceipt) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if database_identity(db)? != receipt.library_uuid { return "conflict" }
+    let current = identity_source(identity_path(library))?
+    let reversing = std.sys.Fs.exists(undo_marker(history, receipt.history_id))?
+    if current == .Some(receipt.after.clone()) { return if reversing { "undo_pending" } else { "applied" } }
+    if current == receipt.before { return if reversing { "undone" } else { "unchanged" } }
+    "conflict"
+}
+
+priv fn undo_registration(db: engine_library.Database, library: str, history: str, receipt: RegistrationReceipt,
+    dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let token = receipt.history_id
+    require_repair_clear(library)?
+    if dry_run {
+        let state = registration_receipt_state(db, library, history, receipt)?
+        return undo_preview(token, state, json, state == "undo_pending")
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = registration_receipt_state(db, library, history, receipt)?
+    if state != "applied" && state != "undo_pending" {
+        fail OperationError { message: "Undo conflict: the library identity has changed or the registration was already reverted" }
+    }
+    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
+    require_desktop_closed(DesktopProbe.status())?
+    require_repair_clear(library)?
+    if registration_receipt_state(db, library, history, receipt)? != state {
+        fail OperationError { message: "Undo conflict: the library identity changed while preparing the undo" }
+    }
+    if state == "applied" { write_history_file(undo_marker(history, token), "undo started\n")? }
+    let path = identity_path(library)
+    if receipt.before.clone() is .Some(before) {
+        write_edit_status(path, before)?
+    } else {
+        std.sys.Fs.remove(path)?
+        sync_directory(std.path.join(library, ".engine-cli"))?
+    }
+    undo_success(token, json)
+}
