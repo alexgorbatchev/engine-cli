@@ -38,8 +38,12 @@ priv struct StagedMedia {
 }
 
 priv fn valid_staged_id(id: str) -> bool {
-    if id.len != 32 { return false }
-    for char in id.chars() { if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') { return false } }
+    valid_staging_hex(id, 32)
+}
+
+priv fn valid_staging_hex(value: str, length: u64) -> bool {
+    if value.len != length { return false }
+    for char in value.chars() { if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') { return false } }
     true
 }
 
@@ -127,6 +131,23 @@ priv fn staged_summary(item: StagedMedia) -> str {
     "${std.text.escape_term_hazards(item.title)} [id:${item.id} kind:${item.kind} status:${item.status}]"
 }
 
+priv fn inspect_staged_item(root: str, id: str) -> StagedMedia
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let staged = read_staged_item(root, id)?
+    let (_, _, _, item) = staged_order(move staged)?
+    if item.kind == "mix" {
+        let children = Vec<(i64, u64, StagedMedia)>.new()
+        let index = 0u64
+        for candidate in move list_staged_items(root)? {
+            if candidate.parent_id == id { children.push((candidate.index ?? 0, index, move candidate)) }
+            index += 1
+        }
+        children.sort_by_key(|child| (child.0, child.1))
+        for child in move children { item.items.push(move child.2) }
+    }
+    move item
+}
+
 priv fn staging_read(library: str, inspect: bool, id: str, json: bool) -> str
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     if inspect && !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
@@ -135,18 +156,7 @@ priv fn staging_read(library: str, inspect: bool, id: str, json: bool) -> str
         return if json { "[]" } else { "" }
     }
     if inspect {
-        let staged = read_staged_item(root, id)?
-        let (_, _, _, item) = staged_order(move staged)?
-        if item.kind == "mix" {
-            let children = Vec<(i64, u64, StagedMedia)>.new()
-            let index = 0u64
-            for candidate in move list_staged_items(root)? {
-                if candidate.parent_id == id { children.push((candidate.index ?? 0, index, move candidate)) }
-                index += 1
-            }
-            children.sort_by_key(|child| (child.0, child.1))
-            for child in move children { item.items.push(move child.2) }
-        }
+        let item = inspect_staged_item(root, id)?
         return if json { escape_go_json(std.json.encode(item)) } else { staged_summary(item) }
     }
     let items = list_staged_items(root)?

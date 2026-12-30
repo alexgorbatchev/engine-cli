@@ -96,8 +96,10 @@ priv fn commands() -> Commands {
     let _ = cli.default_sub(mut tree.spec, staging, "")
     let list_staged = subcommand(mut tree, staging, "list", "List staged tracks and mixes")
     let inspect_staged = subcommand(mut tree, staging, "inspect", "Inspect a staged track or mix")
+    let remove_staged = subcommand(mut tree, staging, "rm", "Remove staged tracks and mixes")
     operands(mut tree, inspect_staged, "id", "id", .One)
-    for leaf in [list_staged, inspect_staged] { flag(mut tree, leaf, "json", "Print structured results") }
+    operands(mut tree, remove_staged, "ids", "ids", .Many)
+    for leaf in [list_staged, inspect_staged, remove_staged] { flag(mut tree, leaf, "json", "Print structured results") }
     let tag = subcommand(mut tree, cli.ROOT_CMD, "tag", "Browse library-local custom categories and named values")
     let _ = cli.default_sub(mut tree.spec, tag, "")
     let category = subcommand(mut tree, tag, "category", "Browse custom tag categories")
@@ -290,8 +292,9 @@ priv fn commands() -> Commands {
     operands(mut tree, restore, "path", "PATH", .One)
     flag(mut tree, restore, "dry-run", "Check and list the files to restore without replacing them")
     let history = subcommand(mut tree, library, "history", "List recorded changes")
-    let undo = subcommand(mut tree, library, "undo", "Revert a recorded metadata, cue, grid or playlist change")
-    operands(mut tree, undo, "history-id", "HISTORY-ID", .One)
+    let undo = subcommand(mut tree, library, "undo", "Revert a recorded library or staging change")
+    operands(mut tree, undo, "history-id", "HISTORY-ID", .Maybe)
+    flag(mut tree, undo, "force", "Recover affected staging files even when their contents have changed")
     flag(mut tree, undo, "dry-run", "Check whether the change can be reverted")
     let system = subcommand(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
     let check = subcommand(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
@@ -420,11 +423,23 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         return restore_command(library, value(matches, command, "path"),
             enabled(matches, command, "dry-run"), no_backup, json, mode)?
     }
+    if domain == "library" && action == "undo" {
+        let id = value(matches, command, "history-id")
+        let force = enabled(matches, command, "force")
+        if id.is_empty() || valid_staged_id(id) {
+            return undo_staging(library, id, enabled(matches, command, "dry-run"), force, json, no_backup)?
+        }
+        if force { fail OperationError { message: "--force is only supported for staging history." } }
+    }
+    if domain == "library" && action == "history" && storage(library, "blood-history", false)?.is_none() {
+        return staging_history_listing(library, json)?
+    }
     if domain == "session" && action != "import" {
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
         return read_with_history(library, .Sessions { id }, json)?
     }
     if domain == "staging" {
+        if action == "rm" { return remove_staging(library, cli.texts(matches, command, "ids"))? }
         return staging_read(library, action == "inspect", value(matches, command, "id"), json)?
     }
     if domain == "tag" {

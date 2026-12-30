@@ -39,6 +39,7 @@ just build
 | `session import ID` | Reviews a new playlist from played tracks. Repeat the preview options with `--plan-token` to apply. |
 | `staging list` | Lists staged tracks and mixes in creation order, oldest first. Supports `--json`. |
 | `staging inspect ID` | Reads a staged track or mix, including the ordered children of a mix. Supports `--json`. |
+| `staging rm ID...` | Removes the selected staged tracks and mixes. Removing a mix also removes its staged children. A queue-owned item blocks the whole request. Use `library history` to find the undo receipt. |
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track duplicate list` | Lists possible duplicates by artist and title, filename and duration, or both. Select a rule with `--type metadata` or `--type filename-len`. Overlapping matches share one group. Use `--json` for structured results. |
 | `track duplicate inspect ID\|REF...` | Compares track format, bitrate, duration, file size, saved cues, loops, play status and direct playlist memberships in request order. Stable references require a registered collection. |
@@ -76,8 +77,8 @@ just build
 | `library entity list` | List stable track and playlist references from a registered collection. Supports `--json` and does not change the collection. |
 | `library backup [PATH]` | Save the standard Engine databases and flat artwork cache. Choose a parent directory with the optional path or `-o, --out-dir PATH`. Lists available snapshots with `--list` without writing. |
 | `library restore SNAPSHOT` | Supply an existing collection with `--lib-dir PATH`. Replaces the standard files present in the snapshot. Use `--dry-run` to read and validate the proposed destinations and `--json` for structured results. |
-| `library history` | Lists durable Blood single-track metadata, batch metadata, color, custom-tag, cue, grid, playlist and registration receipts. Restore receipts are stored separately. Go edits and history formats are outside this command. |
-| `library undo HISTORY-ID` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to check the receipt without making changes. An explicit ID is required. |
+| `library history` | Lists durable Blood single-track metadata, batch metadata, color, custom-tag, cue, grid, playlist and registration receipts. Restore receipts are stored separately. Also lists portable staging removals and file undo receipts from the Go and Blood CLIs. |
+| `library undo [HISTORY-ID]` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to review it. Supply an explicit ID for collection edits, or omit it to undo the latest staging removal. Use `--force` to recover an interrupted staging operation or replace changed staging files after review. |
 | `ai list`, `ai inspect PROVIDER` | Reads provider information from fetch-mix 2.1.4 or newer. Use `--json` for compact output. Requires no selected Engine library. |
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh, Fish and PowerShell. The skill links to this reference for the Blood build. |

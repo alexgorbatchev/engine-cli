@@ -1668,6 +1668,47 @@ test "history reads wait for SQLite publication and keep clean libraries unenrol
     }
 }
 
+test "staging removal and undo preserve file-only receipts and reject changed content" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-staging-history")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let .Some(staging) = storage(root, "staging", true)? else { assert false; return }
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let item = std.path.join(staging, id)
+        std.sys.Fs.create_dir_mode(item, 0o700)?
+        let manifest = std.path.join(item, "item.json")
+        let original = "{\"id\":\"$id\",\"kind\":\"track\",\"status\":\"ready\"}"
+        std.sys.write_text(manifest, original)?
+        assert remove_staging(root, [id.clone(), id.clone()].to_vec())? == "{\"removed\":[\"$id\"]}"
+        assert !std.sys.Fs.exists(item)?
+        let .Some(history) = storage(root, "history", false)? else { assert false; return }
+        let .Some(removal) = staging_operations(history)?.get_cloned(0) else { assert false; return }
+        assert staging_history_listing(root, false)?.contains("command: staging.rm state: complete")
+        assert undo_staging(root, "", true, false, false)?.contains(removal.id)
+        assert !std.sys.Fs.exists(item)?
+        assert storage(root, "backups", false)?.is_none()
+
+        std.sys.Fs.create_dir_mode(item, 0o700)?
+        std.sys.write_text(manifest, "later file")?
+        assert try { let _ = undo_staging(root, removal.id, false, false, false)?; false } catch {
+            OperationError { message } => message.contains("undo conflict"),
+            error => fail error,
+        }
+        assert std.sys.Fs.read_text(manifest)? == "later file"
+        assert undo_staging(root, removal.id, false, true, false)?.contains("dry_run: false")
+        assert std.sys.Fs.read_text(manifest)? == original
+        let .Some(backups) = storage(root, "backups", false)? else { assert false; return }
+        assert std.sys.Fs.list(backups)?.len() == 1
+        let .Some(reversal) = staging_operations(history)?.get_cloned(0) else { assert false; return }
+        assert reversal.undo_of == removal.id
+        assert undo_staging(root, reversal.id, false, false, false, true)?.contains("dry_run: false")
+        assert std.sys.Fs.read_text(manifest)? == "later file"
+        assert std.sys.Fs.list(backups)?.len() == 1
+        assert !std.sys.Fs.exists(temp.join("Database2")?)?
+    }
+}
+
 test "custom-tag taxonomy writes preserve checked revisions and undo exact edits" {
     provide { std.sys.Host, DesktopProbe.Closed } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tag-taxonomy")?

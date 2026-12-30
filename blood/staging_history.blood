@@ -1,0 +1,464 @@
+namespace engine_cli
+
+@derive(std.Json, std.Eq)
+priv struct StagingFile {
+    hash: str = ""
+    mode: u16 = 0
+}
+
+@derive(std.Json)
+priv struct StagingSnapshot {
+    @std.Json(raw)
+    databases: str = "{}"
+    files: std.Map<str, StagingFile> = std.Map<str, StagingFile>.new()
+}
+
+@derive(std.Json)
+priv struct StagingOperation {
+    id: str = ""
+    operation: str = ""
+    scope: str = ""
+    created: str = ""
+    library: str = ""
+    library_id: str = ""
+    state: str = ""
+    @std.Json(omit_empty)
+    undo_of: str = ""
+    @std.Json(omit_empty)
+    relocation_from: str = ""
+    @std.Json(raw, omit_empty)
+    moves: str = ""
+    before: StagingSnapshot = StagingSnapshot {}
+    @std.Json(omit_empty)
+    after: Option<StagingSnapshot> = .None
+}
+
+priv fn staging_operations(history: str) -> Vec<StagingOperation>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let operations = Vec<(i64, i64, StagingOperation)>.new()
+    for file in std.sys.Fs.list(history)? {
+        if !file.name.ends_with(".json") || file.kind == .Dir { continue }
+        let path = std.path.join(history, file.name)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67_108_864)?
+        let entry = std.json.decode<StagingOperation>(std.text.from_utf8_lossy(bytes.view_of()))?
+        let (seconds, nanos, _) = try { staged_timestamp(entry.created)? } catch {
+            _ => fail OperationError { message: "Operation history has an invalid creation time." },
+        }
+        if !valid_staged_id(entry.id) || file.name != "${entry.id}.json" || entry.library.is_empty() {
+            fail OperationError { message: "Operation history ${file.name} is incomplete or damaged." }
+        }
+        operations.push((seconds, nanos, move entry))
+    }
+    operations.sort_by_key(|entry| (-entry.0, -entry.1))
+    let result = Vec<StagingOperation>.new()
+    for entry in move operations { result.push(move entry.2) }
+    move result
+}
+
+priv fn append_staging_history(library: str, mut rows: Vec<str>, mut lines: Vec<str>)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let .Some(history) = storage(library, "history", false)? else { return () }
+    for entry in move staging_operations(history)? {
+        if entry.scope != "files" || !(entry.operation is "staging.rm" | "library.undo") { continue }
+        let id = std.json.encode(entry.id)
+        let operation = std.json.encode(entry.operation)
+        let state = std.json.encode(entry.state)
+        let created = std.json.encode(entry.created)
+        let undo_of = std.json.encode(entry.undo_of)
+        rows.push("{\"id\":$id,\"operation\":$operation,\"status\":$state,\"created_at\":$created,\"undo_of\":$undo_of}")
+        let status = std.text.escape_term_hazards(entry.state).clone()
+        let previous = std.text.escape_term_hazards(entry.undo_of).clone()
+        lines.push("operation: ${entry.id} command: ${entry.operation} state: $status undo_of: $previous")
+    }
+}
+
+priv fn staging_history_listing(library: str, json: bool) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let rows = Vec<str>.new()
+    let lines = Vec<str>.new()
+    append_staging_history(library, mut rows, mut lines)?
+    if json { "[${std.text.join(rows, ",")}]" } else { std.text.join(lines, "\n") }
+}
+
+priv fn staging_file(path: str, signals: std.sys.SignalWatcher) -> StagingFile
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let .Some(initial) = stat_if_present(path)? else { return StagingFile {} }
+    if initial.kind != .File { fail OperationError { message: "Cannot preserve non-regular file $path for undo." } }
+    let input = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    if std.sys.Fs.stat_fd(input)? != initial {
+        fail OperationError { message: "File changed while opening it: $path" }
+    }
+    let digest = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        check_publication_signal(signals)?
+        if std.sys.Fs.read_some_max(input, mut bytes, 262_144)? == 0 { break }
+        std.crypto.Sha256.update(mut digest, bytes.view_of())
+        std.bytes.Bytes.clear(mut bytes)
+    }
+    if std.sys.Fs.stat_fd(input)? != initial || stat_if_present(path)? != .Some(initial) {
+        fail OperationError { message: "File changed while preserving it: $path" }
+    }
+    StagingFile { hash: std.enc.hex_32(std.crypto.Sha256.finish(mut digest)), mode: initial.mode & 0o777 }
+}
+
+priv fn save_staging_file(path: str, objects: str, scratch: str, signals: std.sys.SignalWatcher) -> StagingFile
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let expected = staging_file(path, signals)?
+    if expected.hash.is_empty() { return expected }
+    let object = std.path.join(objects, expected.hash)
+    if staging_file(object, signals)?.hash != expected.hash {
+        let _ = std.sys.Fs.copy_file_with(path, scratch, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        defer {
+            if stat_if_present(scratch)?.is_some() { std.sys.Fs.remove(scratch)? }
+        }
+        if staging_file(scratch, signals)?.hash != expected.hash || staging_file(path, signals)? != expected {
+            fail OperationError { message: "File changed while preserving it: $path" }
+        }
+        let staged = std.sys.Fs.open(scratch, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move staged)
+        std.sys.Fs.sync(staged, .Stable)?
+        std.sys.Fs.rename(scratch, object)?
+        sync_directory(objects)?
+    }
+    expected
+}
+
+priv fn new_staging_operation(operations: Vec<StagingOperation>, operation: str, undo_of: str) -> StagingOperation
+    needs { std.sys.Random, std.sys.Clock } fails { OperationError } {
+    let id = std.text.replace(edit_id()?, "-", "")
+    let library_id = if operations.get_cloned(0) is .Some(latest) && !latest.library_id.is_empty() {
+        latest.library_id.clone()
+    } else { id.clone() }
+    StagingOperation {
+        id: move id, operation: operation.clone(), scope: "files", created: std.time.format_rfc3339(std.sys.Clock.wall()),
+        library: ".", library_id: move library_id, state: "pending", undo_of: undo_of.clone(),
+    }
+}
+
+priv fn staging_inventory(library: str, relative: str, mut files: Vec<str>, mut directories: Vec<str>)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let path = std.path.join(library, relative)
+    if !real_directory(path, false)? { fail std.sys.io(.NotFound, path) }
+    let listing = std.sys.Fs.list_lossless(path)?
+    if !listing.invalid.is_empty() { fail OperationError { message: "Staged item contains an invalid file name." } }
+    for child in listing.entries {
+        let next = "${relative}/${child.name}"
+        match child.kind {
+            .Dir => staging_inventory(library, next, mut files, mut directories)?,
+            .File => files.push(move next),
+            _ => fail OperationError { message: "Staged item contains a symbolic link or other non-regular file." },
+        }
+    }
+    directories.push(relative.clone())
+}
+
+priv fn select_staging_removal(root: str, ids: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if ids.is_empty() { fail OperationError { message: "select at least one staged item" } }
+    let selected = Vec<str>.new()
+    let seen = std.Map<str, bool>.new()
+    for id in ids {
+        if seen.get_cloned(id).is_some() { continue }
+        let item = inspect_staged_item(root, id)?
+        let batch = Vec<(str, str)>.new()
+        batch.push((item.id.clone(), item.owner.clone()))
+        for child in item.items { batch.push((child.id.clone(), child.owner.clone())) }
+        for candidate in batch {
+            if seen.get_cloned(candidate.0).is_some() { continue }
+            if candidate.1 == "intake" {
+                fail OperationError { message: "staged item ${candidate.0} belongs to the incoming queue" }
+            }
+            seen.insert(candidate.0.clone(), true)
+            selected.push(candidate.0.clone())
+        }
+    }
+    move selected
+}
+
+priv fn remove_staging(library: str, ids: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    for id in ids {
+        if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    }
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
+    }
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let staging = hold_publication_lock(root, signals)?
+    defer std.sys.IoChild.abort(move staging)
+    let selected = select_staging_removal(root, ids)?
+    let operations = staging_operations(history)?
+    for operation in operations {
+        if operation.scope == "files" && operation.state == "pending" && operation.after.is_none() {
+            fail OperationError { message: "Operation ${operation.id} was interrupted. Recover it with library undo --force before removing more staged files." }
+        }
+    }
+    let entry = new_staging_operation(operations, "staging.rm", "")?
+    let objects = std.path.join(history, "objects")
+    let _ = real_directory(objects, true)?
+    let scratch = std.path.join(objects, "pending-${entry.id}")
+    let files = Vec<str>.new()
+    let directories = Vec<str>.new()
+    for id in selected { staging_inventory(library, ".engine-cli/staging/$id", mut files, mut directories)? }
+    for relative in files {
+        let path = staged_file_path(library, relative, false)?
+        let file = save_staging_file(path, objects, scratch, signals)?
+        if file.hash.is_empty() { fail OperationError { message: "Staged file disappeared: $path" } }
+        entry.before.files.insert(relative.clone(), file)
+    }
+    let receipt = std.path.join(history, "${entry.id}.json")
+    write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    for relative in files {
+        let path = staged_file_path(library, relative, false)?
+        if staging_file(path, signals)? != (entry.before.files.get_cloned(relative) ?? StagingFile {}) {
+            fail OperationError { message: "Staged file changed during removal: $path" }
+        }
+        std.sys.Fs.remove(path)?
+    }
+    for relative in directories {
+        let path = std.path.join(library, relative)
+        sync_directory(path)?
+        std.sys.Fs.remove(path)?
+    }
+    sync_directory(root)?
+    let after = StagingSnapshot {}
+    for relative in files { after.files.insert(relative.clone(), StagingFile {}) }
+    entry.after = .Some(move after)
+    entry.state = "complete"
+    write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+    release_publication_lock(mut staging)?
+    release_publication_lock(mut publisher)?
+    "{\"removed\":${std.json.encode(selected)}}"
+}
+
+priv fn staging_undo_target(operations: Vec<StagingOperation>, id: str) -> StagingOperation
+    fails { OperationError } {
+    let undone = std.Map<str, bool>.new()
+    let target = Option<StagingOperation>.None
+    for entry in operations {
+        if entry.state == "complete" && !entry.undo_of.is_empty() && undone.get_cloned(entry.id).is_none() {
+            undone.insert(entry.undo_of.clone(), true)
+        }
+        if target.is_none() && (entry.id == id ||
+            (id.is_empty() && entry.undo_of.is_empty() && undone.get_cloned(entry.id).is_none())) {
+            target = .Some(entry.clone())
+        }
+    }
+    let .Some(entry) = target else {
+        fail OperationError { message: "operation ${std.json.encode(id)} not found in library history" }
+    }
+    if undone.get_cloned(entry.id).is_some() {
+        fail OperationError { message: "operation ${entry.id} has already been undone" }
+    }
+    move entry
+}
+
+priv fn staged_file_path(library: str, relative: str, create: bool) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let parts = relative.split("/")
+    if parts.len() < 4 || parts[0] != ".engine-cli" || parts[1] != "staging" || !valid_staged_id(parts[2]) {
+        fail OperationError { message: "The recorded path is outside staging." }
+    }
+    let path = library.clone()
+    let exists = true
+    let index = 0u64
+    for component in parts {
+        if component.is_empty() || component is "." | ".." || component.contains("\\") || component.contains("\0") {
+            fail OperationError { message: "The recorded staging path is invalid." }
+        }
+        path = std.path.join(path, component)
+        index += 1
+        if index < parts.len() && exists { exists = real_directory(path, create)? }
+    }
+    move path
+}
+
+priv fn staging_undo_reply(id: str, dry_run: bool, json: bool) -> str {
+    if json { "{\"operation_id\":${std.json.encode(id)},\"dry_run\":$dry_run}" }
+    else { "operation_id: $id\ndry_run: $dry_run" }
+}
+
+priv fn restore_staging_file(path: str, object: str, expected: StagingFile, absent: bool, scratch: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let source = std.sys.Fs.open(object, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move source)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(scratch), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    defer {
+        if stat_if_present(scratch)?.is_some() { std.sys.Fs.remove(scratch)? }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let digest = std.crypto.Sha256.new()
+    loop {
+        check_publication_signal(signals)?
+        if std.sys.Fs.read_some_max(source, mut bytes, 262_144)? == 0 { break }
+        std.crypto.Sha256.update(mut digest, bytes.view_of())
+        std.sys.Fs.write_all(file, bytes.view_of())?
+        std.bytes.Bytes.clear(mut bytes)
+    }
+    if std.enc.hex_32(std.crypto.Sha256.finish(mut digest)) != expected.hash {
+        fail OperationError { message: "Saved file ${expected.hash} changed while restoring it." }
+    }
+    if (std.sys.Fs.stat_fd(file)?.mode & 0o777) != expected.mode {
+        let mode = expected.mode
+        let permissions = "0${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}"
+        let command = std.sys.command("/bin/chmod")
+        command.args = [permissions, scratch.clone()].to_vec()
+        command.timeout_ns = 2_000_000_000
+        let result = std.sys.run_bytes(command, 4096)?
+        if !(result.status is .Code { code: 0 }) || (std.sys.Fs.stat_fd(file)?.mode & 0o777) != mode {
+            fail OperationError { message: "Could not restore the permissions for $path." }
+        }
+    }
+    std.sys.Fs.sync(file, .Stable)?
+    check_publication_signal(signals)?
+    if absent {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(scratch), std.path.OsPath.from_str(path))?
+    } else {
+        std.sys.Fs.rename(scratch, path)?
+    }
+}
+
+priv fn snapshot_staging_undo(library: str, token: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let .Some(output) = storage(library, "backups", true)? else {
+        fail OperationError { message: "Cannot open the library backup directory." }
+    }
+    let scratch = std.path.join(output, ".backup-$token")
+    std.sys.Fs.create_dir_mode(scratch, 0o700)?
+    try {
+        for section in ["Database2", "Root"] {
+            let source = section_path(library, section, false)
+            let destination = std.path.join(scratch, section)
+            std.sys.Fs.create_dir_mode(destination, 0o700)?
+            if real_directory(source, false)? { snapshot_side_databases(source, destination, false)? }
+        }
+        require_desktop_closed(DesktopProbe.status())?
+        sync_directory(scratch)?
+        std.sys.Fs.rename(scratch, std.path.join(output, "backup_$token"))?
+        sync_directory(output)?
+    } catch {
+        error => {
+            if real_directory(scratch, false)? { std.sys.Fs.remove_tree(scratch)? }
+            fail error
+        },
+    }
+}
+
+priv fn undo_staging(library: str, id: str, dry_run: bool, force: bool, json: bool, no_backup: bool = false) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let .Some(history) = storage(library, "history", false)? else {
+        fail OperationError { message: "operation ${std.json.encode(id)} not found in library history" }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let operations = staging_operations(history)?
+    let target = staging_undo_target(operations, id)?
+    let recovered = target.after.is_none()
+    if target.scope != "files" || !target.relocation_from.is_empty() ||
+        !(target.moves is "" | "[]") || target.before.databases != "{}" ||
+        (target.after is .Some(state) && state.databases != "{}") {
+        fail OperationError { message: "Operation ${target.id} does not contain a staging-only undo." }
+    }
+    if recovered && !force {
+        fail OperationError { message: "operation ${target.id} was interrupted; --force recovers changes since its snapshot" }
+    }
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
+    }
+    let staging = hold_publication_lock(root, signals)?
+    defer std.sys.IoChild.abort(move staging)
+    let objects = std.path.join(history, "objects")
+    let _ = real_directory(objects, false)?
+    let prior = target.after ?? StagingSnapshot {}
+    let paths = std.Map<str, bool>.new()
+    for path in target.before.files.keys() { paths.insert(path.clone(), true) }
+    for path in prior.files.keys() { paths.insert(path.clone(), true) }
+    let keys = paths.keys()
+    keys.sort()
+    let current = StagingSnapshot {}
+    let desired = StagingSnapshot {}
+    for relative in keys {
+        let before = target.before.files.get_cloned(relative) ?? StagingFile {}
+        let after = prior.files.get_cloned(relative) ?? StagingFile {}
+        if !recovered && before == after { continue }
+        let path = staged_file_path(library, relative, false)?
+        let actual = staging_file(path, signals)?
+        if !force && actual != after {
+            fail OperationError { message: "undo conflict: file $path changed after this operation; inspect before using --force" }
+        }
+        if !before.hash.is_empty() &&
+            (!valid_staging_hex(before.hash, 64) ||
+            before.mode > 0o777 || staging_file(std.path.join(objects, before.hash), signals)?.hash != before.hash) {
+            fail OperationError { message: "Saved file ${before.hash} is missing or damaged." }
+        }
+        current.files.insert(relative.clone(), actual)
+        desired.files.insert(relative.clone(), before)
+    }
+    if dry_run {
+        release_publication_lock(mut staging)?
+        release_publication_lock(mut publisher)?
+        return staging_undo_reply(target.id, true, json)
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let entry = new_staging_operation(operations, "library.undo", target.id)?
+    if !no_backup { snapshot_staging_undo(library, entry.id)? }
+    let scratch = std.path.join(objects, "pending-${entry.id}")
+    let changes = desired.files.keys()
+    changes.sort()
+    let _ = real_directory(objects, true)?
+    for relative in changes {
+        let path = staged_file_path(library, relative, false)?
+        let actual = save_staging_file(path, objects, scratch, signals)?
+        if actual != (current.files.get_cloned(relative) ?? StagingFile {}) {
+            fail OperationError { message: "File changed while preparing undo: $path" }
+        }
+    }
+    entry.before = move current
+    let receipt = std.path.join(history, "${entry.id}.json")
+    write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    for relative in changes {
+        let before = desired.files.get_cloned(relative) ?? StagingFile {}
+        let existing = entry.before.files.get_cloned(relative) ?? StagingFile {}
+        let path = staged_file_path(library, relative, !before.hash.is_empty())?
+        if staging_file(path, signals)? != existing {
+            fail OperationError { message: "File changed while preparing undo: $path" }
+        }
+        if existing == before { continue }
+        if before.hash.is_empty() {
+            std.sys.Fs.remove(path)?
+        } else {
+            restore_staging_file(path, std.path.join(objects, before.hash), before, existing.hash.is_empty(), scratch, signals)?
+        }
+        let parent = try { std.path.parent(path)? } catch {
+            std.NotFound { .. } => fail OperationError { message: "Restored staging path has no parent." },
+        }
+        sync_directory(parent)?
+    }
+    entry.after = .Some(move desired)
+    entry.state = "complete"
+    write_edit_status(receipt, "${std.json.encode(entry)}\n")?
+    if recovered {
+        target.after = .Some(entry.before.clone())
+        target.state = "recovered"
+        write_edit_status(std.path.join(history, "${target.id}.json"), "${std.json.encode(target)}\n")?
+    }
+    release_publication_lock(mut staging)?
+    release_publication_lock(mut publisher)?
+    staging_undo_reply(entry.id, false, json)
+}

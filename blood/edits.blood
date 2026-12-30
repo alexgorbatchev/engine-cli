@@ -428,6 +428,7 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
     let rows = Vec<str>.new()
     let lines = Vec<str>.new()
+    append_staging_history(library, mut rows, mut lines)?
     if storage(library, "blood-history", false)? is .Some(history) {
         let files = Vec<str>.new()
         for file in std.sys.Fs.list(history)? {
