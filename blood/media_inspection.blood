@@ -25,10 +25,10 @@ priv fn media_selection(matches: cli.Matches, cmd: cli.CmdId) -> MediaSelection 
     let staging_ids = Vec<str>.new()
     let explicit_paths = cli.texts(matches, cmd, "paths")
     for raw in explicit_paths {
-        if !raw.is_empty() { read_tag_selector_record(raw, mut paths, "paths")? }
+        if !raw.is_empty() { read_tag_values(raw, mut paths, "paths")? }
     }
     for raw in cli.texts(matches, cmd, "staging-ids") {
-        if !raw.is_empty() { read_tag_selector_record(raw, mut staging_ids, "staging-ids")? }
+        if !raw.is_empty() { read_tag_values(raw, mut staging_ids, "staging-ids")? }
     }
     let path = explicit_path ?? if local && positional.len() == 1 { positional[0].clone() } else { "" }
     if explicit_paths.is_empty() && local && positional.len() > 1 { paths = positional.clone() }

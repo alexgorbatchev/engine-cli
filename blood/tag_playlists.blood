@@ -1,0 +1,367 @@
+namespace engine_cli
+
+/// Tag, color and rating criteria that keep a playlist current.
+priv struct TagQuery {
+    any: Vec<str> = []
+    all: Vec<str> = []
+    none: Vec<str> = []
+    untagged: bool = false
+    colors: Vec<str> = []
+    rating_min: Option<i64> = .None
+    rating_max: Option<i64> = .None
+    missing: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct StoredTagPlaylist { id: str, playlist: i64, name: str, query: str }
+
+@derive(std.Json, Copy)
+priv struct TagStoreVersion { version: Option<i64> }
+
+@derive(std.Json)
+priv struct TagCandidate { id: i64, origin_uuid: str, origin_track_id: i64, rating: i64 }
+
+@derive(std.Json)
+priv struct TagFolder { id: i64, title: str }
+
+/// The folder at the top level that holds the playlists tags keep.
+priv const TAG_FOLDER: str = "Tags"
+
+/// Engine's own colors. Any other counts as `other` in a query.
+priv const PALETTE: [str; 8] = ["#FF007F", "#FF0000", "#FFA500", "#FFFF00", "#00FF00", "#25FDE9", "#0000FF", "#660099"]
+
+/// The playlists that tag queries keep, in the order they were made.
+priv fn stored_tag_playlists(library: str) -> Vec<StoredTagPlaylist>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let found = try {
+        let .Some(store) = open_tag_store(library)? else { return [] }
+        let versions = std.json.decode<Vec<TagStoreVersion>>(engine_library.query_json(store, "SELECT (SELECT version FROM Metadata WHERE id=1) AS version;")?)?
+        // Older stores have no such playlists.
+        if (versions[0].version ?? 0) < 3 { return [] }
+        std.json.decode<Vec<StoredTagPlaylist>>(engine_library.query_json(store,
+            "SELECT id,playlistId AS playlist,name,queryJson AS query FROM TagPlaylist ORDER BY rowid;")?)?
+    } catch {
+        OperationError { message } => fail OperationError { message },
+        _ => fail read_refusal("tag_store_unavailable", "custom-tag storage could not be read"),
+    }
+    for row in found {
+        if row.id.trim().is_empty() || row.name.trim().is_empty() || row.playlist <= 0 {
+            fail read_refusal("tag_store_unavailable", "tag playlist storage contains an invalid row")
+        }
+        if tag_query(row.query, false).is_none() { fail read_refusal("tag_store_unavailable", "tag playlist storage contains an unreadable query") }
+    }
+    move found
+}
+
+/// Playlists that tag queries keep, with the tag playlist that owns each one.
+priv fn managed_playlists(library: str) -> Map<i64, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let managed = Map<i64, str>.new()
+    for row in stored_tag_playlists(library)? { managed.insert(row.playlist, row.id.clone()) }
+    move managed
+}
+
+/// Refuses to edit the tracks of a playlist that tags keep.
+priv fn require_manual_playlist(db: engine_library.Database, library: str, selector: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let managed = managed_playlists(library)?
+    if managed.len() == 0 { return }
+    let id = playlist_selector(db, library, selector)?
+    if !managed.contains(id) { return }
+    let title = if playlist_title(db, id)? is .Some(row) { row.title ?? "" } else { "" }
+    fail read_refusal("tag_playlist_read_only", "playlist ${std.json.encode(title)} is kept by tags; change tags instead")
+}
+
+/// Decodes a query. A request may only name known criteria; the store may hold
+/// some of a later version.
+priv fn tag_query(raw: str, strict: bool) -> Option<TagQuery> {
+    let .Some(fields) = object_fields(raw) else { return .None }
+    for name in fields.keys_view() {
+        let kind = match name {
+            "tags_any" | "tags_all" | "tags_none" | "colors" | "missing" => "[]string",
+            "untagged" => "bool",
+            "rating_min" | "rating_max" => "int",
+            _ => if strict { return .None } else { continue },
+        }
+        if !accepts_type(kind, fields.get_cloned(name) ?? "null") { return .None }
+    }
+    .Some(TagQuery { any: query_list(fields, "tags_any"), all: query_list(fields, "tags_all"), none: query_list(fields, "tags_none"),
+        untagged: fields.get_cloned("untagged") == .Some("true"), colors: query_list(fields, "colors"),
+        rating_min: json_integer(fields.get_cloned("rating_min") ?? "null"), rating_max: json_integer(fields.get_cloned("rating_max") ?? "null"),
+        missing: query_list(fields, "missing") })
+}
+
+priv fn query_list(fields: Map<str, str>, name: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    for item in json_items(fields.get_cloned(name) ?? "null") ?? [] { out.push(json_text(item) ?? "") }
+    move out
+}
+
+/// A query as stored and published: only the criteria it uses.
+priv fn tag_query_json(query: TagQuery) -> str {
+    let members = Vec<str>.new()
+    for (name, values) in [("tags_any", query.any.clone()), ("tags_all", query.all.clone()), ("tags_none", query.none.clone())].to_vec() {
+        if !values.is_empty() { members.push("\"$name\":${std.json.encode(values)}") }
+    }
+    if query.untagged { members.push("\"untagged\":true") }
+    if !query.colors.is_empty() { members.push("\"colors\":${std.json.encode(query.colors)}") }
+    if query.rating_min is .Some(stars) { members.push("\"rating_min\":$stars") }
+    if query.rating_max is .Some(stars) { members.push("\"rating_max\":$stars") }
+    if !query.missing.is_empty() { members.push("\"missing\":${std.json.encode(query.missing)}") }
+    escape_go_json("{${std.text.join(members, ",")}}")
+}
+
+priv fn trimmed_values(values: Vec<str>) -> Vec<str> {
+    let out = Vec<str>.new()
+    for value in values {
+        let text = trim_tag_name(value)
+        if !text.is_empty() && !out.contains(text) { out.push(move text) }
+    }
+    move out
+}
+
+/// The query as it will be saved, or why it cannot be.
+priv fn checked_tag_query(query: TagQuery, state: TagState) -> TagQuery fails { OperationError } {
+    let clean = TagQuery { any: trimmed_values(query.any), all: trimmed_values(query.all), none: trimmed_values(query.none), untagged: query.untagged,
+        rating_min: query.rating_min, rating_max: query.rating_max }
+    let known = known_tag_values(state)
+    for values in [clean.any.clone(), clean.all.clone(), clean.none.clone()].to_vec() {
+        for id in values { if !known.contains(id) { fail read_refusal("tag_not_found", "a tag value in this playlist query no longer exists") } }
+    }
+    for raw in query.colors {
+        let color = trim_tag_name(raw)
+        let folded = std.text.ascii_lower_str(color)
+        if folded is "none" | "other" { color = move folded } else {
+            color = std.text.ascii_upper_str(color)
+            if !canonical_track_color(color) { fail read_refusal("tag_playlist_query_invalid", "color criteria must be a #RRGGBB hex color, none, or other") }
+        }
+        if !clean.colors.contains(color) { clean.colors.push(move color) }
+    }
+    for (name, limit) in [("rating_min", query.rating_min), ("rating_max", query.rating_max)] {
+        let stars = limit ?? 0
+        if stars < 0 || stars > 5 { fail read_refusal("tag_playlist_query_invalid", "$name must be between 0 and 5") }
+    }
+    if (query.rating_min ?? 0) > (query.rating_max ?? 5) { fail read_refusal("tag_playlist_query_invalid", "rating_min cannot exceed rating_max") }
+    for raw in trimmed_values(query.missing) {
+        let field = std.text.ascii_lower_str(raw)
+        if !(field is "rating" | "color" | "tags") { fail read_refusal("tag_playlist_query_invalid", "missing criteria support rating, color, and tags") }
+        if !clean.missing.contains(field) { clean.missing.push(move field) }
+    }
+    if tag_query_json(clean) == "{}" { fail read_refusal("tag_playlist_query_empty", "choose at least one tag, color, or rating filter for a tag playlist") }
+    move clean
+}
+
+/// What tag playlists select from: every track with its tags and color.
+priv struct TagSelection { tracks: Vec<TagCandidate>, held: Map<str, Vec<str>>, colors: Map<str, str> }
+
+priv fn tag_selection(db: engine_library.Database, library: str, state: TagState) -> TagSelection
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let held = Map<str, Vec<str>>.new()
+    for row in state.assignments {
+        let origin = assignment_origin(row)
+        let values = held.remove(origin) ?? Vec<str>.new()
+        values.push(row.value_id.clone())
+        held.insert(move origin, move values)
+    }
+    let colors = Map<str, str>.new()
+    for row in read_color_store(library)?.assignments { colors.insert(tag_origin_key(row.origin_track_id, row.origin_uuid), row.color.clone()) }
+    let tracks = std.json.decode<Vec<TagCandidate>>(engine_library.query_json(db, "SELECT id,COALESCE(originDatabaseUuid,'') AS origin_uuid,
+        COALESCE(originTrackId,0) AS origin_track_id,COALESCE(rating,0) AS rating FROM Track ORDER BY id;")?)?
+    TagSelection { tracks: move tracks, held: move held, colors: move colors }
+}
+
+/// The tracks a query selects, in ID order.
+priv fn matching_tag_tracks(query: TagQuery, selection: TagSelection) -> Vec<i64> {
+    let matched = Vec<i64>.new()
+    for track in selection.tracks {
+        let origin = tag_origin_key(track.origin_track_id, track.origin_uuid)
+        let held = selection.held.get_cloned(origin) ?? []
+        let color = selection.colors.get_cloned(origin) ?? ""
+        if matches_tag_query(query, held, color, std.num.clamp(track.rating / 20, 0, 5)) { matched.push(track.id) }
+    }
+    move matched
+}
+
+priv fn matches_tag_query(query: TagQuery, held: Vec<str>, color: str, stars: i64) -> bool {
+    if !query.any.is_empty() || query.untagged {
+        let one = query.untagged && held.is_empty()
+        for id in query.any { if held.contains(id) { one = true } }
+        if !one { return false }
+    }
+    for id in query.all { if !held.contains(id) { return false } }
+    for id in query.none { if held.contains(id) { return false } }
+    if !query.colors.is_empty() {
+        let kind = if color.is_empty() { "none" } else if PALETTE[..].to_vec().contains(color) { color.clone() } else { "other" }
+        if !query.colors.contains(kind) && !query.colors.contains(color) { return false }
+    }
+    if stars < (query.rating_min ?? 0) || stars > (query.rating_max ?? 5) { return false }
+    if query.missing.is_empty() { return true }
+    query.missing.contains("rating") && stars == 0 || query.missing.contains("color") && color.is_empty()
+        || query.missing.contains("tags") && held.is_empty()
+}
+
+priv fn list_tag_playlists(library: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let revision = tag_revision(read_tag_store(library)?.state)
+    let db = open_collection(library, false)?
+    let rows = Vec<str>.new()
+    for row in stored_tag_playlists(library)? {
+        let query = tag_query_json(tag_query(row.query, false) ?? TagQuery {})
+        rows.push("{\"id\":${api_string(row.id)},\"playlist_id\":${row.playlist},\"name\":${api_string(row.name)},\"query\":$query,\"track_count\":${local_ids(db, row.playlist)?.len()}}")
+    }
+    "{\"revision\":\"$revision\",\"playlists\":[${std.text.join(rows, ",")}]}"
+}
+
+/// A tag playlist to create, checked against the library as it is now.
+priv struct TagPlaylistPlan { store: TagStore, folder: i64, name: str, unique: bool, query: TagQuery, tracks: Vec<i64> }
+
+priv fn plan_tag_playlist(library: str, bound: BoundOperation) -> TagPlaylistPlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let (chosen, _) = require_tag_name(text_parameter(bound, "name"))?
+    let store = read_tag_store(library)?
+    let revision = text_parameter(bound, "revision")
+    if !revision.is_empty() && revision != tag_revision(store.state) { fail tag_stale() }
+    let query = checked_tag_query(tag_query(raw_parameter(bound, "query"), true) ?? TagQuery {}, store.state)?
+    let db = open_collection(library, false)?
+    let tracks = matching_tag_tracks(query, tag_selection(db, library, store.state)?)
+    let folders = std.json.decode<Vec<TagFolder>>(engine_library.query_json(db,
+        "SELECT id,title FROM Playlist WHERE parentListId=0 AND lower(title)=lower('$TAG_FOLDER') ORDER BY id LIMIT 1;")?)?
+    let folder = if folders.is_empty() { 0 } else { folders[0].id }
+    let taken = Set<str>.new()
+    if folder != 0 {
+        for row in std.json.decode<Vec<TagFolder>>(engine_library.query_json(db, "SELECT id,COALESCE(title,'') AS title FROM Playlist WHERE parentListId=$folder;")?)? {
+            taken.insert(folded_name(trim_tag_name(row.title)))
+        }
+    }
+    let name = chosen.clone()
+    let number = 1u64
+    while taken.contains(folded_name(name)) {
+        number += 1
+        name = "$chosen ($number)"
+    }
+    TagPlaylistPlan { store: move store, folder, name: move name, unique: number > 1, query: move query, tracks: move tracks }
+}
+
+priv fn tag_playlist_answer(plan: TagPlaylistPlan, id: str, playlist: i64) -> str {
+    let made = if id.is_empty() { "" } else { "\"id\":\"$id\",\"playlist_id\":$playlist," }
+    let folder = if plan.folder == 0 { "" } else { "\"folder_id\":${plan.folder}," }
+    "{$made$folder\"name\":${api_string(plan.name)},\"unique_name\":${plan.unique},\"query\":${tag_query_json(plan.query)},\"matched_tracks\":${plan.tracks.len()},\"revision\":\"${tag_revision(plan.store.state)}\",\"applied\":${!id.is_empty()}}"
+}
+
+priv fn add_playlist(db: engine_library.Database, library: str, title: str, parent: i64) -> i64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let made = edit_structure(db, library, StructureRequest { creating: true, subject: title.clone(), parent: if parent == 0 { "" } else { "$parent" },
+        before: "", folder: parent == 0 }, true, true, .Agent)?
+    json_integer(json_member(made, "id")) ?? 0
+}
+
+/// Adds or removes tracks of a playlist, in batches the membership edit accepts.
+priv fn change_playlist_tracks(db: engine_library.Database, library: str, action: str, playlist: i64, tracks: Vec<i64>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let batch = Vec<str>.new()
+    for at in 0..tracks.len() {
+        batch.push("${tracks[at]}")
+        if batch.len() < 500 && at + 1 < tracks.len() { continue }
+        let _ = edit_playlist_tracks(db, library, action, playlist, playlist, batch, true, true, .Agent)?
+        batch.clear()
+    }
+}
+
+priv fn create_tag_playlist(library: str, bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let plan = plan_tag_playlist(library, bound)?
+    let db = open_collection(library, false)?
+    if plan.folder == 0 { plan.folder = add_playlist(db, library, TAG_FOLDER, 0)? }
+    let playlist = add_playlist(db, library, plan.name, plan.folder)?
+    change_playlist_tracks(db, library, "add", playlist, plan.tracks)?
+    let id = edit_id()?
+    write_tag_store(library, plan.store, "INSERT INTO TagPlaylist(id,playlistId,name,queryJson)
+        VALUES('$id',$playlist,${engine_library.sql_text(plan.name)},${engine_library.sql_text(tag_query_json(plan.query))});")?
+    tag_playlist_answer(plan, id, playlist)
+}
+
+priv fn tag_playlist_gone() -> OperationError { read_refusal("tag_playlist_not_found", "the tag playlist no longer exists") }
+
+priv fn require_tag_playlist(library: str, id: str) -> StoredTagPlaylist
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    for row in stored_tag_playlists(library)? { if row.id == id { return row.clone() } }
+    fail tag_playlist_gone()
+}
+
+/// Forgets a tag playlist and, unless it is kept, removes the playlist itself.
+priv fn delete_tag_playlist(library: str, id: str, keep: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let target = require_tag_playlist(library, id)?
+    let db = open_collection(library, false)?
+    if !keep && playlist_title(db, target.playlist)?.is_some() {
+        let _ = remove_playlist(db, library, "${target.playlist}", false, false, true, true, .Agent)?
+    }
+    forget_tag_playlists(library, [target.id.clone()].to_vec())?
+    "{\"id\":${api_string(target.id)},\"playlist_id\":${target.playlist}}"
+}
+
+priv fn forget_tag_playlists(library: str, ids: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    write_tag_store(library, read_tag_store(library)?, "DELETE FROM TagPlaylist WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?
+}
+
+/// Forgets tag playlists whose playlist was removed.
+priv fn prune_tag_playlists(db: engine_library.Database, library: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let gone = Vec<str>.new()
+    for row in stored_tag_playlists(library)? { if playlist_title(db, row.playlist)?.is_none() { gone.push(row.id.clone()) } }
+    if !gone.is_empty() { forget_tag_playlists(library, gone)? }
+}
+
+/// Makes one tag playlist, or all of them, hold exactly the tracks its query
+/// selects now.
+priv fn reconcile_tag_playlists(library: str, only: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let chosen = if only.is_empty() { stored_tag_playlists(library)? } else { [require_tag_playlist(library, only)?].to_vec() }
+    let rows = Vec<str>.new()
+    let updated = 0u64
+    if chosen.is_empty() { return "{\"playlists\":[],\"updated\":0}" }
+    let db = open_collection(library, false)?
+    let selection = tag_selection(db, library, read_tag_store(library)?.state)?
+    for row in chosen {
+        let named = "{\"id\":${api_string(row.id)},\"playlist_id\":${row.playlist}"
+        let .Some(playlist) = playlist_title(db, row.playlist)? else {
+            if !only.is_empty() { fail read_refusal("tag_playlist_not_found", "the Engine playlist backing this tag playlist no longer exists") }
+            rows.push("$named,\"name\":${api_string(row.name)},\"added\":0,\"removed\":0,\"track_count\":0,\"missing\":true}")
+            continue
+        }
+        let wanted = matching_tag_tracks(tag_query(row.query, false) ?? TagQuery {}, selection)
+        let (added, removed) = membership_difference(local_ids(db, row.playlist)?, wanted)
+        change_playlist_tracks(db, library, "rm", row.playlist, removed)?
+        change_playlist_tracks(db, library, "add", row.playlist, added)?
+        if !added.is_empty() || !removed.is_empty() { updated += 1 }
+        rows.push("$named,\"name\":${api_string(playlist.title ?? "")},\"added\":${added.len()},\"removed\":${removed.len()},\"track_count\":${wanted.len()}}")
+    }
+    "{\"playlists\":[${std.text.join(rows, ",")}],\"updated\":$updated}"
+}
+
+/// The tracks to add and those to remove, each in the order of its own list.
+priv fn membership_difference(current: Vec<i64>, wanted: Vec<i64>) -> (Vec<i64>, Vec<i64>) {
+    let present = Set<i64>.new()
+    for id in current { present.insert(id) }
+    let desired = Set<i64>.new()
+    let added = Vec<i64>.new()
+    for id in wanted {
+        desired.insert(id)
+        if !present.contains(id) { added.push(id) }
+    }
+    let removed = Vec<i64>.new()
+    for id in current { if !desired.contains(id) { removed.push(id) } }
+    (move added, move removed)
+}

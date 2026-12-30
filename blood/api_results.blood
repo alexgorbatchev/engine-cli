@@ -23,8 +23,17 @@ priv fn extended_object(document: str, members: str) -> str {
 /// What one undo would reverse, in the pin's vocabulary. A write that changes
 /// nothing records no history.
 priv fn undo_coverage(kind: str, count: i64, unit: str) -> str {
-    if count <= 0 { return "\"undo_coverage\":{\"scope\":\"none\",\"single_record\":false,\"effects\":[]}" }
-    "\"undo_coverage\":{\"scope\":\"collection\",\"single_record\":true,\"effects\":[{\"kind\":\"$kind\",\"count\":$count,\"unit\":\"$unit\"}]}"
+    "\"undo_coverage\":${undo_effects([(kind.clone(), count, unit.clone())])}"
+}
+
+/// The coverage object for the effects that have something to reverse.
+priv fn undo_effects(effects: [(str, i64, str)]) -> str {
+    let shown = Vec<str>.new()
+    for (kind, count, unit) in effects {
+        if count > 0 { shown.push("{\"kind\":\"$kind\",\"count\":$count,\"unit\":\"$unit\"}") }
+    }
+    if shown.is_empty() { return "{\"scope\":\"none\",\"single_record\":false,\"effects\":[]}" }
+    "{\"scope\":\"collection\",\"single_record\":true,\"effects\":[${std.text.join(shown, ",")}]}"
 }
 
 priv fn playlist_record(db: engine_library.Database, id: i64) -> str
@@ -103,16 +112,6 @@ priv fn remove_playlist_operation(db: engine_library.Database, library: str, bou
         let code = if bound.preview || !token.is_empty() { "playlist_not_found: " } else { "" }
         fail OperationError { message: "${code}playlist ${std.json.encode(selector)} not found" }
     }
-    let managed = tag_playlists(library)?
-    if managed.len() > 0 {
-        for row in std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "
-            WITH RECURSIVE below(id) AS (SELECT $id UNION SELECT p.id FROM Playlist p JOIN below b ON p.parentListId=b.id)
-            SELECT id AS highest FROM below;")?)? {
-            if managed.contains(row.highest) {
-                fail OperationError { message: "tag_playlist_unsupported: playlist ${row.highest} is kept by tags; remove it with a version that supports tag playlists" }
-            }
-        }
-    }
     let tracks = local_ids(db, id)?.len()
     let place = if facts.path is .Some(path) { if path.is_empty() { "" } else { ",\"parent_path\":${api_string(path)}" } } else { "" }
     let item = "{\"id\":$id,\"title\":${api_string(facts.title)}$place,\"track_count\":$tracks,\"has_children\":${facts.children > 0},\"excluded\":false}"
@@ -129,6 +128,7 @@ priv fn remove_playlist_operation(db: engine_library.Database, library: str, bou
         fail OperationError { message: "playlist_remove_plan_stale: playlists changed since removal was reviewed" }
     }
     let removed = remove_playlist(db, library, "$id", force, false, no_backup, true, .Agent)?
+    prune_tag_playlists(db, library)?
     let history = json_member(removed, "undo_id")
     if token.is_empty() { return "{\"id\":$id,\"title\":${api_string(facts.title)},\"parentListId\":${facts.parent},\"undo_id\":$history}" }
     "{\"deleted\":[$item],\"count\":1,\"undo_id\":$history}"
@@ -312,6 +312,14 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             let .Some(anchors) = requested_anchors(bound) else { return .Some("anchors must be a list of objects with sample, beat and beatsUntilNext") }
             if anchors.is_empty() { .Some("anchors are required") } else { .None }
         },
+        "track.custom-tags.update" => {
+            if raw_parameter(bound, "values") == "null" { return .Some("provide the complete value list, or an empty list to clear custom tags") }
+            let seen = Set<str>.new()
+            for id in text_parameters(bound, "values") { if !seen.insert(id.clone()) { return .Some("a custom-tag value may be assigned only once") } }
+            .None
+        },
+        "tag.playlist.create" => if tag_query(raw_parameter(bound, "query"), true).is_some() || raw_parameter(bound, "query") == "null" { .None }
+            else { .Some("query must name tag, color and rating criteria") },
         "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() { .Some("identifier or identifiers is required") } else { .None },
         _ => .None,
     }

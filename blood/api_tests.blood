@@ -481,11 +481,14 @@ test "the playlist tree places Smartlists, names the unplaceable ones and protec
 
         std.sys.Fs.write_atomic(temp.join(".engine-cli/tags.db")?, std.bytes.of_str("")[..])?
         let tags = engine_library.open_database(temp.join(".engine-cli/tags.db")?, true, sqlite_program())?
-        engine_library.transaction(tags, "CREATE TABLE TagPlaylist (id TEXT,playlistId INTEGER); INSERT INTO TagPlaylist VALUES('kept',2);")?
+        engine_library.transaction(tags, "$TAG_SCHEMA INSERT INTO TagPlaylist VALUES('kept',2,'Second','{\"untagged\":true}');")?
         assert test_run(root, "playlist.tree", "{}")?.0.contains("\"tagPlaylistId\":\"kept\"")
         assert test_run(root, "playlist.track.add", "{\"playlist\":\"2\",\"tracks\":[\"1\"]}")?.0 == "tag_playlist_read_only"
-        assert test_run(root, "playlist.rm", "{\"identifier\":\"2\"}")?.0 == "tag_playlist_unsupported"
         assert test_run(root, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"1\"]}")?.0.contains("\"changed\":1")
+        // Removing the playlist forgets the query that kept it.
+        engine_library.transaction(db, "DELETE FROM Smartlist;")?
+        let _ = test_run(root, "playlist.rm", "{\"identifier\":\"2\"}")?
+        assert engine_library.query_json(tags, "SELECT id FROM TagPlaylist;")? == "[]"
     }
 }
 

@@ -1,0 +1,324 @@
+namespace engine_cli
+
+/// Custom-tag operations, which the CLI and the HTTP API share.
+priv fn is_tag_operation(operation: str) -> bool {
+    operation.starts_with("tag.") || operation.starts_with("track.custom-tags.")
+}
+
+/// Refuses a tag write before it takes a backup or opens a history entry.
+priv fn check_tag_operation(library: str, bound: BoundOperation)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    match bound.name {
+        "tag.playlist.create" => { let _ = plan_tag_playlist(library, bound)? },
+        "tag.playlist.delete" => { let _ = require_tag_playlist(library, text_parameter(bound, "id"))? },
+        _ => if edits_tags(bound.name) { let _ = reviewed_tag_plan(library, bound)? },
+    }
+}
+
+/// Reads and reviews, which change nothing.
+priv fn read_tags(library: str, bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    match bound.name {
+        "tag.category.list" => tag_taxonomy(library)?,
+        "track.custom-tags.list" => tag_collection(library)?,
+        "track.custom-tags.inspect" => inspect_track_tags(library, text_parameter(bound, "track"))?,
+        "track.custom-tags.batch-inspect" => inspect_batch_tags(library, text_parameters(bound, "tracks"))?,
+        "tag.playlist.list" => list_tag_playlists(library)?,
+        "tag.playlist.create" => tag_playlist_answer(plan_tag_playlist(library, bound)?, "", 0),
+        _ => tag_answer(plan_tag_edit(library, bound)?),
+    }
+}
+
+priv fn run_tag_operation(library: str, bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if bound.effect == "read" { return read_with_history(library, .Tags { request: bound.clone() }, true)? }
+    match bound.name {
+        "tag.playlist.create" => create_tag_playlist(library, bound)?,
+        "tag.playlist.delete" => delete_tag_playlist(library, text_parameter(bound, "id"), flag_parameter(bound, "keep_playlist"))?,
+        "tag.playlist.reconcile" => reconcile_tag_playlists(library, text_parameter(bound, "id"))?,
+        _ => apply_tag_edit(library, bound)?,
+    }
+}
+
+/// What a tag command takes besides `--json` and its operand: option name,
+/// whether it is a flag, a value or a repeated list, and its help.
+priv struct TagOption { name: str, kind: str, help: str }
+
+priv fn tag_leaf(mut tree: Commands, group: cli.CmdId, operation: str, help: str, options: [TagOption]) {
+    let parts = operation.split(".")
+    let leaf = subcommand(mut tree, group, parts[parts.len() - 1], help)
+    let operand = tag_operand(operation)
+    if !operand.is_empty() { operands(mut tree, leaf, operand, if operand == "track" { "ID|REF|PATH" } else { operand.clone() }, .One) }
+    for item in options {
+        match item.kind {
+            "flag" => flag(mut tree, leaf, item.name, item.help),
+            "list" => repeat_option(mut tree, leaf, item.name, item.help),
+            _ => option(mut tree, leaf, item.name, "", item.help),
+        }
+    }
+    flag(mut tree, leaf, "json", "Print structured results")
+}
+
+priv fn tag_group(mut tree: Commands, parent: cli.CmdId, name: str, help: str) -> cli.CmdId {
+    let group = subcommand(mut tree, parent, name, help)
+    let _ = cli.default_sub(mut tree.spec, group, "")
+    group
+}
+
+/// The `tag` commands.
+priv fn tag_subcommands(mut tree: Commands) {
+    let tag = tag_group(mut tree, cli.ROOT_CMD, "tag", "Manage library-local custom categories and named values")
+    let category = tag_group(mut tree, tag, "category", "Manage custom tag categories")
+    tag_leaf(mut tree, category, "tag.category.list", "List categories, values, assignment counts and current revision", [])
+    let values = tag_group(mut tree, tag, "value", "Manage named values within custom tag categories")
+    let listed = TagOption { name: "revision", kind: "value", help: "Current custom-tag revision from category list; rejects concurrent changes" }
+    let current = TagOption { name: "revision", kind: "value", help: "Current custom-tag revision" }
+    for (group, subject) in [(category, "category"), (values, "value")] {
+        let owner = TagOption { name: "category", kind: "value", help: "Destination category ID" }
+        let creating = if subject == "value" { [listed.clone(), move owner].to_vec() } else { [listed.clone()].to_vec() }
+        tag_leaf(mut tree, group, "tag.$subject.create", "Create a named custom tag $subject", creating)
+        tag_leaf(mut tree, group, "tag.$subject.update", "Rename a custom tag $subject", [listed.clone(), TagOption { name: "name", kind: "value", help: "New name" }])
+        tag_leaf(mut tree, group, "tag.$subject.move", "Move a custom tag $subject before another, or to the end", [listed.clone(),
+            TagOption { name: "before", kind: "value", help: "ID of the $subject to move before; omit to move to the end" }])
+        tag_leaf(mut tree, group, "tag.$subject.delete", "Review and delete a custom tag $subject and its assignments", [listed.clone(),
+            TagOption { name: "dry-run", kind: "flag", help: "Review affected tracks and assignments without changing the library" },
+            TagOption { name: "plan-token", kind: "value", help: "Exact deletion review token; required without --dry-run" }])
+    }
+    tag_leaf(mut tree, category, "tag.category.mode", "Make a category multiple-choice or single-choice, one value per track",
+        [current.clone(), TagOption { name: "mode", kind: "value", help: "multiple or single" }])
+    tag_leaf(mut tree, values, "tag.value.merge", "Review, then move a value's tracks to another value of its category and delete it", [
+        TagOption { name: "into", kind: "value", help: "ID of the value of the same category that takes its tracks" }, current.clone(),
+        TagOption { name: "dry-run", kind: "flag", help: "Review affected tracks without changing the library" },
+        TagOption { name: "plan-token", kind: "value", help: "Exact merge review token; required without --dry-run" }])
+    let playlists = tag_group(mut tree, tag, "playlist", "Manage Engine playlists kept current by tag, color and rating queries")
+    tag_leaf(mut tree, playlists, "tag.playlist.list", "List tag playlists and their current track counts", [])
+    tag_leaf(mut tree, playlists, "tag.playlist.create", "Create or preview a tag-managed Engine playlist under Tags", [
+        TagOption { name: "query", kind: "value", help: "JSON query object (tags_any, tags_all, tags_none, untagged, colors, rating_min, rating_max, missing)" },
+        TagOption { name: "revision", kind: "value", help: "Optional current custom-tag revision" },
+        TagOption { name: "dry-run", kind: "flag", help: "Preview final playlist name and matching track count without writing" }])
+    tag_leaf(mut tree, playlists, "tag.playlist.delete", "Delete a tag playlist definition and its Engine playlist",
+        [TagOption { name: "keep-playlist", kind: "flag", help: "Keep the Engine playlist as an ordinary manual playlist" }])
+    tag_leaf(mut tree, playlists, "tag.playlist.reconcile", "Update tag-managed Engine playlists to match current tags, colors and ratings",
+        [TagOption { name: "id", kind: "value", help: "Optional tag playlist ID to reconcile; omit to reconcile all" }])
+    tag_leaf(mut tree, tag, "tag.reconcile", "Review and remove assignments for tracks removed outside Engine CLI", [current.clone(),
+        TagOption { name: "dry-run", kind: "flag", help: "Review unavailable tracks without changing assignments" },
+        TagOption { name: "plan-token", kind: "value", help: "Exact reconciliation review token; required without --dry-run" }])
+}
+
+/// The `track custom-tags` commands.
+priv fn track_tag_subcommands(mut tree: Commands, track: cli.CmdId) {
+    let group = tag_group(mut tree, track, "custom-tags", "Inspect and change library-local custom values for selected tracks")
+    let tracks = TagOption { name: "tracks", kind: "list", help: "Selected track IDs or selectors, in selection order (1–500)" }
+    tag_leaf(mut tree, group, "track.custom-tags.list", "List library taxonomy and current track assignments in one revision", [])
+    tag_leaf(mut tree, group, "track.custom-tags.inspect", "Inspect custom values and current taxonomy revision", [])
+    tag_leaf(mut tree, group, "track.custom-tags.update", "Replace all custom values on one track; --values= clears them", [
+        TagOption { name: "values", kind: "list", help: "Complete value ID list; repeat or use commas, explicit empty clears all" },
+        TagOption { name: "revision", kind: "value", help: "Current custom-tag revision from inspection or category list" }])
+    tag_leaf(mut tree, group, "track.custom-tags.batch-inspect", "Inspect mixed custom-tag assignments on selected tracks", [tracks.clone()])
+    tag_leaf(mut tree, group, "track.custom-tags.batch-update", "Review and atomically add or remove selected custom-tag values", [tracks.clone(),
+        TagOption { name: "revision", kind: "value", help: "Current custom-tag revision" },
+        TagOption { name: "add", kind: "list", help: "Value IDs to add; explicit empty preserves all other assignments" },
+        TagOption { name: "remove", kind: "list", help: "Value IDs to remove; explicit empty preserves all other assignments" },
+        TagOption { name: "dry-run", kind: "flag", help: "Review exact assignment impact without changing the library" },
+        TagOption { name: "plan-token", kind: "value", help: "Exact batch review token; required without --dry-run" }])
+}
+
+/// The argument that names what a command works on.
+priv fn tag_operand(operation: str) -> str {
+    match operation {
+        "tag.category.create" | "tag.value.create" | "tag.playlist.create" => "name",
+        "track.custom-tags.update" | "track.custom-tags.inspect" => "track",
+        "tag.category.list" | "tag.playlist.list" | "tag.reconcile" | "tag.playlist.reconcile" => "",
+        _ => if operation.starts_with("track.") { "" } else { "id" },
+    }
+}
+
+/// The request a tag command line makes, checked like one over HTTP.
+priv fn tag_request(matches: cli.Matches) -> BoundOperation fails { OperationError } {
+    let (operation, command) = selected_operation(matches)
+    let .Some(spec) = operation_specs().get_cloned(operation) else { fail OperationError { message: "Choose a command with --help" } }
+    let members = Vec<str>.new()
+    for name in spec.parameters.keys_view() {
+        // The pin offers this one only over HTTP.
+        if name == "with_track_changes" { continue }
+        let argument = std.text.replace(name, "_", "-")
+        if spec.parameters.get_cloned(name) == .Some("bool") {
+            if enabled(matches, command, argument) { members.push("\"$name\":true") }
+            continue
+        }
+        let given = cli.texts(matches, command, argument)
+        let .Some(first) = given.get_cloned(0) else { continue }
+        let encoded = match spec.parameters.get_cloned(name) ?? "" {
+            "string" => std.json.encode(first),
+            "[]string" => std.json.encode(tag_flag_values(given, argument)?),
+            _ => {
+                if object_fields(first).is_none() { fail OperationError { message: "--$argument must be JSON: expected an object" } }
+                first.clone()
+            },
+        }
+        members.push("\"$name\":$encoded")
+    }
+    try { bind_operation(spec, "{${std.text.join(members, ",")}}")? } catch {
+        ApiFailure { code, message, .. } => fail OperationError { message: if code == "invalid_parameters" { message.clone() } else { "$code: $message" } },
+    }
+}
+
+priv fn tag_flag_values(flags: Vec<str>, flag: str) -> Vec<str> fails { OperationError } {
+    let values = Vec<str>.new()
+    for raw in flags { if !raw.is_empty() { read_tag_values(raw, mut values, flag)? } }
+    move values
+}
+
+priv fn tag_csv_error(flag: str) -> OperationError {
+    let hint = if flag == "tracks" { " Quote exact paths that contain a comma." } else { "" }
+    OperationError { message: "Invalid CSV for --$flag.$hint" }
+}
+
+// A repeated string-slice flag contributes the first CSV record. Quoted
+// fields may contain commas, newlines and escaped double quotes.
+priv fn read_tag_values(raw: str, mut values: Vec<str>, flag: str) fails { OperationError } {
+    let text = std.text.replace(raw, "\r\n", "\n")
+    let bytes = std.bytes.of_str(text)
+    let cursor = 0u64
+    while cursor < bytes.len() && bytes[cursor] == '\n' { cursor += 1 }
+    if cursor == bytes.len() { fail tag_csv_error(flag) }
+    loop {
+        let start = cursor
+        let field = if cursor < bytes.len() && bytes[cursor] == '"' {
+            cursor += 1
+            let value = std.text.Builder.new()
+            loop {
+                if cursor >= bytes.len() { fail tag_csv_error(flag) }
+                let next = std.bytes.find_byte(bytes[..], cursor, bytes.len(), '"')
+                value.push_str_range(text, cursor, next - cursor)
+                if next == bytes.len() { fail tag_csv_error(flag) }
+                cursor = next + 1
+                if cursor == bytes.len() || bytes[cursor] != '"' { break }
+                value.push_byte('"')
+                cursor += 1
+            }
+            value.finish()
+        } else {
+            while cursor < bytes.len() && bytes[cursor] != '\n' && bytes[cursor] != ',' {
+                if bytes[cursor] == '"' { fail tag_csv_error(flag) }
+                cursor += 1
+            }
+            text[start..cursor].clone()
+        }
+        values.push(move field)
+        if cursor == bytes.len() || bytes[cursor] == '\n' { break }
+        if bytes[cursor] != ',' { fail tag_csv_error(flag) }
+        cursor += 1
+    }
+}
+
+priv fn tag_command(library: str, matches: cli.Matches) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let (_, command) = selected_operation(matches)
+    let bound = tag_request(matches)?
+    let result = run_tag_operation(library, bound)?
+    if enabled(matches, command, "json") { result } else { tag_text(bound.name, result) }
+}
+
+/// A result with the history entry that can undo it.
+priv fn undoable_result(result: str, history: str, json: bool) -> str {
+    if history.is_empty() { return result.clone() }
+    if json { extended_object(result, "\"undo_id\":\"$history\"") } else { "$result${undo_hint(history)}" }
+}
+
+priv fn member_text(document: str, name: str) -> str {
+    let raw = json_member(document, name)
+    if json_items(raw) is .Some(items) {
+        let shown = Vec<str>.new()
+        for item in items { shown.push(json_text(item) ?? item.clone()) }
+        // Numbers are printed as the pin prints a list of IDs.
+        return if name == "track_ids" { "[${std.text.join(shown, " ")}]" } else { std.text.join(shown, ", ") }
+    }
+    json_text(raw) ?? raw
+}
+
+/// One line for each named member.
+priv fn labelled(result: str, members: [(str, str)]) -> str {
+    let lines = Vec<str>.new()
+    for (label, name) in members { lines.push("$label: ${member_text(result, name)}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn tag_text(operation: str, result: str) -> str {
+    match operation {
+        "tag.category.list" => taxonomy_text(result),
+        "track.custom-tags.list" => {
+            let tracks = json_items(json_member(result, "tracks")) ?? []
+            let lines = ["Custom tags: ${(json_items(json_member(result, "categories")) ?? []).len()} categories", "Assigned tracks: ${tracks.len()}",
+                labelled(result, [("Unavailable tracks", "unavailable_tracks"), ("Revision", "revision")])].to_vec()
+            for track in tracks { lines.push("Track ${member_text(track, "track_id")}: ${member_text(track, "values")}") }
+            std.text.join(lines, "\n")
+        },
+        "track.custom-tags.inspect" | "track.custom-tags.update" =>
+            labelled(result, [("Track", "track_id"), ("Custom values", "values"), ("Revision", "revision")]),
+        "track.custom-tags.batch-inspect" => {
+            let selected = (json_items(json_member(result, "track_ids")) ?? []).len()
+            let lines = [labelled(result, [("Selected tracks", "track_ids"), ("Revision", "revision")])].to_vec()
+            for category in json_items(json_member(result, "categories")) ?? [] {
+                lines.push("${member_text(category, "name")} [${member_text(category, "id")}]")
+                for row in json_items(json_member(category, "values")) ?? [] {
+                    lines.push("  ${member_text(row, "name")} [${member_text(row, "id")}] — ${member_text(row, "selected_tracks")} of $selected selected tracks")
+                }
+            }
+            std.text.join(lines, "\n")
+        },
+        "track.custom-tags.batch-update" => labelled(result, [("Selected tracks", "track_ids"), ("Add values", "add"), ("Remove values", "remove"),
+            ("Replaced values", "replaced"), ("Changed tracks", "changed_tracks"), ("Added assignments", "added_assignments"),
+            ("Removed assignments", "removed_assignments"), ("Applied", "applied"), ("Revision", "revision"), ("Plan token", "plan_token")]),
+        "tag.category.delete" | "tag.value.delete" => labelled(result, [("Custom tag", "id"), ("Affected tracks", "affected_tracks"),
+            ("Removed assignments", "removed_assignments"), ("Removed values", "removed_values"), ("Applied", "applied"), ("Revision", "revision"), ("Plan token", "plan_token")]),
+        "tag.value.merge" => labelled(result, [("Merged value", "id"), ("Into value", "into"), ("Affected tracks", "affected_tracks"),
+            ("Moved assignments", "moved_assignments"), ("Applied", "applied"), ("Revision", "revision"), ("Plan token", "plan_token")]),
+        "tag.reconcile" => labelled(result, [("Unavailable tracks", "unavailable_tracks"), ("Removed assignments", "removed_assignments"),
+            ("Applied", "applied"), ("Revision", "revision"), ("Plan token", "plan_token")]),
+        "tag.playlist.list" | "tag.playlist.create" | "tag.playlist.delete" | "tag.playlist.reconcile" => tag_playlist_text(operation, result),
+        _ => labelled(result, [("Custom tag", "id"), ("Changed", "changed"), ("Revision", "revision")]),
+    }
+}
+
+priv fn taxonomy_text(result: str) -> str {
+    let categories = json_items(json_member(result, "categories")) ?? []
+    let lines = ["Custom tags: ${categories.len()} categories", labelled(result, [("Unavailable tracks", "unavailable_tracks"), ("Revision", "revision")])].to_vec()
+    for category in categories {
+        lines.push("${member_text(category, "name")} [${member_text(category, "id")}] — ${member_text(category, "mode")} choice")
+        for row in json_items(json_member(category, "values")) ?? [] {
+            lines.push("  ${member_text(row, "name")} [${member_text(row, "id")}] — ${member_text(row, "track_count")} tracks")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn tag_playlist_text(operation: str, result: str) -> str {
+    let rows = json_items(json_member(result, "playlists")) ?? []
+    let lines = Vec<str>.new()
+    match operation {
+        "tag.playlist.list" => {
+            lines.push("Tag playlists: ${rows.len()}\nRevision: ${member_text(result, "revision")}")
+            for row in rows {
+                lines.push("  ${member_text(row, "name")} [${member_text(row, "id")}] — playlist:${member_text(row, "playlist_id")} tracks:${member_text(row, "track_count")}")
+            }
+        },
+        "tag.playlist.reconcile" => {
+            lines.push("Reconciled tag playlists: ${rows.len()} (${member_text(result, "updated")} updated)")
+            for row in rows {
+                lines.push("  ${member_text(row, "name")} [${member_text(row, "id")}] — +${member_text(row, "added")} -${member_text(row, "removed")} (${member_text(row, "track_count")} tracks)")
+            }
+        },
+        "tag.playlist.delete" => lines.push("Deleted tag playlist: ${member_text(result, "id")} (playlist:${member_text(result, "playlist_id")})"),
+        _ => {
+            // A preview has no playlist yet.
+            let id = json_integer(json_member(result, "playlist_id")) ?? 0
+            lines.push("Tag playlist: ${member_text(result, "name")}\nPlaylist ID: $id\n${labelled(result, [("Matched tracks", "matched_tracks"), ("Applied", "applied"), ("Revision", "revision")])}")
+        },
+    }
+    std.text.join(lines, "\n")
+}

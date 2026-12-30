@@ -1,0 +1,78 @@
+namespace engine_cli
+
+priv const TAG_PLAYLIST_TABLE: str = "TagPlaylist (id TEXT NOT NULL PRIMARY KEY, playlistId INTEGER NOT NULL UNIQUE CHECK(playlistId>0),
+ name TEXT NOT NULL, queryJson TEXT NOT NULL);"
+
+priv const TAG_SCHEMA: str = "CREATE TABLE Metadata (id INTEGER NOT NULL PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
+INSERT INTO Metadata VALUES(1,3);
+CREATE TABLE Category (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, nameKey TEXT NOT NULL UNIQUE,
+ position INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT 'multiple' CHECK(mode IN ('multiple','single')));
+CREATE TABLE Value (id TEXT NOT NULL PRIMARY KEY, categoryId TEXT NOT NULL REFERENCES Category(id) ON DELETE CASCADE,
+ name TEXT NOT NULL, nameKey TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, UNIQUE(categoryId,nameKey));
+CREATE TABLE Assignment (originUUID TEXT NOT NULL, originTrackId INTEGER NOT NULL CHECK(originTrackId>0),
+ valueId TEXT NOT NULL REFERENCES Value(id) ON DELETE CASCADE, PRIMARY KEY(originUUID,originTrackId,valueId));
+CREATE INDEX Assignment_value ON Assignment(valueId);
+CREATE TABLE $TAG_PLAYLIST_TABLE"
+
+/// Brings an older store to the current version inside a write. Its ID order
+/// becomes the saved order and every category stays multiple-choice.
+priv fn tag_upgrade(version: i64) -> str {
+    let ordered = if version < 2 { "ALTER TABLE Category ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE Category ADD COLUMN mode TEXT NOT NULL DEFAULT 'multiple' CHECK(mode IN ('multiple','single'));
+        ALTER TABLE Value ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+        UPDATE Category SET position=(SELECT COUNT(*) FROM Category c WHERE c.id<Category.id);
+        UPDATE Value SET position=(SELECT COUNT(*) FROM Value v WHERE v.categoryId=Value.categoryId AND v.id<Value.id);" } else { "" }
+    if version >= TAG_STORE_VERSION { return "" }
+    "$ordered CREATE TABLE IF NOT EXISTS $TAG_PLAYLIST_TABLE UPDATE Metadata SET version=3 WHERE id=1;"
+}
+
+/// Applies statements to exactly the store that was read, in one transaction.
+priv fn write_tag_store(library: str, store: TagStore, sql: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if sql.is_empty() && (!store.present || store.version == TAG_STORE_VERSION) { return }
+    require_desktop_closed(DesktopProbe.status())?
+    if !store.present { return create_tag_store(library, sql)? }
+    let db = engine_library.open_database(tag_store_path(library), true, sqlite_program())?
+    let guard = "CREATE TEMP TABLE blood_tag_check(ok INTEGER NOT NULL CHECK(ok=1));
+        INSERT INTO temp.blood_tag_check SELECT ($TAG_SNAPSHOT) IS ${engine_library.sql_text(store.raw)};"
+    try { engine_library.transaction(db, "$guard ${tag_upgrade(store.version)} $sql")? } catch {
+        engine_library.Error.Sqlite { message } => {
+            if read_tag_store(library)?.raw != store.raw { fail tag_stale() }
+            fail read_refusal("tag_store_unavailable", message)
+        },
+        error => fail error,
+    }
+}
+
+/// Publishes a complete new store. One that appeared meanwhile wins.
+priv fn create_tag_store(library: str, sql: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let directory = std.path.join(library, ".engine-cli")
+    let _ = real_directory(directory, true)?
+    let path = tag_store_path(library)
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if stat_if_present("$path$suffix")?.is_some() { fail read_refusal("tag_store_unavailable", "unexpected SQLite files lie next to the custom-tag database") }
+    }
+    let stage = std.path.join(directory, ".blood-tags-${edit_id()?}")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    defer std.sys.Fs.remove_tree(stage)?
+    let staged = std.path.join(stage, "tags.db")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 0o600)?
+    std.sys.Fs.close_quiet(move file)
+    let db = engine_library.open_database(staged, true, sqlite_program())?
+    engine_library.transaction(db, "$TAG_SCHEMA $sql")?
+    let written = std.sys.Fs.open(staged, .Read)?
+    defer std.sys.Fs.close_quiet(move written)
+    std.sys.Fs.sync(written, .Stable)?
+    let publish = std.sys.command("link")
+    publish.args = [staged, path.clone()].to_vec()
+    publish.timeout_ns = 10_000_000_000
+    let result = std.sys.run_bytes(publish, 4096)?
+    if !(result.status is .Code { code: 0 }) {
+        if stat_if_present(path)?.is_some() { fail tag_stale() }
+        fail read_refusal("tag_store_unavailable", std.text.from_utf8_lossy(result.stderr[..]))
+    }
+    sync_directory(directory)?
+}

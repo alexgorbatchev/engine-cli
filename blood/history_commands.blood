@@ -21,6 +21,8 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     let (operation, command) = selected_operation(matches)
     if !records_collection(operation) || enabled(matches, command, "dry-run") { return run(matches, mode)? }
     let library = library_path(matches)?
+    let tagging = is_tag_operation(operation)
+    if tagging { check_tag_operation(library, tag_request(matches)?)? }
     let refusal = ""
     let write = record_write(library, WriteOrigin { operation: operation.clone(), no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
         let message = try { return .Ok(run(matches, mode, true)?) } catch {
@@ -42,6 +44,7 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     match write.outcome {
         // The entry replaces the receipt its writer named.
         .Ok(output) => {
+            if tagging { return undoable_result(output, write.history_id, enabled(matches, command, "json")) }
             let shown = if write.receipt.is_empty() { output.clone() } else { std.text.replace(output, write.receipt, write.history_id) }
             let named = mode == .Agent && !write.backup.is_empty() && operation is "playlist.create" | "playlist.rm" | "playlist.move"
             if named && !enabled(matches, command, "json") { "backup_snapshot: ${cli_command_kit.display_message(write.backup)}\n$shown" } else { move shown }

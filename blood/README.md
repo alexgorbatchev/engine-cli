@@ -61,17 +61,23 @@ just build
 | `track color inspect ID\|REF\|PATH` | Reads one track color and the shared track-color revision. |
 | `track color update ID\|REF\|PATH --color '#RRGGBB' --revision HASH` | Sets a saved color. Use `--color=` to clear it. Get the revision from `track color inspect`. |
 | `track color reconcile --revision HASH` | Reviews colors for unavailable tracks with `--dry-run`. To remove the reviewed colors, repeat with `--plan-token` in place of `--dry-run`. Get the revision from `track color list`. |
-| `tag category list` | Reads the custom-tag taxonomy, per-value counts, and revision. |
-| `tag category create NAME --revision HASH` | Creates a category using the current revision from `tag category list`. |
-| `tag value create NAME --category ID --revision HASH` | Adds a named value to a category. |
-| `tag category update ID --name NAME --revision HASH`, `tag value update ID --name NAME --revision HASH` | Renames an existing category or value. Tag writes preserve assignments, take a backup by default, and print an undo ID when they change stored data. |
-| `tag category delete ID --revision HASH`, `tag value delete ID --revision HASH` | Run with `--dry-run` to review affected tracks and assignments, then repeat with `--plan-token TOKEN` in place of `--dry-run` to apply. Changes take a backup by default and return an undo ID. |
-| `tag reconcile --revision HASH` | Reviews custom-tag assignments for unavailable tracks with `--dry-run`. Apply the reviewed changes with `--plan-token TOKEN`. If nothing needs removal, no new backup or undo ID is created. |
-| `track custom-tags list` | Reads the same taxonomy and revision with saved assignments in local track order. |
-| `track custom-tags inspect ID\|REF\|PATH` | Reads a track's assigned values and the current taxonomy revision. |
+| `tag category list` | Reads the custom-tag categories in their saved order, with each one's choice mode, its values, per-value counts and the current revision. |
+| `tag category create NAME`, `tag value create NAME --category ID` | Adds a category, or a value to a category. |
+| `tag category update ID --name NAME`, `tag value update ID --name NAME` | Renames a category or value. |
+| `tag category move ID [--before ID]`, `tag value move ID [--before ID]` | Moves a category or value before a sibling, or to the end without `--before`. |
+| `tag category mode ID --mode multiple\|single` | Lets a track hold several values of a category, or only one. `single` is refused while a track holds more than one. |
+| `tag category delete ID`, `tag value delete ID` | Deletes a category or value with its assignments, after a review. |
+| `tag value merge ID --into ID` | Moves a value's tracks to another value of the same category and deletes it, after a review. |
+| `tag reconcile` | Removes the assignments of tracks the collection no longer has, after a review. |
+| `tag playlist list` | Lists the playlists that follow tag, color and rating queries, with their queries and track counts. |
+| `tag playlist create NAME --query JSON` | Creates a playlist in the `Tags` folder that holds every track the query selects. `--dry-run` shows the final name and the number of tracks. |
+| `tag playlist reconcile [--id ID]` | Brings one tag playlist, or all of them, back in line with its query. |
+| `tag playlist delete ID [--keep-playlist]` | Deletes a tag playlist. `--keep-playlist` leaves an ordinary playlist behind. |
+| `track custom-tags list` | Reads the same categories and revision with saved assignments in local track order. |
+| `track custom-tags inspect ID\|REF\|PATH` | Reads a track's assigned values and the current revision. |
 | `track custom-tags batch-inspect --tracks SELECTORS` | Reads per-value counts across up to 500 track selectors. Repeat `--tracks` or separate selectors with commas. Quote CSV fields containing commas. |
-| `track custom-tags update ID\|REF\|PATH --values VALUES --revision HASH` | Replaces all values on one track using the revision from inspection. Use `--values=` to clear them. |
-| `track custom-tags batch-update --tracks SELECTORS --add VALUES --remove VALUES --revision HASH` | Add `--dry-run` to review the counts and plan token. Repeat with `--plan-token` in place of `--dry-run` to apply. Use explicit empty lists for any action you want to omit. Both assignment commands take a backup by default and report an undo ID when they change assignments. |
+| `track custom-tags update ID\|REF\|PATH --values VALUES` | Replaces all values on one track. Use `--values=` to clear them. |
+| `track custom-tags batch-update --tracks SELECTORS --add VALUES --remove VALUES` | Adds and removes values on up to 500 tracks, after a review. Use an explicit empty list for the action you want to omit. |
 | `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. Returns the Go-compatible revision when stored beat data exists. |
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
@@ -93,7 +99,13 @@ just build
 
 Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. The Go commands `library history` and `library undo` have no `--json` option. `library undo` has no `--state-db` option here. Structured reorder previews report `playlist_id`, `track_ids`, `can_apply` and `plan_token`. Applied membership edits return the affected playlist and track IDs plus an `undo_id`. An unchanged add or same-playlist move creates no receipt. Membership batches commit together and accept up to 500 local track IDs, exact stored paths or registered references. Create, move, removal, reorder and membership commands accept stable playlist references. Create and move return the playlist ID, title, parent ID and undo ID in JSON. An unchanged move returns an empty undo ID and creates no backup or receipt. Playlist reads and checked reorder resolve native origins first, then use the local track ID for memberships with the collection UUID. Individual add, remove and move still require a unique native origin for each selected track. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. Managed inspection commands emit progress events. Other commands use numeric selectors in the chosen library. Go's `--progress-json` and global state flags are unavailable.
 
-Custom-tag inspection opens the released CLI’s companion store read-only and leaves an absent store uncreated. Counts in the taxonomy reflect available track origins, and batch counts reflect distinct selected local tracks. All four commands support `--json` and report the same revision for a given store.
+Every custom-tag edit except those of `tag playlist` takes `--revision HASH`, the revision that any of the reads reports. An edit is refused with `tag_revision_stale` if the tags changed since. `tag playlist create` accepts a revision and checks it when given. Edits that need a review run with `--dry-run` first. Repeat them with `--plan-token TOKEN` in place of `--dry-run`; they are refused with `tag_plan_stale` if the review no longer matches. Each edit takes a backup by default and returns an undo ID.
+
+Adding a value of a single-choice category to several tracks replaces the value they hold, and the review names it.
+
+Tags live in `.engine-cli/tags.db`. This build reads versions 1, 2 and 3 of that store. A read never changes it or creates a missing one. The first edit of an older store upgrades it to version 3 in the same transaction: the categories and values keep the order they were listed in and stay multiple-choice. Undoing that edit restores the older version. A newer store is refused.
+
+A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_none`, `untagged`, `colors`, `rating_min`, `rating_max` and `missing`. Tags are value IDs. Colors are `#RRGGBB`, `none`, or `other` for a color outside Engine's palette. `missing` takes `rating`, `color` and `tags`. Tag edits and `track color update` update these playlists in the same history entry. The CLI's `track update` and `track batch update` do not; run `tag playlist reconcile` after them. `playlist track` commands refuse to edit a tag playlist, and deleting one also forgets its query.
 
 Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments.
 
@@ -175,6 +187,7 @@ Operations take the parameter names that the target revision documents. Review o
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
 | Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
+| Custom tags | `tag.category.list`, `tag.category.create`, `tag.category.update`, `tag.category.move`, `tag.category.mode`, `tag.category.delete`, `tag.value.create`, `tag.value.update`, `tag.value.move`, `tag.value.merge`, `tag.value.delete`, `tag.reconcile`, `tag.playlist.list`, `tag.playlist.create`, `tag.playlist.reconcile`, `tag.playlist.delete`, `track.custom-tags.list`, `track.custom-tags.inspect`, `track.custom-tags.batch-inspect`, `track.custom-tags.update`, `track.custom-tags.batch-update` |
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
 
 `track.update` accepts the `revision` of an earlier read as `expected_revision`, and `track.batch.update` accepts `expected_revisions`, a map from track ID to revision. Each revision is compared before the edit and again inside the transaction that saves it. When a track has changed or is missing, the edit saves nothing and fails with `track_changed_since_view`.
@@ -187,14 +200,14 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` omits `track_upload` because track uploads are unavailable.
-- Some commands have no operation yet. Custom tags are missing because the target revision saves them in a newer format than this build reads. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.verify`, `track.duplicate.inspect` and the acquisition, analysis and tag inspection commands are not offered yet.
+- Some commands have no operation yet. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.verify`, `track.duplicate.inspect` and the acquisition, analysis and tag inspection commands are not offered yet.
 - These parameters are refused as unknown fields: `tracks` for `playlist.create`; `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
 - Reviewing a batch edit fails when a track is missing. The target revision lists it as `unresolved`.
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
-- The tracks of a playlist kept by tags are read-only, as at the target revision. This build also refuses to delete such a playlist, and rating edits do not update it.
+- The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved.
 - A failed job has no `result`.
 - Jobs report `queued`, `phase_start` and their final event. They send no intermediate phases or percentages.

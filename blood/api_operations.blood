@@ -191,6 +191,7 @@ priv fn require_parameter(bound: BoundOperation, key: str) fails { ApiFailure } 
     let raw = bound.parameters.get_cloned(key) ?? "null"
     if raw == "null" { fail invalid_parameters("$key is required") }
     let allow_empty = bound.name == "track.color.update" && key == "color"
+        || bound.name.starts_with("track.custom-tags.") && (key is "values" | "add" | "remove")
     if json_text(raw) is .Some(text) {
         if text.trim().is_empty() && !allow_empty { fail invalid_parameters("$key must not be empty") }
     }

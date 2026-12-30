@@ -8,11 +8,7 @@ priv enum HistoryRead {
     Color { track: str },
     MediaPath { track: str },
     ColorCleanup { revision: str },
-    TagList { collection: bool },
-    TagInspection { track: str },
-    TagBatch { tracks: Vec<str> },
-    TagAssignmentPreview { request: TagAssignmentRequest },
-    TagPrunePreview { request: TagPruneRequest },
+    Tags { request: BoundOperation },
     Api { request: ApiRead },
 }
 
@@ -36,11 +32,7 @@ priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
         .Color { track } => inspect_track_color(open_collection(library, false)?, library, track, json)?,
         .ColorCleanup { revision } => render_cleanup(
             color_review(open_collection(library, false)?, library, .Reconcile, revision)?.cleanup, json),
-        .TagList { collection } => list_custom_tags(library, collection, json)?,
-        .TagInspection { track } => inspect_custom_tags(library, track, json)?,
-        .TagBatch { tracks } => batch_inspect_custom_tags(library, tracks, json)?,
-        .TagAssignmentPreview { request: batch } => preview_tag_assignments(library, batch, json)?,
-        .TagPrunePreview { request: prune } => preview_tag_prune(library, prune, json)?,
+        .Tags { request: bound } => read_tags(library, bound)?,
         .Api { request: api } => observe_api_read(library, api)?,
     }
 }

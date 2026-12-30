@@ -1,0 +1,446 @@
+namespace engine_cli
+
+/// One checked tag write, ready to review or apply.
+priv struct TagPlan {
+    store: TagStore
+    /// Statements that apply it. A write that changes nothing has none.
+    sql: str = ""
+    /// Members of the result, as encoded JSON. Applying replaces `revision`
+    /// and `applied`.
+    answer: Vec<(str, str)>
+    /// What the caller must have reviewed, with the refusal otherwise.
+    token: str = ""
+    review: str = ""
+}
+
+/// Operations whose tag writes are planned here.
+priv fn edits_tags(operation: str) -> bool {
+    operation is "tag.category.create" | "tag.category.update" | "tag.category.delete" | "tag.category.move" | "tag.category.mode"
+        | "tag.value.create" | "tag.value.update" | "tag.value.delete" | "tag.value.move" | "tag.value.merge" | "tag.reconcile"
+        | "track.custom-tags.update" | "track.custom-tags.batch-update"
+}
+
+priv fn tag_stale() -> OperationError {
+    read_refusal("tag_revision_stale", "custom tags changed; refresh them before applying this change")
+}
+
+priv fn require_tag_name(raw: str) -> (str, str) fails { OperationError } {
+    let .Some(name) = validated_tag_name(raw) else {
+        fail read_refusal("tag_name_invalid", "use a nonempty name of at most 100 characters without control characters")
+    }
+    name
+}
+
+/// The store a request was made for, at the revision it names.
+priv fn expected_tag_store(library: str, bound: BoundOperation) -> TagStore
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let store = read_tag_store(library)?
+    if text_parameter(bound, "revision") != tag_revision(store.state) { fail tag_stale() }
+    move store
+}
+
+/// Checks a tag write against the library as it is now. `fresh` names what a
+/// create adds.
+priv fn plan_tag_edit(library: str, bound: BoundOperation, fresh: str = "") -> TagPlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let category = bound.name.starts_with("tag.category.")
+    match bound.name {
+        "tag.category.create" | "tag.category.update" | "tag.value.create" | "tag.value.update" => {
+            let (name, key) = require_tag_name(text_parameter(bound, "name"))?
+            let creating = bound.name.ends_with(".create")
+            let naming = TagNaming { id: if creating { fresh.clone() } else { text_parameter(bound, "id") }, parent: text_parameter(bound, "category"),
+                name: move name, key: move key, creating }
+            let store = expected_tag_store(library, bound)?
+            if category { plan_category_name(move store, naming)? } else { plan_value_name(move store, naming)? }
+        },
+        "tag.category.move" | "tag.value.move" =>
+            plan_tag_move(expected_tag_store(library, bound)?, category, text_parameter(bound, "id"), text_parameter(bound, "before"))?,
+        "tag.category.mode" => plan_tag_mode(expected_tag_store(library, bound)?, text_parameter(bound, "id"), text_parameter(bound, "mode"))?,
+        "tag.category.delete" | "tag.value.delete" => {
+            let store = expected_tag_store(library, bound)?
+            plan_tag_delete(store, text_parameter(bound, "id"), category, present_tag_origins(tag_collection_tracks(library)?))?
+        },
+        "tag.value.merge" => {
+            let store = expected_tag_store(library, bound)?
+            plan_tag_merge(store, text_parameter(bound, "id"), text_parameter(bound, "into"), present_tag_origins(tag_collection_tracks(library)?))?
+        },
+        "tag.reconcile" => plan_tag_reconcile(expected_tag_store(library, bound)?, present_tag_origins(tag_collection_tracks(library)?)),
+        "track.custom-tags.update" => {
+            let values = distinct_tag_values(text_parameters(bound, "values"), "a custom-tag value may be assigned only once")?
+            let track = select_tag_tracks(library, [text_parameter(bound, "track")].to_vec())?[0].clone()
+            plan_track_tags(expected_tag_store(library, bound)?, track, values)?
+        },
+        "track.custom-tags.batch-update" => {
+            let tracks = select_tag_tracks(library, text_parameters(bound, "tracks"))?
+            plan_batch_tags(expected_tag_store(library, bound)?, tracks, text_parameters(bound, "add"), text_parameters(bound, "remove"),
+                flag_parameter(bound, "with_track_changes"))?
+        },
+        _ => fail OperationError { message: "operation not found" },
+    }
+}
+
+/// A plan the caller may apply: anything that removes was reviewed first.
+priv fn reviewed_tag_plan(library: str, bound: BoundOperation, fresh: str = "") -> TagPlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let plan = plan_tag_edit(library, bound, fresh)?
+    if plan.token != text_parameter(bound, "plan_token") && !plan.token.is_empty() { fail read_refusal("tag_plan_stale", plan.review) }
+    if bound.name == "track.custom-tags.batch-update" && plan.sql.is_empty() {
+        fail read_refusal("tag_no_changes", "the selected tracks already have the reviewed custom-tag assignments")
+    }
+    move plan
+}
+
+/// Applies one tag write and brings the playlists that follow tags up to date.
+priv fn apply_tag_edit(library: str, bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let plan = reviewed_tag_plan(library, bound, edit_id()?)?
+    write_tag_store(library, plan.store, plan.sql)?
+    if !(bound.name is "tag.category.create" | "tag.category.update" | "tag.category.move" | "tag.category.mode"
+        | "tag.value.create" | "tag.value.update" | "tag.value.move") {
+        let _ = reconcile_tag_playlists(library, "")?
+    }
+    tag_answer(plan, .Some(tag_revision(read_tag_store(library)?.state)))
+}
+
+/// A plan's result, with the revision its write left when it was applied.
+priv fn tag_answer(plan: TagPlan, saved: Option<str> = .None) -> str {
+    let members = Vec<str>.new()
+    for (name, value) in plan.answer {
+        let shown = value.clone()
+        if saved is .Some(revision) {
+            if name == "revision" { shown = std.json.encode(revision) }
+            if name == "applied" { shown = "true" }
+        }
+        members.push("\"$name\":$shown")
+    }
+    escape_go_json("{${std.text.join(members, ",")}}")
+}
+
+priv fn tag_mutation(move store: TagStore, id: str, changed: bool, sql: str) -> TagPlan {
+    let revision = std.json.encode(tag_revision(store.state))
+    let answer = [("id", std.json.encode(id)), ("revision", move revision), ("changed", "$changed")].to_vec()
+    TagPlan { store: move store, sql: if changed { sql.clone() } else { "" }, answer: move answer }
+}
+
+/// A category or value as a create or rename leaves it.
+priv struct TagNaming { id: str, parent: str = "", name: str, key: str, creating: bool }
+
+/// Refuses a name a sibling already has. Answers the name the row had.
+priv fn sibling_name(naming: TagNaming, siblings: Vec<TagName>, subject: str) -> Option<str> fails { OperationError } {
+    let previous: Option<str> = .None
+    for row in siblings {
+        let (_, used) = require_tag_name(row.name)?
+        if !naming.creating && row.id == naming.id { previous = .Some(row.name.clone()) }
+        else if used == naming.key { fail read_refusal("tag_name_exists", "$subject already uses that name") }
+    }
+    move previous
+}
+
+priv struct TagName { id: str, name: str }
+
+priv fn plan_category_name(move store: TagStore, naming: TagNaming) -> TagPlan fails { OperationError } {
+    let siblings = Vec<TagName>.new()
+    for row in store.state.categories { siblings.push(TagName { id: row.id.clone(), name: row.name.clone() }) }
+    let previous = sibling_name(naming, siblings, "a category")?
+    let id = engine_library.sql_text(naming.id)
+    let name = engine_library.sql_text(naming.name)
+    let key = engine_library.sql_text(naming.key)
+    if naming.creating {
+        return tag_mutation(move store, naming.id, true, "INSERT INTO Category(id,name,nameKey,position)
+            VALUES($id,$name,$key,(SELECT COALESCE(MAX(position),-1)+1 FROM Category));")
+    }
+    let .Some(old) = previous else { fail read_refusal("tag_not_found", "the custom-tag category no longer exists") }
+    tag_mutation(move store, naming.id, old != naming.name, "UPDATE Category SET name=$name,nameKey=$key WHERE id=$id;")
+}
+
+priv fn plan_value_name(move store: TagStore, naming: TagNaming) -> TagPlan fails { OperationError } {
+    let owner: Option<TagCategory> = .None
+    for category in store.state.categories {
+        if naming.creating && category.id == naming.parent { owner = .Some(category.clone()) }
+        for row in category.values { if !naming.creating && row.id == naming.id { owner = .Some(category.clone()) } }
+    }
+    let .Some(category) = owner else { fail tag_missing() }
+    let siblings = Vec<TagName>.new()
+    for row in category.values { siblings.push(TagName { id: row.id.clone(), name: row.name.clone() }) }
+    let previous = sibling_name(naming, siblings, "a value in this category")?
+    let id = engine_library.sql_text(naming.id)
+    let name = engine_library.sql_text(naming.name)
+    let key = engine_library.sql_text(naming.key)
+    if naming.creating {
+        let parent = engine_library.sql_text(category.id)
+        return tag_mutation(move store, naming.id, true, "INSERT INTO Value(id,categoryId,name,nameKey,position)
+            VALUES($id,$parent,$name,$key,(SELECT COALESCE(MAX(position),-1)+1 FROM Value WHERE categoryId=$parent));")
+    }
+    tag_mutation(move store, naming.id, previous != .Some(naming.name.clone()), "UPDATE Value SET name=$name,nameKey=$key WHERE id=$id;")
+}
+
+priv fn tag_missing() -> OperationError { read_refusal("tag_not_found", "the custom-tag category or value no longer exists") }
+
+/// Places one category or value before a sibling, or last.
+priv fn plan_tag_move(move store: TagStore, category: bool, id: str, before: str) -> TagPlan fails { OperationError } {
+    let groups = Vec<Vec<str>>.new()
+    let categories = Vec<str>.new()
+    for row in store.state.categories {
+        categories.push(row.id.clone())
+        let values = Vec<str>.new()
+        for entry in row.values { values.push(entry.id.clone()) }
+        if !category { groups.push(move values) }
+    }
+    if category { groups.push(move categories) }
+    for ids in groups {
+        if !ids.contains(id) { continue }
+        if before == id { fail read_refusal("tag_move_invalid", "a value cannot move before itself") }
+        if !before.is_empty() && !ids.contains(before) {
+            fail read_refusal("tag_move_invalid", "move a category among categories and a value among its category's values")
+        }
+        let next = Vec<str>.new()
+        for other in ids {
+            if other == before { next.push(id.clone()) }
+            if other != id { next.push(other.clone()) }
+        }
+        if before.is_empty() { next.push(id.clone()) }
+        let table = if category { "Category" } else { "Value" }
+        let sql = "UPDATE $table SET position=e.key FROM json_each(${engine_library.sql_text(std.json.encode(next))}) e WHERE $table.id=e.value;"
+        return tag_mutation(move store, id, ids != next, sql)
+    }
+    fail tag_missing()
+}
+
+priv fn plan_tag_mode(move store: TagStore, id: str, mode: str) -> TagPlan fails { OperationError } {
+    if !(mode is "multiple" | "single") { fail read_refusal("tag_mode_invalid", "choose multiple or single") }
+    for category in store.state.categories {
+        if category.id != id { continue }
+        let changed = category.mode != mode
+        let conflicts = tag_conflicts(category, store.state.assignments)
+        // A category becomes single-choice only while no track holds two of its values.
+        if changed && mode == "single" && conflicts > 0 {
+            let unit = if conflicts == 1 { "track" } else { "tracks" }
+            fail read_refusal("tag_mode_conflict", "$conflicts $unit hold more than one of this category's values; leave one on each first")
+        }
+        return tag_mutation(move store, id, changed, "UPDATE Category SET mode='$mode' WHERE id=${engine_library.sql_text(id)};")
+    }
+    fail read_refusal("tag_not_found", "the custom-tag category no longer exists")
+}
+
+/// A review token over the kind of change and the assignments it touches, in
+/// the form the pin hashes.
+priv fn tag_review_token(marker: str, rows: Vec<TagAssignment>) -> str {
+    sha256_hex(escape_go_json("{\"categories\":[{\"id\":${std.json.encode(marker)},\"name\":\"\",\"mode\":\"\",\"values\":null}],\"assignments\":${std.json.encode(rows)}}"))
+}
+
+/// The assignments of tracks the collection has, or of those it lacks.
+priv fn tag_rows(state: TagState, present: Set<str>, live: bool, values: Option<Set<str>>) -> Vec<TagAssignment> {
+    let rows = Vec<TagAssignment>.new()
+    for row in state.assignments {
+        let chosen = if values is .Some(wanted) { wanted.contains(row.value_id) } else { true }
+        if chosen && present.contains(assignment_origin(row)) == live { rows.push(row.clone()) }
+    }
+    move rows
+}
+
+priv fn distinct_origins(rows: Vec<TagAssignment>) -> i64 {
+    let origins = Set<str>.new()
+    for row in rows { origins.insert(assignment_origin(row)) }
+    origins.len().to_i64()
+}
+
+priv fn plan_tag_delete(move store: TagStore, id: str, category: bool, present: Set<str>) -> TagPlan fails { OperationError } {
+    let values = Set<str>.new()
+    let found = false
+    for row in store.state.categories {
+        if category && row.id == id { found = true }
+        for entry in row.values {
+            if if category { row.id == id } else { entry.id == id } {
+                found = true
+                values.insert(entry.id.clone())
+            }
+        }
+    }
+    if !found { fail tag_missing() }
+    let live = tag_rows(store.state, present, true, .Some(values.clone()))
+    let removed = live.len() + tag_rows(store.state, present, false, .Some(values.clone())).len()
+    let revision = tag_revision(store.state)
+    let token = tag_review_token("$category:$id:$revision", live)
+    let affected = distinct_origins(live)
+    let coverage = undo_effects([("restores_removed", if category { 1 } else { 0 }, "category"),
+        ("restores_removed", values.len().to_i64(), "value"), ("restores_values", affected, "track")])
+    let answer = [("id", std.json.encode(id)), ("revision", std.json.encode(revision)), ("plan_token", std.json.encode(token)),
+        ("affected_tracks", "$affected"), ("removed_assignments", "$removed"), ("removed_values", "${values.len()}"),
+        ("applied", "false"), ("undo_coverage", move coverage)].to_vec()
+    let row = engine_library.sql_text(id)
+    let gone = if category { "(SELECT id FROM Value WHERE categoryId=$row)" } else { "($row)" }
+    let sql = "DELETE FROM Assignment WHERE valueId IN $gone; DELETE FROM Value WHERE id IN $gone; ${if category { "DELETE FROM Category WHERE id=$row;" } else { "" }}"
+    TagPlan { store: move store, sql: move sql, answer: move answer, token: move token,
+        review: "review the current custom-tag deletion before applying it" }
+}
+
+priv fn plan_tag_merge(move store: TagStore, id: str, into: str, present: Set<str>) -> TagPlan fails { OperationError } {
+    let owners = Map<str, str>.new()
+    for category in store.state.categories { for row in category.values { owners.insert(row.id.clone(), category.id.clone()) } }
+    if !owners.contains(id) || !owners.contains(into) { fail read_refusal("tag_not_found", "the custom-tag value no longer exists") }
+    if id == into || owners.get_cloned(id) != owners.get_cloned(into) {
+        fail read_refusal("tag_merge_invalid", "merge a value into another value of its own category")
+    }
+    let kept = Set<str>.new()
+    for row in store.state.assignments { if row.value_id == into { kept.insert(assignment_origin(row)) } }
+    let chosen = Set<str>.new()
+    chosen.insert(id.clone())
+    let live = tag_rows(store.state, present, true, .Some(move chosen))
+    let moved = 0u64
+    for row in live { if !kept.contains(assignment_origin(row)) { moved += 1 } }
+    let revision = tag_revision(store.state)
+    let token = tag_review_token("merge:$id:$into:$revision", live)
+    let affected = live.len().to_i64()
+    let coverage = undo_effects([("restores_removed", 1, "value"), ("restores_values", affected, "track")])
+    let answer = [("id", std.json.encode(id)), ("into", std.json.encode(into)), ("revision", std.json.encode(revision)),
+        ("plan_token", std.json.encode(token)), ("affected_tracks", "$affected"), ("moved_assignments", "$moved"),
+        ("applied", "false"), ("undo_coverage", move coverage)].to_vec()
+    let from = engine_library.sql_text(id)
+    let sql = "INSERT OR IGNORE INTO Assignment SELECT originUUID,originTrackId,${engine_library.sql_text(into)} FROM Assignment WHERE valueId=$from;
+        DELETE FROM Assignment WHERE valueId=$from; DELETE FROM Value WHERE id=$from;"
+    TagPlan { store: move store, sql: move sql, answer: move answer, token: move token,
+        review: "review the current custom-tag merge before applying it" }
+}
+
+priv fn plan_tag_reconcile(move store: TagStore, present: Set<str>) -> TagPlan {
+    let missing = tag_rows(store.state, present, false, .None)
+    let revision = tag_revision(store.state)
+    let token = tag_review_token("reconcile:$revision", missing)
+    let answer = [("revision", std.json.encode(revision)), ("plan_token", std.json.encode(token)),
+        ("unavailable_tracks", "${distinct_origins(missing)}"), ("removed_assignments", "${missing.len()}"),
+        ("applied", "false"), ("undo_coverage", undo_effects([("restores_removed", missing.len().to_i64(), "tag")]))].to_vec()
+    TagPlan { store: move store, sql: if missing.is_empty() { "" } else { removed_assignments(missing) }, answer: move answer, token: move token,
+        review: "review the current unavailable-track assignments before removing them" }
+}
+
+priv fn removed_assignments(rows: Vec<TagAssignment>) -> str {
+    if rows.is_empty() { return "" }
+    "DELETE FROM Assignment WHERE (originUUID,originTrackId,valueId) IN (SELECT json_extract(value,'$.origin_uuid'),
+        json_extract(value,'$.origin_track_id'),json_extract(value,'$.value_id') FROM json_each(${engine_library.sql_text(std.json.encode(rows))}));"
+}
+
+priv fn added_assignments(rows: Vec<TagAssignment>) -> str {
+    if rows.is_empty() { return "" }
+    "INSERT INTO Assignment SELECT json_extract(value,'$.origin_uuid'),json_extract(value,'$.origin_track_id'),
+        json_extract(value,'$.value_id') FROM json_each(${engine_library.sql_text(std.json.encode(rows))});"
+}
+
+priv fn tag_assignment(track: ColorTrackOrigin, value: str) -> TagAssignment {
+    TagAssignment { origin_uuid: track.origin_uuid.clone(), origin_track_id: track.origin_track_id, value_id: value.clone() }
+}
+
+/// The named values, sorted, each at most once.
+priv fn distinct_tag_values(move values: Vec<str>, refusal: str) -> Vec<str> fails { OperationError } {
+    values.sort_by(|a, b| std.text.cmp(a, b))
+    for at in 1..values.len() {
+        if values[at] == values[at - 1] { fail read_refusal("tag_value_duplicate", refusal) }
+    }
+    move values
+}
+
+priv fn known_tag_values(state: TagState) -> Set<str> {
+    let known = Set<str>.new()
+    for category in state.categories { for row in category.values { known.insert(row.id.clone()) } }
+    move known
+}
+
+/// Refuses two values of one single-choice category on a track.
+priv fn require_single_choices(state: TagState, values: Vec<str>) fails { OperationError } {
+    for category in state.categories {
+        if category.mode != "single" { continue }
+        let held = 0u64
+        for row in category.values { if values.contains(row.id) { held += 1 } }
+        if held > 1 { fail read_refusal("tag_single_conflict", "a single-choice category takes one value per track") }
+    }
+}
+
+/// Replaces every value of one track.
+priv fn plan_track_tags(move store: TagStore, track: ColorTrackOrigin, values: Vec<str>) -> TagPlan fails { OperationError } {
+    let known = known_tag_values(store.state)
+    for id in values {
+        if !known.contains(id) { fail read_refusal("tag_not_found", "a selected custom-tag value no longer exists in this library") }
+    }
+    require_single_choices(store.state, values)?
+    let before = held_tag_values(store.state, track)
+    let removed = Vec<TagAssignment>.new()
+    for id in before { if !values.contains(id) { removed.push(tag_assignment(track, id)) } }
+    let added = Vec<TagAssignment>.new()
+    for id in values { if !before.contains(id) { added.push(tag_assignment(track, id)) } }
+    let answer = [("track_id", "${track.id}"), ("revision", std.json.encode(tag_revision(store.state))), ("values", std.json.encode(values))].to_vec()
+    TagPlan { store: move store, sql: "${removed_assignments(removed)}${added_assignments(added)}", answer: move answer }
+}
+
+/// The other values of single-choice categories that the added values replace.
+priv fn replaced_tag_values(state: TagState, add: Vec<str>, remove: Vec<str>) -> Vec<str> {
+    let replaced = Vec<str>.new()
+    for category in state.categories {
+        let others = Vec<str>.new()
+        for row in category.values { if !add.contains(row.id) { others.push(row.id.clone()) } }
+        if category.mode != "single" || others.len() == category.values.len() { continue }
+        for id in others { if !remove.contains(id) { replaced.push(id.clone()) } }
+    }
+    replaced.sort_by(|a, b| std.text.cmp(a, b))
+    move replaced
+}
+
+/// Adds and removes values on several tracks at once.
+priv fn plan_batch_tags(move store: TagStore, tracks: Vec<ColorTrackOrigin>, move adding: Vec<str>, move removing: Vec<str>, listed: bool) -> TagPlan
+    fails { OperationError } {
+    let twice = "each custom-tag action may name a value only once"
+    let add = distinct_tag_values(move adding, twice)?
+    let remove = distinct_tag_values(move removing, twice)?
+    let known = known_tag_values(store.state)
+    for values in [add.clone(), remove.clone()] {
+        for value in values { if !known.contains(value) { fail read_refusal("tag_not_found", "a selected custom-tag value no longer exists") } }
+    }
+    for id in add { if remove.contains(id) { fail read_refusal("tag_actions_overlap", "a value cannot be added and removed in the same change") } }
+    require_single_choices(store.state, add)?
+    let replaced = replaced_tag_values(store.state, add, remove)
+    let removals = remove.clone()
+    for id in replaced { removals.push(id.clone()) }
+
+    let held = Set<str>.new()
+    for row in store.state.assignments { held.insert("${assignment_origin(row)}/${row.value_id}") }
+    let ids = Vec<i64>.new()
+    let changed = Vec<i64>.new()
+    let identities = Vec<str>.new()
+    let effects = Vec<str>.new()
+    let gone = Vec<TagAssignment>.new()
+    let new = Vec<TagAssignment>.new()
+    let counted = Set<str>.new()
+    for track in tracks {
+        ids.push(track.id)
+        let origin = tag_origin_key(track.origin_track_id, track.origin_uuid)
+        // These names and their order are part of the released token format.
+        let identity = "{\"id\":${track.id},\"origin\":{\"UUID\":${std.json.encode(track.origin_uuid)},\"ID\":${track.origin_track_id}}}"
+        let gained = Vec<str>.new()
+        for id in add { if !held.contains("$origin/$id") { gained.push(id.clone()) } }
+        let lost = Vec<str>.new()
+        for id in removals { if held.contains("$origin/$id") { lost.push(id.clone()) } }
+        if !gained.is_empty() || !lost.is_empty() { changed.push(track.id) }
+        effects.push("{\"Track\":$identity,\"Added\":${effect_values(gained)},\"Removed\":${effect_values(lost)}}")
+        identities.push(move identity)
+        // Rows of one origin share their assignments.
+        if !counted.insert(move origin) { continue }
+        for id in gained { new.push(tag_assignment(track, id)) }
+        for id in lost { gone.push(tag_assignment(track, id)) }
+    }
+    let revision = tag_revision(store.state)
+    let token = sha256_hex(escape_go_json("{\"Revision\":\"$revision\",\"Tracks\":[${std.text.join(identities, ",")}],\"Add\":${std.json.encode(add)},\"Remove\":${std.json.encode(remove)},\"Replaced\":${std.json.encode(replaced)}}"))
+    let answer = [("revision", std.json.encode(revision)), ("track_ids", std.json.encode(ids)), ("add", std.json.encode(add)), ("remove", std.json.encode(remove)),
+        ("plan_token", std.json.encode(token)), ("changed_tracks", "${changed.len()}"), ("added_assignments", "${new.len()}"),
+        ("removed_assignments", "${gone.len()}"), ("replaced", std.json.encode(replaced)), ("applied", "false")].to_vec()
+    if listed {
+        let effect = sha256_hex(escape_go_json("[${std.text.join(effects, ",")}]"))
+        answer.push(("track_changes", "{\"changed_track_ids\":${std.json.encode(changed)},\"effect_token\":\"$effect\"}"))
+    }
+    answer.push(("undo_coverage", undo_effects([("restores_values", changed.len().to_i64(), "track")])))
+    TagPlan { store: move store, sql: "${removed_assignments(gone)}${added_assignments(new)}", answer: move answer, token: move token,
+        review: "review the selected tracks and custom-tag changes before applying them" }
+}
+
+/// An empty list is `null` in the form the pin hashes.
+priv fn effect_values(values: Vec<str>) -> str { if values.is_empty() { "null" } else { std.json.encode(values) } }

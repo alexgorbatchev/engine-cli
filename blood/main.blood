@@ -130,36 +130,7 @@ priv fn commands() -> Commands {
     operands(mut tree, inspect_staged, "id", "id", .One)
     operands(mut tree, remove_staged, "ids", "ids", .Many)
     for leaf in [list_staged, inspect_staged, remove_staged] { flag(mut tree, leaf, "json", "Print structured results") }
-    let tag = subcommand(mut tree, cli.ROOT_CMD, "tag", "Browse library-local custom categories and named values")
-    let _ = cli.default_sub(mut tree.spec, tag, "")
-    let category = subcommand(mut tree, tag, "category", "Browse custom tag categories")
-    let _ = cli.default_sub(mut tree.spec, category, "")
-    let list_categories = subcommand(mut tree, category, "list", "List categories, values, assignment counts and current revision")
-    flag(mut tree, list_categories, "json", "Print structured results")
-    let tag_value = subcommand(mut tree, tag, "value", "Manage named values within custom tag categories")
-    let _ = cli.default_sub(mut tree.spec, tag_value, "")
-    for group in [category, tag_value] {
-        let subject = if group == category { "category" } else { "value" }
-        let create = subcommand(mut tree, group, "create", "Create a named custom tag $subject")
-        operands(mut tree, create, "name", "name", .One)
-        let rename = subcommand(mut tree, group, "update", "Rename a custom tag $subject")
-        operands(mut tree, rename, "id", "id", .One)
-        option(mut tree, rename, "name", "", "New name")
-        let delete = subcommand(mut tree, group, "delete", "Review and delete a custom tag $subject and its assignments")
-        operands(mut tree, delete, "id", "id", .One)
-        flag(mut tree, delete, "dry-run", "Review affected tracks and assignments without changing the library")
-        option(mut tree, delete, "plan-token", "", "Exact deletion review token; required without --dry-run")
-        if group == tag_value { option(mut tree, create, "category", "", "Destination category ID") }
-        for leaf in [create, rename, delete] {
-            option(mut tree, leaf, "revision", "", "Current custom-tag revision from category list; rejects concurrent changes")
-            flag(mut tree, leaf, "json", "Print structured results")
-        }
-    }
-    let reconcile_tags = subcommand(mut tree, tag, "reconcile", "Review and remove assignments for tracks removed outside Engine CLI")
-    option(mut tree, reconcile_tags, "revision", "", "Current custom-tag revision")
-    flag(mut tree, reconcile_tags, "dry-run", "Review unavailable tracks without changing assignments")
-    option(mut tree, reconcile_tags, "plan-token", "", "Exact reconciliation review token; required without --dry-run")
-    flag(mut tree, reconcile_tags, "json", "Print structured results")
+    tag_subcommands(mut tree)
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
     let track_candidates = subcommand(mut tree, track, "candidates", "Find tracks and save the candidate selection")
     track_lookup_arguments(mut tree, track_candidates)
@@ -176,28 +147,7 @@ priv fn commands() -> Commands {
     flag(mut tree, list_duplicates, "json", "Return structured results as JSON")
     let inspect_duplicate = subcommand(mut tree, duplicate, "inspect", "Compare track quality, saved cues, and playlists")
     operands(mut tree, inspect_duplicate, "id", "ID|REF", .Many)
-    let custom_tags = subcommand(mut tree, track, "custom-tags", "Inspect and change library-local custom values for selected tracks")
-    let _ = cli.default_sub(mut tree.spec, custom_tags, "")
-    let list_tags = subcommand(mut tree, custom_tags, "list", "List library taxonomy and current track assignments in one revision")
-    let inspect_tags = subcommand(mut tree, custom_tags, "inspect", "Inspect assigned custom values and current taxonomy revision")
-    operands(mut tree, inspect_tags, "track", "ID|REF|PATH", .One)
-    let batch_tags = subcommand(mut tree, custom_tags, "batch-inspect", "Inspect mixed custom-tag assignments on selected tracks")
-    repeat_option(mut tree, batch_tags, "tracks", "Selected track IDs or selectors, in selection order (1–500)")
-    let update_tags = subcommand(mut tree, custom_tags, "update", "Replace all custom values on one track; --values= clears them")
-    operands(mut tree, update_tags, "track", "ID|REF|PATH", .One)
-    repeat_option(mut tree, update_tags, "values", "Complete value ID list; repeat or use commas, explicit empty clears all")
-    let update_batch_tags = subcommand(mut tree, custom_tags, "batch-update", "Review and atomically add or remove selected custom-tag values")
-    repeat_option(mut tree, update_batch_tags, "tracks", "Selected track IDs or selectors, in selection order (1–500)")
-    repeat_option(mut tree, update_batch_tags, "add", "Value IDs to add; explicit empty preserves all other assignments")
-    repeat_option(mut tree, update_batch_tags, "remove", "Value IDs to remove; explicit empty preserves all other assignments")
-    flag(mut tree, update_batch_tags, "dry-run", "Review exact assignment impact without changing the library")
-    option(mut tree, update_batch_tags, "plan-token", "", "Exact batch review token; required without --dry-run")
-    for leaf in [update_tags, update_batch_tags] {
-        option(mut tree, leaf, "revision", "", "Current custom-tag revision from inspection or category list")
-    }
-    for leaf in [list_tags, inspect_tags, batch_tags, update_tags, update_batch_tags] {
-        flag(mut tree, leaf, "json", "Print structured results")
-    }
+    track_tag_subcommands(mut tree, track)
     let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
     let analyze = subcommand(mut tree, track, "analyze", "Analyze BPM, musical key, and beat grid from audio")
@@ -494,75 +444,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         if action == "rm" { return remove_staging(library, cli.texts(matches, command, "ids"))? }
         return staging_read(library, action == "inspect", value(matches, command, "id"), json)?
     }
-    if domain == "tag" {
-        let leaf = if action == "reconcile" { command } else { cli.chosen(matches, command) }
-        if action == "reconcile" || matches.spec.command_name(leaf) == "delete" {
-            let id = if action == "reconcile" { "" } else { trim_tag_name(value(matches, leaf, "id")) }
-            if action != "reconcile" && id.is_empty() { fail OperationError { message: "id must not be empty" } }
-            let request = TagPruneRequest { intent: TagPruneIntent { id: move id, category: action == "category" },
-                revision: trim_tag_name(value(matches, leaf, "revision")), token: trim_tag_name(value(matches, leaf, "plan-token")) }
-            let as_json = enabled(matches, leaf, "json")
-            if enabled(matches, leaf, "dry-run") {
-                return read_with_history(library, HistoryRead.TagPrunePreview { request: move request }, as_json)?
-            }
-            return apply_tag_prune(library, request, no_backup, as_json)?
-        }
-    }
-    if domain == "tag" && (action == "category" || action == "value") {
-        let leaf = cli.chosen(matches, command)
-        let route = matches.spec.command_name(leaf)
-        if route == "create" || route == "update" {
-            let kind = if action == "category" { 0i64 } else { 1i64 }
-            let name = value(matches, leaf, "name")
-            let id = if route == "update" { trim_tag_name(value(matches, leaf, "id")) } else { "" }
-            let parent = if kind == 1 && route == "create" { trim_tag_name(value(matches, leaf, "category")) } else { "" }
-            if route == "update" && id.is_empty() { fail OperationError { message: "id must not be empty" } }
-            if kind == 1 && route == "create" && parent.is_empty() {
-                fail OperationError { message: "category must not be empty" }
-            }
-            if trim_tag_name(name).is_empty() { fail OperationError { message: "name must not be empty" } }
-            let request = TagNameEdit { kind, id: move id, category: move parent, name: move name,
-                revision: trim_tag_name(value(matches, leaf, "revision")) }
-            return edit_tag_name(library, request, no_backup, enabled(matches, leaf, "json"))?
-        }
-    }
-    if (domain == "tag" && action == "category") || (domain == "track" && action == "custom-tags") {
-        let leaf = cli.chosen(matches, command)
-        let route = matches.spec.command_name(leaf)
-        let as_json = enabled(matches, leaf, "json")
-        if route == "update" || route == "batch-update" {
-            let selectors = if route == "update" { [value(matches, leaf, "track")].to_vec() }
-                else { tag_batch_selectors(cli.texts(matches, leaf, "tracks"))? }
-            let change = if route == "update" {
-                let flags = cli.texts(matches, leaf, "values")
-                if flags.is_empty() {
-                    fail OperationError { message: "tag_values_required: Provide the complete value list, or an empty list to clear custom tags." }
-                }
-                TagAssignmentChange.Replace { values: tag_action_values(flags, "values")? }
-            } else {
-                let add_flags = cli.texts(matches, leaf, "add")
-                let remove_flags = cli.texts(matches, leaf, "remove")
-                if add_flags.is_empty() || remove_flags.is_empty() {
-                    fail OperationError { message: "tag_values_required: Provide explicit add and remove lists; empty lists preserve assignments." }
-                }
-                TagAssignmentChange.Batch { add: tag_action_values(add_flags, "add")?,
-                    remove: tag_action_values(remove_flags, "remove")?, token: trim_tag_name(value(matches, leaf, "plan-token")) }
-            }
-            let request = TagAssignmentRequest { selectors: move selectors, change: move change,
-                revision: trim_tag_name(value(matches, leaf, "revision")) }
-            if route == "batch-update" && enabled(matches, leaf, "dry-run") {
-                return read_with_history(library, HistoryRead.TagAssignmentPreview { request: move request }, as_json)?
-            }
-            return edit_tag_assignments(library, request, no_backup, as_json)?
-        }
-        let request = match route {
-            "list" => HistoryRead.TagList { collection: domain == "track" },
-            "inspect" => HistoryRead.TagInspection { track: value(matches, leaf, "track") },
-            "batch-inspect" => HistoryRead.TagBatch { tracks: tag_batch_selectors(cli.texts(matches, leaf, "tracks"))? },
-            _ => fail OperationError { message: "Choose a command with --help" },
-        }
-        return read_with_history(library, request, enabled(matches, leaf, "json"))?
-    }
+    if domain == "tag" || (domain == "track" && action == "custom-tags") { return tag_command(library, matches)? }
     if domain == "track" && action == "color" {
         let leaf = cli.chosen(matches, command)
         let as_json = enabled(matches, leaf, "json")
@@ -577,8 +459,10 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
                 }
                 ColorIntent.Update { selector: value(matches, leaf, "track"), color: requested_track_color(color)? }
             }
-            return edit_colors(open_collection(library, false)?, library, intent, value(matches, leaf, "revision"),
+            let result = edit_colors(open_collection(library, false)?, library, intent, value(matches, leaf, "revision"),
                 value(matches, leaf, "plan-token"), no_backup, as_json)?
+            if route == "update" { let _ = reconcile_tag_playlists(library, "")? }
+            return move result
         }
         let request = if route == "list" { HistoryRead.Colors }
             else { HistoryRead.Color { track: value(matches, leaf, "track") } }
@@ -601,8 +485,13 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
             creating: false, subject: value(matches, command, "id"), parent: value(matches, command, "to"),
             before: value(matches, command, "before"), folder: false,
         }, no_backup, json, mode)?,
-        ("playlist", "rm") => remove_playlist(db, library, value(matches, command, "id"),
-            enabled(matches, command, "force"), enabled(matches, command, "dry-run"), no_backup, json, mode)?,
+        ("playlist", "rm") => {
+            let dry_run = enabled(matches, command, "dry-run")
+            let removed = remove_playlist(db, library, value(matches, command, "id"), enabled(matches, command, "force"),
+                dry_run, no_backup, json, mode)?
+            if !dry_run { prune_tag_playlists(db, library)? }
+            move removed
+        },
         ("playlist", "rename") => rename_playlist(db, library, id_from(value(matches, command, "id"))?,
             value(matches, command, "title"), no_backup, json)?,
         ("playlist", "reorder") => reorder_playlist(db, library, playlist_selector(db, library, value(matches, command, "id"))?,
@@ -721,7 +610,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)
                 let subject = matches.spec.command_name(command)
-                matches.spec.command_name(group) == "tag" && (subject == "category" || subject == "value") &&
+                matches.spec.command_name(group) == "tag" && (subject is "category" | "value" | "playlist") &&
                     matches.spec.command_name(cli.chosen(matches, command)).is_empty()
             } => {
                 let group = cli.chosen(matches, cli.ROOT_CMD)

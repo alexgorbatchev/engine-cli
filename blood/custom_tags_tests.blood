@@ -1,0 +1,226 @@
+namespace engine_cli
+
+/// Two tracks, and a store at the given version with one mood on the first,
+/// two on a track the collection no longer has.
+priv fn tag_library(root: str, version: i64) -> engine_library.Database
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+    let db = engine_library.create(std.path.join(root, "Database2/m.db"))?
+    for name in ["one", "two"] { let _ = engine_library.insert_track(db, "../$name.wav", "$name.wav", .Some(name.clone()))? }
+    engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='seen',originTrackId=id;")?
+    if version == 0 { return db }
+    std.sys.Fs.create_dir_mode(std.path.join(root, ".engine-cli"), 0o700)?
+    let path = tag_store_path(root)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("")[..])?
+    let store = engine_library.open_database(path, true, sqlite_program())?
+    let older = "CREATE TABLE Metadata (id INTEGER NOT NULL PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
+        INSERT INTO Metadata VALUES(1,1);
+        CREATE TABLE Category (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, nameKey TEXT NOT NULL UNIQUE);
+        CREATE TABLE Value (id TEXT NOT NULL PRIMARY KEY, categoryId TEXT NOT NULL REFERENCES Category(id) ON DELETE CASCADE,
+            name TEXT NOT NULL, nameKey TEXT NOT NULL, UNIQUE(categoryId,nameKey));
+        CREATE TABLE Assignment (originUUID TEXT NOT NULL, originTrackId INTEGER NOT NULL CHECK(originTrackId>0),
+            valueId TEXT NOT NULL REFERENCES Value(id) ON DELETE CASCADE, PRIMARY KEY(originUUID,originTrackId,valueId));"
+    engine_library.transaction(store, "${if version < 3 { older } else { TAG_SCHEMA }}
+        INSERT INTO Category(id,name,nameKey) VALUES('b-mood','Mood','mood'),('a-time','Time','time');
+        INSERT INTO Value(id,categoryId,name,nameKey) VALUES('warm','b-mood','Warm','warm'),('deep','b-mood','Deep','deep'),('late','a-time','Late','late');
+        INSERT INTO Assignment VALUES('seen',1,'deep'),('gone',9,'deep'),('gone',9,'warm');")?
+    db
+}
+
+priv fn tag_state_now(root: str) -> (str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery }
+    fails { ApiFailure, std.NotFound } {
+    let taxonomy = test_run(root, "tag.category.list", "{}")?.0
+    let revision = json_text(json_member(taxonomy, "revision")) ?? ""
+    (move taxonomy, move revision)
+}
+
+test "a write to an older custom-tag store keeps its order and upgrades it" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-older")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = tag_library(root, 1)?
+        let before = std.sys.Fs.read(tag_store_path(root))?
+        let (taxonomy, revision) = tag_state_now(root)?
+        assert taxonomy.contains("\"id\":\"a-time\",\"name\":\"Time\",\"mode\":\"multiple\"")
+        assert taxonomy.contains("\"unavailable_tracks\":1")
+        assert std.sys.Fs.read(tag_store_path(root))? == before
+
+        // Renaming to the same name changes nothing, but still upgrades.
+        let (same, history) = test_run(root, "tag.category.update", "{\"id\":\"b-mood\",\"name\":\"Mood\",\"revision\":\"$revision\"}")?
+        assert same.contains("\"changed\":false") && same.contains("\"revision\":\"$revision\"") && !history.is_empty()
+        assert read_tag_store(root)?.version == 3 && tag_state_now(root)?.0 == taxonomy
+        let _ = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+        assert read_tag_store(root)?.version == 1
+
+        // A newer store is refused, never rewritten.
+        let store = engine_library.open_database(tag_store_path(root), true, sqlite_program())?
+        engine_library.transaction(store, "UPDATE Metadata SET version=4;")?
+        assert test_run(root, "tag.category.list", "{}")?.0 == "tag_store_unavailable"
+        assert test_run(root, "tag.category.create", "{\"name\":\"New\",\"revision\":\"$revision\"}")?.0 == "tag_store_unavailable"
+    }
+}
+
+test "custom-tag names, order and choice mode refuse stale, repeated and conflicting edits" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-names")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = tag_library(root, 0)?
+        let (_, empty) = tag_state_now(root)?
+        assert test_run(root, "tag.category.create", "{\"name\":\"Mood\",\"revision\":\"stale\"}")?.0 == "tag_revision_stale"
+        // A refused edit leaves neither a store nor a history entry.
+        assert !std.sys.Fs.exists(tag_store_path(root))?
+        assert test_run(root, "library.history", "{}")?.0 == "[]"
+
+        let (made, history) = test_run(root, "tag.category.create", "{\"name\":\" \u{2003}Cafe\u{0301}\u{00a0}\",\"revision\":\"$empty\"}")?
+        let category = json_text(json_member(made, "id")) ?? ""
+        let revision = json_text(json_member(made, "revision")) ?? ""
+        assert tag_state_now(root)?.0.contains("\"name\":\"Caf\u{e9}\"")
+        assert test_run(root, "tag.category.create", "{\"name\":\"CAF\u{c9}\",\"revision\":\"$revision\"}")?.0 == "tag_name_exists"
+        assert test_run(root, "tag.category.create", "{\"name\":\"a\\nb\",\"revision\":\"$revision\"}")?.0 == "tag_name_invalid"
+        let values = Vec<str>.new()
+        for name in ["Warm", "Deep"] {
+            let (added, _) = test_run(root, "tag.value.create", "{\"category\":\"$category\",\"name\":\"$name\",\"revision\":\"$revision\"}")?
+            revision = json_text(json_member(added, "revision")) ?? ""
+            values.push(json_text(json_member(added, "id")) ?? "")
+        }
+        assert test_run(root, "tag.value.move", "{\"id\":\"${values[1]}\",\"before\":\"${values[1]}\",\"revision\":\"$revision\"}")?.0 == "tag_move_invalid"
+        let (moved, _) = test_run(root, "tag.value.move", "{\"id\":\"${values[1]}\",\"before\":\"${values[0]}\",\"revision\":\"$revision\"}")?
+        revision = json_text(json_member(moved, "revision")) ?? ""
+        let rows = json_items(json_member((json_items(json_member(tag_state_now(root)?.0, "categories")) ?? [])[0], "values")) ?? []
+        assert json_text(json_member(rows[0], "name")) == .Some("Deep")
+
+        let both = "{\"track\":\"1\",\"values\":[\"${values[0]}\",\"${values[1]}\"],\"revision\":\"$revision\"}"
+        let (tagged, _) = test_run(root, "track.custom-tags.update", both)?
+        revision = json_text(json_member(tagged, "revision")) ?? ""
+        assert test_run(root, "tag.category.mode", "{\"id\":\"$category\",\"mode\":\"some\",\"revision\":\"$revision\"}")?.0 == "tag_mode_invalid"
+        assert test_run(root, "tag.category.mode", "{\"id\":\"$category\",\"mode\":\"single\",\"revision\":\"$revision\"}")?.0 == "tag_mode_conflict"
+        let (cleared, _) = test_run(root, "track.custom-tags.update", "{\"track\":\"1\",\"values\":[],\"revision\":\"$revision\"}")?
+        assert cleared.contains("\"values\":[]")
+        assert try { let _ = test_bound("track.custom-tags.update", "{\"track\":\"1\",\"values\":[\"a\",\"a\"],\"revision\":\"x\"}")?; false }
+            catch { ApiFailure { code, .. } => code == "invalid_parameters", _ => ? }
+        revision = json_text(json_member(cleared, "revision")) ?? ""
+        let (single, _) = test_run(root, "tag.category.mode", "{\"id\":\"$category\",\"mode\":\"single\",\"revision\":\"$revision\"}")?
+        revision = json_text(json_member(single, "revision")) ?? ""
+        assert test_run(root, "track.custom-tags.update", "{\"track\":\"1\",\"values\":[\"${values[0]}\",\"${values[1]}\"],\"revision\":\"$revision\"}")?.0 == "tag_single_conflict"
+
+        // The first edit created the store, so undoing it alone is refused now.
+        assert test_run(root, "library.undo", "{\"id\":\"$history\",\"dry_run\":true}")?.0.contains("\"blocked\":true")
+    }
+}
+
+test "tag deletion, merging and batches apply only what was reviewed and one undo restores it" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-reviewed")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = tag_library(root, 3)?
+        let (original, revision) = tag_state_now(root)?
+        for (operation, body, answer) in [
+            ("tag.category.delete", "\"id\":\"b-mood\"", "\"removed_assignments\":3"),
+            ("tag.value.merge", "\"id\":\"deep\",\"into\":\"warm\"", "\"moved_assignments\":1"),
+            ("tag.reconcile", "", "\"removed_assignments\":2"),
+            ("track.custom-tags.batch-update", "\"tracks\":[\"2\",\"1\"],\"add\":[\"late\"],\"remove\":[\"deep\"]", "\"changed_tracks\":2"),
+        ] {
+            let request = if body.is_empty() { "\"revision\":\"$revision\"" } else { "$body,\"revision\":\"$revision\"" }
+            let (review, none) = test_run(root, operation, "{$request,\"dry_run\":true}")?
+            assert review.contains(answer) && review.contains("\"applied\":false") && none.is_empty()
+            assert test_run(root, operation, "{$request,\"plan_token\":\"${std.text.repeat("0", 64)}\"}")?.0 == "tag_plan_stale"
+            let token = json_text(json_member(review, "plan_token")) ?? ""
+            if operation == "tag.category.delete" {
+                // The review counted a track that the collection has since lost.
+                engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='changed' WHERE id=1;")?
+                assert test_run(root, operation, "{$request,\"plan_token\":\"$token\"}")?.0 == "tag_plan_stale"
+                engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='seen' WHERE id=1;")?
+            }
+            let (applied, history) = test_run(root, operation, "{$request,\"plan_token\":\"$token\"}")?
+            assert applied.contains("\"applied\":true") && tag_state_now(root)?.0 != original
+            let _ = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+            assert tag_state_now(root)?.0 == original
+        }
+        assert test_run(root, "track.custom-tags.batch-update",
+            "{\"tracks\":[\"1\"],\"add\":[\"late\"],\"remove\":[\"late\"],\"revision\":\"$revision\",\"dry_run\":true}")?.0 == "tag_actions_overlap"
+    }
+}
+
+test "a tag write that lost a race to another one is refused inside its transaction" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-race")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = tag_library(root, 1)?
+        let read = read_tag_store(root)?
+        let store = engine_library.open_database(tag_store_path(root), true, sqlite_program())?
+        engine_library.transaction(store, "DELETE FROM Assignment WHERE originUUID='gone';")?
+        assert try { write_tag_store(root, read, "DELETE FROM Category;")?; false }
+            catch { OperationError { message } => message.starts_with("tag_revision_stale"), _ => ? }
+        let now = read_tag_store(root)?
+        assert now.version == 1 && now.state.categories.len() == 2 && now.state.assignments.len() == 1
+    }
+}
+
+test "a tag playlist follows tags, ratings and colors, and undo restores both databases" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-playlists")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = tag_library(root, 3)?
+        for (query, code) in [("{}", "tag_playlist_query_empty"), ("{\"tags_any\":[\"lost\"]}", "tag_not_found"), ("{\"rating_min\":6}", "tag_playlist_query_invalid"),
+            ("{\"colors\":[\"red\"]}", "tag_playlist_query_invalid")] {
+            assert test_run(root, "tag.playlist.create", "{\"name\":\"Deep\",\"query\":$query}")?.0 == code
+        }
+        let request = "\"name\":\"Deep\",\"query\":{\"tags_any\":[\"deep\"],\"rating_min\":3}"
+        assert test_run(root, "tag.playlist.create", "{$request,\"dry_run\":true}")?.0.contains("\"matched_tracks\":0")
+        let (made, history) = test_run(root, "tag.playlist.create", "{$request}")?
+        let id = json_text(json_member(made, "id")) ?? ""
+        let playlist = json_integer(json_member(made, "playlist_id")) ?? 0
+        assert test_run(root, "tag.playlist.create", "{$request,\"dry_run\":true}")?.0.contains("\"name\":\"Deep (2)\",\"unique_name\":true")
+        assert local_ids(db, playlist)?.is_empty()
+        let _ = test_run(root, "track.update", "{\"identifier\":\"1\",\"rating_stars\":4}")?
+        assert local_ids(db, playlist)? == [1]
+
+        // Adding and removing the tag changes the playlist in the same edit.
+        let revision = tag_state_now(root)?.1
+        let (_, untagged) = test_run(root, "track.custom-tags.update", "{\"track\":\"1\",\"values\":[],\"revision\":\"$revision\"}")?
+        assert local_ids(db, playlist)?.is_empty()
+        let _ = test_run(root, "library.undo", "{\"id\":\"$untagged\"}")?
+        assert local_ids(db, playlist)? == [1] && tag_state_now(root)?.1 == revision
+
+        let (gone, _) = test_run(root, "tag.playlist.delete", "{\"id\":\"$id\"}")?
+        assert gone == "{\"id\":\"$id\",\"playlist_id\":$playlist}" && playlist_title(db, playlist)?.is_none()
+        assert test_run(root, "tag.playlist.reconcile", "{\"id\":\"$id\"}")?.0 == "tag_playlist_not_found"
+        assert !history.is_empty()
+    }
+}
+
+test "removing a tag playlist from the command line forgets its query, and a preview keeps it" {
+    provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-removal")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = tag_library(root, 3)?
+        let (made, _) = test_run(root, "tag.playlist.create", "{\"name\":\"Deep\",\"query\":{\"tags_any\":[\"deep\"]}}")?
+        let playlist = json_integer(json_member(made, "playlist_id")) ?? 0
+        let tree = commands()
+        let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
+        for (flag, left) in [("--dry-run", 1u64), ("--json", 0u64)] {
+            let args = ["--lib-dir", root.clone(), "playlist", "rm", "$playlist", flag.clone()].to_vec()
+            let .Domain { matches } = cli_command_kit.parse(app, args, .Agent, cli_command_kit.HelpOptions {}) else {
+                assert false
+                return
+            }
+            let _ = run(matches, .Agent, true)?
+            assert stored_tag_playlists(root)?.len() == left
+        }
+    }
+}
+
+test "repeated value flags keep quoted commas and refuse broken quoting" {
+    let values = tag_flag_values(["\"comma, and \"\"quote\"\".wav\",2", "3"].to_vec(), "tracks")?
+    assert values == ["comma, and \"quote\".wav", "2", "3"].to_vec()
+    assert try { let _ = tag_flag_values(["\"open"].to_vec(), "tracks")?; false }
+        catch { OperationError { message } => message.contains("Quote exact paths") }
+}

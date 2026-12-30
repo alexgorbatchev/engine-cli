@@ -6,9 +6,6 @@ priv struct TreeMember { list: i64, track: Option<i64>, origin: str }
 @derive(std.Json)
 priv struct TreeSmartlist { id: str, title: str, parent: str, next: str, next_id: str, rules: str }
 
-@derive(std.Json)
-priv struct TagPlaylistRow { id: str, playlist: i64 }
-
 /// Everything a playlist hierarchy is built from.
 priv struct PlaylistForest {
     playlists: Vec<PlaylistNode>
@@ -21,38 +18,6 @@ priv struct PlaylistForest {
     /// Sibling 0 is the end of the folder.
     smartlists: Map<str, Vec<str>>
     mixed: bool
-}
-
-/// Playlists that tag queries keep, with the tag playlist that owns each one.
-priv fn tag_playlists(library: str) -> Map<i64, str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
-    let managed = Map<i64, str>.new()
-    try {
-        if !real_directory(std.path.join(library, ".engine-cli"), false)? { return move managed }
-        let path = tag_store_path(library)
-        if stat_if_present(path)?.is_none() { return move managed }
-        let store = engine_library.open_database(path, false, sqlite_program())?
-        if engine_library.query_json(store, "SELECT 1 AS data FROM sqlite_schema WHERE type='table' AND name='TagPlaylist';")? == "[]" { return move managed }
-        for row in std.json.decode<Vec<TagPlaylistRow>>(engine_library.query_json(store,
-            "SELECT id,playlistId AS playlist FROM TagPlaylist ORDER BY rowid;")?)? {
-            managed.insert(row.playlist, row.id.clone())
-        }
-        return move managed
-    } catch {
-        _ => fail OperationError { message: "tag_store_unavailable: Could not read custom-tag storage." },
-    }
-}
-
-/// Refuses to edit the tracks of a playlist that tags keep.
-priv fn require_manual_playlist(db: engine_library.Database, library: str, selector: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let managed = tag_playlists(library)?
-    if managed.len() == 0 { return }
-    let id = playlist_selector(db, library, selector)?
-    if !managed.contains(id) { return }
-    let title = if playlist_title(db, id)? is .Some(row) { row.title ?? "" } else { "" }
-    fail OperationError { message: "tag_playlist_read_only: playlist ${std.json.encode(title)} is kept by tags; change tags instead" }
 }
 
 /// Saved Smartlists that cannot be placed, by UUID, with the pin's codes.
@@ -208,7 +173,7 @@ priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
     } else { Vec<TreeSmartlist>.new() }
     let (smartlists, issues) = place_smartlists(playlists, saved)?
     let forest = PlaylistForest { index: node_index(playlists), playlists: move playlists, counts: move counts, tracks: move tracks,
-        managed: tag_playlists(library)?, smartlists: move smartlists, mixed }
+        managed: managed_playlists(library)?, smartlists: move smartlists, mixed }
     let (nodes, _) = forest_nodes(forest, 0, 0)?
     "{\"nodes\":[${std.text.join(nodes, ",")}],\"issues\":[${std.text.join(issues, ",")}]}"
 }

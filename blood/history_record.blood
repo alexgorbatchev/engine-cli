@@ -26,13 +26,11 @@ priv struct RecordedWrite {
 /// Whether an operation's writes run inside a history entry of the whole
 /// collection. The others keep their own entries or change no library.
 priv fn records_collection(operation: str) -> bool {
-    operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
+    edits_tags(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
         | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import"
         | "track.update" | "track.batch.update" | "track.batch.find-replace" | "track.batch.capitalize" | "track.analyze"
         | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.reconcile"
-        | "track.custom-tags.update" | "track.custom-tags.batch-update" | "tag.reconcile"
-        | "tag.category.create" | "tag.category.update" | "tag.category.delete"
-        | "tag.value.create" | "tag.value.update" | "tag.value.delete"
+        | "tag.playlist.create" | "tag.playlist.delete" | "tag.playlist.reconcile"
 }
 
 /// Whether an operation keeps its own history entry, which only lacks what the

@@ -167,11 +167,14 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
                 else { ColorIntent.Update { selector: text_parameter(bound, "track"), color: requested_track_color(text_parameter(bound, "color"))? } }
             let result = if dry { read_operation(library, bound)? }
                 else { edit_colors(open_collection(library, false)?, library, intent, text_parameter(bound, "revision"), token, no_backup, true)? }
-            if !reconciling { return move result }
+            if !reconciling {
+                let _ = reconcile_tag_playlists(library, "")?
+                return move result
+            }
             let removed = json_integer(json_member(result, "removed_assignments")) ?? 0
             return extended_object(result, undo_coverage("restores_removed", removed, "value"))
         },
-        _ => {},
+        _ => if is_tag_operation(bound.name) { return run_tag_operation(library, bound)? },
     }
     let db = open_collection(library, false)?
     match bound.name {
@@ -208,9 +211,15 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let selector = text_parameter(bound, "identifier")
             let expected = text_parameter(bound, "expected_revision")
             if !expected.is_empty() { require_tracks(db, library, [selector.clone()].to_vec(), "track_changed_since_view")? }
-            update_track(db, library, cue_target(db, library, selector)?.id, metadata_fields(bound), no_backup, true, expected)?
+            let result = update_track(db, library, cue_target(db, library, selector)?.id, metadata_fields(bound), no_backup, true, expected)?
+            if raw_parameter(bound, "rating_stars") != "null" { let _ = reconcile_tag_playlists(library, "")? }
+            move result
         },
-        "track.batch.update" => batch_update_operation(db, library, bound, no_backup)?,
+        "track.batch.update" => {
+            let result = batch_update_operation(db, library, bound, no_backup)?
+            if !dry && raw_parameter(bound, "rating_stars") != "null" { let _ = reconcile_tag_playlists(library, "")? }
+            move result
+        },
         "track.batch.find-replace" => {
             let result = edit_batch(db, library, text_parameters(bound, "identifiers"), transform_intent(bound)?, dry, token, no_backup, true, .Agent)?
             if dry { batch_plan_result(db, result, true)? } else { move result }
@@ -283,6 +292,9 @@ priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) ->
     let recorded = restoring || (!bound.preview && records_collection(bound.name))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
     let write = if restoring { attempt_restore(library, bound, origin) }
+        else if recorded && is_tag_operation(bound.name) && checked_operation(library, config, bound) is .Err(reason) {
+            RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
+        }
         else if recorded { record_write(library, origin) { attempt_operation(library, config, bound, true) } }
         else { RecordedWrite { outcome: attempt_operation(library, config, bound, config.no_backup), history_id: "" } }
     match move write.outcome {
@@ -310,9 +322,22 @@ priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin
     RecordedWrite { outcome: .Err(move reason), history_id: "" }
 }
 
-priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation, no_backup: bool) -> Result<str, ApiFailure>
+/// Only the checks an operation makes before a backup or a history entry is made.
+priv fn checked_operation(library: str, config: ApiConfig, bound: BoundOperation) -> Result<str, ApiFailure>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
-    let answer: Result<str, ApiFailure> = try { .Ok(run_command(library, config.state_path, bound, no_backup)?) } catch {
+    attempt_operation(library, config, bound, true, true)
+}
+
+/// Runs an operation, or only the checks it makes before anything is written.
+priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation, no_backup: bool, checking: bool = false) -> Result<str, ApiFailure>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    let answer: Result<str, ApiFailure> = try {
+        if checking {
+            check_tag_operation(library, bound)?
+            return .Ok("{}")
+        }
+        .Ok(run_command(library, config.state_path, bound, no_backup)?)
+    } catch {
         OperationError { message } => .Err(command_failure(message)),
         PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
         std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
