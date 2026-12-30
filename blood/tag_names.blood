@@ -1,0 +1,180 @@
+namespace engine_cli
+
+priv fn combining_class(point: u32) -> u32 {
+    let low = 0u64
+    let high = COMBINING_CLASSES.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (source, class) = COMBINING_CLASSES[mid]
+        if point < source { high = mid }
+        else if point > source { low = mid + 1 }
+        else { return class }
+    }
+    0
+}
+
+priv fn compose(first: u32, second: u32) -> Option<u32> {
+    if first >= 0x1100 && first < 0x1113 && second >= 0x1161 && second < 0x1176 {
+        return .Some(0xAC00 + ((first - 0x1100) * 21 + (second - 0x1161)) * 28)
+    }
+    if first >= 0xAC00 && first <= 0xD7A3 && (first - 0xAC00) % 28 == 0
+        && second >= 0x11A8 && second < 0x11C3 {
+        return .Some(first + second - 0x11A7)
+    }
+    let low = 0u64
+    let high = CANONICAL_COMPOSITIONS.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (left, right, result) = CANONICAL_COMPOSITIONS[mid]
+        if first < left || (first == left && second < right) { high = mid }
+        else if first > left || (first == left && second > right) { low = mid + 1 }
+        else { return .Some(result) }
+    }
+    .None
+}
+
+priv fn stream_counts(point: u32) -> (u32, u32) {
+    if point >= 0xAC00 && point <= 0xD7A3 {
+        return (0, if (point - 0xAC00) % 28 == 0 { 1 } else { 2 })
+    }
+    let low = 0u64
+    let high = STREAM_COUNTS.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (source, lead, trail) = STREAM_COUNTS[mid]
+        if point < source { high = mid }
+        else if point > source { low = mid + 1 }
+        else { return (lead, trail) }
+    }
+    (0, 0)
+}
+
+priv fn append_ordered(mut scalars: Vec<(u32, u32)>, point: u32) {
+    let class = combining_class(point)
+    let index = scalars.len()
+    scalars.push((point, class))
+    if class == 0 { return }
+    while index > 0 {
+        let (previous, previous_class) = scalars[index - 1]
+        if previous_class <= class { break }
+        scalars[index] = (previous, previous_class)
+        index -= 1
+    }
+    scalars[index] = (point, class)
+}
+
+priv fn decompose(mut scalars: Vec<(u32, u32)>, point: u32) {
+    if point >= 0xAC00 && point <= 0xD7A3 {
+        let syllable = point - 0xAC00
+        append_ordered(mut scalars, 0x1100 + syllable / 588)
+        append_ordered(mut scalars, 0x1161 + (syllable / 28) % 21)
+        if syllable % 28 != 0 { append_ordered(mut scalars, 0x11A7 + syllable % 28) }
+        return
+    }
+    let low = 0u64
+    let high = CANONICAL_DECOMPOSITIONS.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (source, first, second, third, fourth) = CANONICAL_DECOMPOSITIONS[mid]
+        if point < source { high = mid }
+        else if point > source { low = mid + 1 }
+        else {
+            append_ordered(mut scalars, first)
+            if second != 0 { append_ordered(mut scalars, second) }
+            if third != 0 { append_ordered(mut scalars, third) }
+            if fourth != 0 { append_ordered(mut scalars, fourth) }
+            return
+        }
+    }
+    append_ordered(mut scalars, point)
+}
+
+priv fn canonical_name(raw: str) -> str {
+    let scalars = Vec<(u32, u32)>.new()
+    let nonstarters = 0u32
+    for point in raw.chars() {
+        let (lead, trail) = stream_counts(point)
+        if nonstarters + lead > 30 {
+            append_ordered(mut scalars, 0x034F)
+            nonstarters = 0
+        }
+        nonstarters = if lead == 0 { trail } else { nonstarters + lead }
+        decompose(mut scalars, point)
+    }
+
+    let composed = Vec<u32>.new()
+    let starter: Option<u64> = .None
+    let last_class = 0u32
+    for (point, class) in scalars {
+        if starter is .Some(index) && (last_class == 0 || last_class < class) {
+            if compose(composed[index], point) is .Some(replacement) {
+                composed[index] = replacement
+                continue
+            }
+        }
+        if class == 0 { starter = .Some(composed.len()) }
+        composed.push(point)
+        last_class = class
+    }
+
+    let out = ""
+    for point in composed { std.text.push_char(mut out, std.text.Char(point)) }
+    out
+}
+
+priv fn append_folded(mut out: str, point: u32) {
+    let low = 0u64
+    let high = FULL_CASE_FOLD.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (source, first, second, third) = FULL_CASE_FOLD[mid]
+        if point < source { high = mid }
+        else if point > source { low = mid + 1 }
+        else {
+            std.text.push_char(mut out, std.text.Char(first))
+            if second != 0 { std.text.push_char(mut out, std.text.Char(second)) }
+            if third != 0 { std.text.push_char(mut out, std.text.Char(third)) }
+            return
+        }
+    }
+    std.text.push_char(mut out, std.text.Char(point))
+}
+
+priv fn folded_name(raw: str) -> str {
+    let out = ""
+    for point in raw.chars() { append_folded(mut out, point) }
+    out
+}
+
+priv fn tag_name_space(point: u32) -> bool {
+    (point >= 0x09 && point <= 0x0D) || point == 0x20 || point == 0x85 || point == 0xA0
+        || point == 0x1680 || (point >= 0x2000 && point <= 0x200A) || point == 0x2028
+        || point == 0x2029 || point == 0x202F || point == 0x205F || point == 0x3000
+}
+
+priv fn trim_tag_name(raw: str) -> str {
+    let offset = 0u64
+    let first = raw.len
+    let last = 0u64
+    for point in raw.chars() {
+        let width = if point < 0x80 { 1u64 } else if point < 0x800 { 2u64 }
+            else if point < 0x10000 { 3u64 } else { 4u64 }
+        if !tag_name_space(point) {
+            if first == raw.len { first = offset }
+            last = offset + width
+        }
+        offset += width
+    }
+    if first >= last { "" } else { raw[first..last].clone() }
+}
+
+priv fn validated_tag_name(raw: str) -> Option<(str, str)> {
+    let name = canonical_name(trim_tag_name(raw))
+    let length = 0u64
+    for point in name.chars() {
+        length += 1
+        if length > 100 || point < 0x20 || (point >= 0x7F && point <= 0x9F) { return .None }
+    }
+    if length == 0 { return .None }
+    .Some((name.clone(), folded_name(name)))
+}

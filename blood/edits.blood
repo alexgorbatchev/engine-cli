@@ -166,6 +166,7 @@ priv fn lock_edits(history: str) -> std.sys.Fs.Lock
         require_import_clear(history)?
         require_batch_clear(history)?
         require_color_clear(history)?
+        require_tag_clear(history)?
     } catch {
         error => {
             std.sys.Fs.Lock.release(move lock)
@@ -191,7 +192,8 @@ priv fn write_edit_status(path: str, content: str) needs { std.sys.Fs } fails { 
     std.sys.AtomicFile.commit_durable(move file, .Stable)?
 }
 
-priv fn snapshot_edit(db: engine_library.Database, library: str, token: str, include_colors: bool = false)
+priv fn snapshot_edit(db: engine_library.Database, library: str, token: str, include_colors: bool = false,
+        include_tags: bool = false)
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
@@ -207,11 +209,17 @@ priv fn snapshot_edit(db: engine_library.Database, library: str, token: str, inc
         engine_library.snapshot(db, std.path.join(staged_collection, "m.db"))?
         snapshot_side_databases(collection, staged_collection, true)?
         snapshot_side_databases(library, stage, false)?
-        if include_colors {
+        if include_colors || include_tags {
             let directory = std.path.join(stage, ".engine-cli")
             std.sys.Fs.create_dir_mode(directory, 0o700)?
-            let colors = engine_library.open_database(color_store_path(library), false, sqlite_program())?
-            engine_library.snapshot(colors, std.path.join(directory, "colors.db"))?
+            if include_colors {
+                let colors = engine_library.open_database(color_store_path(library), false, sqlite_program())?
+                engine_library.snapshot(colors, std.path.join(directory, "colors.db"))?
+            }
+            if include_tags {
+                let tags = engine_library.open_database(tag_store_path(library), false, sqlite_program())?
+                engine_library.snapshot(tags, std.path.join(directory, "tags.db"))?
+            }
             sync_directory(directory)?
         }
         require_desktop_closed(DesktopProbe.status())?
@@ -479,6 +487,18 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
                 lines.push("$id $operation ${edit.track_id} $state")
                 continue
             }
+            if file.ends_with(".tags.json") {
+                let id = file[0..file.len - 10].clone()
+                if tag_status(history, id, false)? == "rolled back\n" { continue }
+                let edit = read_tag_receipt(std.path.join(history, file), id)?
+                let state = tag_receipt_state(db, library, history, edit)?
+                let subject = if edit.replacement.kind == 0 { "category" } else { "value" }
+                let action = if edit.previous.is_none() { "create" } else { "update" }
+                let name = edit.replacement.id
+                rows.push("{\"id\":\"$id\",\"operation\":\"tag.$subject.$action\",\"entity_id\":${std.json.encode(name)},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
+                lines.push("$id tag.$subject.$action $name $state")
+                continue
+            }
             if file.ends_with(".batch.json") {
                 let name = file[0..file.len - 11].clone()
                 if batch_apply_status(history, name)? == "rolled back\n" { continue }
@@ -536,6 +556,10 @@ priv fn undo(db: engine_library.Database, library: str, token: str, dry_run: boo
     let colors = color_receipt_path(history, token)
     if stat_if_present(colors)?.is_some() {
         return undo_colors(db, library, history, read_color_receipt(colors, token)?, dry_run, no_backup, json)?
+    }
+    let tags = tag_receipt_path(history, token)
+    if stat_if_present(tags)?.is_some() {
+        return undo_tags(db, library, history, read_tag_receipt(tags, token)?, dry_run, no_backup, json)?
     }
     let batch = batch_receipt_path(history, token)
     if std.sys.Fs.exists(batch)? {

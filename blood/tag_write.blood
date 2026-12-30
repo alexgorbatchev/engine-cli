@@ -1,0 +1,359 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct TagReceipt {
+    history_id: str
+    library_uuid: str
+    created_at: str
+    before: TagStore
+    after: TagStore
+    previous: Option<TagName>
+    replacement: TagName
+}
+
+@derive(std.Json)
+priv struct TagMutation { id: str, changed: bool, revision: str }
+
+priv struct TagNameEdit {
+    kind: i64 = 0
+    id: str = ""
+    category: str = ""
+    name: str
+    revision: str
+}
+
+priv fn tag_stale() -> OperationError {
+    OperationError { message: "tag_revision_stale: Custom tags changed; refresh them before applying this change." }
+}
+
+priv fn require_tag_name(raw: str) -> (str, str) fails { OperationError } {
+    let .Some(name) = validated_tag_name(raw) else {
+        fail OperationError { message: "tag_name_invalid: Use a nonempty name of at most 100 characters without control characters." }
+    }
+    name
+}
+
+priv fn tag_stores_equal(a: TagStore, b: TagStore) -> bool {
+    std.json.encode(a) == std.json.encode(b)
+}
+
+priv fn review_tag_name(store: TagStore, revision: str, kind: i64, id: str, category: str, key: str)
+    -> (str, Option<TagName>) fails { OperationError } {
+    if tag_revision(store.state) != revision { fail tag_stale() }
+    let previous: Option<TagName> = .None
+    let parent = category.clone()
+    if !id.is_empty() {
+        for entry in store.names {
+            if entry.kind == kind && entry.id == id {
+                previous = .Some(entry.clone())
+                parent = entry.category.clone()
+                break
+            }
+        }
+    }
+    let found = kind == 0
+    for entry in store.names {
+        if kind == 1 && !parent.is_empty() && entry.kind == 0 && entry.id == parent { found = true }
+        if entry.kind != kind || entry.category != parent { continue }
+        let (_, existing_key) = require_tag_name(entry.name)?
+        if existing_key == key && entry.id != id {
+            let detail = if kind == 0 { "A category already uses that name." }
+                else { "A value in this category already uses that name." }
+            fail OperationError { message: "tag_name_exists: $detail" }
+        }
+    }
+    if !found || (!id.is_empty() && previous.is_none()) {
+        let detail = if kind == 0 { "The custom-tag category no longer exists." }
+            else { "The custom-tag category or value no longer exists." }
+        fail OperationError { message: "tag_not_found: $detail" }
+    }
+    (parent, previous)
+}
+
+priv fn replace_tag_name(store: TagStore, next: TagName) -> TagStore {
+    let names = Vec<TagName>.new()
+    for row in store.names {
+        if row.kind != next.kind || row.id != next.id { names.push(row.clone()) }
+    }
+    names.push(next.clone())
+    names.sort_by(|a, b| if a.kind == b.kind { std.text.cmp(a.id, b.id) } else { a.kind.cmp(b.kind) })
+    let counts = Map<str, u64>.new()
+    for assignment in store.state.assignments {
+        counts.insert(assignment.value_id.clone(), counts.get_cloned(assignment.value_id).unwrap_or(0) + 1)
+    }
+    let values = Map<str, Vec<TagValue>>.new()
+    for row in names {
+        if row.kind == 0 { continue }
+        let siblings = values.remove(row.category).unwrap_or(Vec<TagValue>.new())
+        siblings.push(TagValue { id: row.id.clone(), name: row.name.clone(),
+            track_count: counts.get_cloned(row.id).unwrap_or(0) })
+        values.insert(row.category.clone(), move siblings)
+    }
+    let categories = Vec<TagCategory>.new()
+    for row in names {
+        if row.kind != 0 { continue }
+        categories.push(TagCategory { id: row.id.clone(), name: row.name.clone(),
+            values: values.remove(row.id).unwrap_or(Vec<TagValue>.new()) })
+    }
+    TagStore { present: true, names: move names, state: TagState { categories: move categories,
+        assignments: store.state.assignments.clone() } }
+}
+
+priv const TAG_SCHEMA: str = "CREATE TABLE Metadata (id INTEGER NOT NULL PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
+INSERT INTO Metadata VALUES(1,1);
+CREATE TABLE Category (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, nameKey TEXT NOT NULL UNIQUE);
+CREATE TABLE Value (id TEXT NOT NULL PRIMARY KEY, categoryId TEXT NOT NULL REFERENCES Category(id) ON DELETE CASCADE,
+ name TEXT NOT NULL, nameKey TEXT NOT NULL, UNIQUE(categoryId,nameKey));
+CREATE TABLE Assignment (originUUID TEXT NOT NULL, originTrackId INTEGER NOT NULL CHECK(originTrackId>0),
+ valueId TEXT NOT NULL REFERENCES Value(id) ON DELETE CASCADE, PRIMARY KEY(originUUID,originTrackId,valueId));
+CREATE INDEX Assignment_value ON Assignment(valueId);"
+
+priv const TAG_CHECK: str = "CREATE TEMP TABLE blood_tag_check (ok INTEGER NOT NULL CHECK(ok=1));"
+
+// Check physical keys too because the public revision omits them.
+priv fn tag_guard(store: TagStore) -> str {
+    let names = engine_library.sql_text(std.json.encode(store.names))
+    let assignments = engine_library.sql_text(std.json.encode(store.state.assignments))
+    "INSERT INTO temp.blood_tag_check VALUES ((SELECT version FROM Metadata WHERE id=1) IS 1
+        AND (SELECT count(*) FROM Metadata)=1
+        AND (SELECT count(*) FROM Category)+(SELECT count(*) FROM Value)=${store.names.len()}
+        AND NOT EXISTS (SELECT 0, id COLLATE BINARY, '', name COLLATE BINARY, nameKey COLLATE BINARY FROM Category
+            UNION ALL SELECT 1, id COLLATE BINARY, categoryId COLLATE BINARY, name COLLATE BINARY, nameKey COLLATE BINARY FROM Value
+            EXCEPT SELECT json_extract(value,'$.kind'),json_extract(value,'$.id'),json_extract(value,'$.category'),
+                json_extract(value,'$.name'),json_extract(value,'$.key') FROM json_each($names))
+        AND (SELECT count(*) FROM Assignment)=${store.state.assignments.len()}
+        AND NOT EXISTS (SELECT originUUID COLLATE BINARY, originTrackId, valueId COLLATE BINARY FROM Assignment
+            EXCEPT SELECT json_extract(value,'$.origin_uuid'),json_extract(value,'$.origin_track_id'),
+                json_extract(value,'$.value_id') FROM json_each($assignments)));"
+}
+
+priv fn tag_row_change(previous: Option<TagName>, replacement: TagName, reversing: bool) -> str {
+    let id = engine_library.sql_text(replacement.id)
+    let table = if replacement.kind == 0 { "Category" } else { "Value" }
+    if previous is .Some(old) {
+        let row = if reversing { old.clone() } else { replacement.clone() }
+        return "UPDATE $table SET name=${engine_library.sql_text(row.name)},nameKey=${engine_library.sql_text(row.key)} WHERE id=$id;"
+    }
+    if reversing { return "DELETE FROM $table WHERE id=$id;" }
+    let name = engine_library.sql_text(replacement.name)
+    let key = engine_library.sql_text(replacement.key)
+    if replacement.kind == 0 { return "INSERT INTO Category (id,name,nameKey) VALUES ($id,$name,$key);" }
+    "INSERT INTO Value (id,categoryId,name,nameKey) VALUES ($id,${engine_library.sql_text(replacement.category)},$name,$key);"
+}
+
+priv fn require_tag_sidecars_absent(path: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if stat_if_present("$path$suffix")? is .Some(_) {
+            fail OperationError { message: "tag_store_unavailable: Unexpected SQLite sidecars next to the custom-tag database." }
+        }
+    }
+}
+
+priv fn write_tag_change(library: str, receipt: TagReceipt, reversing: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let path = tag_store_path(library)
+    let sql = tag_row_change(receipt.previous, receipt.replacement, reversing)
+    if receipt.before.present {
+        let before = if reversing { receipt.after.clone() } else { receipt.before.clone() }
+        let after = if reversing { receipt.before.clone() } else { receipt.after.clone() }
+        let db = engine_library.open_database(path, true, sqlite_program())?
+        // Triggers could mutate unrelated data beyond the tag revision.
+        let check = "INSERT INTO temp.blood_tag_check VALUES (NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger'));"
+        engine_library.transaction(db, "$TAG_CHECK $check ${tag_guard(before)} $sql ${tag_guard(after)}")?
+        return
+    }
+    require_tag_sidecars_absent(path)?
+    let directory = std.path.join(library, ".engine-cli")
+    if reversing {
+        let db = engine_library.open_database(path, false, sqlite_program())?
+        let schema = Vec<str>.new()
+        for statement in TAG_SCHEMA.split(";") {
+            let ddl = statement.trim()
+            if ddl.starts_with("CREATE ") { schema.push(ddl.clone()) }
+        }
+        let expected = engine_library.sql_text(std.json.encode(schema))
+        let unexpected = engine_library.query_json(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL
+            AND (sql COLLATE BINARY NOT IN (SELECT value FROM json_each($expected))
+            OR (SELECT count(*) FROM sqlite_schema WHERE sql IS NOT NULL) != ${schema.len()});")?
+        if unexpected != "[]" || !tag_stores_equal(read_tag_store(library)?, receipt.after) { fail tag_stale() }
+        std.sys.Fs.remove(path)?
+        sync_directory(directory)?
+        return
+    }
+    let stage = std.path.join(directory, ".blood-tags-${receipt.history_id}")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    defer std.sys.Fs.remove_tree(stage)?
+    let staged = std.path.join(stage, "tags.db")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 0o600)?
+    std.sys.Fs.close_quiet(move file)
+    let db = engine_library.open_database(staged, true, sqlite_program())?
+    engine_library.transaction(db, "$TAG_SCHEMA $TAG_CHECK $sql ${tag_guard(receipt.after)}")?
+    let staged_file = std.sys.Fs.open(staged, .Read)?
+    defer std.sys.Fs.close_quiet(move staged_file)
+    std.sys.Fs.sync(staged_file, .Stable)?
+    require_tag_sidecars_absent(path)?
+    let publish = std.sys.command("link")
+    publish.args = [staged, path.clone()].to_vec()
+    publish.timeout_ns = 10_000_000_000
+    let result = std.sys.run_bytes(publish, 4096)?
+    if !(result.status is .Code { code: 0 }) {
+        if stat_if_present(path)?.is_some() && result.status is .Code { code: 1 } { fail tag_stale() }
+        fail engine_library.Error.Invalid { message: std.text.from_utf8_lossy(result.stderr[..]) }
+    }
+    sync_directory(directory)?
+}
+
+priv fn tag_receipt_path(history: str, id: str) -> str { std.path.join(history, "$id.tags.json") }
+
+priv fn tag_recovery(id: str) -> OperationError {
+    OperationError { message: "tag_recovery_required: Review operation $id with library undo $id --dry-run." }
+}
+
+priv fn tag_status_path(history: str, id: str, reversing: bool) -> str {
+    std.path.join(history, if reversing { "$id.tags-undo" } else { "$id.tags-done" })
+}
+
+priv fn tag_status(history: str, id: str, reversing: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_batch_status(tag_status_path(history, id, reversing))?
+}
+
+priv fn require_tag_clear(history: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    for entry in std.sys.Fs.list(history)? {
+        if !entry.name.ends_with(".tags.json") { continue }
+        let id = entry.name[0..entry.name.len - 10].clone()
+        let apply = tag_status(history, id, false)?
+        let undo = tag_status(history, id, true)?
+        if entry.kind != .File || (apply != "applied\n" && apply != "rolled back\n")
+            || (undo != "" && undo != "undone\n" && undo != "rolled back\n") { fail tag_recovery(id) }
+    }
+}
+
+priv fn read_tag_receipt(path: str, id: str) -> TagReceipt
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    validate_history_id(id)?
+    if std.sys.Fs.lstat(path)?.kind != .File { fail tag_recovery(id) }
+    let receipt = std.json.decode<TagReceipt>(std.sys.Fs.read_text(path)?)?
+    if receipt.history_id != id || receipt.library_uuid.is_empty() || !receipt.after.present ||
+        !tag_stores_equal(receipt.after, replace_tag_name(receipt.before, receipt.replacement)) {
+        fail tag_recovery(id)
+    }
+    receipt
+}
+
+priv fn record_tag_write(library: str, history: str, edit: TagReceipt, reversing: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError } {
+    let id = edit.history_id
+    let initial = if reversing { edit.after.clone() } else { edit.before.clone() }
+    let status = tag_status_path(history, id, reversing)
+    if reversing { write_edit_status(status, "pending\n")? }
+    else { write_history_file(tag_receipt_path(history, id), std.json.encode(edit))? }
+    try { write_tag_change(library, edit, reversing)? } catch {
+        engine_library.Error.Sqlite { .. } => {
+            if tag_stores_equal(read_tag_store(library)?, initial) {
+                write_edit_status(status, "rolled back\n")?
+                fail OperationError { message: "tag_store_unavailable: The custom-tag database rejected the edit." }
+            }
+            fail tag_recovery(id)
+        },
+        OperationError { message } => {
+            write_edit_status(status, "rolled back\n")?
+            fail OperationError { message }
+        },
+        _ => fail tag_recovery(id),
+    }
+    try { write_edit_status(status, if reversing { "undone\n" } else { "applied\n" })? } catch {
+        _ => fail tag_recovery(id),
+    }
+}
+
+priv fn render_tag_mutation(result: TagMutation, json: bool, undo_id: str = "") -> str {
+    if json {
+        let encoded = escape_go_json(std.json.encode(result))
+        if undo_id.is_empty() { return encoded }
+        return "${encoded[0..encoded.len - 1]},\"undo_id\":${std.json.encode(undo_id)}}"
+    }
+    "Custom tag: ${result.id}\nChanged: ${result.changed}\nRevision: ${result.revision}${undo_hint(undo_id)}"
+}
+
+priv fn edit_tag_name(library: str, request: TagNameEdit, no_backup: bool, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let (name, key) = require_tag_name(request.name)?
+    require_repair_clear(library)?
+    let before = read_tag_store(library)?
+    let (parent, previous) = review_tag_name(before, request.revision, request.kind, request.id, request.category, key)?
+    require_desktop_closed(DesktopProbe.status())?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let publisher = storage(library, "history", true)?.unwrap_or("")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let child = hold_publication_lock(publisher, signals, false)?
+    defer std.sys.IoChild.abort(move child)
+    require_repair_clear(library)?
+    if !tag_stores_equal(read_tag_store(library)?, before) { fail tag_stale() }
+    let changed = if previous is .Some(row) { row.name != name } else { true }
+    if previous is .Some(row) && row.name == name && row.key == key {
+        release_publication_lock(mut child)?
+        return render_tag_mutation(TagMutation { id: request.id.clone(), changed: false, revision: request.revision.clone() }, json)
+    }
+    let db = open_collection(library, false)?
+    let uuid = database_identity(db)?
+    let history_id = edit_id()?
+    let replacement = TagName { kind: request.kind, id: if request.id.is_empty() { edit_id()? } else { request.id.clone() },
+        category: move parent, name: move name, key: move key }
+    let after = replace_tag_name(before, replacement)
+    if !no_backup { snapshot_edit(db, library, history_id, false, before.present)? }
+    require_desktop_closed(DesktopProbe.status())?
+    if database_identity(db)? != uuid || !tag_stores_equal(read_tag_store(library)?, before) { fail tag_stale() }
+    check_publication_signal(signals)?
+    let next_revision = tag_revision(after.state)
+    let tag_id = replacement.id.clone()
+    let edit = TagReceipt { history_id: history_id.clone(), library_uuid: move uuid,
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), before: move before, after: move after,
+        previous: move previous, replacement: move replacement }
+    record_tag_write(library, history, edit, false)?
+    release_publication_lock(mut child)?
+    render_tag_mutation(TagMutation { id: move tag_id, changed, revision: move next_revision }, json, history_id)
+}
+
+priv fn tag_receipt_state(db: engine_library.Database, library: str, history: str, edit: TagReceipt) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    if database_identity(db)? != edit.library_uuid { return "conflict" }
+    let apply = tag_status(history, edit.history_id, false)?
+    if apply == "rolled back\n" { return "unchanged" }
+    if apply != "applied\n" { return "apply_pending" }
+    let undo = tag_status(history, edit.history_id, true)?
+    if undo == "undone\n" { return "undone" }
+    if undo != "" && undo != "rolled back\n" { return "undo_pending" }
+    if tag_stores_equal(read_tag_store(library)?, edit.after) { "applied" } else { "conflict" }
+}
+
+priv fn undo_tags(db: engine_library.Database, library: str, history: str, edit: TagReceipt,
+        dry_run: bool, no_backup: bool, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let id = edit.history_id
+    if dry_run { return undo_preview(id, tag_receipt_state(db, library, history, edit)?, json) }
+    require_desktop_closed(DesktopProbe.status())?
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let publisher = storage(library, "history", true)?.unwrap_or("")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let child = hold_publication_lock(publisher, signals, false)?
+    defer std.sys.IoChild.abort(move child)
+    require_repair_clear(library)?
+    if tag_receipt_state(db, library, history, edit)? != "applied" { fail tag_stale() }
+    if !no_backup { snapshot_edit(db, library, edit_id()?, false, true)? }
+    require_desktop_closed(DesktopProbe.status())?
+    if tag_receipt_state(db, library, history, edit)? != "applied" { fail tag_stale() }
+    check_publication_signal(signals)?
+    record_tag_write(library, history, edit, true)?
+    release_publication_lock(mut child)?
+    undo_success(id, json)
+}

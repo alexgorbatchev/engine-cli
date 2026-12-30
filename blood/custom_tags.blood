@@ -18,6 +18,7 @@ priv struct TagStoreRead {
     missing_category: i64
     categories: str
     assignments: str
+    names: str
 }
 
 @derive(std.Json)
@@ -50,17 +51,42 @@ priv fn empty_tag_state() -> TagState {
     TagState { categories: Vec<TagCategory>.new(), assignments: Vec<TagAssignment>.new() }
 }
 
+@derive(std.Json)
+priv struct TagName { kind: i64, id: str, category: str, name: str, key: str }
+
+@derive(std.Json)
+priv struct TagStore { present: bool, state: TagState, names: Vec<TagName> }
+
+priv fn tag_store_path(library: str) -> str { std.path.join(library, ".engine-cli/tags.db") }
+
+priv fn empty_tag_store() -> TagStore {
+    TagStore { present: false, state: empty_tag_state(), names: Vec<TagName>.new() }
+}
+
 priv fn read_tag_state(library: str) -> TagState
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    read_tag_store(library, false)?.state
+}
+
+priv fn read_tag_store(library: str, include_names: bool = true) -> TagStore
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
     try {
         let directory = std.path.join(library, ".engine-cli")
-        if !real_directory(directory, false)? { return empty_tag_state() }
-        let path = std.path.join(directory, "tags.db")
-        let .Some(info) = stat_if_present(path)? else { return empty_tag_state() }
+        if !real_directory(directory, false)? { return empty_tag_store() }
+        let path = tag_store_path(library)
+        let .Some(info) = stat_if_present(path)? else { return empty_tag_store() }
         if info.kind != .File {
             fail OperationError { message: "tag_store_unavailable: Expected a regular custom-tag database." }
         }
         let store = engine_library.open_database(path, false, sqlite_program())?
+        // An edit must also bind the stored name keys, which are not part of the public revision.
+        let names = if include_names {
+            "(SELECT json_group_array(json_object('kind', kind, 'id', id, 'category', category,
+                'name', name, 'key', nameKey)) FROM (
+                    SELECT 0 AS kind, id, '' AS category, name, nameKey FROM Category
+                    UNION ALL SELECT 1, id, categoryId, name, nameKey FROM Value
+                    ORDER BY kind,id))"
+        } else { "'[]'" }
         // Read the schema and every revision input in one SQLite snapshot.
         let raw = engine_library.query_json(store, "SELECT
             (SELECT version FROM Metadata WHERE id=1) AS version,
@@ -74,7 +100,8 @@ priv fn read_tag_state(library: str) -> TagState
             (SELECT json_group_array(json_object('origin_uuid', originUUID, 'origin_track_id', originTrackId,
                 'value_id', valueId)) FROM (
                   SELECT originUUID, originTrackId, valueId FROM Assignment ORDER BY originUUID, originTrackId, valueId))
-                AS assignments;")?
+                AS assignments,
+            $names AS names;")?
         let .Some(row) = std.json.decode<Vec<TagStoreRead>>(raw)?.get_cloned(0) else {
             fail OperationError { message: "tag_store_unavailable: Custom-tag storage has no metadata." }
         }
@@ -84,8 +111,9 @@ priv fn read_tag_state(library: str) -> TagState
         if row.missing_category != 0 {
             fail OperationError { message: "tag_store_unavailable: Custom-tag values reference a missing category." }
         }
-        TagState { categories: std.json.decode<Vec<TagCategory>>(row.categories)?,
-            assignments: std.json.decode<Vec<TagAssignment>>(row.assignments)? }
+        TagStore { present: true, names: std.json.decode<Vec<TagName>>(row.names)?,
+            state: TagState { categories: std.json.decode<Vec<TagCategory>>(row.categories)?,
+                assignments: std.json.decode<Vec<TagAssignment>>(row.assignments)? } }
     } catch {
         OperationError { message } => fail OperationError { message },
         _ => fail OperationError { message: "tag_store_unavailable: Could not read custom-tag storage." },

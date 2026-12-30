@@ -44,6 +44,9 @@ just build
 | `track color update ID\|REF\|PATH --color '#RRGGBB' --revision HASH` | Sets a saved color. Use `--color=` to clear it. Get the revision from `track color inspect`. |
 | `track color reconcile --revision HASH` | Reviews colors for unavailable tracks with `--dry-run`. To remove the reviewed colors, repeat with `--plan-token` in place of `--dry-run`. Get the revision from `track color list`. |
 | `tag category list` | Reads the custom-tag taxonomy, per-value counts, and revision. |
+| `tag category create NAME --revision HASH` | Creates a category using the current revision from `tag category list`. |
+| `tag value create NAME --category ID --revision HASH` | Adds a named value to a category. |
+| `tag category update ID --name NAME --revision HASH`, `tag value update ID --name NAME --revision HASH` | Renames an existing category or value. Tag writes preserve assignments, take a backup by default, and print an undo ID when they change stored data. |
 | `track custom-tags list` | Reads the same taxonomy and revision with saved assignments in local track order. |
 | `track custom-tags inspect ID\|REF\|PATH` | Reads a track's assigned values and the current taxonomy revision. |
 | `track custom-tags batch-inspect --tracks SELECTORS` | Reads per-value counts across up to 500 track selectors. Repeat `--tracks` or separate selectors with commas. Quote CSV fields containing commas. |
@@ -59,7 +62,7 @@ just build
 | `library entity list` | List stable track and playlist references from a registered collection. Supports `--json` and does not change the collection. |
 | `library backup [PATH]` | Save the standard Engine databases and flat artwork cache. Choose a parent directory with the optional path or `-o, --out-dir PATH`. Lists available snapshots with `--list` without writing. |
 | `library restore SNAPSHOT` | Supply an existing collection with `--lib-dir PATH`. Replaces the standard files present in the snapshot. Use `--dry-run` to read and validate the proposed destinations and `--json` for structured results. |
-| `library history` | Lists durable Blood single-track metadata, batch metadata, color, cue, grid, playlist and registration receipts. Restore receipts are stored separately. Go edits and history formats are outside this command. |
+| `library history` | Lists durable Blood single-track metadata, batch metadata, color, custom-tag, cue, grid, playlist and registration receipts. Restore receipts are stored separately. Go edits and history formats are outside this command. |
 | `library undo HISTORY-ID` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to check the receipt without making changes. An explicit ID is required. |
 | `ai list`, `ai inspect PROVIDER` | Reads provider information from fetch-mix 2.1.4 or newer. Use `--json` for compact output. Requires no selected Engine library. |
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |

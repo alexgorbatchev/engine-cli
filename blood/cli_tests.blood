@@ -1623,3 +1623,43 @@ test "history reads wait for SQLite publication and keep clean libraries unenrol
         assert read_with_history(root, request, true)? == empty
     }
 }
+
+test "custom-tag taxonomy writes preserve checked revisions and undo exact edits" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tag-taxonomy")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let initial = tag_revision(empty_tag_state())
+        assert try { let _ = edit_tag_name(root, TagNameEdit { name: "Café", revision: "stale" }, true, false)?; false }
+            catch { OperationError { message } => message.starts_with("tag_revision_stale"), _ => ? }
+        assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+
+        let reply = edit_tag_name(root, TagNameEdit { name: " \u{2003}Cafe\u{0301}\u{00a0}", revision: initial.clone() }, true, false)?
+        let first = reply.split("\nUndo ID: ")[1].clone()
+        let state = read_tag_store(root)?
+        let name = state.names[0].clone()
+        assert name.name == "Café" && name.key == "café"
+        let revision = tag_revision(state.state)
+        assert reply.contains("Revision: $revision")
+        assert try { let _ = edit_tag_name(root, TagNameEdit { name: "CAFÉ", revision: revision.clone() }, true, false)?; false }
+            catch { OperationError { message } => message.starts_with("tag_name_exists"), _ => ? }
+        let unchanged = edit_tag_name(root, TagNameEdit { id: name.id.clone(), name: "Cafe\u{0301}",
+            revision: revision.clone() }, true, true)?
+        assert unchanged.contains("\"changed\":false")
+        assert !unchanged.contains("undo_id")
+
+        let reply = edit_tag_name(root, TagNameEdit { kind: 1, category: name.id.clone(), name: "Straße",
+            revision: move revision }, false, false)?
+        let second = reply.split("\nUndo ID: ")[1].clone()
+        assert read_tag_store(root)?.names[1].key == "strasse"
+        assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$second/.engine-cli/tags.db")?)?
+        assert undo(db, root, first, true, true, true)?.contains("\"can_undo\":false")
+        let _ = undo(db, root, second, false, true, true)?
+        assert tag_stores_equal(read_tag_store(root)?, state)
+        let _ = undo(db, root, first, false, true, true)?
+        assert !std.sys.Fs.exists(tag_store_path(root))?
+        assert tag_revision(read_tag_state(root)?) == initial
+    }
+}

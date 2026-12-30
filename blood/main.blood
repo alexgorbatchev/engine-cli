@@ -83,6 +83,21 @@ priv fn commands() -> Commands {
     let _ = cli.default_sub(mut tree.spec, category, "")
     let list_categories = subcommand(mut tree, category, "list", "List categories, values, assignment counts and current revision")
     flag(mut tree, list_categories, "json", "Print structured results")
+    let tag_value = subcommand(mut tree, tag, "value", "Manage named values within custom tag categories")
+    let _ = cli.default_sub(mut tree.spec, tag_value, "")
+    for group in [category, tag_value] {
+        let subject = if group == category { "category" } else { "value" }
+        let create = subcommand(mut tree, group, "create", "Create a named custom tag $subject")
+        operands(mut tree, create, "name", "name", .One)
+        let rename = subcommand(mut tree, group, "update", "Rename a custom tag $subject")
+        operands(mut tree, rename, "id", "id", .One)
+        option(mut tree, rename, "name", "", "New name")
+        if group == tag_value { option(mut tree, create, "category", "", "Destination category ID") }
+        for leaf in [create, rename] {
+            option(mut tree, leaf, "revision", "", "Current custom-tag revision from category list; rejects concurrent changes")
+            flag(mut tree, leaf, "json", "Print structured results")
+        }
+    }
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
     let custom_tags = subcommand(mut tree, track, "custom-tags", "Inspect library-local custom values for selected tracks")
     let _ = cli.default_sub(mut tree.spec, custom_tags, "")
@@ -334,6 +349,24 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
         return read_with_history(library, .Sessions { id }, json)?
     }
+    if domain == "tag" && (action == "category" || action == "value") {
+        let leaf = cli.chosen(matches, command)
+        let route = matches.spec.command_name(leaf)
+        if route == "create" || route == "update" {
+            let kind = if action == "category" { 0i64 } else { 1i64 }
+            let name = value(matches, leaf, "name")
+            let id = if route == "update" { trim_tag_name(value(matches, leaf, "id")) } else { "" }
+            let parent = if kind == 1 && route == "create" { trim_tag_name(value(matches, leaf, "category")) } else { "" }
+            if route == "update" && id.is_empty() { fail OperationError { message: "id must not be empty" } }
+            if kind == 1 && route == "create" && parent.is_empty() {
+                fail OperationError { message: "category must not be empty" }
+            }
+            if trim_tag_name(name).is_empty() { fail OperationError { message: "name must not be empty" } }
+            let request = TagNameEdit { kind, id: move id, category: move parent, name: move name,
+                revision: trim_tag_name(value(matches, leaf, "revision")) }
+            return edit_tag_name(library, request, no_backup, enabled(matches, leaf, "json"))?
+        }
+    }
     if (domain == "tag" && action == "category") || (domain == "track" && action == "custom-tags") {
         let leaf = cli.chosen(matches, command)
         let request = match matches.spec.command_name(leaf) {
@@ -490,9 +523,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Si
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "tag" && matches.spec.command_name(command) == "category" &&
+                let subject = matches.spec.command_name(command)
+                matches.spec.command_name(group) == "tag" && (subject == "category" || subject == "value") &&
                     matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["tag", "category", "--help"].to_vec(), mode, help),
+            } => {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let subject = matches.spec.command_name(cli.chosen(matches, group))
+                cli_command_kit.parse(app, ["tag", subject.to_owned(), "--help"].to_vec(), mode, help)
+            },
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)
