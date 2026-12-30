@@ -1,0 +1,184 @@
+namespace engine_cli
+
+/// Undoes records and returns the entry that records doing so.
+priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_backup: bool) -> HistoryEntry
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let missing = OperationError { message: "operation ${std.json.encode(request.ids.get_cloned(0) ?? "")} not found in library history" }
+    let _ = parse_exclusions(request.exclude)?
+    let .Some(history) = storage(folder, "history", false)? else { fail missing }
+    let library = std.sys.Fs.resolve(folder)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let entries = history_entries(history)?
+    let selected = select_undo_entries(entries, request.ids)?
+    require_history_recovered(entries, if selected.len() == 1 { selected[0].id.clone() } else { "" })?
+    let interrupted = selected[0].after.is_none()
+    if interrupted {
+        if !request.force { fail OperationError { message: "history_recovery_required: operation ${selected[0].id} was interrupted; --force recovers changes since its snapshot" } }
+        selected[0].after = .Some(capture_interrupted(library, history, selected[0], signals)?)
+    }
+    let work = undo_workspace()?
+    defer std.sys.Fs.remove_tree(work)?
+    let session = open_undo_session(library, history, work, entries, selected, signals)?
+    // A reviewed undo keeps the later changes its review showed.
+    let later: LaterChanges = if request.force { .Overwrite } else if request.keep_later || !request.plan_token.is_empty() { .Keep } else { .Refuse }
+    let plan = plan_undo(session, "undo", request.exclude, later, false, signals)?
+    if !request.plan_token.is_empty() && undo_plan_token(folder, session, request.exclude, plan) != request.plan_token {
+        fail OperationError { message: "undo_plan_stale: the library or its history changed after this undo was reviewed; review it again" }
+    }
+    let entry = new_history_entry(entries, "library.undo", selected[0].id)?
+    entry.scope = undo_scope(session, plan)
+    entry.source = origin.source.clone()
+    entry.group_id = origin.group.clone()
+    entry.plan_token = request.plan_token.clone()
+    if selected.len() > 1 { for target in selected { entry.undo_of_ids.push(target.id.clone()) } }
+    if entry.scope == "collection" {
+        require_desktop_closed(DesktopProbe.status())?
+        if !no_backup { snapshot_staging_undo(library, entry.id)? }
+    }
+    let staged = plan.files.keys().any({ path => path.starts_with(".engine-cli/staging/") })
+    let staging = storage(library, "staging", staged)?
+    if staged && staging is .Some(root) {
+        let lock = hold_publication_lock(root, signals)?
+        defer std.sys.IoChild.abort(move lock)
+        record_undo(session, plan, mut entry, signals)?
+        release_publication_lock(mut lock)?
+    } else { record_undo(session, plan, mut entry, signals)? }
+    if interrupted {
+        let recovered = selected[0].clone()
+        recovered.state = "recovered"
+        write_history_entry(history, recovered)?
+        clear_interrupted_receipts(library)?
+    }
+    release_publication_lock(mut publisher)?
+    move entry
+}
+
+/// Keeps the library as an interrupted operation left it, as that operation's
+/// result.
+priv fn capture_interrupted(library: str, history: str, entry: HistoryEntry, signals: std.sys.SignalWatcher) -> HistorySnapshot
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let after = HistorySnapshot {}
+    if entry.scope != "files" {
+        // An earlier recovery may have stopped while it took this very copy.
+        let partial = std.path.join(std.path.join(history, entry.id), "recovered")
+        if real_directory(partial, false)? { std.sys.Fs.remove_tree(partial)? }
+        after.databases = capture_databases(library, entry.id, "recovered", signals, entry.before.databases)?
+    }
+    for path in entry.before.files.keys() { after.files.insert(path.clone(), file_state(library_file(library, path, false)?, signals)?) }
+    move after
+}
+
+/// Carries out a plan inside its own history entry.
+priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntry, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let objects = std.path.join(session.history, "objects")
+    let _ = real_directory(objects, true)?
+    let stale = OperationError { message: "undo_plan_stale: the library changed while this undo was prepared; review it again" }
+    for path in plan.files.keys() {
+        let saved = save_file(library_file(session.library, path, false)?, objects, std.path.join(objects, "pending-${entry.id}"), signals)?
+        if saved != (plan.expected_files.get_cloned(path) ?? SavedFile {}) { fail stale }
+        entry.before.files.insert(path.clone(), move saved)
+    }
+    if entry.scope == "collection" {
+        entry.before.databases = capture_databases(session.library, entry.id, "before", signals, session.live)?
+        for path in plan.expected_databases.keys() {
+            if (entry.before.databases.get_cloned(path) ?? SavedDatabase {}).hash != (plan.expected_databases.get_cloned(path) ?? "") { fail stale }
+        }
+    }
+    write_history_entry(session.history, entry)?
+    let outcome: Result<str, ApiFailure> = try {
+        restore_files(session, plan, entry, signals)?
+        restore_databases(session, plan)?
+        .Ok("")
+    } catch {
+        OperationError { message } => .Err(command_failure(message)),
+        PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
+        std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+        std.json.Bad { .. } => .Err(command_failure("saved library data could not be read")),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Err(command_failure(message)),
+        engine_library.Error.Collision { path } => .Err(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => .Err(command_failure(operation)),
+    }
+    let quiet = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move quiet)?
+    let _ = finish_entry(session.library, session.history, mut entry, outcome, quiet)?
+    if outcome is .Err(reason) {
+        if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
+        fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } }
+    }
+}
+
+priv fn restore_files(session: UndoSession, plan: UndoPlan, entry: HistoryEntry, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let paths = plan.files.keys()
+    paths.sort()
+    for path in paths {
+        let wanted = plan.files.get_cloned(path) ?? SavedFile {}
+        let existing = entry.before.files.get_cloned(path) ?? SavedFile {}
+        if wanted == existing { continue }
+        let file = library_file(session.library, path, !wanted.hash.is_empty())?
+        let parent = std.path.parent(file) catch { std.NotFound { .. } => fail std.sys.io(.NotFound, file) }
+        if wanted.hash.is_empty() { std.sys.Fs.remove(file)? } else {
+            restore_staging_file(file, std.path.join(std.path.join(session.history, "objects"), wanted.hash), wanted, existing.hash.is_empty(),
+                std.path.join(parent, ".engine-cli-undo-${entry.id}"), signals)?
+        }
+        // An undo can bring back whole directories. Persist every new name.
+        let folder = session.library.clone()
+        sync_directory(folder)?
+        let parts = path.split("/")
+        for part in parts[..parts.len() - 1] {
+            folder = std.path.join(folder, part)
+            sync_directory(folder)?
+        }
+    }
+}
+
+priv fn restore_databases(session: UndoSession, plan: UndoPlan)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let paths = plan.images.keys()
+    paths.sort()
+    for path in paths {
+        let image = plan.images.get_cloned(path) ?? ""
+        let live = (session.live.get_cloned(path) ?? SavedDatabase {}).snapshot.clone()
+        let database = std.path.join(session.library, path)
+        require_desktop_closed(DesktopProbe.status())?
+        if image.is_empty() {
+            for suffix in ["", "-wal", "-shm", "-journal"] { if stat_if_present("$database$suffix")?.is_some() { std.sys.Fs.remove("$database$suffix")? } }
+        } else if live.is_empty() {
+            engine_library.snapshot(engine_library.open_database(image, false, session.sqlite)?, database)?
+        } else {
+            let changes = diff_databases(session.sqlite, live, image)?
+            if changes.wide { replace_database(session.sqlite, database, image)? } else { replace_rows(session.sqlite, database, DatabaseImages { current: move live, restored: move image }, changes)? }
+        }
+    }
+}
+
+/// Replaces a whole database through SQLite's backup, which excludes its other
+/// readers and writers.
+priv fn replace_database(sqlite: str, path: str, image: str) needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let folder = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound {} => fail std.sys.io(.NotFound, path) }
+    let command = std.sys.command(sqlite)
+    command.timeout_ns = 120_000_000_000
+    command.args = ["-noinit", "-batch", "-bail", "-ifexists", "-nofollow", "-cmd", ".timeout 5000", "--", std.path.join(std.sys.Fs.resolve(folder)?, discovery_name(path)),
+        ".restore ${std.json.encode(image)}"].to_vec()
+    let result = std.sys.run_bytes(command, 4096)?
+    if !(result.status is .Code { code: 0 }) {
+        fail OperationError { message: "Cannot restore ${discovery_name(path)}: ${tool_diagnostic(std.text.from_utf8_lossy(result.stderr[..]).trim())}" }
+    }
+}
+
+/// Drops what an interrupted writer left behind to stop later writes. Its
+/// recovery put the library back. A restore keeps its own.
+priv fn clear_interrupted_receipts(library: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept = Vec<str>.new()
+    for name in writer_receipts(library)? { if name.contains(".restore") { kept.push(name.clone()) } }
+    let _ = remove_writer_receipts(library, kept)?
+}

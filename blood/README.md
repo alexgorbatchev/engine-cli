@@ -39,7 +39,7 @@ just build
 | `session import ID` | Reviews a new playlist from played tracks. Repeat the preview options with `--plan-token` to apply. |
 | `staging list` | Lists staged tracks and mixes in creation order, oldest first. Supports `--json`. |
 | `staging inspect ID` | Reads a staged track or mix, including the ordered children of a mix. Supports `--json`. |
-| `staging rm ID...` | Removes the selected staged tracks and mixes. Removing a mix also removes its staged children. A queue-owned item blocks the whole request. Use `library history` to find the undo receipt. |
+| `staging rm ID...` | Removes the selected staged tracks and mixes. Removing a mix also removes its staged children. A queue-owned item blocks the whole request. Use `library history` to find its operation ID. |
 | `staging retry ID` | Retries a failed staged track, or the failed tracks of a staged mix, through the installed companion. Supports `--json`. |
 | `staging import ID...` | Installs ready staged audio under the library's `Music/staging` folder and adds it to the collection. Use `--to-playlist ID\|REF` to append the imported tracks to an existing playlist and `--json` for structured results. |
 | `mix inspect QUERY` | Previews a mix and its tracklist through an installed Blood `fetch-mix` build. Accepts a search query or URL and supports `--json`. The preview neither downloads tracks nor stages them in the Engine library. |
@@ -48,7 +48,7 @@ just build
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track duplicate list` | Lists possible duplicates by artist and title, filename and duration, or both. Select a rule with `--type metadata` or `--type filename-len`. Overlapping matches share one group. Use `--json` for structured results. |
 | `track duplicate inspect ID\|REF...` | Compares track format, bitrate, duration, file size, saved cues, loops, play status and direct playlist memberships in request order. Stable references require a registered collection. |
-| `track analyze ID\|REF\|PATH...` | Analyzes BPM, musical key, and beat grids with Blood using FFmpeg and FFprobe on PATH. Accepts `--bpm`, `--key`, `--grid`, `--bpm-range`, `--missing-only`, and `--json`. Analyzes up to four tracks concurrently and reports results in request order. Completed writes survive cancellation and share an undo ID. |
+| `track analyze ID\|REF\|PATH...` | Analyzes BPM, musical key, and beat grids with Blood using FFmpeg and FFprobe on PATH. Accepts `--bpm`, `--key`, `--grid`, `--bpm-range`, `--missing-only`, and `--json`. Analyzes up to four tracks concurrently and reports results in request order. Completed writes survive cancellation and share one operation ID. |
 | `track tags inspect SELECTOR...` | Reads embedded media metadata through managed `tag-track`. Accepts local files, collection IDs and stable references, or `--staging-id`. Batch options retain order and report individual failures. |
 | `track candidates QUERY` | Returns a candidate list through an installed Blood `fetch-track` build and saves a selection token. |
 | `track fetch QUERY` | Downloads a track into staging through an installed Blood `fetch-track` build. Returns the staged item and companion result. |
@@ -84,30 +84,30 @@ just build
 | `library entity list` | List stable track and playlist references from a registered collection. Supports `--json` and does not change the collection. |
 | `library backup [PATH]` | Save the standard Engine databases and flat artwork cache. Choose a parent directory with the optional path or `-o, --out-dir PATH`. Lists available snapshots with `--list` without writing. |
 | `library restore SNAPSHOT` | Supply an existing collection with `--lib-dir PATH`. Replaces the standard files present in the snapshot. Use `--dry-run` to read and validate the proposed destinations and `--json` for structured results. |
-| `library history` | Lists durable Blood single-track metadata, batch metadata, color, custom-tag, cue, grid, playlist and registration receipts. Restore receipts are stored separately. Also lists portable staging removals and file undo receipts from the Go and Blood CLIs. |
-| `library undo [HISTORY-ID]` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to review it. Supply an explicit ID for collection edits, or omit it to undo the latest staging removal. Use `--force` to recover an interrupted staging operation or replace changed staging files after review. |
+| `library history` | Lists every recorded change, newest first, with the rows it changed. `--json` returns the full entries. See [History and undo](#history-and-undo). |
+| `library undo [HISTORY-ID...]` | Undoes the latest change or the given ones. Several IDs undo together as one change. Review with `--dry-run`, then apply with `--plan-token`. Later edits of the same values stop the undo unless you add `--keep-later` or `--force`. |
 | `api serve` | Starts the [HTTP API](#http-api) on 127.0.0.1. |
 | `ai list`, `ai inspect PROVIDER` | Reads provider information from fetch-mix 2.1.4 or newer. Use `--json` for compact output. Requires no selected Engine library. |
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
 | `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh, Fish and PowerShell. The skill links to this reference for the Blood build. |
 
-Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. Structured reorder previews report `playlist_id`, `track_ids`, `can_apply` and `plan_token`. Applied membership edits return the affected playlist and track IDs plus an `undo_id`. An unchanged add or same-playlist move creates no receipt. Membership batches commit together and accept up to 500 local track IDs, exact stored paths or registered references. Create, move, removal, reorder and membership commands accept stable playlist references. Create and move return the playlist ID, title, parent ID and undo ID in JSON. An unchanged move returns an empty undo ID and creates no backup or receipt. Playlist reads and checked reorder resolve native origins first, then use the local track ID for memberships with the collection UUID. Individual add, remove and move still require a unique native origin for each selected track. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. Managed inspection commands emit progress events. Other commands use numeric selectors in the chosen library. Go's `--progress-json` and global state flags are unavailable.
+Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. The Go commands `library history` and `library undo` have no `--json` option. `library undo` has no `--state-db` option here. Structured reorder previews report `playlist_id`, `track_ids`, `can_apply` and `plan_token`. Applied membership edits return the affected playlist and track IDs plus an `undo_id`. An unchanged add or same-playlist move creates no receipt. Membership batches commit together and accept up to 500 local track IDs, exact stored paths or registered references. Create, move, removal, reorder and membership commands accept stable playlist references. Create and move return the playlist ID, title, parent ID and undo ID in JSON. An unchanged move returns an empty undo ID and creates no backup or receipt. Playlist reads and checked reorder resolve native origins first, then use the local track ID for memberships with the collection UUID. Individual add, remove and move still require a unique native origin for each selected track. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. Managed inspection commands emit progress events. Other commands use numeric selectors in the chosen library. Go's `--progress-json` and global state flags are unavailable.
 
 Custom-tag inspection opens the released CLI’s companion store read-only and leaves an absent store uncreated. Counts in the taxonomy reflect available track origins, and batch counts reflect distinct selected local tracks. All four commands support `--json` and report the same revision for a given store.
 
-Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments if the color state still matches the edit.
+Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments.
 
 ## Staged track and mix downloads
 
 Run `track fetch QUERY --json` to download into the library's staging area. For a reviewed choice, run `track candidates QUERY --json` first, then repeat the query and search options with `--selection-token TOKEN --candidate-url URL`. The URL must appear in the saved candidate set. Fetch uses local FFprobe and extracts any attached image with FFmpeg.
 
-Successful downloads report an operation ID for `library undo ID`. Failed or cancelled downloads remain visible in `staging list` without a completed undo receipt. Use `staging inspect ID` to see the error. This build accepts staging downloads only and refuses `--import` before downloading.
+Successful downloads report an operation ID for `library undo ID`. Failed or cancelled downloads remain visible in `staging list` without a history entry. Use `staging inspect ID` to see the error. This build accepts staging downloads only and refuses `--import` before downloading.
 
-Run `mix fetch QUERY --json` to stage the mix and its tracks. `mix candidates` provides a selection token for the same `--selection-token` and `--candidate-url` workflow. A mix returns success when at least one track stages successfully. Check the mix and each track's status to see which downloads failed. The undo receipt covers the mix's working files and staged tracks. A mix with no usable tracks returns an error and retains staging for inspection.
+Run `mix fetch QUERY --json` to stage the mix and its tracks. `mix candidates` provides a selection token for the same `--selection-token` and `--candidate-url` workflow. A mix returns success when at least one track stages successfully. Check the mix and each track's status to see which downloads failed. The history entry covers the mix's working files and staged tracks. A mix with no usable tracks returns an error and retains staging for inspection.
 
 Close Desktop, then run `staging import ID... --to-playlist ID --json` to add staged audio to the collection. Passing a mix imports each ready track once. Failed tracks stay staged and appear under `failed` with an error code. The command prints one operation ID covering the whole import. `library undo ID` removes the imported tracks and installed audio, restores the staged files, and keeps later unrelated edits. Undo refuses if the installed audio has changed. The Go and Blood CLIs can undo each other's completed imports.
 
-An interrupted import, or an interrupted undo of one, leaves a pending receipt that blocks further edits from the Blood CLI. Blood refuses to recover it, including with `--force`. Run `library undo ID --force` with a Go build that supports `staging import`.
+An interrupted import blocks further edits until you recover it with `library undo ID --force`.
 
 ## Embedded track tags
 
@@ -129,13 +129,7 @@ The native write rechecks reviewed destination rows and exact stored track rows 
 SQLite lock. Media presence and normalized path aliases are checked immediately before the
 write, outside that lock. Close Desktop before apply or undo.
 
-Import writes a durable start receipt before changing the database and a second receipt
-with committed native row IDs for undo. If apply fails after writing the start receipt,
-Blood fences collection writes until the outcome is inspected. The message names the
-start receipt, which records the reviewed IDs, preimage and default safety snapshot.
-An interrupted import can require manual recovery. Undo checks the recorded playlist
-structure and native membership links before deleting the new playlist and restoring
-its predecessor link. Review tokens and undo receipts are specific to this implementation.
+An interrupted import blocks later writes until you recover it, as [History and undo](#history-and-undo) describes. Review tokens are specific to this implementation.
 
 Export accepts a numeric playlist ID or a stable reference. Review reports unresolved and unavailable media. To omit those entries, include `--skip-unavailable` in both review and apply. Supply `--path-mode relative` for paths relative to the destination directory. M3U and M3U8 use UTF-8 by default. M3U also accepts `--encoding windows-1252` and `--encoding iso-8859-1`.
 
@@ -176,7 +170,7 @@ Operations take the parameter names that the target revision documents. Review o
 
 | Area | Operations |
 | --- | --- |
-| Library | `library.discover`, `library.entity.list`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.undo`, `system.check` |
+| Library | `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.undo`, `library.undo.status`, `system.check` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
 | Tracks | `track.list`, `track.inspect`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
@@ -190,10 +184,9 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` omits `track_upload` because track uploads are unavailable.
-- Some commands have no operation yet. Custom tags are missing because the target revision saves them in a newer format than this build reads. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.backup`, `library.restore`, `library.history`, `library.verify`, `track.duplicate.inspect` and the acquisition, analysis and tag inspection commands are not offered yet.
-- These parameters are refused as unknown fields: `tracks` for `playlist.create`; `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; `analyze` and `bpm_range` for `staging.import`; and every parameter except `id` for `library.undo`.
-- `library.undo` reverts Blood edits, staging removals and completed staging imports. It cannot revert other edits recorded by the Go server, and the Go server cannot revert Blood collection edits. Its result has only `id`, `operation`, `state` and `undo_of`, and its job has no `history_id`.
-- `group_id` and `history_source` are accepted but not recorded.
+- Some commands have no operation yet. Custom tags are missing because the target revision saves them in a newer format than this build reads. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.backup`, `library.restore`, `library.verify`, `track.duplicate.inspect` and the acquisition, analysis and tag inspection commands are not offered yet.
+- These parameters are refused as unknown fields: `tracks` for `playlist.create`; `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path` and `clear_artwork` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
+- `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
 - Reviewing a batch edit fails when a track is missing. The target revision lists it as `unresolved`.
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
@@ -213,7 +206,28 @@ Differences from the target revision:
 
 Close Engine DJ Desktop before applying a write. The CLI checks again before snapshotting and committing. An unknown status blocks writes. Apply obtains a per-library Blood edit lock and uses SQLite to compare the database identity, entity identity and recorded values in the write transaction. Desktop and other tools do not share this advisory lock. While evaluating the build, keep other writers closed.
 
-Each edit creates a safety snapshot under `.engine-cli/backups/blood-<ID>/`. The snapshot uses SQLite online backups for `Database2/*.db` and root-level `*.db` files. It publishes after all database copies pass checks. The databases are copied individually and artwork is outside the snapshot. `--no-backup` skips the copies and retains Desktop protection and receipts. The CLI writes a durable receipt before committing; history compares it against the database to report the resulting state. An interrupted undo can have an `undo_pending` or `conflict` status and requires inspection before further edits. Edit history and automatic edit snapshots remain Blood-specific formats. Create and move undo require the recorded playlist hierarchy, Smartlist revision and target membership rows to match. Playlist removal leaves tracks and audio in place. Its undo restores deleted playlist rows, ordered memberships and healthy Smartlist links and rules. Inspect `library undo HISTORY-ID --dry-run --json` after an interrupted removal undo and retry if it reports `can_undo: true`. A changed hierarchy, saved Smartlist, or affected membership prevents undo. Removal refuses stale references, ambiguous paths and membership links between playlists in the affected hierarchy before writing. It also refuses stale Smartlist links and pending Go repair journals before writing. Use the released CLI to preview Smartlist repair, recover a pending repair, or undo Go reconnect-only repairs and amended deletions. Forced undo and automatic reconciliation with other writers are unavailable.
+Each edit creates a safety snapshot under `.engine-cli/backups/blood-<ID>/`. The snapshot uses SQLite online backups for `Database2/*.db` and root-level `*.db` files. It publishes after all database copies pass checks. The databases are copied individually and artwork is outside the snapshot. `--no-backup` skips the copies and retains Desktop protection and history.
+
+Playlist removal leaves tracks and audio in place. It refuses stale references, ambiguous paths and membership links between playlists in the affected hierarchy before writing. It also refuses stale Smartlist links and pending Go repair journals. Use the released CLI to preview Smartlist repair or recover a pending repair.
+
+## History and undo
+
+Every command and API operation that writes to the library records an entry in `.engine-cli/history`. An entry holds copies of the library's databases from before and after the write, a summary, the changed rows, and the `history_source` and `group_id` labels of an API request. The Go CLI uses the same format, so each CLI lists and undoes the other's entries. A refused write that changed nothing leaves no entry. Neither does adding, moving or removing playlist tracks that are already in place.
+
+An undo restores only the rows and fields the operation changed and keeps unrelated later edits. It is an entry of its own and can be undone.
+
+| Later edits | Result |
+| --- | --- |
+| Other fields or rows | The undo applies and keeps them. |
+| The same values | The undo stops with `undo_conflict` and changes nothing. |
+| The same values, with `--keep-later` | The later values stay and the rest is undone. |
+| The same values, with `--force` | The undo replaces the later values. |
+
+`library undo ID --dry-run` lists what the undo changes, the later edits it meets and a plan token. Repeat the command with `--plan-token TOKEN` instead of `--dry-run` to apply exactly that review, keeping the later edits it showed. If the library or its history changed since, the undo stops with `undo_plan_stale`. To leave out a row or a field, pass its selector from the review to `--exclude`, both in the review and when applying. Repeat the option for several selectors.
+
+A write that was interrupted, for example by a power loss, leaves an entry without a result. Every other write then stops with `history_recovery_required`. Review the interrupted entry with `--dry-run` and recover it with `library undo ID --force`.
+
+Some entries of the released CLI can only be undone there: moved libraries, moved audio files, embedded tags, and changes to the intake queue or to files outside the library.
 
 ## Track colors
 
@@ -223,7 +237,7 @@ Both color commands read the Go CLI's library-local color database. They resolve
 
 Inspect a track by positive local ID, a unique stable reference, or its exact stored path. Supply the inspected `--revision` to confirm the saved state for either edit. Slots are case-insensitive A–H. Set accepts finite nonnegative seconds through the track's stored extent, a `#RRGGBB` color and an optional name of at most 255 UTF-8 bytes. Both edits accept `--dry-run` for read-only validation and return the predicted revision. A changed apply reports an undo ID. Repeating an edit that leaves the decoded cue payload identical creates no snapshot or receipt.
 
-Cue edits require an existing readable performance row and beat blob. Use the released CLI for tracks whose timing must be initialized from the track header or source media. The transaction updates only `quickCues`. Engine's standard trigger updates the track edit timestamp. The main cue, other slots, loops, beat data and other performance columns are preserved. The Go and Blood compressors can produce different bytes for the same markers. The revision reported by either CLI describes the bytes saved in the selected collection. Cue undo requires the applied revision and restores the original cue bytes, including whether an absent cue blob was NULL or empty. An interrupted undo can be retried while that revision is still current.
+Cue edits require an existing readable performance row and beat blob. Use the released CLI for tracks whose timing must be initialized from the track header or source media. The transaction updates only `quickCues`. Engine's standard trigger updates the track edit timestamp. The main cue, other slots, loops, beat data and other performance columns are preserved. The Go and Blood compressors can produce different bytes for the same markers. The revision reported by either CLI describes the bytes saved in the selected collection.
 
 ## Batch track metadata
 
@@ -231,9 +245,7 @@ Select 1–500 positive local IDs, stable references from a registered library, 
 
 `update` accepts title, artist, album, genre, comment, label, composer, remixer, year, rating and key. A title must contain non-whitespace text. Text is stored exactly as supplied, including empty strings in other text fields. Year is 0–9999, rating is 0–5 stars and `--key none` stores NULL. Select up to eight text fields for a transform with repeated or comma-separated `--fields`. Individual names can be CSV-quoted, as in `--fields '"title","artist"'`. Use `--find TEXT --replacement TEXT` for literal replacement or an explicit empty replacement to delete matches. With `--mode regex`, find and replacement use Blood's native regex syntax, including numbered and named captures. For example, `--find '^(.+) \(Live\)$' --replacement '$1'` removes a trailing ` (Live)`. Capitalization takes `--recipe upper|lower` and optional `--language tr`. A transform preserves stored NULLs and a review that would empty a title cannot be applied. Title casing, full Unicode capitalization and other language tags are outside this build. Reviews enforce 64 KiB per value, 4 MiB for collected metadata and 4 MiB for proposed output.
 
-A changed apply requires Desktop to be closed. It rechecks selection and exact preimages under the SQLite writer lock and commits the changed collection fields and native edit timestamps together. Artwork, audio, performance data and other rows stay in place. The default safety snapshot uses the existing Blood edit backup. `--no-backup` retains the checked undo receipt and Desktop protection. An unchanged update creates no snapshot, write lock or receipt. A failed attempt after snapshot creation may leave its preimage snapshot for inspection.
-
-Use `library undo ID --dry-run --json` to check the recorded postimage and `library undo ID` to restore original metadata and timestamps together. An incomplete apply or undo fences later Blood writes. The preview reports which exact image is visible and leaves the fence in place because an interrupted SQLite process can still be running. Keep all collection writers closed and inspect the receipt and any safety snapshot on an isolated copy. A confirmed transaction rollback can be retried after reviewing the error. Automatic recovery for an unconfirmed transaction outcome is outside this build.
+A changed apply requires Desktop to be closed. It rechecks selection and exact preimages under the SQLite writer lock and commits the changed collection fields and native edit timestamps together. Artwork, audio, performance data and other rows stay in place. The default safety snapshot uses the existing Blood edit backup. `--no-backup` retains history and Desktop protection. An unchanged update creates no snapshot. A failed attempt after snapshot creation may leave its preimage snapshot for inspection.
 
 ## Saved beat grids
 
@@ -254,7 +266,7 @@ Select one edit per command. Times use the source timeline in seconds and marker
 
 The command requires an existing editable grid. It uses the native sample rate and extent, leaves source audio and other performance data alone, preserves a valid default grid, and records rounded and precise BPM in the track. Engine's standard triggers update the track's edit timestamp. A preview returns the sample rate, computed BPM and anchors, including for a locked track. Apply requires an unlocked grid and Desktop to be closed.
 
-A changed apply creates a safety snapshot by default and returns a Blood undo ID. An unchanged edit skips the write. Undo checks the applied beat data, BPM and performance state before restoring the saved beat blob and both original BPM values. Blood and Go can compress the same grid to different bytes.
+A changed apply creates a safety snapshot by default and returns an operation ID. An unchanged edit skips the write. Blood and Go can compress the same grid to different bytes.
 
 ## Library backup and restore
 

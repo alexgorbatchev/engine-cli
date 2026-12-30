@@ -1,0 +1,130 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct DatabaseUndoSchema { kind: str, name: str, definition: str }
+
+@derive(std.Json)
+priv struct DatabaseUndoColumn { name: str, pk: i64, hidden: i64 }
+
+@derive(std.Json, Copy)
+priv struct DatabaseUndoFlag { changed: i64 }
+
+priv fn database_undo_schema(db: engine_library.Database) -> Vec<DatabaseUndoSchema>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.json.decode<Vec<DatabaseUndoSchema>>(engine_library.query_json(db,
+        "SELECT type AS kind,name,coalesce(sql,'') AS definition FROM sqlite_schema
+         WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name;")?)?
+}
+
+priv fn database_undo_attach(path: str, alias: str) -> str {
+    let encoded = std.text.replace(std.text.replace(std.text.replace(path, "%", "%25"), "?", "%3F"), "#", "%23")
+    "ATTACH DATABASE ${engine_library.sql_text("file:$encoded?mode=ro")} AS $alias;"
+}
+
+priv fn database_undo_sql(sqlite: str, image: str, sql: str, write: bool) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, OperationError } {
+    let command = std.sys.command(sqlite)
+    command.timeout_ns = 120_000_000_000
+    command.args = ["-noinit", "-batch", "-bail", "-json", "-ifexists", "-nofollow"].to_vec()
+    if write {
+        command.args.push("-cmd")
+        command.args.push(".dbconfig enable_trigger off")
+    } else {
+        command.args.push("-readonly")
+    }
+    command.args.push("--")
+    command.args.push(image.clone())
+    let child = std.sys.spawn_stdin(command)?
+    // It stops reading at an error, which its own output names.
+    let complete = try {
+        std.sys.PipeChild.write_all(mut child, std.bytes.of_str("$sql\n")[..])?
+        true
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => false,
+        error => {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+    }
+    let output = std.sys.PipeChild.close(move child)?
+    if !complete || !(output.status is .Code { code: 0 }) {
+        let detail = tool_diagnostic(output.stderr.trim())
+        fail OperationError { message: "Cannot prepare database undo: $detail" }
+    }
+    output.stdout.clone()
+}
+
+// Keys use SQLite's declared affinity and collation. Payloads compare storage
+// class and bytes, including text with a NUL and BLOBs with matching text bytes.
+priv fn database_undo_key(keys: Vec<str>, lhs: str, rhs: str) -> str {
+    let terms = Vec<str>.new()
+    for col in keys { terms.push("$lhs.$col=$rhs.$col") }
+    std.text.join(terms, " AND ")
+}
+
+priv fn database_undo_same(a: str, b: str) -> str {
+    "(typeof($a)=typeof($b) AND CASE typeof($a)
+      WHEN 'text' THEN CAST($a AS BLOB) IS CAST($b AS BLOB)
+      ELSE $a IS $b END)"
+}
+
+priv struct DatabaseUndoTable {
+    name: str
+    fields: Vec<str>
+    keys: Vec<str>
+    data: Vec<str>
+}
+
+priv fn database_undo_tables(db: engine_library.Database, schema: Vec<DatabaseUndoSchema>)
+    -> Option<Vec<DatabaseUndoTable>>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let tables = Vec<DatabaseUndoTable>.new()
+    for object in schema {
+        if object.kind != "table" { continue }
+        let columns = std.json.decode<Vec<DatabaseUndoColumn>>(engine_library.query_json(db,
+            "SELECT name,pk,hidden FROM pragma_table_xinfo(${engine_library.sql_text(object.name)}) ORDER BY cid;")?)?
+        let table = DatabaseUndoTable {
+            name: fingerprint_identifier(object.name), fields: Vec<str>.new(), keys: Vec<str>.new(), data: Vec<str>.new(),
+        }
+        for column in columns {
+            // Virtual and generated columns cannot be replayed as ordinary stored values.
+            if column.hidden != 0 { return .None }
+            let field = fingerprint_identifier(column.name)
+            table.fields.push(field.clone())
+            if column.pk > 0 { table.keys.push(move field) }
+            else { table.data.push(move field) }
+        }
+        if table.keys.is_empty() { return .None }
+        tables.push(move table)
+    }
+    .Some(move tables)
+}
+
+priv fn database_undo_tracked(keys: Vec<str>, row: str) -> str {
+    let terms = Vec<str>.new()
+    for col in keys { terms.push("$row.$col IS NOT NULL") }
+    std.text.join(terms, " AND ")
+}
+
+priv fn database_undo_check_sets(left: str, right: str) -> str {
+    "INSERT INTO undo_check SELECT NOT EXISTS($left EXCEPT $right);
+     INSERT INTO undo_check SELECT NOT EXISTS($right EXCEPT $left);"
+}
+
+priv fn database_undo_check_schema(other: str) -> str {
+    let columns = "SELECT type,name,tbl_name,sql FROM"
+    database_undo_check_sets("$columns main.sqlite_schema", "$columns $other.sqlite_schema")
+}
+
+priv fn database_undo_check_rows(name: str, fields: Vec<str>, other: str) -> str {
+    let cells = Vec<str>.new()
+    for field in fields {
+        cells.push("typeof($field)")
+        cells.push("CASE typeof($field) WHEN 'text' THEN CAST($field AS BLOB)
+             WHEN 'real' THEN ieee754_to_blob($field) ELSE $field END")
+    }
+    let columns = std.text.join(cells, ",")
+    // Include multiplicity and compare the stored values without column collations.
+    database_undo_check_sets("SELECT $columns,count(*) FROM main.$name GROUP BY $columns",
+        "SELECT $columns,count(*) FROM $other.$name GROUP BY $columns")
+}

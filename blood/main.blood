@@ -329,11 +329,14 @@ priv fn commands() -> Commands {
     let restore = subcommand(mut tree, library, "restore", "Restore standard Engine database and artwork files")
     operands(mut tree, restore, "path", "PATH", .One)
     flag(mut tree, restore, "dry-run", "Check and list the files to restore without replacing them")
-    let history = subcommand(mut tree, library, "history", "List recorded changes")
-    let undo = subcommand(mut tree, library, "undo", "Revert a recorded library or staging change")
-    operands(mut tree, undo, "history-id", "HISTORY-ID", .Maybe)
-    flag(mut tree, undo, "force", "Recover affected staging files even when their contents have changed")
-    flag(mut tree, undo, "dry-run", "Check whether the change can be reverted")
+    let changes = subcommand(mut tree, library, "history", "List reversible library operations and changed entity IDs")
+    let undo = subcommand(mut tree, library, "undo", "Undo a library operation, preserving unrelated later edits")
+    operands(mut tree, undo, "history-ids", "HISTORY-ID", .Many)
+    flag(mut tree, undo, "force", "Restore prior values even when affected records or files have changed")
+    flag(mut tree, undo, "dry-run", "Review what the undo changes and the later edits it meets, without changing the library")
+    flag(mut tree, undo, "keep-later", "Keep records that later edits changed as they are and undo the rest")
+    option(mut tree, undo, "plan-token", "", "Apply only if the library still matches the dry run that returned this token")
+    repeat_option(mut tree, undo, "exclude", "Reviewed entity to keep as it is now, as printed by --dry-run (repeatable)")
     let system = subcommand(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
     let check = subcommand(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
     option(mut tree, check, "checks", "", "Runtime check to run (engine_desktop)")
@@ -349,7 +352,7 @@ priv fn commands() -> Commands {
     operands(mut tree, remove, "id", "ID|REF", .One)
     flag(mut tree, remove, "force", "Recursively delete child playlists and saved Smartlists", "f")
     flag(mut tree, remove, "dry-run", "Preview the deletion without changing the collection")
-    for command in [inspect_playlist, create, relocate, remove, rename, reorder, inspect_track, update, verify, restore, history, undo, check] {
+    for command in [inspect_playlist, create, relocate, remove, rename, reorder, inspect_track, update, verify, restore, changes, undo, check] {
         flag(mut tree, command, "json", "Print structured results")
     }
     tree
@@ -478,17 +481,8 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         return restore_command(library, value(matches, command, "path"),
             enabled(matches, command, "dry-run"), no_backup, json, mode)?
     }
-    if domain == "library" && action == "undo" {
-        let id = value(matches, command, "history-id")
-        let force = enabled(matches, command, "force")
-        if id.is_empty() || valid_staged_id(id) {
-            return undo_staging(library, id, enabled(matches, command, "dry-run"), force, json, no_backup)?
-        }
-        if force { fail OperationError { message: "--force is only supported for staging history." } }
-    }
-    if domain == "library" && action == "history" && storage(library, "blood-history", false)?.is_none() {
-        return staging_history_listing(library, json)?
-    }
+    if domain == "library" && action == "undo" { return undo_command(library, matches, command, no_backup, json)? }
+    if domain == "library" && action == "history" { return history_listing(library, json)? }
     if domain == "session" && action != "import" {
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
         return read_with_history(library, .Sessions { id }, json)?
@@ -669,9 +663,6 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
             let leaf = cli.chosen(matches, command)
             list_entities(db, library, enabled(matches, leaf, "json"))?
         },
-        ("library", "history") => history_list(db, library, json)?,
-        ("library", "undo") => undo(db, library, value(matches, command, "history-id"),
-            enabled(matches, command, "dry-run"), no_backup, json)?,
         _ => fail OperationError { message: "Choose a command with --help" },
     }
 }

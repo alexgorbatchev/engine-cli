@@ -117,6 +117,41 @@ priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: c
     let library = library_path(matches)?
     let db = open_collection(library, false)?
     let targets = resolve_analysis_tracks(db, library, cli.texts(matches, command, "tracks"))?
+    let json = enabled(matches, command, "json")
+    let reports = Vec<Option<TrackAnalysisReport>>.new()
+    let refusal = ""
+    let cancelled = false
+    let write = record_write(library, WriteOrigin { operation: "track.analyze" }) {
+        let message = try {
+            cancelled = analyze_tracks(library, db, targets, selection, mut reports, enabled(matches, cli.ROOT_CMD, "no-backup"), mode)?
+            return if cancelled { .Err(ApiFailure { code: "cancelled", message: "context canceled" }) } else { .Ok("") }
+        } catch {
+            OperationError { message } => message.clone(),
+            std.sys.IoError { kind, path } => cli_command_kit.display_message("$path: ${kind.message()}"),
+            engine_library.Error.Invalid { message } => message.clone(),
+            engine_library.Error.Sqlite { message } => cli_command_kit.display_message(message),
+            engine_library.Error.Collision { path } => cli_command_kit.display_message("Already exists: $path"),
+            engine_library.Error.Cleanup { path, published, operation, cleanup } =>
+                cli_command_kit.display_message("$operation: cleanup failed (published: $published) at $path: $cleanup"),
+            std.json.Bad { at, .. } => "Invalid collection JSON at byte $at",
+            std.Malformed { at } => "Invalid data at byte $at",
+        }
+        refusal = message.clone()
+        .Err(command_failure(message))
+    }
+    if !reports.is_empty() { publish_analysis_report(reports, json, write.history_id)? }
+    if cancelled { return tool_failure(mode, "context canceled") }
+    if write.outcome is .Err(reason) { fail OperationError { message: if refusal.is_empty() { reason.message.clone() } else { move refusal } } }
+    cli_command_kit.success("")
+}
+
+/// Analyzes and saves each track, leaving a report for every finished one.
+/// Answers whether it was told to stop.
+priv fn analyze_tracks(library: str, db: engine_library.Database, targets: Vec<CueTarget>, selection: TrackAnalysisSelection,
+        mut reports: Vec<Option<TrackAnalysisReport>>, no_backup: bool, mode: cli_command_kit.Mode) -> bool
+    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
+        std.sys.Random, std.sys.Stdio, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     require_desktop_closed(DesktopProbe.status())?
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
@@ -131,9 +166,6 @@ priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: c
     let receipt = TrackAnalysisReceipt { history_id: token.clone(), library_uuid: database_identity(db)?,
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()), performance_table: has_performance,
         tracks: Vec<TrackAnalysisChange>.new() }
-    let reports = Vec<Option<TrackAnalysisReport>>.new()
-    let no_backup = enabled(matches, cli.ROOT_CMD, "no-backup")
-    let json = enabled(matches, command, "json")
     let total = targets.len()
     media_phase(mode, "track.analyze", "phase_start")?
     let workers = [0u64, 1, 2, 3]
@@ -193,20 +225,17 @@ priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: c
         MediaCancelled {} => { cancelled = true },
         error => {
             analysis_progress(mode, completed, total, "track.analyze", "error")?
-            publish_analysis_report(reports, json, token, !receipt.tracks.is_empty())?
             fail error
         },
     }
     if cancelled { analysis_progress(mode, completed, total, "track.analyze", "cancelled")? }
     else { media_phase(mode, "track.analyze", "complete")? }
-    publish_analysis_report(reports, json, token, !receipt.tracks.is_empty())?
-    if cancelled { return tool_failure(mode, "context canceled") }
-    cli_command_kit.success("")
+    cancelled
 }
 
-priv fn publish_analysis_report(reports: Vec<Option<TrackAnalysisReport>>, json: bool, token: str, written: bool)
+priv fn publish_analysis_report(reports: Vec<Option<TrackAnalysisReport>>, json: bool, token: str)
     needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if written { std.sys.Stdio.eprintln("operation_id: $token") }
+    if !token.is_empty() { std.sys.Stdio.eprintln("operation_id: $token") }
     let ordered = Vec<TrackAnalysisReport>.new()
     for report in reports {
         if report is .Some(item) { ordered.push(item.clone()) }

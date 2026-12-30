@@ -1,0 +1,311 @@
+namespace engine_cli
+
+/// What a history entry says about the write it records.
+priv struct WriteOrigin {
+    operation: str
+    /// The caller's label for where the change was made.
+    source: str = ""
+    /// Ties together the writes of one run.
+    group: str = ""
+}
+
+/// A write's own outcome and the entry that can undo it. The ID is empty when
+/// the write left nothing to undo.
+priv struct RecordedWrite {
+    outcome: Result<str, ApiFailure>
+    history_id: str
+    /// The ID the writer gave its own receipt.
+    receipt: str = ""
+}
+
+/// Whether an operation's writes run inside a history entry of the whole
+/// collection. The others keep their own entries or change no library.
+priv fn records_collection(operation: str) -> bool {
+    operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
+        | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import"
+        | "track.update" | "track.batch.update" | "track.batch.find-replace" | "track.batch.capitalize" | "track.analyze"
+        | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.reconcile"
+        | "track.custom-tags.update" | "track.custom-tags.batch-update" | "tag.reconcile"
+        | "tag.category.create" | "tag.category.update" | "tag.category.delete"
+        | "tag.value.create" | "tag.value.update" | "tag.value.delete"
+}
+
+/// Whether an operation keeps its own history entry, which only lacks what the
+/// recorder adds.
+priv fn records_itself(operation: str) -> bool {
+    operation is "staging.import" | "staging.rm" | "staging.retry" | "track.fetch" | "mix.fetch" | "track.candidates" | "mix.candidates"
+}
+
+/// Files other than databases an operation can change.
+priv fn recorded_files(operation: str) -> Vec<str> {
+    if operation == "library.register" { [".engine-cli/identity.json"].to_vec() } else { [] }
+}
+
+/// Adding, removing or moving tracks that are already in place is no change.
+priv fn forgets_unchanged(operation: str) -> bool { operation.starts_with("playlist.track.") }
+
+/// Runs one write between two snapshots of the library and keeps them as the
+/// entry that undoes it. The history lock is held throughout.
+priv fn record_write(library: str, origin: WriteOrigin, run: || -> Result<str, ApiFailure>) -> RecordedWrite
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } {
+    let reason = try { return record_between_snapshots(library, origin, run)? } catch {
+        OperationError { message } => command_failure(message),
+        PublicationWaitCancelled {} => ApiFailure { code: "cancelled", message: "context canceled" },
+        std.sys.IoError { kind, path } => file_failure(kind, path),
+        std.json.Bad { .. } => command_failure("saved library data could not be read"),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => command_failure(message),
+        engine_library.Error.Collision { path } => command_failure("$path already exists"),
+        engine_library.Error.Cleanup { operation, .. } => command_failure(operation),
+    }
+    RecordedWrite { outcome: .Err(move reason), history_id: "" }
+}
+
+priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Result<str, ApiFailure>) -> RecordedWrite
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let .Some(history) = storage(folder, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    // SQLite refuses any link in a path, and the library may lie below one.
+    let library = std.sys.Fs.resolve(folder)?
+    let history = std.sys.Fs.resolve(history)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let entries = history_entries(history)?
+    require_history_recovered(entries)?
+    require_desktop_closed(DesktopProbe.status())?
+    collect_history(history, entries)?
+    let entry = begin_entry(library, history, entries, origin, signals)?
+    let receipts = writer_receipts(library)?
+    let outcome = run()
+    // The write is over. Record what it did even if it was told to stop.
+    let quiet = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move quiet)?
+    let kept = finish_entry(library, history, mut entry, outcome, quiet)?
+    let receipt = remove_writer_receipts(library, receipts)?
+    release_publication_lock(mut publisher)?
+    RecordedWrite { outcome: move outcome, history_id: if kept { entry.id.clone() } else { "" }, receipt: move receipt }
+}
+
+priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, origin: WriteOrigin, signals: std.sys.SignalWatcher) -> HistoryEntry
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let entry = new_history_entry(entries, origin.operation, "")?
+    entry.scope = "collection"
+    entry.source = origin.source.clone()
+    entry.group_id = origin.group.clone()
+    let files = recorded_files(origin.operation)
+    if !files.is_empty() {
+        let objects = std.path.join(history, "objects")
+        let _ = real_directory(objects, true)?
+        for relative in files {
+            let saved = save_file(std.path.join(library, relative), objects, std.path.join(objects, "pending-${entry.id}"), signals)?
+            entry.before.files.insert(relative.clone(), move saved)
+        }
+    }
+    entry.before.databases = capture_databases(library, entry.id, "before", signals, latest_images(entries))?
+    write_history_entry(history, entry)?
+    move entry
+}
+
+/// The database images the newest entry left, to recognise unchanged ones.
+priv fn latest_images(entries: Vec<HistoryEntry>) -> Map<str, SavedDatabase> {
+    for entry in entries {
+        if entry.after is .Some(after) { if after.databases.len() != 0 { return after.databases.clone() } }
+    }
+    Map<str, SavedDatabase>.new()
+}
+
+/// Completes an entry from the library as the write left it. Reports whether
+/// the entry stays: a refused write that changed nothing leaves none.
+priv fn finish_entry(library: str, history: str, mut entry: HistoryEntry, outcome: Result<str, ApiFailure>, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let after = HistorySnapshot {}
+    if entry.scope == "collection" { after.databases = capture_databases(library, entry.id, "after", signals, entry.before.databases)? }
+    for relative in entry.before.files.keys() {
+        after.files.insert(relative.clone(), file_state(std.path.join(library, relative), signals)?)
+    }
+    let refused = outcome.is_err()
+    if (refused || forgets_unchanged(entry.operation)) && same_snapshot(entry.before, after) {
+        discard_entry(history, entry.id)?
+        return false
+    }
+    entry.after = .Some(move after)
+    entry.state = if refused { "failed" } else { "complete" }
+    if outcome is .Err(reason) {
+        entry.error = reason.message.clone()
+        entry.error_code = reason.code.clone()
+    }
+    describe_entry(library, mut entry)?
+    write_history_entry(history, entry)?
+    true
+}
+
+priv fn same_snapshot(before: HistorySnapshot, after: HistorySnapshot) -> bool {
+    if before.databases.len() != after.databases.len() || before.files.len() != after.files.len() { return false }
+    for path in before.databases.keys() {
+        if (before.databases.get_cloned(path) ?? SavedDatabase {}).hash != (after.databases.get_cloned(path) ?? SavedDatabase {}).hash { return false }
+    }
+    changed_files(before, after).is_empty()
+}
+
+/// Paths of files that differ between two snapshots, sorted.
+priv fn changed_files(before: HistorySnapshot, after: HistorySnapshot) -> Vec<str> {
+    let changed = Vec<str>.new()
+    for path in before.files.keys() {
+        if (before.files.get_cloned(path) ?? SavedFile {}) != (after.files.get_cloned(path) ?? SavedFile {}) { changed.push(path.clone()) }
+    }
+    for path in after.files.keys() {
+        if !before.files.contains(path) && !(after.files.get_cloned(path) ?? SavedFile {}).hash.is_empty() { changed.push(path.clone()) }
+    }
+    changed.sort()
+    move changed
+}
+
+/// Paths of databases that differ between two snapshots, sorted.
+priv fn changed_databases(before: HistorySnapshot, after: HistorySnapshot) -> Vec<str> {
+    let changed = Vec<str>.new()
+    for path in before.databases.keys() {
+        if (before.databases.get_cloned(path) ?? SavedDatabase {}).hash != (after.databases.get_cloned(path) ?? SavedDatabase {}).hash { changed.push(path.clone()) }
+    }
+    for path in after.databases.keys() { if !before.databases.contains(path) { changed.push(path.clone()) } }
+    changed.sort()
+    move changed
+}
+
+priv fn discard_entry(history: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(std.path.join(history, "$id.json"))?
+    let work = std.path.join(history, id)
+    if real_directory(work, false)? { std.sys.Fs.remove_tree(work)? }
+    sync_directory(history)?
+}
+
+/// Removes what no entry refers to: the images of a write that stopped before
+/// it recorded its entry, and saved files of discarded ones.
+priv fn collect_history(history: str, entries: Vec<HistoryEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids = Set<str>.new()
+    let saved = Set<str>.new()
+    for entry in entries {
+        ids.insert(entry.id.clone())
+        for path in entry.before.files.keys() { saved.insert((entry.before.files.get_cloned(path) ?? SavedFile {}).hash.clone()) }
+    }
+    for item in std.sys.Fs.list(history)? {
+        if item.kind == .Dir && valid_staged_id(item.name) && !ids.contains(item.name) { std.sys.Fs.remove_tree(std.path.join(history, item.name))? }
+    }
+    let objects = std.path.join(history, "objects")
+    if !real_directory(objects, false)? { return }
+    for item in std.sys.Fs.list(objects)? {
+        if item.kind == .File && !saved.contains(item.name) { std.sys.Fs.remove(std.path.join(objects, item.name))? }
+    }
+}
+
+/// The receipts the writers behind an operation keep while they run.
+priv fn writer_receipts(library: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = Vec<str>.new()
+    if storage(library, "blood-history", false)? is .Some(directory) {
+        for file in std.sys.Fs.list(directory)? { if file.kind == .File && file.name != "mutation" { names.push(file.name.clone()) } }
+    }
+    move names
+}
+
+/// The entry replaces the receipts its writers left. Answers their ID.
+priv fn remove_writer_receipts(library: str, earlier: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(directory) = storage(library, "blood-history", false)? else { return "" }
+    let token = ""
+    for name in writer_receipts(library)? {
+        if earlier.contains(name) { continue }
+        if token.is_empty() && name.len() > 36 { token = name[..36].clone() }
+        std.sys.Fs.remove(std.path.join(directory, name))?
+    }
+    sync_directory(directory)?
+    move token
+}
+
+/// Names the rows an operation changed and sums them up for people.
+priv fn describe_entry(folder: str, mut entry: HistoryEntry)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let .Some(after) = entry.after.clone() else { return }
+    let library = std.sys.Fs.resolve(folder)?
+    let sqlite = sqlite_program()
+    let tally = ChangeTally {}
+    let entities = Map<str, HistoryEntity>.new()
+    let collection = ""
+    for path in changed_databases(entry.before, after) {
+        let was = entry.before.databases.get_cloned(path) ?? SavedDatabase {}
+        let now = after.databases.get_cloned(path) ?? SavedDatabase {}
+        if path != COLLECTION_DATABASE && !now.hash.is_empty() { tally.stores.push(store_name(path)) }
+        if was.snapshot.is_empty() || now.snapshot.is_empty() { continue }
+        let changes = diff_databases(sqlite, std.path.join(library, was.snapshot), std.path.join(library, now.snapshot))?
+        collect_entities("${entry.library_id}\0$path\0", changes, mut entities)
+        if path != COLLECTION_DATABASE { continue }
+        collection = path.clone()
+        for change in changes.rows { tally_change(mut tally, changes, change) }
+        if entry.operation is "playlist.import" | "migrate.import" { tally.imported = imported_playlist(changes) }
+    }
+    entry.entities = sorted_entities(entities)
+    let images = Vec<str>.new()
+    if !collection.is_empty() {
+        for state in [after.databases.get_cloned(collection) ?? SavedDatabase {}, entry.before.databases.get_cloned(collection) ?? SavedDatabase {}] {
+            images.push(std.path.join(library, state.snapshot))
+        }
+    }
+    entry.summary = tally_summary(tally, sqlite, images, changed_files(entry.before, after).len(), (json_items(entry.moves) ?? []).len())?
+}
+
+priv const COLLECTION_DATABASE: str = "Database2/m.db"
+
+/// The name people see for a database besides the collection.
+priv fn store_name(path: str) -> str {
+    let name = discovery_name(path)
+    if name.ends_with(".db") { name[..name.len() - 3].clone() } else { move name }
+}
+
+priv fn entity(scope: str, table: str, key: str) -> HistoryEntity {
+    HistoryEntity { id: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$scope$table\0$key")[..])), table: table.clone(), key: key.clone() }
+}
+
+/// A track's origin names it across libraries. Without one its row does.
+priv fn track_identity(table: StoredTable, cells: Vec<str>) -> str {
+    let .Some(database) = column_index(table, "originDatabaseUuid") else { return "" }
+    let .Some(track) = column_index(table, "originTrackId") else { return "" }
+    if cells.len() != table.columns.len() { return "" }
+    let uuid = text_cell(cells[database])
+    let id = integer_cell(cells[track]) ?? 0
+    if uuid.is_empty() || id <= 0 { "" } else { "[${api_string(uuid)},$id]" }
+}
+
+priv fn collect_entities(scope: str, changes: DatabaseDiff, mut entities: Map<str, HistoryEntity>) {
+    for change in changes.rows {
+        let .Some(table) = changes.tables.get_cloned(change.table) else { continue }
+        let natural = if change.table == "Track" { track_identity(table, if change.op == "insert" { change.after } else { change.before }) } else { "" }
+        let named = entity(scope, change.table, if natural.is_empty() { key_identity(change.key) } else { natural })
+        entities.insert(named.id.clone(), move named)
+        if change.table != "PlaylistEntity" { continue }
+        // Moving a track belongs in the history of the track and both playlists.
+        add_membership_entities(scope, table, change.before, mut entities)
+        add_membership_entities(scope, table, change.after, mut entities)
+    }
+}
+
+priv fn add_membership_entities(scope: str, table: StoredTable, cells: Vec<str>, mut entities: Map<str, HistoryEntity>) {
+    let .Some(list) = column_index(table, "listId") else { return }
+    let .Some(track) = column_index(table, "trackId") else { return }
+    let .Some(database) = column_index(table, "databaseUuid") else { return }
+    if cells.len() != table.columns.len() { return }
+    let playlist = entity(scope, "Playlist", key_identity([cells[list].clone()].to_vec()))
+    entities.insert(playlist.id.clone(), move playlist)
+    let member = entity(scope, "Track", "[${cell_json(cells[database])},${cell_json(cells[track])}]")
+    entities.insert(member.id.clone(), move member)
+}
+
+priv fn sorted_entities(entities: Map<str, HistoryEntity>) -> Vec<HistoryEntity> {
+    let ids = entities.keys()
+    ids.sort()
+    let sorted = Vec<HistoryEntity>.new()
+    for id in ids { if entities.get_cloned(id) is .Some(found) { sorted.push(move found) } }
+    move sorted
+}

@@ -186,7 +186,7 @@ priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
     let publisher = hold_publication_lock(history, signals, false)?
     defer std.sys.IoChild.abort(move publisher)
     require_repair_clear(library)?
-    let operations = staging_operations(history)?
+    let operations = history_entries(history)?
     for entry in operations {
         if staging_write_interrupted(entry) {
             fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before fetching more tracks." }
@@ -198,7 +198,7 @@ priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
     }
     let stage_lock = hold_publication_lock(staging, signals, false)?
     defer std.sys.IoChild.abort(move stage_lock)
-    let entry = new_staging_operation(operations, "track.fetch", "")?
+    let entry = new_history_entry(operations, "track.fetch", "")?
     let id = std.text.replace(edit_id()?, "-", "")
     let item = StagedMedia { id: move id, kind: "track", title: query.clone(), query: query.clone(),
         status: "pending", created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
@@ -211,7 +211,7 @@ priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
 }
 
 priv fn attempt_staged_track(library: str, history: str, move item: StagedMedia, request: TrackFetchRequest,
-        mut entry: StagingOperation, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
+        mut entry: HistoryEntry, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
         retry: bool = false) -> TrackFetchReport
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
@@ -241,7 +241,7 @@ priv fn attempt_staged_track(library: str, history: str, move item: StagedMedia,
             OperationError { message } => move message,
             error => fail error,
         }
-        for file in files { entry.before.files.insert(file.clone(), StagingFile {}) }
+        for file in files { entry.before.files.insert(file.clone(), SavedFile {}) }
         write_edit_status(receipt, "${std.json.encode(entry)}\n")?
         let audio = prepare_track_media(library, work_relative, child, parsed, result, mut item, files, inventory_error)?
         std.sys.Fs.create_dir_mode(std.path.join(library, "$base/artwork-$suffix"), 0o700)?

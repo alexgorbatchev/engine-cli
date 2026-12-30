@@ -1,0 +1,272 @@
+namespace engine_cli
+
+/// Who set a column's value: a history entry, whatever came before the oldest
+/// record being undone, an edit outside Engine CLI, or nobody history can name.
+@derive(Copy, std.Eq)
+priv enum OwnerKind { Entry, Earlier, Outside, Unknown }
+
+priv struct ColumnOwner { kind: OwnerKind, entry: str, value: str, known: bool }
+
+/// One Track column while its history replays. Owners are positions in
+/// `Provenance.owners`; `previous` and `result` hold the owner before and after
+/// each entry that changed it.
+priv struct ColumnState {
+    column: str
+    owner: u64
+    value: str = ""
+    known: bool = false
+    previous: Map<str, u64> = Map<str, u64>.new()
+    result: Map<str, u64> = Map<str, u64>.new()
+}
+
+/// A track the undo changes. `entities` are the names history has for it.
+priv struct TrackedRow { key: Vec<str>, identity: str, entities: Vec<str>, columns: Vec<ColumnState> }
+
+/// Decides which change set each Track column an undo would restore. It replays
+/// the recorded collection images once, oldest first:
+///
+/// - a write that changes a column owns it;
+/// - an undo gives a column back to the owner it had before what it undid;
+/// - a value that differs from the one the previous entry left was set outside;
+/// - an entry without images makes the owners of the rows it touched unknown.
+priv struct Provenance {
+    table: StoredTable
+    owners: Vec<ColumnOwner>
+    rows: Vec<TrackedRow>
+    position: Map<str, u64>
+}
+
+/// The changed columns of one row that a record no longer owns, with the entry
+/// that does or nothing.
+priv struct ColumnOwnership { others: Map<str, str> }
+
+/// One replayed change of the collection. Its images are empty when lost.
+priv struct ReplayStep { id: str, undoes: Vec<str>, write: bool, before: str, after: str }
+
+priv fn add_owner(mut provenance: Provenance, kind: OwnerKind, entry: str, value: str, known: bool) -> u64 {
+    provenance.owners.push(ColumnOwner { kind, entry: entry.clone(), value: value.clone(), known })
+    provenance.owners.len() - 1
+}
+
+priv fn owner_holds(owner: ColumnOwner, value: str) -> bool { !owner.known || owner.value == value }
+
+/// Takes in the value a column has now. One nobody recorded was set outside.
+priv fn observe_column(mut provenance: Provenance, mut state: ColumnState, value: str) {
+    if state.known && state.value != value { state.owner = add_owner(mut provenance, .Outside, "", value, true) }
+    if provenance.owners[state.owner].kind == .Earlier && !provenance.owners[state.owner].known {
+        provenance.owners[state.owner].value = value.clone()
+        provenance.owners[state.owner].known = true
+    }
+    state.value = value.clone()
+    state.known = true
+}
+
+priv fn step_column(mut state: ColumnState, entry: str, next: u64) {
+    state.previous.insert(entry.clone(), state.owner)
+    state.result.insert(entry.clone(), next)
+    state.owner = next
+}
+
+/// The owner an undo gives a column back to, or nothing when the value it wrote
+/// belongs to neither way of undoing.
+priv fn returned_owner(provenance: Provenance, state: ColumnState, entries: Vec<str>, value: str) -> Option<u64> {
+    let undone = Vec<(u64, str)>.new()
+    let seen = Set<str>.new()
+    for entry in entries {
+        if state.result.contains(entry) && seen.insert(entry.clone()) { undone.push((provenance.position.get_cloned(entry) ?? 0, entry.clone())) }
+    }
+    if undone.is_empty() { return .None }
+    undone.sort_by_key(|entry| entry.0)
+    // Undoing newest first, each entry that still owns the column hands it back.
+    let kept = state.owner
+    for index in 0..undone.len() {
+        let entry = undone[undone.len() - 1 - index].1
+        if (state.result.get_cloned(entry) ?? kept) == kept { kept = state.previous.get_cloned(entry) ?? kept }
+    }
+    if kept != state.owner && owner_holds(provenance.owners[kept], value) { return .Some(kept) }
+    // An undo that overwrote later edits leaves the value from before them all.
+    let forced = state.previous.get_cloned(undone[0].1) ?? state.owner
+    if owner_holds(provenance.owners[forced], value) { .Some(forced) } else { .None }
+}
+
+priv fn replay_column(mut provenance: Provenance, step: ReplayStep, mut state: ColumnState, before: str, after: str, presence: bool) {
+    observe_column(mut provenance, mut state, before)
+    if !presence && before == after { return }
+    state.value = after.clone()
+    let given = if step.write { Option<u64>.None } else { returned_owner(provenance, state, step.undoes, after) }
+    let next = given ?? add_owner(mut provenance, .Entry, step.id, after, true)
+    step_column(mut state, step.id, next)
+}
+
+/// Replays one step on the rows it may have changed.
+priv fn replay_step(mut provenance: Provenance, step: ReplayStep, rows: Vec<u64>, sqlite: str)
+    needs { std.sys.Fs, std.sys.Process } {
+    provenance.position.insert(step.id.clone(), provenance.position.len())
+    let keys = Vec<Vec<str>>.new()
+    for row in rows { keys.push(provenance.rows[row].key.clone()) }
+    let images: Option<(Map<str, Vec<str>>, Map<str, Vec<str>>)> = if step.before.is_empty() || step.after.is_empty() { .None } else {
+        try { .Some((read_stored_rows(sqlite, step.before, provenance.table, keys)?, read_stored_rows(sqlite, step.after, provenance.table, keys)?)) }
+        // An image that cannot be read says as little as a lost one.
+        catch { engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. }
+            | std.sys.IoError { .. } | std.json.Bad { .. } => .None }
+    }
+    for row in rows {
+        let tracked = provenance.rows[row].clone()
+        let before = if images is .Some(pair) { pair.0.get_cloned(tracked.identity) ?? [] } else { [] }
+        let after = if images is .Some(pair) { pair.1.get_cloned(tracked.identity) ?? [] } else { [] }
+        for index in 0..tracked.columns.len() {
+            let state = tracked.columns[index].clone()
+            if images.is_none() {
+                let unknown = add_owner(mut provenance, .Unknown, step.id, "", false)
+                step_column(mut state, step.id, unknown)
+                state.known = false
+            } else {
+                let position = column_index(provenance.table, state.column) ?? 0
+                replay_column(mut provenance, step, mut state, if before.is_empty() { "n" } else { before[position].clone() },
+                    if after.is_empty() { "n" } else { after[position].clone() }, before.is_empty() != after.is_empty())
+            }
+            tracked.columns[index] = move state
+        }
+        provenance.rows[row] = move tracked
+    }
+}
+
+/// The rows an entry may have changed. One whose entities name collection rows
+/// names every one it changed; one without them may have changed any.
+priv fn touched_rows(provenance: Provenance, entry: HistoryEntry) -> Vec<u64> {
+    let scope = "${entry.library_id}\0$COLLECTION_DATABASE\0"
+    let recorded = false
+    let named = Set<str>.new()
+    for item in entry.entities {
+        if entity(scope, item.table, item.key).id != item.id { continue }
+        recorded = true
+        if item.table == "Track" { named.insert(item.key.clone()) }
+    }
+    let rows = Vec<u64>.new()
+    for index in 0..provenance.rows.len() {
+        let touched = !recorded
+        for name in provenance.rows[index].entities { if named.contains(name) { touched = true } }
+        if touched { rows.push(index) }
+    }
+    move rows
+}
+
+/// Starts the provenance of every track the undo's records updated and replays
+/// the history since the oldest of them.
+priv fn trace_provenance(library: str, sqlite: str, entries: Vec<HistoryEntry>, targets: Vec<UndoTarget>, live: str) -> Option<Provenance>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let provenance = Provenance { table: StoredTable { name: "Track", columns: [], keys: [] }, owners: [], rows: [], position: Map<str, u64>.new() }
+    let ids = Set<str>.new()
+    for target in targets {
+        ids.insert(target.entry.id.clone())
+        for database in target.databases {
+            if database.path != COLLECTION_DATABASE { continue }
+            let .Some(changes) = database.changes else { continue }
+            let .Some(table) = changes.tables.get_cloned("Track") else { continue }
+            provenance.table = table.clone()
+            for change in changes.rows {
+                if change.table != "Track" || change.op != "update" { continue }
+                let identity = key_identity(change.key)
+                let names = [identity.clone()].to_vec()
+                for cells in [change.before.clone(), change.after.clone()] { names.push(track_identity(table, cells)) }
+                track_row(mut provenance, change.key, identity, names)
+            }
+        }
+    }
+    if provenance.rows.is_empty() { return .None }
+    let keys = Vec<Vec<str>>.new()
+    for row in provenance.rows { keys.push(row.key.clone()) }
+    let current = read_stored_rows(sqlite, live, provenance.table, keys)?
+    for index in 0..provenance.rows.len() {
+        let identity = provenance.rows[index].identity.clone()
+        if current.get_cloned(identity) is .Some(cells) { provenance.rows[index].entities.push(track_identity(provenance.table, cells)) }
+    }
+    // `entries` is newest first, and so are the records to undo.
+    let reached = false
+    let oldest = targets[targets.len() - 1].entry.id.clone()
+    let steps = Vec<HistoryEntry>.new()
+    for entry in entries {
+        if reached { break }
+        if entry.id == oldest { reached = true }
+        steps.push(entry.clone())
+    }
+    for index in 0..steps.len() {
+        let entry = steps[steps.len() - 1 - index].clone()
+        for target in targets { if target.entry.id == entry.id { entry = target.entry.clone() } }
+        let .Some(after) = entry.after.clone() else { continue }
+        let was = entry.before.databases.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}
+        let now = after.databases.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}
+        if was.hash == now.hash { continue }
+        let rows = touched_rows(provenance, entry)
+        if rows.is_empty() { continue }
+        let write = ids.contains(entry.id) || entry.state != "complete" || entry.undo_of.is_empty()
+        let undoes = if write { [] } else { undone_ids(entry) }
+        replay_step(mut provenance, ReplayStep { id: entry.id.clone(), undoes: move undoes, write,
+            before: readable_image(library, was)?, after: readable_image(library, now)? }, rows, sqlite)
+    }
+    .Some(move provenance)
+}
+
+priv fn track_row(mut provenance: Provenance, key: Vec<str>, identity: str, names: Vec<str>) {
+    for index in 0..provenance.rows.len() {
+        if provenance.rows[index].identity == identity {
+            for name in names { if !name.is_empty() { provenance.rows[index].entities.push(name.clone()) } }
+            return
+        }
+    }
+    let row = TrackedRow { key: key.clone(), identity: identity.clone(), entities: [], columns: [] }
+    for name in names { if !name.is_empty() { row.entities.push(name.clone()) } }
+    let columns = provenance.table.columns.clone()
+    for column in columns {
+        if provenance.table.keys.contains(column) { continue }
+        row.columns.push(ColumnState { column: column.clone(), owner: add_owner(mut provenance, .Earlier, "", "", false) })
+    }
+    provenance.rows.push(move row)
+}
+
+priv fn readable_image(library: str, saved: SavedDatabase) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if saved.snapshot.is_empty() || saved.hash.is_empty() { return "" }
+    let path = image_path(library, saved)
+    if stat_if_present(path)? is .Some(info) { if info.kind == .File { return move path } }
+    ""
+}
+
+/// Every entry an undo reversed.
+priv fn undone_ids(entry: HistoryEntry) -> Vec<str> {
+    let ids = Vec<str>.new()
+    if entry.undo_of.is_empty() { return move ids }
+    ids.push(entry.undo_of.clone())
+    for id in entry.undo_of_ids { if !ids.contains(id) { ids.push(id.clone()) } }
+    move ids
+}
+
+/// Which of the columns `record` changed on a row another change has set since,
+/// judged by the row's values now.
+priv fn column_ownership(mut provenance: Provenance, record: str, key: Vec<str>, now: Vec<str>) -> ColumnOwnership {
+    let others = Map<str, str>.new()
+    let identity = key_identity(key)
+    for row in 0..provenance.rows.len() {
+        if provenance.rows[row].identity != identity { continue }
+        let tracked = provenance.rows[row].clone()
+        for index in 0..tracked.columns.len() {
+            let state = tracked.columns[index].clone()
+            if !state.result.contains(record) { continue }
+            let position = column_index(provenance.table, state.column) ?? 0
+            observe_column(mut provenance, mut state, now[position])
+            let owner = provenance.owners[state.owner].clone()
+            if owner.kind != .Entry { others.insert(state.column.clone(), "") }
+            else if owner.entry != record { others.insert(state.column.clone(), owner.entry.clone()) }
+            tracked.columns[index] = move state
+        }
+        provenance.rows[row] = move tracked
+    }
+    ColumnOwnership { others: move others }
+}
+
+/// Replays the plan's own undo of a record, so an older record of the same undo
+/// sees the owners it leaves.
+priv fn replay_planned(mut provenance: Provenance, step: ReplayStep, sqlite: str) needs { std.sys.Fs, std.sys.Process } {
+    let rows = Vec<u64>.new()
+    for index in 0..provenance.rows.len() { rows.push(index) }
+    replay_step(mut provenance, step, rows, sqlite)
+}

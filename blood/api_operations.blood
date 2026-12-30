@@ -20,6 +20,9 @@ priv struct BoundOperation {
     preview: bool
     parameters: Map<str, str>
     admitted: Vec<str>
+    /// Labels the write's history entry keeps.
+    source: str
+    group: str
 }
 
 priv fn operation_specs() -> Map<str, OperationSpec> {
@@ -151,6 +154,7 @@ priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fai
             }
         }
     }
+    let labels = Map<str, str>.new()
     for key in spec.history_parameters.clone() ?? [] {
         let .Some(raw) = values.remove(key) else { continue }
         let text = if raw == "null" { "" } else {
@@ -158,6 +162,7 @@ priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fai
             move value
         }
         if text.trim().len() > 200 { fail invalid_parameters("$key must be at most 200 characters") }
+        labels.insert(key.clone(), text.trim().clone())
     }
     for key in values.keys_view() {
         let .Some(kind) = spec.parameters.get_view(key) else {
@@ -170,6 +175,7 @@ priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fai
     let bound = BoundOperation {
         name: spec.name.clone(), effect: spec.effect.clone(), writes: false, preview: false,
         parameters: move values, admitted: spec.parameters.keys_view().to_vec(),
+        source: labels.get_cloned("history_source") ?? "", group: labels.get_cloned("group_id") ?? "",
     }
     bound.preview = operation_previews(bound)
     if operation_problem(bound) is .Some(problem) { fail move problem }

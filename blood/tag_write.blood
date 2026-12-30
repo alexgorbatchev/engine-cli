@@ -300,16 +300,12 @@ priv fn edit_tag_name(library: str, request: TagNameEdit, no_backup: bool, json:
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
-    let publisher = storage(library, "history", true)?.unwrap_or("")
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let child = hold_publication_lock(publisher, signals, false)?
-    defer std.sys.IoChild.abort(move child)
     require_repair_clear(library)?
     if !tag_stores_equal(read_tag_store(library)?, before) { fail tag_stale() }
     let changed = if previous is .Some(row) { row.name != name } else { true }
     if previous is .Some(row) && row.name == name && row.key == key {
-        release_publication_lock(mut child)?
         return render_tag_mutation(TagMutation { id: request.id.clone(), changed: false, revision: request.revision.clone() }, json)
     }
     let db = open_collection(library, false)?
@@ -328,7 +324,6 @@ priv fn edit_tag_name(library: str, request: TagNameEdit, no_backup: bool, json:
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()), before: move before, after: move after,
         previous: move previous, replacement: .Some(move replacement) }
     record_tag_write(library, history, edit, false)?
-    release_publication_lock(mut child)?
     render_tag_mutation(TagMutation { id: move tag_id, changed, revision: move next_revision }, json, history_id)
 }
 
@@ -354,11 +349,8 @@ priv fn undo_tags(db: engine_library.Database, library: str, history: str, edit:
     require_desktop_closed(DesktopProbe.status())?
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
-    let publisher = storage(library, "history", true)?.unwrap_or("")
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let child = hold_publication_lock(publisher, signals, false)?
-    defer std.sys.IoChild.abort(move child)
     require_repair_clear(library)?
     if tag_receipt_state(db, library, history, edit)? != "applied" { fail tag_stale() }
     if !no_backup { snapshot_edit(db, library, edit_id()?, false, true)? }
@@ -366,6 +358,5 @@ priv fn undo_tags(db: engine_library.Database, library: str, history: str, edit:
     if tag_receipt_state(db, library, history, edit)? != "applied" { fail tag_stale() }
     check_publication_signal(signals)?
     record_tag_write(library, history, edit, true)?
-    release_publication_lock(mut child)?
     undo_success(id, json)
 }

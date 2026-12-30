@@ -1,0 +1,66 @@
+namespace engine_cli
+
+/// The operation a command line names, with its innermost command.
+priv fn selected_operation(matches: cli.Matches) -> (str, cli.CmdId) {
+    let names = Vec<str>.new()
+    let command = cli.ROOT_CMD
+    loop {
+        let next = cli.chosen(matches, command)
+        if next == command || matches.spec.command_name(next).is_empty() || names.len() > 4 { break }
+        command = next
+        names.push(matches.spec.command_name(next).to_owned())
+    }
+    (std.text.join(names, "."), command)
+}
+
+/// Runs one command. A write that can change the collection runs inside a
+/// history entry, which its output names.
+priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    let (operation, command) = selected_operation(matches)
+    if !records_collection(operation) || enabled(matches, command, "dry-run") { return run(matches, mode)? }
+    let library = library_path(matches)?
+    let refusal = ""
+    let write = record_write(library, WriteOrigin { operation: move operation }) {
+        let message = try { return .Ok(run(matches, mode)?) } catch {
+            OperationError { message } => message.clone(),
+            PublicationWaitCancelled {} => return .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
+            std.sys.IoError { kind, path } => cli_command_kit.display_message("$path: ${kind.message()}"),
+            engine_library.Error.Invalid { message } => message.clone(),
+            engine_library.Error.Sqlite { message } => cli_command_kit.display_message(message),
+            engine_library.Error.Collision { path } => cli_command_kit.display_message("Already exists: $path"),
+            engine_library.Error.Cleanup { path, published, operation: step, cleanup } =>
+                cli_command_kit.display_message("$step: cleanup failed (published: $published) at $path: $cleanup"),
+            djtools.Error.Invalid { message } => message.clone(),
+            std.json.Bad { at, .. } => "Invalid collection JSON at byte $at",
+            std.Malformed { at } => "Invalid data at byte $at",
+        }
+        refusal = message.clone()
+        .Err(command_failure(message))
+    }
+    match write.outcome {
+        // The entry replaces the receipt its writer named.
+        .Ok(output) => if write.receipt.is_empty() { output.clone() } else { std.text.replace(output, write.receipt, write.history_id) },
+        .Err(reason) => {
+            if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
+            fail OperationError { message: if !refusal.is_empty() { move refusal } else if reason.code == "operation_failed" { reason.message.clone() }
+                else { "${reason.code}: ${reason.message}" } }
+        },
+    }
+}
+
+/// `library undo`: reviews an undo with `--dry-run`, or applies one.
+priv fn undo_command(library: str, matches: cli.Matches, command: cli.CmdId, no_backup: bool, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let request = UndoRequest { ids: cli.texts(matches, command, "history-ids"), exclude: cli.texts(matches, command, "exclude"),
+        keep_later: enabled(matches, command, "keep-later"), force: enabled(matches, command, "force"), plan_token: value(matches, command, "plan-token") }
+    if enabled(matches, command, "dry-run") {
+        if !request.plan_token.is_empty() { fail OperationError { message: "--plan-token applies a reviewed undo; --dry-run returns a new one" } }
+        let review = review_undo(library, request)?
+        return if json { review_json(review) } else { review_text(review) }
+    }
+    let entry = apply_undo(library, request, WriteOrigin { operation: "library.undo" }, no_backup)?
+    if json { entry_json(library, entry) } else { "operation_id: ${entry.id}\ndry_run: false" }
+}

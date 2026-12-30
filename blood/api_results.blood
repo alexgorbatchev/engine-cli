@@ -296,6 +296,11 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if bound.preview && reviewed { .Some("review without a plan token, then apply with it") } else { .None }
         },
         "track.batch.find-replace" => transform_problem(bound),
+        "library.undo" => {
+            if !text_parameter(bound, "id").is_empty() && !text_parameters(bound, "ids").is_empty() { return .Some("provide id or ids, not both") }
+            if bound.preview && reviewed { return .Some("plan_token applies a reviewed undo; a dry run returns a new one") }
+            exclusion_problem(text_parameters(bound, "exclude"))
+        },
         "library.preferences.update" => {
             let absolute = std.path.OsPath.from_str(text_parameter(bound, "path")).is_absolute_in(std.path.host_flavor())
             if absolute && (raw_parameter(bound, "name") != "null" || raw_parameter(bound, "hidden") != "null") { return .None }

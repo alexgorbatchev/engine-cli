@@ -131,7 +131,7 @@ priv fn staging_writable_attach(path: str, alias: str) -> str {
 // SQLite shell input that makes the writer process itself hold the publisher
 // and staging locks, and refuse to write unless its receipt is still pending.
 // The writer can outlive this process, so locks held here cannot protect it.
-priv fn staging_admission_sql(history: str, root: str, entry: StagingOperation) -> str
+priv fn staging_admission_sql(history: str, root: str, entry: HistoryEntry) -> str
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let receipt = engine_library.sql_text(staging_import_receipt_path(history, entry))
     let expected = engine_library.sql_blob(std.bytes.of_str(staging_import_receipt(entry))[..])
@@ -156,7 +156,7 @@ priv fn staging_admission_sql(history: str, root: str, entry: StagingOperation) 
 "
 }
 
-priv fn publish_staged_import_track(db: engine_library.Database, history: str, root: str, entry: StagingOperation,
+priv fn publish_staged_import_track(db: engine_library.Database, history: str, root: str, entry: HistoryEntry,
         sql: str, signals: std.sys.SignalWatcher)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {

@@ -113,7 +113,7 @@ priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
             _ => (),
         }
     }
-    provide { DesktopProbe.Live } { run(matches, mode)? }
+    provide { DesktopProbe.Live } { run_with_history(matches, mode)? }
 }
 
 priv fn track_analysis_live(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode)

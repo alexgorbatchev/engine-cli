@@ -1,10 +1,25 @@
 namespace engine_cli
 
 @derive(std.Json)
-priv struct FingerprintSchemaValue { value: str }
+priv struct FingerprintColumn { name: str, hidden: i64 }
 
 @derive(std.Json)
-priv struct FingerprintColumn { name: str, hidden: i64 }
+priv struct FingerprintTable { name: str, columns: Vec<FingerprintColumn> }
+
+@derive(std.Json)
+priv struct FingerprintSchema { encoding: str, definitions: Vec<str>, tables: Vec<FingerprintTable> }
+
+@derive(std.Json)
+priv struct FingerprintSchemaRow { value: str }
+
+/// Reads everything a fingerprint needs to know about the schema in one query.
+priv const FINGERPRINT_SCHEMA: str = "SELECT json_object(
+    'encoding',(SELECT encoding FROM pragma_encoding),
+    'definitions',json((SELECT json_group_array(value) FROM (SELECT type||':'||name||':'||COALESCE(sql,'') AS value FROM sqlite_schema
+      WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name))),
+    'tables',json((SELECT json_group_array(json_object('name',name,'columns',json(columns))) FROM (SELECT t.name AS name,
+      (SELECT json_group_array(json_object('name',name,'hidden',hidden)) FROM (SELECT name,hidden FROM pragma_table_xinfo(t.name) ORDER BY cid)) AS columns
+      FROM sqlite_schema t WHERE t.type='table' ORDER BY t.name)))) AS value;"
 
 priv fn fingerprint_identifier(name: str) -> str {
     "\"${std.text.replace(name, "\"", "\"\"")}\""
@@ -74,7 +89,8 @@ priv fn fingerprint_row(mut digest: std.crypto.Sha256, bytes: [u8], width: u64)
     std.crypto.Sha256.update(mut digest, std.bytes.of_str(row)[..])
 }
 
-priv fn fingerprint_read_table(sqlite: str, path: str, sql: str, width: u64,
+/// Hashes the rows of every table. A line `=N` starts table N.
+priv fn fingerprint_read_tables(sqlite: str, path: str, sql: str, widths: Vec<u64>,
         signals: std.sys.SignalWatcher, mut digest: std.crypto.Sha256)
     needs { std.sys.Process, std.sys.Signals }
     fails { OperationError, std.sys.IoError, PublicationWaitCancelled } {
@@ -90,6 +106,7 @@ priv fn fingerprint_read_table(sqlite: str, path: str, sql: str, width: u64,
     let chunk = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
     let diagnostics = std.bytes.Bytes.new()
+    let width: u64 = 0
     let output_done = false
     let errors_done = false
     let status = loop {
@@ -105,7 +122,9 @@ priv fn fingerprint_read_table(sqlite: str, path: str, sql: str, width: u64,
             for i in 0..chunk.len() {
                 if bytes[i] != 10 { continue }
                 line.push_bytes(bytes[start..i])
-                fingerprint_row(mut digest, line.view_of(), width)?
+                if line.view_of()[0] == 61 {
+                    width = widths[(json_integer(std.text.from_utf8_lossy(line.view_of()[1..])) ?? 0).to_u64()]
+                } else { fingerprint_row(mut digest, line.view_of(), width)? }
                 line.clear()
                 start = i + 1
             }
@@ -132,33 +151,25 @@ priv fn fingerprint_read_table(sqlite: str, path: str, sql: str, width: u64,
 }
 
 // All queries must see the same state. The caller supplies a private online backup.
-priv fn staging_database_fingerprint(path: str, sqlite: str, signals: std.sys.SignalWatcher) -> str
+priv fn database_fingerprint(path: str, sqlite: str, signals: std.sys.SignalWatcher) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
     check_publication_signal(signals)?
     let db = engine_library.open_database(path, false, sqlite)?
-    let encoding = engine_library.query_json(db, "PRAGMA encoding;")?
-    if !encoding.contains("\"UTF-8\"") {
+    let schema = std.json.decode<FingerprintSchema>(
+        std.json.decode<Vec<FingerprintSchemaRow>>(engine_library.query_json(db, FINGERPRINT_SCHEMA)?)?[0].value)?
+    if schema.encoding != "UTF-8" {
         fail OperationError { message: "Cannot fingerprint a collection with non-UTF-8 encoding." }
     }
-    let schema = std.json.decode<Vec<FingerprintSchemaValue>>(engine_library.query_json(db,
-        "SELECT type||':'||name||':'||COALESCE(sql,'') AS value FROM sqlite_schema
-        WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name;")?)?
-    let definitions = Vec<str>.new()
-    for definition in move schema { definitions.push(move definition.value) }
-    let first = if definitions.is_empty() { "null\n" } else { "${escape_go_json(std.json.encode(definitions))}\n" }
+    let first = if schema.definitions.is_empty() { "null\n" } else { "${escape_go_json(std.json.encode(schema.definitions))}\n" }
     let digest = std.crypto.Sha256.new()
     std.crypto.Sha256.update(mut digest, std.bytes.of_str(first)[..])
-    let tables = std.json.decode<Vec<FingerprintSchemaValue>>(engine_library.query_json(db,
-        "SELECT name AS value FROM sqlite_schema WHERE type='table' ORDER BY name;")?)?
-    for table in tables {
-        check_publication_signal(signals)?
-        let name = fingerprint_identifier(table.value)
-        let columns = std.json.decode<Vec<FingerprintColumn>>(engine_library.query_json(db,
-            "SELECT name,hidden FROM pragma_table_xinfo(${engine_library.sql_text(table.value)}) ORDER BY cid;")?)?
+    let statements = Vec<str>.new()
+    let widths = Vec<u64>.new()
+    for table in schema.tables {
         let values = Vec<str>.new()
         let order = Vec<str>.new()
-        for column in columns {
+        for column in table.columns {
             let field = "row.${fingerprint_identifier(column.name)}"
             if column.hidden == 1 { continue }
             if column.hidden == 0 { order.push(field.clone()) }
@@ -167,8 +178,12 @@ priv fn staging_database_fingerprint(path: str, sqlite: str, signals: std.sys.Si
                 WHEN 'real' THEN 'r'||hex(ieee754_to_blob($field)) WHEN 'text' THEN 't'||hex($field)
                 WHEN 'blob' THEN 'b'||hex($field) END")
         }
-        let sql = "SELECT ${std.text.join(values, ",")} FROM $name AS row ORDER BY ${std.text.join(order, ",")};"
-        fingerprint_read_table(sqlite, db.path(), sql, values.len(), signals, mut digest)?
+        statements.push("SELECT '=${widths.len()}';
+            SELECT ${std.text.join(values, ",")} FROM ${fingerprint_identifier(table.name)} AS row ORDER BY ${std.text.join(order, ",")};")
+        widths.push(values.len())
+    }
+    if !statements.is_empty() {
+        fingerprint_read_tables(sqlite, db.path(), std.text.join(statements, "\n"), widths, signals, mut digest)?
     }
     std.enc.hex_32(std.crypto.Sha256.finish(mut digest))
 }

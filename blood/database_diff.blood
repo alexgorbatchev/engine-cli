@@ -1,0 +1,249 @@
+namespace engine_cli
+
+priv struct StoredTable {
+    name: str
+    columns: Vec<str>
+    /// Primary key columns in column order.
+    keys: Vec<str>
+}
+
+@derive(std.Json)
+priv struct StoredRow {
+    name: str
+    /// "insert", "delete" or "update".
+    op: str
+    key: str
+    /// Values in column order. An inserted row has none before, a deleted one none after.
+    before: str
+    after: str
+}
+
+priv struct RowChange {
+    table: str
+    op: str
+    key: Vec<str>
+    before: Vec<str>
+    after: Vec<str>
+}
+
+/// The rows that turn one database into another. A change of the schema, or a
+/// table without a primary key, has no such rows: it is `wide`.
+priv struct DatabaseDiff {
+    wide: bool
+    tables: Map<str, StoredTable>
+    rows: Vec<RowChange>
+}
+
+/// One stored value. The tag keeps the storage class: `n` null, `i` integer,
+/// `r` real (hex bits), `t` text (hex UTF-8), `b` blob (hex) and `h` the hash
+/// of a blob too long to carry.
+priv fn cell_sql(value: str) -> str {
+    "CASE typeof($value) WHEN 'null' THEN 'n' WHEN 'integer' THEN 'i'||$value WHEN 'real' THEN 'r'||hex(ieee754_to_blob($value))
+      WHEN 'text' THEN 't'||hex($value) ELSE CASE WHEN length($value)<=64 THEN 'b'||hex($value) ELSE 'h'||hex(sha3($value,256)) END END"
+}
+
+priv fn cells_sql(row: str, columns: Vec<str>) -> str {
+    let cells = Vec<str>.new()
+    for column in columns { cells.push(cell_sql("$row.${fingerprint_identifier(column)}")) }
+    "json_array(${std.text.join(cells, ",")})"
+}
+
+priv fn integer_cell(cell: str) -> Option<i64> {
+    if cell.starts_with("i") { json_integer(cell[1..].clone()) } else { .None }
+}
+
+priv fn text_cell(cell: str) -> str {
+    if !cell.starts_with("t") { return "" }
+    let bytes = try { std.enc.hex_decode_vec(cell[1..].clone())? } catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8_lossy(bytes[..])
+}
+
+priv fn binary_cell(cell: str) -> bool { cell.starts_with("b") || cell.starts_with("h") }
+
+priv fn real_cell(cell: str) -> f64 {
+    let bytes = try { std.enc.hex_decode_vec(cell[1..].clone())? } catch { std.Malformed { .. } => return 0.0 }
+    if bytes.len() == 8 { std.f64.from_bits(std.bytes.load_u64_be(bytes[..], 0)) } else { 0.0 }
+}
+
+/// The JSON value a review shows for a cell. Binary values are named, not shown.
+priv fn cell_json(cell: str) -> str {
+    if cell.starts_with("i") { return cell[1..].clone() }
+    if cell.starts_with("t") { return api_string(text_cell(cell)) }
+    if cell.starts_with("r") {
+        let value = real_cell(cell)
+        return if value.is_finite() { std.json.encode(value) } else { "null" }
+    }
+    "null"
+}
+
+/// Names a primary key the way history records do, as in `["SQLITE_INTEGER:1"]`.
+priv fn key_identity(key: Vec<str>) -> str {
+    let parts = Vec<str>.new()
+    for cell in key {
+        let value = if cell.len() > 1 { std.text.ascii_lower_str(cell[1..].clone()) } else { "" }
+        parts.push(if cell.starts_with("i") { "SQLITE_INTEGER:$value" } else if cell.starts_with("t") { "SQLITE_TEXT:$value" }
+            else if cell.starts_with("r") { "SQLITE_FLOAT:${fingerprint_real(real_cell(cell))}" }
+            else if binary_cell(cell) { "SQLITE_BLOB:$value" } else { "SQLITE_NULL:" })
+    }
+    std.json.encode(parts)
+}
+
+priv fn row_selector(table: str, key: Vec<str>) -> str { "$table:${key_identity(key)}" }
+
+/// Columns holding only bookkeeping. They change with every edit and say
+/// nothing about what changed.
+priv fn bookkeeping_column(table: str, column: str) -> bool {
+    match table {
+        "Track" => column is "lastEditTime" | "isMetadataOfPackedTrackChanged" | "isPerfomanceDataOfPackedTrackChanged" | "albumArtSourceHash",
+        "Playlist" => column is "lastEditTime" | "nextListId",
+        "PlaylistEntity" => column is "nextEntityId" | "membershipReference",
+        "Smartlist" => column is "lastEditTime" | "nextListUuid" | "nextPlaylistPath",
+        _ => false,
+    }
+}
+
+/// The stored tables of a database, or nothing when one has no primary key.
+priv fn stored_tables(db: engine_library.Database) -> Option<Vec<StoredTable>>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let tables = Vec<StoredTable>.new()
+    for object in database_undo_schema(db)? {
+        if object.kind != "table" { continue }
+        let table = StoredTable { name: object.name.clone(), columns: [], keys: [] }
+        for column in std.json.decode<Vec<DatabaseUndoColumn>>(engine_library.query_json(db,
+            "SELECT name,pk,hidden FROM pragma_table_xinfo(${engine_library.sql_text(object.name)}) ORDER BY cid;")?)? {
+            // Generated columns cannot be written back as stored values.
+            if column.hidden != 0 { return .None }
+            if column.pk > 0 { table.keys.push(column.name.clone()) }
+            table.columns.push(column.name.clone())
+        }
+        if table.keys.is_empty() { return .None }
+        tables.push(move table)
+    }
+    .Some(move tables)
+}
+
+priv fn quoted_names(names: Vec<str>) -> Vec<str> {
+    let quoted = Vec<str>.new()
+    for name in names { quoted.push(fingerprint_identifier(name)) }
+    move quoted
+}
+
+priv fn row_differs(table: StoredTable) -> str {
+    let terms = Vec<str>.new()
+    for column in table.columns {
+        let field = fingerprint_identifier(column)
+        if !table.keys.contains(column) { terms.push("NOT ${database_undo_same("b.$field", "a.$field")}") }
+    }
+    if terms.is_empty() { "0" } else { std.text.join(terms, " OR ") }
+}
+
+priv fn diff_databases(sqlite: str, before: str, after: str) -> DatabaseDiff
+    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let diff = DatabaseDiff { wide: true, tables: Map<str, StoredTable>.new(), rows: [] }
+    let old = engine_library.open_database(before, false, sqlite)?
+    let new = engine_library.open_database(after, false, sqlite)?
+    if std.json.encode(database_undo_schema(old)?) != std.json.encode(database_undo_schema(new)?) { return move diff }
+    let .Some(tables) = stored_tables(new)? else { return move diff }
+    diff.wide = false
+    let parts = Vec<str>.new()
+    for table in tables {
+        let name = fingerprint_identifier(table.name)
+        let label = engine_library.sql_text(table.name)
+        let keys = quoted_names(table.keys)
+        let paired = database_undo_key(keys, "a", "b")
+        let old_cells = cells_sql("b", table.columns)
+        let new_cells = cells_sql("a", table.columns)
+        parts.push("SELECT $label AS name,CASE WHEN b.${keys[0]} IS NULL THEN 'insert' ELSE 'update' END AS op,
+              ${cells_sql("a", table.keys)} AS key,CASE WHEN b.${keys[0]} IS NULL THEN '[]' ELSE $old_cells END AS before,$new_cells AS after
+            FROM recorded.$name a LEFT JOIN original.$name b ON $paired
+            WHERE ${database_undo_tracked(keys, "a")} AND (b.${keys[0]} IS NULL OR ${row_differs(table)})")
+        parts.push("SELECT $label,'delete',${cells_sql("b", table.keys)},$old_cells,'[]' FROM original.$name b
+            WHERE ${database_undo_tracked(keys, "b")} AND NOT EXISTS(SELECT 1 FROM recorded.$name a WHERE $paired)")
+        diff.tables.insert(table.name.clone(), StoredTable { name: table.name.clone(), columns: table.columns.clone(), keys: table.keys.clone() })
+    }
+    if parts.is_empty() { return move diff }
+    let output = database_undo_sql(sqlite, after, "${database_undo_attach(before, "original")}
+        ${database_undo_attach(after, "recorded")}
+        ${std.text.join(parts, " UNION ALL ")};", false)?
+    if output.trim().is_empty() { return move diff }
+    for row in std.json.decode<Vec<StoredRow>>(output)? {
+        diff.rows.push(RowChange { table: row.name.clone(), op: row.op.clone(), key: std.json.decode<Vec<str>>(row.key)?,
+            before: std.json.decode<Vec<str>>(row.before)?, after: std.json.decode<Vec<str>>(row.after)? })
+    }
+    move diff
+}
+
+@derive(std.Json)
+priv struct KeyedCells { key: str, cells: str }
+
+/// The current values of rows, by key identity. Absent rows are left out.
+priv fn read_stored_rows(sqlite: str, path: str, table: StoredTable, keys: Vec<Vec<str>>) -> Map<str, Vec<str>>
+    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let found = Map<str, Vec<str>>.new()
+    if keys.is_empty() { return move found }
+    let db = engine_library.open_database(path, false, sqlite)?
+    for row in std.json.decode<Vec<KeyedCells>>(engine_library.query_json(db, "SELECT ${cells_sql("t", table.keys)} AS key,${cells_sql("t", table.columns)} AS cells
+        FROM ${fingerprint_identifier(table.name)} t WHERE ${rows_selected("t", table, keys)};")?)? {
+        found.insert(key_identity(std.json.decode<Vec<str>>(row.key)?), std.json.decode<Vec<str>>(row.cells)?)
+    }
+    move found
+}
+
+/// Selects rows by key. One integer key uses the table's own index.
+priv fn rows_selected(row: str, table: StoredTable, keys: Vec<Vec<str>>) -> str {
+    let ids = Vec<i64>.new()
+    if table.keys.len() == 1 { for key in keys { if integer_cell(key[0]) is .Some(id) { ids.push(id) } } }
+    if ids.len() == keys.len() {
+        return "$row.${fingerprint_identifier(table.keys[0])} IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}))"
+    }
+    let names = Vec<str>.new()
+    for key in keys { names.push(std.json.encode(key)) }
+    "${cells_sql(row, table.keys)} IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(names))}))"
+}
+
+priv fn column_index(table: StoredTable, name: str) -> Option<u64> {
+    for index in 0..table.columns.len() { if table.columns[index] == name { return .Some(index) } }
+    .None
+}
+
+/// One column of a row as it is where the row exists.
+priv fn change_cell(diff: DatabaseDiff, change: RowChange, column: str) -> str {
+    let .Some(table) = diff.tables.get_view(change.table) else { return "n" }
+    let .Some(index) = column_index(table, column) else { return "n" }
+    let cells = if change.op == "delete" { change.before } else { change.after }
+    if index < cells.len() { cells[index].clone() } else { "n" }
+}
+
+/// The columns an update changed, without bookkeeping.
+priv fn changed_columns(table: StoredTable, before: Vec<str>, after: Vec<str>, bookkeeping: bool = false) -> Vec<u64> {
+    let changed = Vec<u64>.new()
+    for index in 0..table.columns.len() {
+        if index < before.len() && index < after.len() && before[index] != after[index]
+            && (bookkeeping || !bookkeeping_column(table.name, table.columns[index])) { changed.push(index) }
+    }
+    move changed
+}
+
+priv fn field_change(name: str, from: str, to: str) -> str {
+    if binary_cell(from) || binary_cell(to) { return "{\"field\":${std.json.encode(name)},\"from\":null,\"to\":null,\"binary\":true}" }
+    "{\"field\":${std.json.encode(name)},\"from\":${cell_json(from)},\"to\":${cell_json(to)}}"
+}
+
+@derive(std.Json)
+priv struct RowTitle { id: i64, title: str }
+
+/// Names rows by ID from the first database that has a title for each.
+priv fn row_titles(sqlite: str, table: str, ids: Vec<i64>, databases: Vec<str>) -> Map<i64, str>
+    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let titles = Map<i64, str>.new()
+    if ids.is_empty() { return move titles }
+    for path in databases {
+        let db = engine_library.open_database(path, false, sqlite)?
+        if engine_library.query_json(db, "SELECT 1 AS present FROM pragma_table_info(${engine_library.sql_text(table)}) WHERE name='title';")? == "[]" { continue }
+        for row in std.json.decode<Vec<RowTitle>>(engine_library.query_json(db, "SELECT id,CAST(COALESCE(title,'') AS TEXT) AS title FROM ${fingerprint_identifier(table)}
+            WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)? {
+            if (titles.get_cloned(row.id) ?? "").is_empty() { titles.insert(row.id, row.title.clone()) }
+        }
+    }
+    move titles
+}

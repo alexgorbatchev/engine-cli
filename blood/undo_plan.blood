@@ -1,0 +1,330 @@
+namespace engine_cli
+
+/// Which records to undo and how to treat what later changes touched. No ID
+/// means the latest change.
+priv struct UndoRequest {
+    ids: Vec<str> = []
+    exclude: Vec<str> = []
+    keep_later: bool = false
+    force: bool = false
+    plan_token: str = ""
+}
+
+/// One database a record changed: its images before and after, either empty when
+/// the database did not exist then.
+priv struct TargetDatabase {
+    path: str
+    before: str
+    before_hash: str
+    after: str
+    after_hash: str
+    changes: Option<DatabaseDiff>
+}
+
+priv struct UndoTarget { entry: HistoryEntry, databases: Vec<TargetDatabase>, files: Vec<str> }
+
+/// What an undo leaves behind: an image for each database, empty to remove it,
+/// and a state for each file, with what it expects to find first.
+priv struct UndoPlan {
+    images: Map<str, str> = Map<str, str>.new()
+    files: Map<str, SavedFile> = Map<str, SavedFile>.new()
+    expected_databases: Map<str, str> = Map<str, str>.new()
+    expected_files: Map<str, SavedFile> = Map<str, SavedFile>.new()
+    conflicts: Vec<UndoConflict> = []
+}
+
+/// Everything one undo works with. `live` holds a copy of each database it
+/// touches as the library has it now, empty where there is none.
+priv struct UndoSession {
+    library: str
+    history: str
+    work: str
+    sqlite: str
+    entries: Vec<HistoryEntry>
+    targets: Vec<UndoTarget>
+    live: Map<str, SavedDatabase>
+}
+
+priv fn image_path(library: str, saved: SavedDatabase) -> str {
+    if saved.snapshot.starts_with("/") { saved.snapshot.clone() } else { std.path.join(library, saved.snapshot) }
+}
+
+/// The records a completed undo reversed, with the undo that did it.
+priv fn undone_entries(entries: Vec<HistoryEntry>) -> Map<str, str> {
+    let undone = Map<str, str>.new()
+    for entry in entries {
+        // An undo that was undone itself no longer counts, but still names what
+        // it reversed until a later undo does.
+        if entry.state != "complete" { continue }
+        for id in undone_ids(entry) { if !undone.contains(id) { undone.insert(id.clone(), entry.id.clone()) } }
+    }
+    move undone
+}
+
+/// Resolves the records to undo, newest first.
+priv fn select_undo_entries(entries: Vec<HistoryEntry>, ids: Vec<str>) -> Vec<HistoryEntry> fails { OperationError } {
+    if ids.len() <= 1 { return [select_undo_entry(entries, ids.get_cloned(0) ?? "")?].to_vec() }
+    let seen = Set<str>.new()
+    for id in ids {
+        if id.is_empty() || !seen.insert(id.clone()) { fail OperationError { message: "undo records must be distinct operation IDs" } }
+        let entry = select_undo_entry(entries, id)?
+        if entry.after.is_none() { fail OperationError { message: "history_recovery_required: operation $id was interrupted; recover it on its own" } }
+    }
+    let selected = Vec<HistoryEntry>.new()
+    let owners = Map<str, str>.new()
+    for entry in entries {
+        if !seen.contains(entry.id) { continue }
+        for path in changed_files(entry.before, entry.after ?? HistorySnapshot {}) {
+            if owners.get_view(path) is .Some(owner) {
+                fail undo_conflict(": operations $owner and ${entry.id} change the same file; undo them one at a time")
+            }
+            owners.insert(path.clone(), entry.id.clone())
+        }
+        selected.push(entry.clone())
+    }
+    move selected
+}
+
+priv fn select_undo_entry(entries: Vec<HistoryEntry>, id: str) -> HistoryEntry fails { OperationError } {
+    // Newest first: an undo is met before what it reversed. One that was itself
+    // undone frees its record again.
+    let undone = Set<str>.new()
+    let target = Option<HistoryEntry>.None
+    for entry in entries {
+        if entry.state == "complete" && !undone.contains(entry.id) { for reversed in undone_ids(entry) { undone.insert(reversed.clone()) } }
+        if target.is_none() && (entry.id == id || (id.is_empty() && entry.undo_of.is_empty() && !undone.contains(entry.id))) { target = .Some(entry.clone()) }
+    }
+    let .Some(entry) = target else { fail OperationError { message: "operation ${std.json.encode(id)} not found in library history" } }
+    if undone.contains(entry.id) { fail OperationError { message: "operation ${entry.id} has already been undone" } }
+    move entry
+}
+
+/// Refuses records that hold more than this build can put back.
+priv fn require_supported_undo(entry: HistoryEntry) fails { OperationError } {
+    let what = if !entry.relocation_from.is_empty() { "moved the library" } else if !(entry.moves is "" | "[]") { "moved audio files" }
+        else if !(entry.tagged_audio is "" | "[]") { "wrote embedded tags" } else { "" }
+    if !what.is_empty() { fail OperationError { message: "operation ${entry.id} $what; undo it with the released Engine CLI" } }
+    for state in [entry.before.clone(), entry.after.clone() ?? HistorySnapshot {}].to_vec() {
+        for path in state.databases.keys() {
+            if discovery_name(path) is "intake.db" | "watch.db" { fail OperationError { message: "operation ${entry.id} replaced the intake queue; undo it with the released Engine CLI" } }
+        }
+        for path in state.files.keys() {
+            if path.starts_with("/") { fail OperationError { message: "operation ${entry.id} changed a file outside the library; undo it with the released Engine CLI" } }
+        }
+    }
+}
+
+/// Rows can be left out of the collection only.
+priv fn database_exclusions(exclusions: Vec<Exclusion>, database: str) -> Vec<Exclusion> {
+    if database == COLLECTION_DATABASE { exclusions.clone() } else { [] }
+}
+
+/// Copies one database of the library as it is now into the session.
+priv fn live_image(library: str, work: str, path: str, known: SavedDatabase, sqlite: str, signals: std.sys.SignalWatcher) -> SavedDatabase
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let source = std.path.join(library, path)
+    if stat_if_present(source)?.is_none() { return SavedDatabase {} }
+    let copy = std.path.join(work, "live-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path)[..]))}.db")
+    engine_library.snapshot(engine_library.open_database(source, false, sqlite)?, copy)?
+    let same = !known.snapshot.is_empty() && same_bytes(image_path(library, known), copy)?
+    let hash = if same { known.hash.clone() } else { database_fingerprint(copy, sqlite, signals)? }
+    SavedDatabase { snapshot: move copy, hash: move hash }
+}
+
+/// Reads the records and the library into a session. An interrupted record is
+/// recovered from the library as it is now, so its changes run up to this
+/// moment.
+priv fn open_undo_session(library: str, history: str, work: str, entries: Vec<HistoryEntry>, selected: Vec<HistoryEntry>, signals: std.sys.SignalWatcher) -> UndoSession
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let sqlite = sqlite_program()
+    let live = Map<str, SavedDatabase>.new()
+    let latest = latest_images(entries)
+    let targets = Vec<UndoTarget>.new()
+    for original in selected {
+        let entry = original.clone()
+        require_supported_undo(entry)?
+        let after = entry.after.clone() ?? HistorySnapshot {}
+        if entry.after.is_none() {
+            let paths = entry.before.databases.keys()
+            if entry.scope != "files" { for path in library_databases(library)? { if !paths.contains(path) { paths.push(path.clone()) } } }
+            for path in paths {
+                let image = live_image(library, work, path, latest.get_cloned(path) ?? SavedDatabase {}, sqlite, signals)?
+                if !image.snapshot.is_empty() { after.databases.insert(path.clone(), image.clone()) }
+                live.insert(path.clone(), move image)
+            }
+            for path in entry.before.files.keys() { after.files.insert(path.clone(), file_state(library_file(library, path, false)?, signals)?) }
+            entry.after = .Some(after.clone())
+        }
+        let databases = Vec<TargetDatabase>.new()
+        for path in changed_databases(entry.before, after) {
+            if !live.contains(path) { live.insert(path.clone(), live_image(library, work, path, latest.get_cloned(path) ?? SavedDatabase {}, sqlite, signals)?) }
+            databases.push(target_database(library, entry, path, after, sqlite, signals)?)
+        }
+        targets.push(UndoTarget { files: changed_files(entry.before, after), databases: move databases, entry: move entry })
+    }
+    UndoSession { library: library.clone(), history: history.clone(), work: work.clone(), sqlite: move sqlite, entries: entries.clone(), targets: move targets, live: move live }
+}
+
+priv fn target_database(library: str, entry: HistoryEntry, path: str, after: HistorySnapshot, sqlite: str, signals: std.sys.SignalWatcher) -> TargetDatabase
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let was = entry.before.databases.get_cloned(path) ?? SavedDatabase {}
+    let now = after.databases.get_cloned(path) ?? SavedDatabase {}
+    let before = if was.hash.is_empty() { "" } else { verified_database_image(library, entry.id, false, was, sqlite, signals)? }
+    let left = if now.hash.is_empty() { "" } else if now.snapshot.starts_with("/") { now.snapshot.clone() }
+        else { verified_database_image(library, entry.id, true, now, sqlite, signals)? }
+    let changes: Option<DatabaseDiff> = if before.is_empty() || left.is_empty() { .None } else { .Some(diff_databases(sqlite, before, left)?) }
+    TargetDatabase { path: path.clone(), before: move before, before_hash: was.hash.clone(), after: move left, after_hash: now.hash.clone(), changes: move changes }
+}
+
+/// Plans the undo of every record, newest first, each against the images the
+/// newer ones leave. A review plans conflicts nothing can keep as if forced.
+priv fn plan_undo(session: UndoSession, name: str, exclude: Vec<str>, later: LaterChanges, review: bool, signals: std.sys.SignalWatcher) -> UndoPlan
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let exclusions = parse_exclusions(exclude)?
+    let plan = UndoPlan {}
+    let collection = (session.live.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}).snapshot.clone()
+    let provenance = if session.targets[0].entry.state == "pending" || collection.is_empty() { Option<Provenance>.None }
+        else { trace_provenance(session.library, session.sqlite, session.entries, session.targets, collection)? }
+    for index in 0..session.targets.len() {
+        let target = session.targets[index].clone()
+        check_publication_signal(signals)?
+        for path in target.files { plan_file(session, target.entry, path, later, mut plan, signals)? }
+        for database in target.databases {
+            let live = session.live.get_cloned(database.path) ?? SavedDatabase {}
+            let source = plan.images.get_cloned(database.path) ?? live.snapshot.clone()
+            let chained = plan.images.contains(database.path)
+            if !plan.expected_databases.contains(database.path) { plan.expected_databases.insert(database.path.clone(), live.hash.clone()) }
+            let current = if source.is_empty() { "" } else if chained { database_fingerprint(source, session.sqlite, signals)? } else { live.hash.clone() }
+            let found = UndoConflict { record: target.entry.id.clone(), database: database.path.clone(), current: source.clone(), recorded: database.after.clone() }
+            let whole = source.is_empty() || database.changes.is_none() || (database.changes is .Some(changes) && changes.wide)
+            if whole {
+                if current != database.after_hash {
+                    found.wide = true
+                    plan.conflicts.push(move found)
+                    if later != .Overwrite && !review { fail undo_conflict(": database ${database.path} changed after this operation; inspect history before using --force") }
+                }
+                plan.images.insert(database.path.clone(), database.before.clone())
+                continue
+            }
+            let .Some(changes) = database.changes else { continue }
+            let image = std.path.join(session.work, "$name-${plan.images.len()}-$index.db")
+            let excluded = database_exclusions(exclusions, database.path)
+            check_exclusions(excluded, changes.tables)?
+            plan_rows(session, target.entry.id, changes, source, image, database, excluded, later, found, mut provenance, mut plan.conflicts)?
+            if database.path == COLLECTION_DATABASE && index + 1 < session.targets.len() {
+                if provenance is .Some(traced) {
+                    let next = traced.clone()
+                    replay_planned(mut next, ReplayStep { id: "plan ${target.entry.id}", undoes: [target.entry.id.clone()].to_vec(), write: false,
+                        before: source.clone(), after: image.clone() }, session.sqlite)
+                    provenance = .Some(move next)
+                }
+            }
+            plan.images.insert(database.path.clone(), move image)
+        }
+    }
+    move plan
+}
+
+/// Plans one database row by row and writes the image it leads to.
+priv fn plan_rows(session: UndoSession, record: str, changes: DatabaseDiff, source: str, image: str, database: TargetDatabase, exclusions: Vec<Exclusion>,
+        later: LaterChanges, found: UndoConflict, mut provenance: Option<Provenance>, mut conflicts: Vec<UndoConflict>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let live = engine_library.open_database(source, false, session.sqlite)?
+    let recorded = engine_library.open_database(database.after, false, session.sqlite)?
+    if std.json.encode(database_undo_schema(live)?) != std.json.encode(database_undo_schema(recorded)?) {
+        fail OperationError { message: "database schema changed since this operation; restore a compatible snapshot first" }
+    }
+    let keys = Map<str, Vec<Vec<str>>>.new()
+    for change in changes.rows {
+        let known = keys.get_cloned(change.table) ?? []
+        known.push(change.key.clone())
+        keys.insert(change.table.clone(), move known)
+    }
+    let plan = Vec<RowRestoration>.new()
+    for name in keys.keys() {
+        let .Some(table) = changes.tables.get_cloned(name) else { continue }
+        let rows = read_stored_rows(session.sqlite, source, table, keys.get_cloned(name) ?? [])?
+        for change in changes.rows {
+            if change.table != name { continue }
+            let now = rows.get_cloned(key_identity(change.key)) ?? []
+            check_track_identity(table, change, now)?
+            let excluded = excluded_fields(exclusions, name, change.key)
+            let conflict = found.clone()
+            conflict.table = .Some(table.clone())
+            conflict.key = change.key.clone()
+            conflict.written = change.after.clone()
+            conflict.now = now.clone()
+            let restored = if name == "Track" && change.op == "update" && !now.is_empty() && provenance.is_some() {
+                let owned = ColumnOwnership { others: Map<str, str>.new() }
+                if provenance is .Some(traced) {
+                    let next = traced.clone()
+                    owned = column_ownership(mut next, record, change.key, now)
+                    provenance = .Some(move next)
+                }
+                restore_track(table, change, owned, later, excluded, conflict, mut conflicts)?
+            } else { restore_row(table, change, now, later, excluded, conflict, mut conflicts)? }
+            if restored is .Some(row) { plan.push(row.clone()) }
+        }
+    }
+    engine_library.snapshot(live, image)?
+    restore_rows(session.sqlite, image, database.before, changes.tables, plan)?
+}
+
+priv fn plan_file(session: UndoSession, entry: HistoryEntry, path: str, later: LaterChanges, mut plan: UndoPlan, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let file = library_file(session.library, path, false)?
+    let now = file_state(file, signals)?
+    // The token binds this state whether or not the undo keeps it.
+    plan.expected_files.insert(path.clone(), now.clone())
+    let before = entry.before.files.get_cloned(path) ?? SavedFile {}
+    let after = (entry.after ?? HistorySnapshot {}).files.get_cloned(path) ?? SavedFile {}
+    if now != after {
+        plan.conflicts.push(UndoConflict { record: entry.id.clone(), file: path.clone() })
+        if later == .Keep { return }
+        if later == .Refuse { fail undo_conflict(": file $file changed after this operation; inspect before using --force") }
+    }
+    if !before.hash.is_empty() && (!valid_staging_hex(before.hash, 64) || before.mode > 0o777
+        || file_state(std.path.join(std.path.join(session.history, "objects"), before.hash), signals)?.hash != before.hash) {
+        fail OperationError { message: "saved file ${before.hash} is missing or damaged" }
+    }
+    plan.files.insert(path.clone(), move before)
+}
+
+/// The absolute path of a recorded file. No component may be a link or leave
+/// the library.
+priv fn library_file(library: str, relative: str, create: bool) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let parts = relative.split("/")
+    let path = library.clone()
+    let exists = true
+    for index in 0..parts.len() {
+        let part = parts[index]
+        if part.is_empty() || part is "." | ".." || part.contains("\\") || part.contains("\0") { fail OperationError { message: "The recorded file path is invalid: ${std.json.encode(relative)}" } }
+        path = std.path.join(path, part)
+        if index + 1 < parts.len() && exists { exists = real_directory(path, create)? }
+    }
+    move path
+}
+
+/// The value that binds an apply to its review: the records, the choices and
+/// what the library holds. `folder` is the library's path as the request names it.
+priv fn undo_plan_token(folder: str, session: UndoSession, exclude: Vec<str>, plan: UndoPlan) -> str {
+    let ids = Vec<str>.new()
+    for target in session.targets { ids.push("${target.entry.id}:${target.entry.state}") }
+    let kept = exclude.clone()
+    kept.sort()
+    let databases = Vec<str>.new()
+    let paths = plan.expected_databases.keys()
+    paths.sort()
+    for path in paths { databases.push("${api_string(std.path.join(folder, path))}:\"${plan.expected_databases.get_cloned(path) ?? ""}\"") }
+    let files = Vec<str>.new()
+    let names = plan.expected_files.keys()
+    names.sort()
+    for path in names { files.push("${api_string(std.path.join(folder, path))}:${std.json.encode(plan.expected_files.get_cloned(path) ?? SavedFile {})}") }
+    let bound = "{\"ids\":${std.json.encode(ids)},\"exclude\":${if kept.is_empty() { "null" } else { escape_go_json(std.json.encode(kept)) }},\"db\":{${std.text.join(databases, ",")}},\"files\":{${std.text.join(files, ",")}}}"
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(bound)[..]))
+}

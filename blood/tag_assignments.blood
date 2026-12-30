@@ -226,11 +226,8 @@ priv fn edit_tag_assignments(library: str, request: TagAssignmentRequest, no_bac
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
-    let publisher = storage(library, "history", true)?.unwrap_or("")
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let child = hold_publication_lock(publisher, signals, false)?
-    defer std.sys.IoChild.abort(move child)
     require_repair_clear(library)?
     let db = open_collection(library, false)?
     let uuid = database_identity(db)?
@@ -253,7 +250,6 @@ priv fn edit_tag_assignments(library: str, request: TagAssignmentRequest, no_bac
             assignment: .Some(TagAssignmentHistory { batch: review.is_some(), track_ids: move track_ids }) }
         record_tag_write(library, history, receipt, false)?
     }
-    release_publication_lock(mut child)?
     if inspection is .Some(result) { return render_tag_inspection(result, json, undo_id) }
     let .Some(result) = review else { fail tag_plan_stale() }
     render_tag_batch(result, json, undo_id)

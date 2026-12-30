@@ -1,0 +1,140 @@
+namespace engine_cli
+
+/// Every recorded operation, newest first.
+priv fn library_history(library: str) -> Vec<HistoryEntry> needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    require_repair_clear(library)?
+    match storage(library, "history", false)? { .Some(history) => history_entries(history)?, .None => [] }
+}
+
+/// An entry as the API and `--json` publish it, with the paths of this library.
+priv fn entry_json(library: str, entry: HistoryEntry, undone_by: str = "") -> str {
+    let shown = entry.clone()
+    shown.library = library.clone()
+    shown.before = located_snapshot(library, entry.before)
+    if entry.after is .Some(after) { shown.after = .Some(located_snapshot(library, after)) }
+    let encoded = escape_go_json(std.json.encode(shown))
+    if undone_by.is_empty() { encoded } else { extended_object(encoded, "\"undone_by\":\"$undone_by\"") }
+}
+
+priv fn located_snapshot(library: str, saved: HistorySnapshot) -> HistorySnapshot {
+    let result = HistorySnapshot {}
+    for path in saved.databases.keys() {
+        let database = saved.databases.get_cloned(path) ?? SavedDatabase {}
+        result.databases.insert(located_path(library, path), SavedDatabase {
+            snapshot: if database.snapshot.is_empty() { "" } else { located_path(library, database.snapshot) }, hash: database.hash.clone() })
+    }
+    for path in saved.files.keys() { result.files.insert(located_path(library, path), saved.files.get_cloned(path) ?? SavedFile {}) }
+    move result
+}
+
+priv fn located_path(library: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { std.path.join(library, path) } }
+
+priv fn history_listing(library: str, json: bool) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let entries = library_history(library)?
+    let undone = undone_entries(entries)
+    let rows = Vec<str>.new()
+    for entry in entries {
+        if json {
+            rows.push(entry_json(library, entry, undone.get_cloned(entry.id) ?? ""))
+            continue
+        }
+        rows.push("operation: ${entry.id} command: ${std.text.escape_term_hazards(entry.operation)} state: ${std.text.escape_term_hazards(entry.state)} undo_of: ${std.text.escape_term_hazards(entry.undo_of)}")
+        for item in entry.entities { rows.push("  entity: ${item.id} table: ${std.text.escape_term_hazards(item.table)} key: ${std.text.escape_term_hazards(item.key)}") }
+    }
+    if json { "[${std.text.join(rows, ",")}]" } else { std.text.join(rows, "\n") }
+}
+
+/// Whether the undo a reviewed token stands for was applied, for a client that
+/// lost the answer.
+priv fn undo_status(library: str, token: str) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    for entry in library_history(library)? {
+        if entry.plan_token != token { continue }
+        let state = match entry.state { "complete" | "recovered" => "applied", "failed" => "failed", _ => "pending" }
+        return "{\"state\":\"$state\",\"history_id\":\"${entry.id}\"}"
+    }
+    "{\"state\":\"not_applied\"}"
+}
+
+priv fn push_text(mut parts: Vec<str>, name: str, text: str) { if !text.is_empty() { parts.push("\"$name\":${api_string(text)}") } }
+
+priv fn push_id(mut parts: Vec<str>, name: str, id: i64) { if id != 0 { parts.push("\"$name\":$id") } }
+
+priv fn review_record_json(entry: HistoryEntry) -> str {
+    let parts = ["\"id\":\"${entry.id}\"", "\"operation\":${api_string(entry.operation)}", "\"scope\":\"${entry.scope}\"",
+        "\"created\":${api_string(entry.created)}", "\"state\":\"${entry.state}\""].to_vec()
+    if !entry.summary.is_empty() { parts.push("\"summary\":${entry.summary}") }
+    push_text(mut parts, "source", entry.source)
+    push_text(mut parts, "group_id", entry.group_id)
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn deltas_json(fields: Vec<FieldDelta>) -> str {
+    let parts = Vec<str>.new()
+    for field in fields { parts.push(field_change(field.name, field.from, field.to)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn change_json(change: ReviewChange) -> str {
+    let parts = ["\"entity\":${api_string(change.entity)}", "\"table\":${api_string(change.table)}", "\"action\":\"${change.action}\""].to_vec()
+    push_id(mut parts, "track_id", change.track_id)
+    push_id(mut parts, "playlist_id", change.playlist_id)
+    push_text(mut parts, "title", change.title)
+    push_text(mut parts, "playlist", change.playlist)
+    if !change.fields.is_empty() { parts.push("\"fields\":${deltas_json(change.fields)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn conflict_json(conflict: ReviewConflict) -> str {
+    let parts = ["\"kind\":\"${conflict.kind}\"", "\"record\":\"${conflict.record}\""].to_vec()
+    push_text(mut parts, "entity", conflict.entity)
+    push_text(mut parts, "table", conflict.table)
+    push_id(mut parts, "track_id", conflict.track_id)
+    push_id(mut parts, "playlist_id", conflict.playlist_id)
+    push_text(mut parts, "title", conflict.title)
+    push_text(mut parts, "path", conflict.path)
+    if !conflict.fields.is_empty() { parts.push("\"fields\":${deltas_json(conflict.fields)}") }
+    if conflict.restores is .Some(restored) { parts.push("\"restores\":${deltas_json(restored)}") }
+    if conflict.later is .Some(entry) { parts.push("\"later\":${review_record_json(entry)}") }
+    if conflict.blocking { parts.push("\"blocking\":true") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn counts_json(counts: ReviewCounts) -> str {
+    "{\"tracks\":${counts.tracks},\"playlists\":${counts.playlists},\"memberships\":${counts.memberships}}"
+}
+
+priv fn review_json(review: UndoReview) -> str {
+    let records = Vec<str>.new()
+    for entry in review.records { records.push(review_record_json(entry)) }
+    let changes = Vec<str>.new()
+    for change in review.changes { changes.push(change_json(change)) }
+    let conflicts = Vec<str>.new()
+    for conflict in review.conflicts { conflicts.push(conflict_json(conflict)) }
+    let files = Vec<str>.new()
+    for file in review.files { files.push("{\"path\":${api_string(file.0)},\"action\":\"${file.1}\"}") }
+    let stores = Vec<str>.new()
+    for name in review.stores { stores.push(api_string(name)) }
+    let wide = if review.database_wide { "\"database_wide\":true," } else { "" }
+    "{\"scope\":\"${review.scope}\",\"records\":[${std.text.join(records, ",")}],\"changes\":[${std.text.join(changes, ",")}],\"conflicts\":[${std.text.join(conflicts, ",")}],\"removes\":${counts_json(review.removes)},\"restores\":${counts_json(review.restores)},\"updates\":${counts_json(review.updates)},\"files\":[${std.text.join(files, ",")}],\"moves\":[],\"stores\":[${std.text.join(stores, ",")}],${wide}\"blocked\":${review.blocked},\"coverage\":{\"redo\":true,\"changes\":${review.changes.len() + review.files.len()}},\"plan_token\":\"${review.plan_token}\"}"
+}
+
+/// A review as compact lines.
+priv fn review_text(review: UndoReview) -> str {
+    let lines = Vec<str>.new()
+    for entry in review.records { lines.push("record: ${entry.id} operation: ${std.text.escape_term_hazards(entry.operation)}") }
+    lines.push("updates: tracks=${review.updates.tracks} playlists=${review.updates.playlists}")
+    lines.push("restores: tracks=${review.restores.tracks} playlists=${review.restores.playlists} memberships=${review.restores.memberships}")
+    lines.push("removes: tracks=${review.removes.tracks} playlists=${review.removes.playlists} memberships=${review.removes.memberships}")
+    for change in review.changes {
+        let names = Vec<str>.new()
+        for field in change.fields { names.push(field.name.clone()) }
+        lines.push("change: ${change.entity} action: ${change.action} title: ${std.json.encode(change.title)} fields: ${std.text.join(names, ",")}")
+    }
+    for file in review.files { lines.push("file: ${std.text.escape_term_hazards(file.0)} action: ${file.1}") }
+    for conflict in review.conflicts {
+        let later = if conflict.later is .Some(entry) { entry.id.clone() } else { "" }
+        lines.push("conflict: ${conflict.entity} kind: ${conflict.kind} title: ${std.json.encode(conflict.title)} later: $later blocking: ${conflict.blocking}")
+    }
+    lines.push("blocked: ${review.blocked}\nplan_token: ${review.plan_token}\ndry_run: true")
+    std.text.join(lines, "\n")
+}

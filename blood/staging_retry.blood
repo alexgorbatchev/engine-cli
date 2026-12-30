@@ -12,7 +12,7 @@ priv struct SavedAcquisitionCandidate {
     candidate_url: str = ""
 }
 
-priv fn preserve_acquisition_item(library: str, history: str, id: str, mut entry: StagingOperation,
+priv fn preserve_acquisition_item(library: str, history: str, id: str, mut entry: HistoryEntry,
         signals: std.sys.SignalWatcher) -> str
     needs { std.sys.Fs, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
@@ -20,13 +20,13 @@ priv fn preserve_acquisition_item(library: str, history: str, id: str, mut entry
     let path = staged_file_path(library, relative, false)?
     let objects = std.path.join(history, "objects")
     let _ = real_directory(objects, true)?
-    let preimage = save_staging_file(path, objects, std.path.join(objects, "pending-${entry.id}"), signals)?
+    let preimage = save_file(path, objects, std.path.join(objects, "pending-${entry.id}"), signals)?
     if preimage.hash.is_empty() { fail OperationError { message: "Staged item disappeared before retry" } }
     entry.before.files.insert(relative, move preimage)
     move path
 }
 
-priv fn prepare_acquisition(library: str, history: str, item: StagedMedia, mut entry: StagingOperation,
+priv fn prepare_acquisition(library: str, history: str, item: StagedMedia, mut entry: HistoryEntry,
         retry: bool, signals: std.sys.SignalWatcher) -> (str, str, str, str)
     needs { std.sys.Fs, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
@@ -42,7 +42,7 @@ priv fn prepare_acquisition(library: str, history: str, item: StagedMedia, mut e
         if stat_if_present(receipt)?.is_some() { write_edit_status(receipt, "${std.json.encode(entry)}\n")? }
         else { write_history_file(receipt, "${std.json.encode(entry)}\n")? }
     } else {
-        entry.before.files.insert(manifest, StagingFile {})
+        entry.before.files.insert(manifest, SavedFile {})
         write_history_file(receipt, "${std.json.encode(entry)}\n")?
         std.sys.Fs.create_dir_mode(std.path.join(library, base), 0o700)?
         write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
@@ -51,7 +51,7 @@ priv fn prepare_acquisition(library: str, history: str, item: StagedMedia, mut e
     (move base, move work_relative, move manifest_path, move receipt)
 }
 
-priv fn finish_acquisition(library: str, history: str, mut entry: StagingOperation,
+priv fn finish_acquisition(library: str, history: str, mut entry: HistoryEntry,
         keep: bool, signals: std.sys.SignalWatcher) -> str
     needs { std.sys.Fs, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
@@ -61,11 +61,12 @@ priv fn finish_acquisition(library: str, history: str, mut entry: StagingOperati
         sync_directory(history)?
         return ""
     }
-    let after = StagingSnapshot {}
+    let after = HistorySnapshot {}
     for file in entry.before.files.keys() {
         let absolute = staged_file_path(library, file, false)?
-        after.files.insert(file.clone(), staging_file(absolute, signals)?)
+        after.files.insert(file.clone(), file_state(absolute, signals)?)
     }
+    entry.summary = files_summary(changed_files(entry.before, after).len())
     entry.after = .Some(move after)
     entry.state = "complete"
     write_edit_status(receipt, "${std.json.encode(entry)}\n")?
@@ -106,7 +107,7 @@ priv fn saved_mix_acquisition(item: StagedMedia, auto_install: bool) -> MixFetch
 }
 
 priv fn retry_mix_children(library: str, history: str, root: str, move item: StagedMedia,
-        mut entry: StagingOperation, auto_install: bool, mode: cli_command_kit.Mode,
+        mut entry: HistoryEntry, auto_install: bool, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> (StagedMedia, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
@@ -164,7 +165,7 @@ priv fn stage_retry(library: str, id: str, compact: bool, auto_install: bool, mo
     let publisher = hold_publication_lock(history, signals, false)?
     defer std.sys.IoChild.abort(move publisher)
     require_repair_clear(library)?
-    let operations = staging_operations(history)?
+    let operations = history_entries(history)?
     for entry in operations {
         if staging_write_interrupted(entry) {
             fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before retrying staged media." }
@@ -173,7 +174,7 @@ priv fn stage_retry(library: str, id: str, compact: bool, auto_install: bool, mo
     let stage_lock = hold_publication_lock(root, signals, false)?
     defer std.sys.IoChild.abort(move stage_lock)
     let item = inspect_staged_item(root, id)?
-    let entry = new_staging_operation(operations, "staging.retry", "")?
+    let entry = new_history_entry(operations, "staging.retry", "")?
     let (output, failure, keep) = if item.kind == "track" {
         let request = saved_track_acquisition(item, auto_install)?
         let report = attempt_staged_track(library, history, move item, request, mut entry, mode, signals, true)?

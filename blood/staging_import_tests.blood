@@ -65,7 +65,7 @@ test "staging database fingerprint matches Go for logical SQLite state" {
         let sqlite = std.sys.command("sqlite3")
         sqlite.args = ["-batch", "-bail", empty.clone(), "VACUUM;"]
         assert std.sys.run_bytes(sqlite, 4096)?.status is .Code { code: 0 }
-        assert staging_database_fingerprint(empty, "sqlite3", signals)? ==
+        assert database_fingerprint(empty, "sqlite3", signals)? ==
             "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
 
         sqlite.args = ["-batch", "-bail", database.clone(), "CREATE TABLE \"Types<&\" (id INTEGER PRIMARY KEY AUTOINCREMENT, \"cell\"\"value\", contents BLOB,
@@ -84,14 +84,14 @@ test "staging database fingerprint matches Go for logical SQLite state" {
         assert std.sys.run_bytes(sqlite, 4096)?.status is .Code { code: 0 }
         // Go's history.DatabaseFingerprint on this fixture.
         let expected = "69a71a6acc32dd085e05c624e3e96d7d86cb01fab68ef2eb239992c8e174e17c"
-        assert staging_database_fingerprint(database, "sqlite3", signals)? == expected
+        assert database_fingerprint(database, "sqlite3", signals)? == expected
 
         let db = engine_library.open_database(database, true)?
         engine_library.snapshot(db, backup)?
-        assert staging_database_fingerprint(backup, "sqlite3", signals)? == expected
+        assert database_fingerprint(backup, "sqlite3", signals)? == expected
         engine_library.transaction(db, "UPDATE Sort SET marker=3 WHERE label='Zulu';")?
-        assert staging_database_fingerprint(database, "sqlite3", signals)? != expected
-        assert staging_database_fingerprint(backup, "sqlite3", signals)? == expected
+        assert database_fingerprint(database, "sqlite3", signals)? != expected
+        assert database_fingerprint(backup, "sqlite3", signals)? == expected
     }
 }
 
@@ -103,7 +103,7 @@ test "the import writer opens its locks below a linked folder" {
         std.sys.Fs.create_dir_mode(std.path.join(real, "real"), 0o700)?
         std.sys.Fs.symlink(std.path.join(real, "real"), std.path.join(real, "linked"))?
         let linked = std.path.join(real, "linked")
-        let entry = StagingOperation { id: "receipt", operation: "staging.import" }
+        let entry = HistoryEntry { id: "receipt", operation: "staging.import" }
         for folder in ["history", "staging"] {
             std.sys.Fs.create_dir_mode(std.path.join(linked, folder), 0o700)?
             std.sys.write_text(std.path.join(linked, "$folder/lock.db"), "")?

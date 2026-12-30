@@ -1,0 +1,304 @@
+namespace engine_cli
+
+/// Tracks, playlists and memberships of one kind of change.
+@derive(Copy)
+priv struct ReviewCounts { tracks: u64 = 0, playlists: u64 = 0, memberships: u64 = 0 }
+
+/// One row an undo changes, from its value now to the one it restores.
+priv struct ReviewChange {
+    entity: str
+    table: str
+    action: str
+    track_id: i64 = 0
+    playlist_id: i64 = 0
+    title: str = ""
+    playlist: str = ""
+    fields: Vec<FieldDelta> = []
+}
+
+/// One column's change as stored cells.
+priv struct FieldDelta { name: str, from: str, to: str }
+
+/// A later change an undo meets. `fields` go from what the record wrote to what
+/// is there now; `restores` are their changes if the undo is forced.
+priv struct ReviewConflict {
+    kind: str
+    record: str
+    entity: str = ""
+    table: str = ""
+    track_id: i64 = 0
+    playlist_id: i64 = 0
+    title: str = ""
+    path: str = ""
+    fields: Vec<FieldDelta> = []
+    restores: Option<Vec<FieldDelta>> = .None
+    later: Option<HistoryEntry> = .None
+    blocking: bool = false
+    collection: bool = false
+}
+
+/// An undo's dry run: what it changes, what it meets and the token that binds
+/// an apply to it.
+priv struct UndoReview {
+    scope: str
+    records: Vec<HistoryEntry> = []
+    changes: Vec<ReviewChange> = []
+    conflicts: Vec<ReviewConflict> = []
+    removes: ReviewCounts = ReviewCounts {}
+    restores: ReviewCounts = ReviewCounts {}
+    updates: ReviewCounts = ReviewCounts {}
+    files: Vec<(str, str)> = []
+    stores: Vec<str> = []
+    database_wide: bool = false
+    blocked: bool = false
+    plan_token: str = ""
+}
+
+/// Reviews an undo without writing the library or its history.
+priv fn review_undo(folder: str, request: UndoRequest) -> UndoReview
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let missing = OperationError { message: "operation ${std.json.encode(request.ids.get_cloned(0) ?? "")} not found in library history" }
+    let _ = parse_exclusions(request.exclude)?
+    let .Some(history) = storage(folder, "history", false)? else { fail missing }
+    let library = std.sys.Fs.resolve(folder)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let publisher = hold_publication_lock(history, signals)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let entries = history_entries(history)?
+    let selected = select_undo_entries(entries, request.ids)?
+    require_history_recovered(entries, if selected.len() == 1 { selected[0].id.clone() } else { "" })?
+    let forced = request.force || selected[0].after.is_none()
+    let work = undo_workspace()?
+    defer std.sys.Fs.remove_tree(work)?
+    let session = open_undo_session(library, history, work, entries, selected, signals)?
+    let plan = plan_undo(session, "kept", request.exclude, if forced { .Overwrite } else { .Keep }, true, signals)?
+    let review = UndoReview { scope: undo_scope(session, plan), records: move selected }
+    describe_plan(session, plan, mut review)?
+    describe_conflicts(session, plan, mut review)?
+    describe_forced(session, plan, request.exclude, forced, mut review, signals)?
+    review.plan_token = undo_plan_token(folder, session, request.exclude, plan)
+    release_publication_lock(mut publisher)?
+    move review
+}
+
+/// A private directory for the images one undo works on.
+priv fn undo_workspace() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, OperationError } {
+    let work = std.path.join(std.sys.Fs.resolve(std.sys.temp_dir())?, "engine-cli-undo-${edit_id()?}")
+    std.sys.Fs.create_dir_mode(work, 0o700)?
+    move work
+}
+
+/// Whether an undo touches databases or only files.
+priv fn undo_scope(session: UndoSession, plan: UndoPlan) -> str {
+    if plan.images.len() != 0 { return "collection" }
+    for target in session.targets {
+        if target.entry.scope != "files" || target.entry.before.databases.len() != 0 { return "collection" }
+        if target.entry.after is .Some(after) { if after.databases.len() != 0 { return "collection" } }
+    }
+    "files"
+}
+
+/// Lists what applying a plan changes, removes and restores.
+priv fn describe_plan(session: UndoSession, plan: UndoPlan, mut review: UndoReview)
+    needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let paths = plan.images.keys()
+    paths.sort()
+    for path in paths {
+        let image = plan.images.get_cloned(path) ?? ""
+        let live = (session.live.get_cloned(path) ?? SavedDatabase {}).snapshot.clone()
+        if path != COLLECTION_DATABASE { review.stores.push(store_name(path)) }
+        else if image.is_empty() || live.is_empty() { review.database_wide = true }
+        else {
+            let changes = diff_databases(session.sqlite, live, image)?
+            if changes.wide { review.database_wide = true } else { describe_rows(session.sqlite, changes, [live.clone(), image.clone()].to_vec(), mut review)? }
+        }
+    }
+    let files = plan.files.keys()
+    files.sort()
+    for path in files {
+        let state = plan.files.get_cloned(path) ?? SavedFile {}
+        review.files.push((std.path.join(session.library, path), if state.hash.is_empty() { "remove" } else { "restore" }))
+    }
+}
+
+priv fn row_id(key: Vec<str>) -> i64 { if key.len() == 1 { integer_cell(key[0]) ?? 0 } else { 0 } }
+
+/// The tracks and playlists rows belong to, as IDs.
+priv fn row_subjects(changes: DatabaseDiff, change: RowChange) -> (i64, i64) {
+    match change.table {
+        "Track" | "PerformanceData" => (row_id(change.key), 0),
+        "Playlist" => (0, row_id(change.key)),
+        "PlaylistEntity" => (integer_cell(change_cell(changes, change, "trackId")) ?? 0, integer_cell(change_cell(changes, change, "listId")) ?? 0),
+        _ => (0, 0),
+    }
+}
+
+priv fn count_change(mut counts: ReviewCounts, table: str) {
+    match table {
+        "Track" => { counts.tracks += 1 },
+        "Playlist" | "Smartlist" => { counts.playlists += 1 },
+        "PlaylistEntity" => { counts.memberships += 1 },
+        _ => {},
+    }
+}
+
+priv fn describe_rows(sqlite: str, changes: DatabaseDiff, images: Vec<str>, mut review: UndoReview)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let track_ids = Vec<i64>.new()
+    let list_ids = Vec<i64>.new()
+    for change in changes.rows {
+        let (track, list) = row_subjects(changes, change)
+        if track != 0 { track_ids.push(track) }
+        if list != 0 { list_ids.push(list) }
+    }
+    let tracks = row_titles(sqlite, "Track", track_ids, images)?
+    let playlists = row_titles(sqlite, "Playlist", list_ids, images)?
+    let updated = Set<i64>.new()
+    for change in changes.rows {
+        let .Some(table) = changes.tables.get_cloned(change.table) else { continue }
+        let fields = field_deltas(table, change)
+        // People see neither bookkeeping nor the order of memberships.
+        if change.op == "update" && (fields.is_empty() || change.table == "PlaylistEntity") { continue }
+        let (track, list) = row_subjects(changes, change)
+        let described = ReviewChange { entity: row_selector(change.table, change.key), table: change.table.clone(),
+            action: if change.op == "insert" { "restore" } else if change.op == "delete" { "remove" } else { "update" },
+            track_id: track, playlist_id: list, fields: move fields }
+        described.title = match change.table {
+            "Playlist" => playlists.get_cloned(list) ?? "",
+            "Smartlist" => text_cell(change_cell(changes, change, "title")),
+            _ => tracks.get_cloned(track) ?? "",
+        }
+        if change.table == "PlaylistEntity" { described.playlist = playlists.get_cloned(list) ?? "" }
+        if change.op == "insert" { count_change(mut review.restores, change.table) }
+        if change.op == "delete" { count_change(mut review.removes, change.table) }
+        if change.op == "update" {
+            if track != 0 { updated.insert(track) }
+            if change.table == "Playlist" { review.updates.playlists += 1 }
+        }
+        review.changes.push(move described)
+    }
+    review.updates.tracks = updated.len()
+}
+
+priv fn field_deltas(table: StoredTable, change: RowChange) -> Vec<FieldDelta> {
+    let fields = Vec<FieldDelta>.new()
+    if change.op != "update" { return move fields }
+    for index in changed_columns(table, change.before, change.after) {
+        fields.push(FieldDelta { name: table.columns[index].clone(), from: change.before[index].clone(), to: change.after[index].clone() })
+    }
+    move fields
+}
+
+/// Names each later change a plan met, and the entry that made it.
+priv fn describe_conflicts(session: UndoSession, plan: UndoPlan, mut review: UndoReview)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let seen = Set<str>.new()
+    for found in plan.conflicts {
+        let conflict = ReviewConflict { kind: "row", record: found.record.clone() }
+        if !found.file.is_empty() {
+            conflict.kind = "file"
+            conflict.path = std.path.join(session.library, found.file)
+            conflict.later = later_file_change(session.entries, found.record, found.file)
+        } else if found.wide {
+            conflict.kind = "database"
+            conflict.blocking = true
+            if found.database != COLLECTION_DATABASE { conflict.path = std.path.join(session.library, found.database) }
+        } else { describe_row_conflict(session, found, mut conflict)? }
+        let name = std.text.join([conflict.record.clone(), conflict.kind.clone(), found.database.clone(), conflict.entity.clone(), conflict.path.clone()].to_vec(), "\0")
+        if !seen.insert(move name) { continue }
+        if conflict.blocking { review.blocked = true }
+        review.conflicts.push(move conflict)
+    }
+}
+
+priv fn describe_row_conflict(session: UndoSession, found: UndoConflict, mut conflict: ReviewConflict)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let .Some(table) = found.table.clone() else { return }
+    conflict.table = table.name.clone()
+    conflict.entity = row_selector(table.name, found.key)
+    conflict.collection = found.database == COLLECTION_DATABASE
+    for index in 0..table.columns.len() {
+        let name = table.columns[index].clone()
+        let from = if found.written.is_empty() { "n" } else { found.written[index].clone() }
+        let to = if found.now.is_empty() { "n" } else { found.now[index].clone() }
+        if bookkeeping_column(table.name, name) { continue }
+        if if found.columns.is_empty() { from == to } else { !found.columns.contains(name) } { continue }
+        conflict.fields.push(FieldDelta { name: move name, from: move from, to: move to })
+    }
+    let row = if found.now.is_empty() { found.written } else { found.now }
+    match table.name {
+        "Track" | "PerformanceData" => { conflict.track_id = row_id(found.key) },
+        "Playlist" => { conflict.playlist_id = row_id(found.key) },
+        "PlaylistEntity" => {
+            if !row.is_empty() {
+                conflict.track_id = integer_cell(row[column_index(table, "trackId") ?? 0]) ?? 0
+                conflict.playlist_id = integer_cell(row[column_index(table, "listId") ?? 0]) ?? 0
+            }
+        },
+        _ => {},
+    }
+    let images = [found.current.clone(), found.recorded.clone()].to_vec()
+    if conflict.track_id != 0 { conflict.title = row_titles(session.sqlite, "Track", [conflict.track_id].to_vec(), images)?.get_cloned(conflict.track_id) ?? "" }
+    else if conflict.playlist_id != 0 { conflict.title = row_titles(session.sqlite, "Playlist", [conflict.playlist_id].to_vec(), images)?.get_cloned(conflict.playlist_id) ?? "" }
+    if !found.columns.is_empty() {
+        for entry in session.entries { if entry.id == found.owner { conflict.later = .Some(entry.clone()) } }
+        return
+    }
+    let natural = if table.name == "Track" { track_identity(table, found.now) } else { "" }
+    conflict.later = later_row_change(session.entries, found, table.name, if natural.is_empty() { key_identity(found.key) } else { natural })
+}
+
+/// The newest change after the undone one that touched a conflicting row.
+priv fn later_row_change(entries: Vec<HistoryEntry>, found: UndoConflict, table: str, key: str) -> Option<HistoryEntry> {
+    for entry in entries {
+        if entry.id == found.record { return .None }
+        let named = entity("${entry.library_id}\0${found.database}\0", table, key).id
+        for item in entry.entities { if item.id == named { return .Some(entry.clone()) } }
+    }
+    .None
+}
+
+/// The newest change after `record` that changed a file.
+priv fn later_file_change(entries: Vec<HistoryEntry>, record: str, path: str) -> Option<HistoryEntry> {
+    for entry in entries {
+        if entry.id == record { return .None }
+        if entry.after is .Some(after) { if changed_files(entry.before, after).contains(path) { return .Some(entry.clone()) } }
+    }
+    .None
+}
+
+/// Shows what forcing the whole undo would do to the fields in conflict. A
+/// forced undo that cannot be planned leaves the review without it.
+priv fn describe_forced(session: UndoSession, plan: UndoPlan, exclude: Vec<str>, forced: bool, mut review: UndoReview, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let needed = false
+    for conflict in review.conflicts { if conflict.collection && !conflict.fields.is_empty() { needed = true } }
+    if !needed { return }
+    let image = if forced { plan.images.get_cloned(COLLECTION_DATABASE) ?? "" } else {
+        try { plan_undo(session, "forced", exclude, .Overwrite, false, signals)?.images.get_cloned(COLLECTION_DATABASE) ?? "" } catch {
+            OperationError { .. } => return,
+            error => fail error,
+        }
+    }
+    if image.is_empty() { return }
+    let changes = diff_databases(session.sqlite, (session.live.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}).snapshot, image)?
+    if changes.wide { return }
+    let rows = Map<str, RowChange>.new()
+    for change in changes.rows { rows.insert(row_selector(change.table, change.key), change.clone()) }
+    for index in 0..review.conflicts.len() {
+        if !review.conflicts[index].collection || review.conflicts[index].fields.is_empty() { continue }
+        let restored = Vec<FieldDelta>.new()
+        if rows.get_cloned(review.conflicts[index].entity) is .Some(change) {
+            if change.op != "update" { continue }
+            let .Some(table) = changes.tables.get_cloned(change.table) else { continue }
+            for delta in field_deltas(table, change) {
+                if review.conflicts[index].fields.any({ field => field.name == delta.name }) { restored.push(delta.clone()) }
+            }
+        }
+        review.conflicts[index].restores = .Some(move restored)
+    }
+}

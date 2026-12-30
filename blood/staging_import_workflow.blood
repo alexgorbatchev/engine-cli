@@ -15,7 +15,7 @@ priv struct StagedImportReport {
 priv struct ReviewedStagedImport {
     track: StagedImportTrack,
     source_relative: str,
-    source: StagingFile,
+    source: SavedFile,
     files: Vec<str>,
     directories: Vec<str>,
 }
@@ -30,8 +30,8 @@ priv fn review_staging_import(library: str, root: str, item: StagedMedia, signal
     needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { AcquisitionError, OperationError, PublicationWaitCancelled, std.sys.IoError } {
     let source = if item.status == "ready" {
-        staging_file(checked_staged_audio(root, item)?, signals)?
-    } else { StagingFile {} }
+        file_state(checked_staged_audio(root, item)?, signals)?
+    } else { SavedFile {} }
     let track = try { review_staged_import_track(root, item, signals)? } catch {
         MediaCancelled {} => fail PublicationWaitCancelled {},
         error => fail error,
@@ -40,7 +40,7 @@ priv fn review_staging_import(library: str, root: str, item: StagedMedia, signal
     let directories = Vec<str>.new()
     staging_inventory(library, ".engine-cli/staging/${item.id}", mut files, mut directories)?
     let source_relative = ".engine-cli/staging/${item.audio_path}"
-    if source.hash.is_empty() || !files.contains(source_relative) || staging_file(track.source, signals)? != source {
+    if source.hash.is_empty() || !files.contains(source_relative) || file_state(track.source, signals)? != source {
         fail OperationError { message: "Staged audio changed during import review." }
     }
     ReviewedStagedImport { track: move track, source_relative: move source_relative, source: move source,
@@ -80,7 +80,7 @@ priv fn staging_import_playlist(db: engine_library.Database, library: str, selec
 }
 
 priv fn remove_imported_staging(library: str, root: str, id: str, files: Vec<str>, directories: Vec<str>,
-        entry: StagingOperation, signals: std.sys.SignalWatcher)
+        entry: HistoryEntry, signals: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     let current_files = Vec<str>.new()
@@ -95,7 +95,7 @@ priv fn remove_imported_staging(library: str, root: str, id: str, files: Vec<str
             fail OperationError { message: "Staged file is missing from the import receipt." }
         }
         let path = staged_file_path(library, relative, false)?
-        if previous.hash.is_empty() || staging_file(path, signals)? != previous {
+        if previous.hash.is_empty() || file_state(path, signals)? != previous {
             fail OperationError { message: "Staged file changed during import: $path" }
         }
     }
@@ -112,7 +112,7 @@ priv fn remove_imported_staging(library: str, root: str, id: str, files: Vec<str
 }
 
 priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, no_backup: bool,
-        signals: std.sys.SignalWatcher) -> (StagedImportReport, str)
+        signals: std.sys.SignalWatcher, origin: WriteOrigin = WriteOrigin { operation: "staging.import" }) -> (StagedImportReport, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     for id in ids {
@@ -138,7 +138,7 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
 
     let db = open_collection(library, true)?
     let uuid = database_identity(db)?
-    let operations = staging_operations(history)?
+    let operations = history_entries(history)?
     let selected = select_staged_items(root, ids)?
     let paths = Vec<str>.new()
     let plans = Vec<StagedImportPlan>.new()
@@ -169,7 +169,7 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
         plans.push(.Track { id: item.id.clone(), review: move review })
     }
 
-    let entry = begin_staging_import_history(library, history, operations, paths, no_backup, signals)?
+    let entry = begin_staging_import_history(library, history, operations, origin, paths, no_backup, signals)?
     let report = StagedImportReport {}
     let selector = playlist_selector_text.trim()
     for plan in plans {

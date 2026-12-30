@@ -2,7 +2,7 @@ namespace engine_cli
 
 priv fn test_operation(name: str, effect: str, preview: bool) -> BoundOperation {
     let shown = if preview { "read" } else { effect }
-    BoundOperation { name: name.clone(), effect: shown.clone(), writes: shown != "read", preview,
+    BoundOperation { source: "", group: "", name: name.clone(), effect: shown.clone(), writes: shown != "read", preview,
         parameters: Map.new(), admitted: [] }
 }
 

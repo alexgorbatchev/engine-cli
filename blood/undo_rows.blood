@@ -1,0 +1,269 @@
+namespace engine_cli
+
+/// How an undo treats what a later change touched: refuse, leave the later
+/// value in place, or overwrite it.
+@derive(Copy, std.Eq)
+priv enum LaterChanges { Refuse, Keep, Overwrite }
+
+/// A row, or one column of it, an undo leaves as it is now.
+priv struct Exclusion { table: str, identity: str, field: str }
+
+/// What undoing one change does to a row: remove it, bring the old row back, or
+/// set `columns` to their old values.
+priv struct RowRestoration {
+    table: str
+    key: Vec<str>
+    action: str
+    columns: Vec<str> = []
+}
+
+/// A later change an undo met. `file` names a file, `wide` a whole database,
+/// and otherwise it is one row of `database`.
+priv struct UndoConflict {
+    record: str
+    database: str = ""
+    /// The image the undo planned against, and the one the record left.
+    current: str = ""
+    recorded: str = ""
+    wide: bool = false
+    file: str = ""
+    table: Option<StoredTable> = .None
+    key: Vec<str> = []
+    written: Vec<str> = []
+    now: Vec<str> = []
+    /// The columns in conflict where history tells them apart.
+    columns: Vec<str> = []
+    owner: str = ""
+}
+
+priv fn undo_conflict(message: str) -> OperationError { OperationError { message: "undo_conflict: undo conflict$message" } }
+
+/// Reads selectors such as `Track:["SQLITE_INTEGER:1"]#rating`.
+priv fn parse_exclusions(selectors: Vec<str>) -> Vec<Exclusion> fails { OperationError } {
+    let parsed = Vec<Exclusion>.new()
+    for raw in selectors {
+        let invalid = OperationError { message: "invalid_parameters: invalid exclude selector ${std.json.encode(raw)}" }
+        let mark = raw.find("#") ?? raw.len()
+        let body = raw[..mark].clone()
+        let colon = body.find(":") ?? fail invalid
+        let parts = try { std.json.decode<Vec<str>>(body[colon + 1..].clone())? } catch { std.json.Bad { .. } => fail invalid }
+        if colon == 0 || parts.is_empty() { fail invalid }
+        for part in parts {
+            let at = part.find(":") ?? fail invalid
+            let text = part[at + 1..].clone()
+            let valid = match part[..at] {
+                "SQLITE_INTEGER" => json_integer(text).is_some(),
+                "SQLITE_FLOAT" => json_number(text).is_some(),
+                "SQLITE_TEXT" | "SQLITE_BLOB" => text.len() % 2 == 0 && valid_staging_hex(text, text.len()),
+                _ => false,
+            }
+            if !valid { fail invalid }
+        }
+        parsed.push(Exclusion { table: body[..colon].clone(), identity: std.json.encode(parts), field: if mark == raw.len() { "" } else { raw[mark + 1..].clone() } })
+    }
+    move parsed
+}
+
+/// Why selectors of rows to leave out cannot be read, for a request check.
+priv fn exclusion_problem(selectors: Vec<str>) -> Option<str> {
+    try { let _ = parse_exclusions(selectors)?; .None } catch { OperationError { message } => .Some(std.text.replace(message, "invalid_parameters: ", "")) }
+}
+
+/// The excluded columns of one row. An empty name excludes the whole row.
+priv fn excluded_fields(exclusions: Vec<Exclusion>, table: str, key: Vec<str>) -> Vec<str> {
+    let fields = Vec<str>.new()
+    if exclusions.is_empty() { return move fields }
+    let identity = key_identity(key)
+    for exclusion in exclusions { if exclusion.table == table && exclusion.identity == identity { fields.push(exclusion.field.clone()) } }
+    move fields
+}
+
+/// Refuses exclusions of columns their table does not have.
+priv fn check_exclusions(exclusions: Vec<Exclusion>, tables: Map<str, StoredTable>) fails { OperationError } {
+    for exclusion in exclusions {
+        let .Some(table) = tables.get_view(exclusion.table) else { continue }
+        if !exclusion.field.is_empty() && column_index(table, exclusion.field).is_none() {
+            fail OperationError { message: "invalid exclude field ${exclusion.table}.${exclusion.field}" }
+        }
+    }
+}
+
+/// A track ID can come to name another track. No option overrides that.
+priv fn check_track_identity(table: StoredTable, change: RowChange, now: Vec<str>) fails { OperationError } {
+    if change.table != "Track" || now.is_empty() { return }
+    let want = track_identity(table, if change.op == "delete" { change.before } else { change.after })
+    if want.is_empty() { return }
+    let got = track_identity(table, now)
+    let id = integer_cell(change.key[0]) ?? 0
+    if got.is_empty() { fail OperationError { message: "track ID $id has lost its persistent identity; --force cannot resolve it" } }
+    if got != want { fail OperationError { message: "track ID $id now belongs to a different entity; --force cannot override ambiguous identity" } }
+}
+
+/// Decides how to undo one change of a row whose values now are `now`, empty
+/// when it is gone. A later change of it is added to `conflicts`.
+priv fn restore_row(table: StoredTable, change: RowChange, now: Vec<str>, later: LaterChanges, excluded: Vec<str>,
+        found: UndoConflict, mut conflicts: Vec<UndoConflict>) -> Option<RowRestoration> fails { OperationError } {
+    let conflict = found.clone()
+    let whole = excluded.contains("")
+    let plan = RowRestoration { table: change.table.clone(), key: change.key.clone(), action: "restore" }
+    if change.op == "update" && !now.is_empty() {
+        plan.action = "columns"
+        let touched = Vec<str>.new()
+        for index in changed_columns(table, change.before, change.after, true) {
+            let name = table.columns[index].clone()
+            if whole || excluded.contains(name) { continue }
+            if now[index] != change.after[index] { touched.push(name.clone()) }
+            plan.columns.push(move name)
+        }
+        if touched.is_empty() { return if plan.columns.is_empty() { .None } else { .Some(move plan) } }
+        if !excluded.is_empty() { conflict.columns = move touched }
+        conflicts.push(move conflict)
+        if later == .Refuse { fail undo_conflict(" in ${change.table} (data); inspect history before using --force") }
+        return if later == .Keep { .None } else { .Some(move plan) }
+    }
+    if change.op == "insert" { plan.action = "delete" }
+    let expected = if change.op == "insert" { now == change.after } else if change.op == "delete" { now.is_empty() } else { false }
+    if !expected {
+        conflicts.push(move conflict)
+        let kind = if now.is_empty() { "not found" } else if change.op == "delete" { "conflict" } else { "data" }
+        if later == .Refuse { fail undo_conflict(" in ${change.table} ($kind); inspect history before using --force") }
+        if later == .Keep || (change.op == "insert" && now.is_empty()) { return .None }
+    }
+    if whole { .None } else { .Some(move plan) }
+}
+
+/// Decides how to undo a metadata change of a track. History says which change
+/// set each column's value now, so a value a later change set stays apart from
+/// the ones this record still owns.
+priv fn restore_track(table: StoredTable, change: RowChange, owned: ColumnOwnership, later: LaterChanges, excluded: Vec<str>,
+        found: UndoConflict, mut conflicts: Vec<UndoConflict>) -> Option<RowRestoration> fails { OperationError } {
+    if excluded.contains("") { return .None }
+    let plan = RowRestoration { table: change.table.clone(), key: change.key.clone(), action: "columns" }
+    let conflict = found.clone()
+    for index in changed_columns(table, change.before, change.after, true) {
+        let name = table.columns[index].clone()
+        if excluded.contains(name) { continue }
+        if !owned.others.contains(name) {
+            plan.columns.push(move name)
+            continue
+        }
+        // Bookkeeping follows whichever change came last.
+        if bookkeeping_column(change.table, name) { continue }
+        let owner = owned.others.get_cloned(name) ?? ""
+        conflict.owner = if conflict.columns.is_empty() || conflict.owner == owner { move owner } else { "" }
+        conflict.columns.push(name.clone())
+        if later == .Overwrite { plan.columns.push(move name) }
+    }
+    if !conflict.columns.is_empty() {
+        let names = std.text.join(conflict.columns, " ")
+        conflicts.push(move conflict)
+        if later == .Refuse { fail undo_conflict(" in Track: later changes set [$names]; inspect history before using --force") }
+    }
+    if plan.columns.is_empty() { .None } else { .Some(move plan) }
+}
+
+/// The statements that carry out row restorations in `main`, taking old values
+/// from `original`. Every changed row is rewritten at once, so rows that swap a
+/// unique value never meet halfway.
+priv fn restoration_sql(tables: Map<str, StoredTable>, plan: Vec<RowRestoration>) -> str fails { std.json.Bad } {
+    // One statement restores every row of a table with the same columns.
+    let groups = Map<str, Vec<Vec<str>>>.new()
+    for row in plan {
+        let name = std.json.encode([row.table.clone(), row.action.clone(), std.json.encode(row.columns)].to_vec())
+        let keys = groups.get_cloned(name) ?? []
+        keys.push(row.key.clone())
+        groups.insert(move name, move keys)
+    }
+    let gather = Vec<str>.new()
+    let remove = Vec<str>.new()
+    let write = Vec<str>.new()
+    for name in groups.keys() {
+        let parts = std.json.decode<Vec<str>>(name)?
+        let restored = std.json.decode<Vec<str>>(parts[2])?
+        let .Some(table) = tables.get_cloned(parts[0]) else { continue }
+        let keys = groups.get_cloned(name) ?? []
+        let quoted = fingerprint_identifier(table.name)
+        remove.push("DELETE FROM main.$quoted AS t WHERE ${rows_selected("t", table, keys)};")
+        if parts[1] == "delete" { continue }
+        let values = Vec<str>.new()
+        for column in table.columns {
+            let field = fingerprint_identifier(column)
+            values.push(if parts[1] == "restore" || restored.contains(column) { "b.$field AS $field" } else { "t.$field AS $field" })
+        }
+        let source = if parts[1] == "restore" { "original.$quoted b" }
+            else { "original.$quoted b JOIN main.$quoted t ON ${database_undo_key(quoted_names(table.keys), "t", "b")}" }
+        let scratch = "restored_${gather.len()}"
+        let columns = std.text.join(quoted_names(table.columns), ",")
+        gather.push("CREATE TEMP TABLE $scratch AS SELECT ${std.text.join(values, ",")} FROM $source WHERE ${rows_selected("b", table, keys)};")
+        write.push("INSERT INTO main.$quoted($columns) SELECT $columns FROM temp.$scratch;")
+    }
+    "${std.text.join(gather, "\n")}
+     ${std.text.join(remove, "\n")}
+     ${std.text.join(write, "\n")}"
+}
+
+/// Stops the transaction when a row refers to one that is gone.
+priv const REFERENCE_CHECK: str = "CREATE TEMP TABLE undo_reference_check(ok INTEGER NOT NULL CONSTRAINT undo_would_break_reference CHECK(ok=1));
+    INSERT INTO undo_reference_check SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check);"
+
+/// Runs one undo transaction and names what stopped it.
+priv fn run_restoration(sqlite: str, database: str, script: str) needs { std.sys.Process } fails { OperationError, std.sys.IoError } {
+    try { let _ = database_undo_sql(sqlite, database, script, true)? } catch {
+        OperationError { message } => {
+            if message.contains("undo_would_break_reference") { fail OperationError { message: "undo would break a reference to a row it removes" } }
+            if message.contains("library_changed") { fail OperationError { message: "undo_plan_stale: the library changed while this undo was prepared; review it again" } }
+            if message.contains("constraint failed") { fail undo_conflict(": a later change holds a value this undo restores ($message); inspect history before using --force") }
+            fail OperationError { message: message.clone() }
+        },
+        error => fail error,
+    }
+}
+
+/// Carries out row restorations in the database copy at `image`, taking old
+/// values from the one at `original`.
+priv fn restore_rows(sqlite: str, image: str, original: str, tables: Map<str, StoredTable>, plan: Vec<RowRestoration>)
+    needs { std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if plan.is_empty() { return }
+    run_restoration(sqlite, image, "${database_undo_attach(original, "original")}
+        PRAGMA foreign_keys=OFF;
+        BEGIN IMMEDIATE;
+        ${restoration_sql(tables, plan)?}
+        $REFERENCE_CHECK
+        COMMIT;")?
+}
+
+/// A database as the library has it and as an undo leaves it.
+priv struct DatabaseImages { current: str, restored: str }
+
+/// Turns the library's database at `path` from the state in `images.current` into the
+/// one in `images.restored` in one transaction. The changed tables must still hold what
+/// `current` does.
+priv fn replace_rows(sqlite: str, path: str, images: DatabaseImages, changes: DatabaseDiff)
+    needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let plan = Vec<RowRestoration>.new()
+    let checks = Vec<str>.new()
+    let results = Vec<str>.new()
+    let seen = Set<str>.new()
+    for change in changes.rows {
+        plan.push(RowRestoration { table: change.table.clone(), key: change.key.clone(), action: if change.op == "delete" { "delete" } else { "restore" } })
+        if !seen.insert(change.table.clone()) { continue }
+        let .Some(table) = changes.tables.get_cloned(change.table) else { continue }
+        checks.push(database_undo_check_rows(fingerprint_identifier(table.name), quoted_names(table.columns), "recorded"))
+        results.push(database_undo_check_rows(fingerprint_identifier(table.name), quoted_names(table.columns), "original"))
+    }
+    if plan.is_empty() { return }
+    // SQLite refuses any link in the path, and the library may lie below one.
+    let folder = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound {} => fail std.sys.io(.NotFound, path) }
+    let target = std.path.join(std.sys.Fs.resolve(folder)?, discovery_name(path))
+    run_restoration(sqlite, target, "${database_undo_attach(images.restored, "original")}
+        ${database_undo_attach(images.current, "recorded")}
+        PRAGMA foreign_keys=OFF;
+        BEGIN IMMEDIATE;
+        CREATE TEMP TABLE undo_check(ok INTEGER NOT NULL CONSTRAINT library_changed CHECK(ok=1));
+        ${database_undo_check_schema("recorded")}
+        ${std.text.join(checks, "\n")}
+        ${restoration_sql(changes.tables, plan)?}
+        ${std.text.join(results, "\n")}
+        $REFERENCE_CHECK
+        COMMIT;")?
+}

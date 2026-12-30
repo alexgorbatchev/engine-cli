@@ -1,0 +1,162 @@
+namespace engine_cli
+
+/// Names a summary keeps of each kind.
+priv const SUMMARY_NAMES: u64 = 20
+
+priv struct SummaryValue { cell: str, binary: bool, uniform: bool }
+
+/// The tracks, playlists and fields a set of row changes touches.
+priv struct ChangeTally {
+    tracks: Set<i64> = Set<i64>.new()
+    playlists: Set<i64> = Set<i64>.new()
+    smartlists: Map<str, str> = Map<str, str>.new()
+    added_tracks: u64 = 0
+    removed_tracks: u64 = 0
+    added_playlists: u64 = 0
+    removed_playlists: u64 = 0
+    memberships: u64 = 0
+    fields: Map<str, SummaryValue> = Map<str, SummaryValue>.new()
+    imported: str = ""
+    stores: Vec<str> = []
+}
+
+priv fn tally_change(mut tally: ChangeTally, changes: DatabaseDiff, change: RowChange) {
+    let .Some(table) = changes.tables.get_cloned(change.table) else { return }
+    let id = if change.key.len() == 1 { integer_cell(change.key[0]) ?? 0 } else { 0 }
+    let changed = if change.op == "update" { changed_columns(table, change.before, change.after) } else { [] }
+    // An update of nothing but bookkeeping is no change to people.
+    if change.op == "update" && changed.is_empty() { return }
+    match change.table {
+        "Track" => {
+            tally.tracks.insert(id)
+            if change.op == "insert" { tally.added_tracks += 1 }
+            if change.op == "delete" { tally.removed_tracks += 1 }
+            tally_fields(mut tally, table, change, changed, false)
+        },
+        "PerformanceData" => {
+            tally.tracks.insert(id)
+            tally_fields(mut tally, table, change, changed, true)
+        },
+        "PlaylistEntity" => {
+            tally.tracks.insert(integer_cell(change_cell(changes, change, "trackId")) ?? 0)
+            tally.playlists.insert(integer_cell(change_cell(changes, change, "listId")) ?? 0)
+            if change.op != "update" { tally.memberships += 1 }
+        },
+        "Playlist" => {
+            tally.playlists.insert(id)
+            tally_playlist(mut tally, change.op)
+            tally_fields(mut tally, table, change, changed, false)
+        },
+        "Smartlist" => {
+            tally.smartlists.insert(text_cell(change.key[0]), text_cell(change_cell(changes, change, "title")))
+            tally_playlist(mut tally, change.op)
+        },
+        _ => {},
+    }
+}
+
+priv fn tally_playlist(mut tally: ChangeTally, op: str) {
+    if op == "insert" { tally.added_playlists += 1 }
+    if op == "delete" { tally.removed_playlists += 1 }
+}
+
+priv fn tally_fields(mut tally: ChangeTally, table: StoredTable, change: RowChange, changed: Vec<u64>, binary: bool) {
+    for index in changed {
+        let to = change.after[index]
+        let hidden = binary || binary_cell(to) || binary_cell(change.before[index])
+        let name = table.columns[index].clone()
+        let earlier = tally.fields.get_cloned(name)
+        let field = if earlier is .Some(known) {
+            SummaryValue { cell: known.cell.clone(), binary: known.binary || hidden, uniform: known.uniform && known.cell == to }
+        } else { SummaryValue { cell: to.clone(), binary: hidden, uniform: true } }
+        tally.fields.insert(move name, move field)
+    }
+}
+
+/// The JSON a history entry keeps. `images` hold the collection after and
+/// before the operation, to name what it changed.
+priv fn tally_summary(tally: ChangeTally, sqlite: str, images: Vec<str>, files: u64, moves: u64) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let tracks = known_ids(tally.tracks)
+    let playlists = known_ids(tally.playlists)
+    let parts = ["\"tracks\":${tracks.len()}", "\"playlists\":${playlists.len() + tally.smartlists.len()}"].to_vec()
+    push_count(mut parts, "added_tracks", tally.added_tracks)
+    push_count(mut parts, "removed_tracks", tally.removed_tracks)
+    push_count(mut parts, "added_playlists", tally.added_playlists)
+    push_count(mut parts, "removed_playlists", tally.removed_playlists)
+    push_count(mut parts, "memberships", tally.memberships)
+    if !tracks.is_empty() { parts.push("\"track_ids\":${std.json.encode(tracks)}") }
+    let track_names = first_names(tracks, row_titles(sqlite, "Track", tracks, images)?)
+    push_texts(mut parts, "track_names", track_names)
+    let playlist_names = first_names(playlists, row_titles(sqlite, "Playlist", playlists, images)?)
+    let smartlists = Vec<str>.new()
+    for uuid in tally.smartlists.keys() {
+        let title = tally.smartlists.get_cloned(uuid) ?? ""
+        if !title.is_empty() { smartlists.push(move title) }
+    }
+    smartlists.sort()
+    for title in smartlists { if playlist_names.len() < SUMMARY_NAMES { playlist_names.push(title.clone()) } }
+    push_texts(mut parts, "playlist_names", playlist_names)
+    if !tally.imported.is_empty() { parts.push("\"imported_playlist\":${api_string(tally.imported)}") }
+    let fields = Vec<str>.new()
+    for name in tally.fields.keys() { if tally.fields.get_cloned(name) is .Some(field) { fields.push(summary_field(name, field)) } }
+    if !fields.is_empty() { parts.push("\"fields\":[${std.text.join(fields, ",")}]") }
+    push_texts(mut parts, "stores", tally.stores)
+    push_count(mut parts, "files", files)
+    push_count(mut parts, "moves", moves)
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The summary of an operation that changed nothing but files.
+priv fn files_summary(files: u64) -> str {
+    let parts = ["\"tracks\":0", "\"playlists\":0"].to_vec()
+    push_count(mut parts, "files", files)
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// A field every changed row now holds the same value of names it. A uniform
+/// field without a value was cleared.
+priv fn summary_field(name: str, field: SummaryValue) -> str {
+    let label = "{\"field\":${std.json.encode(name)}"
+    if field.binary || !field.uniform { return "$label}" }
+    if field.cell == "n" { "$label,\"uniform\":true}" } else { "$label,\"value\":${cell_json(field.cell)},\"uniform\":true}" }
+}
+
+priv fn push_count(mut parts: Vec<str>, name: str, count: u64) { if count != 0 { parts.push("\"$name\":$count") } }
+
+priv fn push_texts(mut parts: Vec<str>, name: str, texts: Vec<str>) {
+    let values = Vec<str>.new()
+    for text in texts { values.push(api_string(text)) }
+    if !values.is_empty() { parts.push("\"$name\":[${std.text.join(values, ",")}]") }
+}
+
+priv fn known_ids(ids: Set<i64>) -> Vec<i64> {
+    let known = Vec<i64>.new()
+    for id in ids.items_view() { if id != 0 { known.push(id) } }
+    known.sort()
+    move known
+}
+
+priv fn first_names(ids: Vec<i64>, titles: Map<i64, str>) -> Vec<str> {
+    let names = Vec<str>.new()
+    for id in ids {
+        let name = trim_tag_name(titles.get_cloned(id) ?? "")
+        if !name.is_empty() && names.len() < SUMMARY_NAMES { names.push(move name) }
+    }
+    move names
+}
+
+/// The root an import created. Its children and changed siblings are not it.
+priv fn imported_playlist(changes: DatabaseDiff) -> str {
+    let added = Set<i64>.new()
+    for change in changes.rows { if change.table == "Playlist" && change.op == "insert" { added.insert(integer_cell(change.key[0]) ?? 0) } }
+    let name = ""
+    for change in changes.rows {
+        if change.table != "Playlist" || change.op != "insert" { continue }
+        if added.contains(integer_cell(change_cell(changes, change, "parentListId")) ?? 0) { continue }
+        if !name.is_empty() { return "" }
+        name = text_cell(change_cell(changes, change, "title"))
+        if name.is_empty() { return "" }
+    }
+    move name
+}

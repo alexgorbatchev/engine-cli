@@ -1683,28 +1683,29 @@ test "staging removal and undo preserve file-only receipts and reject changed co
         assert remove_staging(root, [id.clone(), id.clone()].to_vec())? == "{\"removed\":[\"$id\"]}"
         assert !std.sys.Fs.exists(item)?
         let .Some(history) = storage(root, "history", false)? else { assert false; return }
-        let .Some(removal) = staging_operations(history)?.get_cloned(0) else { assert false; return }
-        assert staging_history_listing(root, false)?.contains("command: staging.rm state: complete")
-        assert undo_staging(root, "", true, false, false)?.contains(removal.id)
+        let .Some(removal) = history_entries(history)?.get_cloned(0) else { assert false; return }
+        assert history_listing(root, false)?.contains("command: staging.rm state: complete")
+        assert removal.summary == "{\"tracks\":0,\"playlists\":0,\"files\":1}"
+        let review = review_undo(root, UndoRequest {})?
+        assert review.records[0].id == removal.id && review.scope == "files"
         assert !std.sys.Fs.exists(item)?
         assert storage(root, "backups", false)?.is_none()
 
         std.sys.Fs.create_dir_mode(item, 0o700)?
         std.sys.write_text(manifest, "later file")?
-        assert try { let _ = undo_staging(root, removal.id, false, false, false)?; false } catch {
-            OperationError { message } => message.contains("undo conflict"),
+        assert try { let _ = apply_undo(root, UndoRequest { ids: [removal.id.clone()].to_vec() }, WriteOrigin { operation: "library.undo" }, false)?; false } catch {
+            OperationError { message } => message.starts_with("undo_conflict"),
             error => fail error,
         }
         assert std.sys.Fs.read_text(manifest)? == "later file"
-        assert undo_staging(root, removal.id, false, true, false)?.contains("dry_run: false")
+        let reversal = apply_undo(root, UndoRequest { ids: [removal.id.clone()].to_vec(), force: true }, WriteOrigin { operation: "library.undo" }, false)?
         assert std.sys.Fs.read_text(manifest)? == original
-        let .Some(backups) = storage(root, "backups", false)? else { assert false; return }
-        assert std.sys.Fs.list(backups)?.len() == 1
-        let .Some(reversal) = staging_operations(history)?.get_cloned(0) else { assert false; return }
-        assert reversal.undo_of == removal.id
-        assert undo_staging(root, reversal.id, false, false, false, true)?.contains("dry_run: false")
+        assert reversal.undo_of == removal.id && reversal.scope == "files"
+        assert reversal.after is .Some(state) && state.databases.len() == 0
+        let _ = apply_undo(root, UndoRequest { ids: [reversal.id.clone()].to_vec() }, WriteOrigin { operation: "library.undo" }, false)?
         assert std.sys.Fs.read_text(manifest)? == "later file"
-        assert std.sys.Fs.list(backups)?.len() == 1
+        // Files have their saved copies. Only collection undos make a backup.
+        assert storage(root, "backups", false)?.is_none()
         assert !std.sys.Fs.exists(temp.join("Database2")?)?
     }
 }
@@ -2045,7 +2046,7 @@ test "staging database capture keeps committed WAL and only enrolled database im
 
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer std.sys.Signals.close(move signals)?
-        let before = capture_staging_databases(library, id, false, signals)?
+        let before = capture_databases(library, id, "before", signals)?
         let entries = before.keys()
         entries.sort()
         assert std.text.join(entries, ",") == ".engine-cli/colors.db,.engine-cli/imports.db,.engine-cli/tags.db,Database2/m.db,aux.db"
@@ -2057,7 +2058,7 @@ test "staging database capture keeps committed WAL and only enrolled database im
         assert engine_library.query_json(db, "SELECT name FROM fixture;")?.trim() == "[{\"name\":\"committed\"}]"
         let bytes = std.sys.Fs.read(backup)?
 
-        assert try { let _ = capture_staging_databases(library, id, false, signals)?; false } catch {
+        assert try { let _ = capture_databases(library, id, "before", signals)?; false } catch {
             std.sys.IoError { kind: .Exists, .. } => true,
             error => fail error,
         }
@@ -2068,14 +2069,14 @@ test "staging database capture keeps committed WAL and only enrolled database im
 
         let bad_path = std.path.join(library, "malformed.db")
         std.sys.write_text(bad_path, "invalid sqlite content")?
-        assert try { let _ = capture_staging_databases(library, id, true, signals)?; false } catch {
+        assert try { let _ = capture_databases(library, id, "after", signals)?; false } catch {
             engine_library.Error.Sqlite { .. } => true,
             error => fail error,
         }
         assert !std.sys.Fs.exists(std.path.join(history, "$id/after"))?
         std.sys.Fs.remove(bad_path)?
 
-        let after = capture_staging_databases(library, id, true, signals)?
+        let after = capture_databases(library, id, "after", signals)?
         let .Some(updated) = after.get_cloned("Database2/m.db") else { assert false; return }
         assert updated.snapshot == ".engine-cli/history/$id/after/$name.db"
         assert updated.hash != image.hash
@@ -2109,8 +2110,8 @@ test "staging database undo reverses native Engine import and keeps later collec
         let source = staged_file_path(root, staged, true)?
         let bytes = "fixture installation bytes"
         std.sys.write_text(source, bytes)?
-        let entry = begin_staging_import_history(root, history, staging_operations(history)?,
-            [staged.clone(), media.clone()].to_vec(), true, signals)?
+        let entry = begin_staging_import_history(root, history, history_entries(history)?,
+            WriteOrigin { operation: "staging.import" }, [staged.clone(), media.clone()].to_vec(), true, signals)?
         let id = entry.id.clone()
         install_staging_import_media(root, history, entry, staged, media, signals)?
         let import = StagedImportTrack { source: source.clone(), path: media.clone(), filename: "fixture.wav",
@@ -2119,32 +2120,31 @@ test "staging database undo reverses native Engine import and keeps later collec
         std.sys.Fs.remove(source)?
         finish_staging_import_history(root, history, mut entry, signals)?
         let .Some(imported) = staged_import_existing_row(db, media)? else { assert false; return }
-        let before_states = std.json.decode<Map<str, StagingDatabaseImage>>(entry.before.databases)?
+        let before_states = entry.before.databases
         let .Some(after_snapshot) = entry.after else { assert false; return }
-        let after_states = std.json.decode<Map<str, StagingDatabaseImage>>(after_snapshot.databases)?
+        let after_states = after_snapshot.databases
         let .Some(before_state) = before_states.get_cloned("Database2/m.db") else { assert false; return }
         let .Some(after_state) = after_states.get_cloned("Database2/m.db") else { assert false; return }
-        let before = verified_staging_database_image(root, id, false, before_state, sqlite, signals)?
-        let after = verified_staging_database_image(root, id, true, after_state, sqlite, signals)?
-        assert try { let _ = verified_staging_database_image(root, id, false, after_state, sqlite, signals)?; false }
+        let _ = verified_database_image(root, id, false, before_state, sqlite, signals)?
+        let after = verified_database_image(root, id, true, after_state, sqlite, signals)?
+        assert try { let _ = verified_database_image(root, id, false, after_state, sqlite, signals)?; false }
             catch { OperationError { message } => message.contains("Invalid saved database reference"), error => fail error }
 
         let later = engine_library.insert_track(db, "../Audio/later.wav", "later.wav", .Some("Later"))?
         engine_library.transaction(db, "UPDATE Track SET artist='Later artist' WHERE id=$keeper;")?
-        let images = prepare_staging_database_undo(StagingDatabaseUndoInput { current: live, before, after: after.clone(),
-            work: std.path.join(root, "undo") }, sqlite, false, signals)?
-        let restored = engine_library.open_database(images.restored, false, sqlite)?
+        let _ = apply_undo(root, UndoRequest { ids: [id.clone()].to_vec() }, WriteOrigin { operation: "library.undo" }, true)?
+        assert std.sys.Fs.read_text(source)? == bytes && !std.sys.Fs.exists(std.path.join(root, media))?
+        let restored = engine_library.open_database(live, false, sqlite)?
         assert staged_import_existing_row(restored, media)?.is_none()
         assert engine_library.query_json(restored, "SELECT trackId FROM PerformanceData WHERE trackId=${imported.id};")? == "[]"
         assert std.json.encode(engine_library.memberships(restored, playlist)?) == members
         assert engine_library.query_json(restored, "SELECT title,artist FROM Track WHERE id=$keeper;")? ==
             "[{\"title\":\"Keeper\",\"artist\":\"Later artist\"}]"
         assert engine_library.query_json(restored, "SELECT title FROM Track WHERE id=$later;")? == "[{\"title\":\"Later\"}]"
-        assert staged_import_existing_row(db, media)?.is_some()
 
         let altered = engine_library.open_database(after, true, sqlite)?
         engine_library.transaction(altered, "UPDATE Track SET artist='Edited snapshot' WHERE id=$keeper;")?
-        assert try { let _ = verified_staging_database_image(root, id, true, after_state, sqlite, signals)?; false }
+        assert try { let _ = verified_database_image(root, id, true, after_state, sqlite, signals)?; false }
             catch { OperationError { message } => message.contains("Saved database is damaged"), error => fail error }
     }
 }
@@ -2172,13 +2172,13 @@ test "staging import receipts persist both preimages and retain pending evidence
         std.sys.write_text(source, "source fixture bytes")?
         std.sys.write_text(replaced_in, "replacement bytes")?
         std.sys.write_text(replaced_out, "previous bytes")?
-        let previous = staging_file(replaced_out, signals)?
-        let original = staging_file(source, signals)?
-        let operations = staging_operations(history)?
-        let entry = begin_staging_import_history(root, history, operations,
+        let previous = file_state(replaced_out, signals)?
+        let original = file_state(source, signals)?
+        let operations = history_entries(history)?
+        let entry = begin_staging_import_history(root, history, operations, WriteOrigin { operation: "staging.import" },
             [staged.clone(), installed.clone(), staged.clone(), replaced_source.clone(), replaced_destination.clone()].to_vec(),
             true, signals)?
-        let .Some(pending) = staging_operations(history)?.get_cloned(0) else { assert false; return }
+        let .Some(pending) = history_entries(history)?.get_cloned(0) else { assert false; return }
         assert pending.state == "pending" && pending.scope == "collection" && pending.after.is_none()
         assert staging_write_interrupted(pending)
         let .Some(writer_history) = storage(root, "blood-history", false)? else { assert false; return }
@@ -2194,15 +2194,15 @@ test "staging import receipts persist both preimages and retain pending evidence
             false
         } catch { OperationError { message } => message.contains(pending.id), error => fail error }
         assert pending.before.files.get_cloned(staged) == .Some(original.clone())
-        assert pending.before.files.get_cloned(installed) == .Some(StagingFile {})
+        assert pending.before.files.get_cloned(installed) == .Some(SavedFile {})
         assert pending.before.files.get_cloned(replaced_destination) == .Some(previous.clone())
-        assert staging_file(std.path.join(history, "objects/${original.hash}"), signals)?.hash == original.hash
-        let databases = std.json.decode<Map<str, StagingDatabaseImage>>(pending.before.databases)?
+        assert file_state(std.path.join(history, "objects/${original.hash}"), signals)?.hash == original.hash
+        let databases = pending.before.databases
         let .Some(before) = databases.get_cloned("fixture.db") else { assert false; return }
-        let saved_before = verified_staging_database_image(root, entry.id, false, before, sqlite, signals)?
-        assert staging_database_fingerprint(live, sqlite, signals)? == staging_database_fingerprint(saved_before, sqlite, signals)?
+        let saved_before = verified_database_image(root, entry.id, false, before, sqlite, signals)?
+        assert database_fingerprint(live, sqlite, signals)? == database_fingerprint(saved_before, sqlite, signals)?
         assert try {
-            let _ = begin_staging_import_history(root, history, staging_operations(history)?, [installed.clone()].to_vec(), true, signals)?
+            let _ = begin_staging_import_history(root, history, history_entries(history)?, WriteOrigin { operation: "staging.import" }, [installed.clone()].to_vec(), true, signals)?
             false
         } catch { OperationError { message } => message.contains(pending.id), error => fail error }
 
@@ -2210,22 +2210,22 @@ test "staging import receipts persist both preimages and retain pending evidence
         std.sys.Fs.create_dir_mode(destination, 0o700)?
         assert try { finish_staging_import_history(root, history, mut entry, signals)?; false }
             catch { OperationError { message } => message.contains("non-regular file"), error => fail error }
-        let .Some(interrupted) = staging_operations(history)?.get_cloned(0) else { assert false; return }
+        let .Some(interrupted) = history_entries(history)?.get_cloned(0) else { assert false; return }
         assert std.json.encode(interrupted) == std.json.encode(pending)
         std.sys.Fs.remove(destination)?
         std.sys.write_text(source, "changed bytes")?
         assert try { install_staging_import_media(root, history, entry, staged, installed, signals)?; false }
             catch { OperationError { message } => message.contains("changed after"), error => fail error }
-        assert staging_file(destination, signals)?.hash.is_empty()
+        assert file_state(destination, signals)?.hash.is_empty()
         std.sys.write_text(source, "source fixture bytes")?
         install_staging_import_media(root, history, entry, staged, installed, signals)?
         install_staging_import_media(root, history, entry, replaced_source, replaced_destination, signals)?
-        let replaced = staging_file(replaced_out, signals)?
+        let replaced = file_state(replaced_out, signals)?
         assert replaced.mode == previous.mode && replaced.hash != previous.hash
-        assert replaced.hash == staging_file(replaced_in, signals)?.hash
+        assert replaced.hash == file_state(replaced_in, signals)?.hash
         std.sys.Fs.remove(source)?
         finish_staging_import_history(root, history, mut entry, signals)?
-        let .Some(complete) = staging_operations(history)?.get_cloned(0) else { assert false; return }
+        let .Some(complete) = history_entries(history)?.get_cloned(0) else { assert false; return }
         assert complete.id == pending.id && complete.state == "complete"
         assert !staging_write_interrupted(complete) && stat_if_present(fence)?.is_none()
         // Simulate a crash after the receipt became durable but before marker removal.
@@ -2235,18 +2235,18 @@ test "staging import receipts persist both preimages and retain pending evidence
         assert stat_if_present(fence)?.is_none()
         assert complete.before.databases == pending.before.databases
         assert complete.before.files.get_cloned(staged) == .Some(original.clone())
-        assert complete.before.files.get_cloned(installed) == .Some(StagingFile {})
+        assert complete.before.files.get_cloned(installed) == .Some(SavedFile {})
         assert complete.before.files.get_cloned(replaced_destination) == .Some(previous.clone())
         assert complete.before.files.get_cloned(replaced_source).is_none()
         let .Some(after) = complete.after else { assert false; return }
         assert after.files.get_cloned(replaced_source).is_none()
-        assert after.files.get_cloned(staged) == .Some(StagingFile {})
-        let actual = staging_file(destination, signals)?
+        assert after.files.get_cloned(staged) == .Some(SavedFile {})
+        let actual = file_state(destination, signals)?
         assert actual.hash == original.hash && actual.mode == 0o600 && after.files.get_cloned(installed) == .Some(actual)
-        let databases = std.json.decode<Map<str, StagingDatabaseImage>>(after.databases)?
+        let databases = after.databases
         let .Some(image) = databases.get_cloned("fixture.db") else { assert false; return }
-        let saved_after = verified_staging_database_image(root, entry.id, true, image, sqlite, signals)?
-        assert staging_database_fingerprint(live, sqlite, signals)? == staging_database_fingerprint(saved_after, sqlite, signals)?
-        assert staging_database_fingerprint(saved_before, sqlite, signals)? != image.hash
+        let saved_after = verified_database_image(root, entry.id, true, image, sqlite, signals)?
+        assert database_fingerprint(live, sqlite, signals)? == database_fingerprint(saved_after, sqlite, signals)?
+        assert database_fingerprint(saved_before, sqlite, signals)? != image.hash
     }
 }

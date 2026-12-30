@@ -241,7 +241,7 @@ priv fn save_candidate_selection(library: str, operation: str, record: Candidate
     let publisher = hold_publication_lock(history, signals, false)?
     defer std.sys.IoChild.abort(move publisher)
     require_repair_clear(library)?
-    let operations = staging_operations(history)?
+    let operations = history_entries(history)?
     for entry in operations {
         if staging_write_interrupted(entry) {
             fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before selecting more candidates." }
@@ -257,17 +257,18 @@ priv fn save_candidate_selection(library: str, operation: str, record: Candidate
     let path = std.path.join(root, "$token.json")
     if stat_if_present(path)?.is_some() { fail std.sys.io(.Exists, path) }
     let relative = ".engine-cli/acquisition-selections/$token.json"
-    let entry = new_staging_operation(operations, operation, "")?
-    entry.before.files.insert(relative.clone(), StagingFile {})
+    let entry = new_history_entry(operations, operation, "")?
+    entry.before.files.insert(relative.clone(), SavedFile {})
     let receipt = std.path.join(history, "${entry.id}.json")
     let content = escape_go_json(std.json.encode(record))
     check_publication_signal(signals)?
     write_history_file(receipt, "${std.json.encode(entry)}\n")?
     write_history_file(path, content)?
-    let after = StagingSnapshot {}
-    after.files.insert(relative.clone(), StagingFile {
+    let after = HistorySnapshot {}
+    after.files.insert(relative.clone(), SavedFile {
         hash: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)[..])), mode: 0o600,
     })
+    entry.summary = files_summary(changed_files(entry.before, after).len())
     entry.after = .Some(move after)
     entry.state = "complete"
     write_edit_status(receipt, "${std.json.encode(entry)}\n")?

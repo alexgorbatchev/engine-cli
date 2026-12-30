@@ -38,7 +38,7 @@ priv fn copy_mix_audio(source: str, destination: str, signals: std.sys.SignalWat
 }
 
 priv fn stage_mix_track(library: str, parent: str, track: MixInspectionTrack, options: TrackLookupOptions,
-        work: str, receipt: str, mut entry: StagingOperation, signals: std.sys.SignalWatcher) -> StagedMedia
+        work: str, receipt: str, mut entry: HistoryEntry, signals: std.sys.SignalWatcher) -> StagedMedia
     needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, OperationError } {
     check_publication_signal(signals)?
@@ -56,7 +56,7 @@ priv fn stage_mix_track(library: str, parent: str, track: MixInspectionTrack, op
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
         request: acquisition_request_json("track", query, std.json.encode(options)),
     }
-    entry.before.files.insert(manifest, StagingFile {})
+    entry.before.files.insert(manifest, SavedFile {})
     write_edit_status(receipt, "${std.json.encode(entry)}\n")?
     std.sys.Fs.create_dir_mode(path, 0o700)?
     write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
@@ -74,8 +74,8 @@ priv fn stage_mix_track(library: str, parent: str, track: MixInspectionTrack, op
         let source = std.path.join(work, relative)
         let audio = std.path.join(path, name)
         let artwork = std.path.join(path, "artwork-1/cover.png")
-        entry.before.files.insert("$base/$name", StagingFile {})
-        entry.before.files.insert("$base/artwork-1/cover.png", StagingFile {})
+        entry.before.files.insert("$base/$name", SavedFile {})
+        entry.before.files.insert("$base/artwork-1/cover.png", SavedFile {})
         write_edit_status(receipt, "${std.json.encode(entry)}\n")?
         copy_mix_audio(source, audio, signals)?
         item.status = "ready"
@@ -104,7 +104,7 @@ priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
     let publisher = hold_publication_lock(history, signals, false)?
     defer std.sys.IoChild.abort(move publisher)
     require_repair_clear(library)?
-    let operations = staging_operations(history)?
+    let operations = history_entries(history)?
     for entry in operations {
         if staging_write_interrupted(entry) {
             fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before fetching more mixes." }
@@ -116,7 +116,7 @@ priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
     }
     let stage_lock = hold_publication_lock(staging, signals, false)?
     defer std.sys.IoChild.abort(move stage_lock)
-    let entry = new_staging_operation(operations, "mix.fetch", "")?
+    let entry = new_history_entry(operations, "mix.fetch", "")?
     let id = std.text.replace(edit_id()?, "-", "")
     let item = StagedMedia { id: move id, kind: "mix", title: query.clone(), query: query.clone(),
         status: "pending", created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
@@ -129,7 +129,7 @@ priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
 }
 
 priv fn attempt_staged_mix(library: str, history: str, move item: StagedMedia, request: MixFetchRequest,
-        mut entry: StagingOperation, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
+        mut entry: HistoryEntry, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
         retry: bool = false) -> (MixFetchReport, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
@@ -183,7 +183,7 @@ priv fn attempt_staged_mix(library: str, history: str, move item: StagedMedia, r
             OperationError { message } => move message,
             error => fail error,
         }
-        for file in files { entry.before.files.insert(file.clone(), StagingFile {}) }
+        for file in files { entry.before.files.insert(file.clone(), SavedFile {}) }
         write_edit_status(receipt, "${std.json.encode(entry)}\n")?
         let any_ready = false
         let child_options = TrackLookupOptions {

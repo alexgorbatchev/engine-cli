@@ -1,16 +1,10 @@
 namespace engine_cli
 
-@derive(std.Json)
-priv struct StagingDatabaseImage {
-    snapshot: str
-    hash: str
-}
-
-priv fn verified_staging_database_image(library: str, id: str, after: bool, image: StagingDatabaseImage, sqlite: str,
+priv fn verified_database_image(library: str, id: str, after: bool, image: SavedDatabase, sqlite: str,
         signals: std.sys.SignalWatcher) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
-    let phase = if after { "after" } else { "before" }
+    let phase = if !after { "before" } else if image.snapshot.starts_with(".engine-cli/history/$id/recovered/") { "recovered" } else { "after" }
     let prefix = ".engine-cli/history/$id/$phase/"
     if !valid_staged_id(id) || !valid_staging_hex(image.hash, 64) || !image.snapshot.starts_with(prefix) {
         fail OperationError { message: "Invalid saved database reference for operation $id." }
@@ -31,14 +25,14 @@ priv fn verified_staging_database_image(library: str, id: str, after: bool, imag
     let .Some(info) = stat_if_present(path)? else {
         fail OperationError { message: "Saved database is missing for operation $id." }
     }
-    if info.kind != .File || staging_database_fingerprint(path, sqlite, signals)? != image.hash ||
+    if info.kind != .File || database_fingerprint(path, sqlite, signals)? != image.hash ||
             stat_if_present(path)? != .Some(info) {
         fail OperationError { message: "Saved database is damaged for operation $id." }
     }
     move path
 }
 
-priv fn staging_database_paths(library: str) -> Vec<str>
+priv fn library_databases(library: str) -> Vec<str>
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let paths = Vec<str>.new()
     for section in ["", "Database2"] {
@@ -70,40 +64,45 @@ priv fn staging_database_paths(library: str) -> Vec<str>
     move paths
 }
 
-// The caller holds the publisher and collection writer locks through capture and publication.
-priv fn capture_staging_databases(library: str, id: str, after: bool, signals: std.sys.SignalWatcher)
-    -> std.Map<str, StagingDatabaseImage>
+/// Copies every database of the library into the entry's own directory: `before`
+/// a write, `after` it, or `recovered` once it was interrupted. The caller holds
+/// the history lock. Only the first can still be refused because Engine DJ runs. A copy equal to its database in `known` takes
+/// the hash recorded there.
+priv fn capture_databases(library: str, id: str, phase: str, signals: std.sys.SignalWatcher,
+        known: std.Map<str, SavedDatabase> = std.Map<str, SavedDatabase>.new())
+    -> std.Map<str, SavedDatabase>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     if !valid_staged_id(id) { fail OperationError { message: "Invalid staging history ID." } }
     check_publication_signal(signals)?
-    require_desktop_closed(DesktopProbe.status())?
-    let paths = staging_database_paths(library)?
+    if phase == "before" { require_desktop_closed(DesktopProbe.status())? }
+    let paths = library_databases(library)?
     let .Some(history) = storage(library, "history", false)? else {
         fail OperationError { message: "Cannot open the library history directory." }
     }
     let operation = std.path.join(history, id)
     let _ = real_directory(operation, true)?
-    let phase = if after { "after" } else { "before" }
     let directory = std.path.join(operation, phase)
     std.sys.Fs.create_dir_mode(directory, 0o700)?
     let sqlite = sqlite_program()
-    let images = std.Map<str, StagingDatabaseImage>.new()
+    let images = std.Map<str, SavedDatabase>.new()
     try {
         for relative in paths {
             check_publication_signal(signals)?
-            require_desktop_closed(DesktopProbe.status())?
+            if phase == "before" { require_desktop_closed(DesktopProbe.status())? }
             let path = std.path.join(library, relative)
             let name = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path)[..]))
             let snapshot = ".engine-cli/history/$id/$phase/$name.db"
             let backup = std.path.join(library, snapshot)
             let database = engine_library.open_database(path, false, sqlite)?
             engine_library.snapshot(database, backup)?
-            let hash = staging_database_fingerprint(backup, sqlite, signals)?
-            images.insert(relative.clone(), StagingDatabaseImage { snapshot: move snapshot, hash: move hash })
+            let earlier = known.get_cloned(relative) ?? SavedDatabase {}
+            let hash = if !earlier.snapshot.is_empty() && same_bytes(std.path.join(library, earlier.snapshot), backup)? { earlier.hash.clone() }
+                else { database_fingerprint(backup, sqlite, signals)? }
+            images.insert(relative.clone(), SavedDatabase { snapshot: move snapshot, hash: move hash })
         }
         check_publication_signal(signals)?
-        require_desktop_closed(DesktopProbe.status())?
+        if phase == "before" { require_desktop_closed(DesktopProbe.status())? }
         sync_directory(directory)?
         sync_directory(operation)?
         sync_directory(history)?
@@ -115,4 +114,27 @@ priv fn capture_staging_databases(library: str, id: str, after: bool, signals: s
         },
     }
     move images
+}
+
+/// Whether two regular files hold the same bytes. A missing one does not.
+priv fn same_bytes(left: str, right: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(first) = stat_if_present(left)? else { return false }
+    let .Some(second) = stat_if_present(right)? else { return false }
+    if first.kind != .File || second.kind != .File || first.len != second.len { return false }
+    let a = std.sys.Fs.open(left, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move a)
+    let b = std.sys.Fs.open(right, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move b)
+    let one = std.bytes.Bytes.new()
+    let two = std.bytes.Bytes.new()
+    loop {
+        one.clear()
+        two.clear()
+        let read = std.sys.Fs.read_some_max(a, mut one, 262_144)?
+        while two.len() < read {
+            if std.sys.Fs.read_some_max(b, mut two, read - two.len())? == 0 { return false }
+        }
+        if one.view_of() != two.view_of() { return false }
+        if read == 0 { return true }
+    }
 }

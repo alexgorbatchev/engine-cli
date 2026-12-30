@@ -91,6 +91,25 @@ priv fn read_operation(library: str, bound: BoundOperation) -> str
     read_with_history(library, request, true)?
 }
 
+/// The library a history request names, or the one the job runs in.
+priv fn named_library(library: str, bound: BoundOperation) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let named = text_parameter(bound, "library")
+    if named.is_empty() { return library.clone() }
+    if stat_if_present(named)?.is_none() {
+        if bound.effect != "read" { fail std.sys.io(.NotFound, named) }
+        fail OperationError { message: "library_unavailable: $named does not exist" }
+    }
+    move named
+}
+
+priv fn undo_request(bound: BoundOperation) -> UndoRequest {
+    let ids = text_parameters(bound, "ids")
+    let id = text_parameter(bound, "id")
+    if ids.is_empty() && !id.is_empty() { ids.push(move id) }
+    UndoRequest { ids: move ids, exclude: text_parameters(bound, "exclude"), keep_later: flag_parameter(bound, "keep_later"),
+        force: flag_parameter(bound, "force"), plan_token: text_parameter(bound, "plan_token") }
+}
+
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
@@ -98,6 +117,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let token = text_parameter(bound, "plan_token")
     let dry = bound.preview
+    let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
     match bound.name {
         "system.check" => return system_check(true),
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
@@ -114,20 +134,21 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "staging.import" => {
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer std.sys.Signals.close(move signals)?
-            let (report, history) = stage_import(library, text_parameters(bound, "ids"), text_parameter(bound, "to_playlist"), no_backup, signals)?
+            let (report, history) = stage_import(library, text_parameters(bound, "ids"), text_parameter(bound, "to_playlist"), no_backup, signals, origin)?
             return extended_object(escape_go_json(std.json.encode(report)), "\"undo_id\":\"$history\"")
         },
+        "library.history" => return history_listing(named_library(library, bound)?, true)?,
+        "library.undo.status" => return undo_status(named_library(library, bound)?, token)?,
         "library.undo" => {
-            let id = text_parameter(bound, "id")
-            // Staged files keep their own history, whose IDs have no dashes.
-            let _ = if valid_staged_id(id) { undo_staging(library, id, false, false, true, no_backup)? }
-                else { undo(open_collection(library, false)?, library, id, false, no_backup, true)? }
-            return "{\"id\":\"$id\",\"operation\":\"library.undo\",\"state\":\"complete\",\"undo_of\":\"$id\"}"
+            let target = named_library(library, bound)?
+            let request = undo_request(bound)
+            if dry { return review_json(review_undo(target, request)?) }
+            return entry_json(target, apply_undo(target, request, origin, no_backup)?)
         },
         "staging.list" => return escape_go_json(read_staging(library)?),
         "staging.inspect" => return escape_go_json(read_staged_item_json(library, text_parameter(bound, "id"))?),
         "staging.rm" => {
-            let (removed, history) = remove_staged_items(library, text_parameters(bound, "ids"))?
+            let (removed, history) = remove_staged_items(library, text_parameters(bound, "ids"), origin)?
             return "{\"removed\":${std.json.encode(removed)},\"undo_id\":\"$history\"}"
         },
         "track.color.update" | "track.color.reconcile" => {
@@ -244,7 +265,29 @@ priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
     ApiFailure { code: code.clone(), message: public_message("$path: ${kind.message()}") }
 }
 
+/// Runs one operation. A write that can change the collection runs inside a
+/// history entry, whose ID belongs on the job.
 priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) -> ApiExecution
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
+    let recorded = !bound.preview && records_collection(bound.name)
+    let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
+    let write = if recorded { record_write(library, origin) { attempt_operation(library, config, bound) } }
+        else { RecordedWrite { outcome: attempt_operation(library, config, bound), history_id: "" } }
+    match move write.outcome {
+        .Err(reason) => ApiExecution { result: "", history_id: write.history_id.clone(), failure: .Some(move reason) },
+        .Ok(result) => {
+            if bound.name == "library.undo" && !bound.preview {
+                // The undo is itself an entry, and its result.
+                let history = json_text(json_member(result, "id")) ?? ""
+                return ApiExecution { result: move result, history_id: move history, failure: .None }
+            }
+            let (text, own) = published_result(result)
+            ApiExecution { result: move text, history_id: if recorded { write.history_id.clone() } else { move own }, failure: .None }
+        },
+    }
+}
+
+priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation) -> Result<str, ApiFailure>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery } {
     let answer: Result<str, ApiFailure> = try { .Ok(run_command(library, config.state_path, bound, config.no_backup)?) } catch {
         OperationError { message } => .Err(command_failure(message)),
@@ -257,16 +300,12 @@ priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) ->
         std.json.Bad { .. } => .Err(command_failure("saved library data could not be read")),
         std.Malformed { .. } => .Err(command_failure("saved library data could not be read")),
     }
-    match move answer {
-        .Err(reason) => ApiExecution { result: "", history_id: "", failure: .Some(move reason) },
-        .Ok(result) => {
-            // A job must never publish a result that breaks its JSON.
-            let readable = try { let _ = std.json.decode_value_bytes(std.bytes.of_str(result)[..], 64)?; true } catch { std.json.Bad { .. } => false }
-            if !readable { return ApiExecution { result: "", history_id: "", failure: .Some(command_failure("the operation gave no readable result")) } }
-            let (text, history) = published_result(result)
-            ApiExecution { result: move text, history_id: move history, failure: .None }
-        },
+    if answer is .Ok(result) {
+        // A job must never publish a result that breaks its JSON.
+        let readable = try { let _ = std.json.decode_value_bytes(std.bytes.of_str(result)[..], 64)?; true } catch { std.json.Bad { .. } => false }
+        if !readable { return .Err(command_failure("the operation gave no readable result")) }
     }
+    move answer
 }
 
 /// A write's history ID belongs on the job, not in its result.
