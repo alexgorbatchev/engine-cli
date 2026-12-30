@@ -30,6 +30,7 @@ priv const ROUTE_PLAYLISTS: u32 = 20
 priv const ROUTE_SESSIONS: u32 = 21
 priv const ROUTE_SESSION: u32 = 22
 priv const ROUTE_STAGING: u32 = 23
+priv const ROUTE_OVERVIEWS: u32 = 24
 
 priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
 
@@ -49,6 +50,7 @@ priv fn api_routes() -> Vec<ApiRoute> {
         ApiRoute { method: .Patch, pattern: "/v1/library-preferences", id: ROUTE_PREFERENCES_UPDATE, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks", id: ROUTE_TRACKS, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/revision", id: ROUTE_REVISION, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/tracks/overviews", id: ROUTE_OVERVIEWS, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}", id: ROUTE_TRACK, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/performance", id: ROUTE_PERFORMANCE, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/beatgrid", id: ROUTE_BEATGRID, worker: true },
@@ -139,6 +141,8 @@ priv fn cors_headers(origin: str, origins: Vec<str>, host: str) -> Vec<(str, str
 priv fn finish_response(req: http.Request, move response: http.Response) -> http.Response needs { ApiState } {
     let out = move response
     for (name, value) in cors_headers(req.header("Origin") ?? "", ApiState.config().origins, req.header("Host") ?? "") {
+        // A route that allows caching has said so.
+        if name == "Cache-Control" && out.header(name).is_some() { continue }
         out = http.Response.with_header(move out, name, value)
     }
     move out

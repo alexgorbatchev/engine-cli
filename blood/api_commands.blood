@@ -80,6 +80,8 @@ priv fn read_operation(library: str, bound: BoundOperation) -> str
         "playlist.inspect" => .Api { request: .Details { kind: "playlist", ids: integer_parameters(bound, "ids"), refs: text_parameters(bound, "refs") } },
         "playlist.list" | "playlist.tree" => .Api { request: .Playlists { mixed: bound.name == "playlist.tree" } },
         "track.list" => .Api { request: .TrackList },
+        "track.analysis.status" => .Api { request: .CollectionAnalysis },
+        "playlist.analysis.status" => .Api { request: .PlaylistAnalysis { playlist: integer_parameter(bound, "playlist_id") } },
         "session.list" => .Api { request: .Sessions { query: "", track: 0 } },
         "session.inspect" => .Api { request: .Session { id: integer_parameter(bound, "session") } },
         "track.color.list" => .Colors,

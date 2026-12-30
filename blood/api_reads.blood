@@ -10,6 +10,9 @@ priv enum ApiRead {
     Session { id: i64 },
     Playlists { mixed: bool },
     TrackList,
+    Overviews { ids: Vec<i64> },
+    CollectionAnalysis,
+    PlaylistAnalysis { playlist: i64 },
 }
 
 @derive(std.Json)
@@ -382,6 +385,9 @@ priv fn observe_api_read(library: str, request: ApiRead) -> str
         .Session { id } => read_api_session(library, id)?,
         .Playlists { mixed } => read_playlist_hierarchy(library, mixed)?,
         .TrackList => read_track_list(library)?,
+        .Overviews { ids } => read_track_overviews(library, ids)?,
+        .CollectionAnalysis => read_collection_analysis(library)?,
+        .PlaylistAnalysis { playlist } => read_playlist_analysis(library, playlist)?,
     }
 }
 
@@ -397,17 +403,23 @@ priv fn refusal_status(code: str) -> u16 {
 
 priv fn api_read_response(library: str, move request: ApiRead, fallback: ApiFailure, repair: str) -> http.Response
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    match api_read(library, move request, fallback, repair) { .Ok(body) => api_json(200, body), .Err(refusal) => move refusal }
+}
+
+/// The body of a read, or the response that refuses it.
+priv fn api_read(library: str, move request: ApiRead, fallback: ApiFailure, repair: str) -> Result<str, http.Response>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let result: Result<str, str> = try { .Ok(read_with_history(library, .Api { request: move request }, true)?) } catch {
         OperationError { message } => .Err(move message),
         _ => .Err(""),
     }
     match move result {
-        .Ok(body) => api_json(200, escape_go_json(body)),
+        .Ok(body) => .Ok(escape_go_json(body)),
         .Err(message) => {
             let coded = coded_failure(message) ?? ApiFailure { code: "", message: "" }
-            if coded.code == "smartlist_repair_pending" { return api_error(503, coded.code, repair) }
+            if coded.code == "smartlist_repair_pending" { return .Err(api_error(503, coded.code, repair)) }
             let status = refusal_status(coded.code)
-            if status > 0 { api_refusal(status, coded) } else { api_refusal(503, fallback) }
+            .Err(if status > 0 { api_refusal(status, coded) } else { api_refusal(503, fallback) })
         },
     }
 }

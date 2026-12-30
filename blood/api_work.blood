@@ -40,6 +40,7 @@ priv fn answer_read(req: http.Request, target: ApiTarget) -> http.Response
         ROUTE_PREFERENCES_UPDATE => update_preferences_response(req),
         ROUTE_TRACKS => details_response(req, target.library.path, "track"),
         ROUTE_PLAYLISTS => details_response(req, target.library.path, "playlist"),
+        ROUTE_OVERVIEWS => overviews_response(req, target.library.path),
         ROUTE_REVISION => collection_revision_response(target.library.path),
         ROUTE_TRACK | ROUTE_PERFORMANCE | ROUTE_BEATGRID => track_response(req, target),
         ROUTE_SESSIONS => sessions_response(req, target.library.path),

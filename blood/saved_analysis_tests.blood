@@ -1,0 +1,65 @@
+namespace engine_cli
+
+/// An overview stream with the given counts before its entries; the largest count is -1.
+priv fn overview_blob(first: u64, second: u64, entries: Vec<u8>) -> Vec<u8> fails { djtools.Error } {
+    let stream = std.bytes.Bytes.new()
+    stream.push_u64_be(first)
+    stream.push_u64_be(second)
+    stream.push_u64_be(0)
+    stream.push_bytes(entries[..])
+    djtools.q_compress(stream.view_of())?
+}
+
+test "an overview keeps the smaller count and damaged ones are refused" {
+    let entries: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert decode_overview(overview_blob(3, 3, entries)?[..]) == .Some(entries.clone())
+    for (first, second) in [(2u64, 3u64), (3, 2)] { assert decode_overview(overview_blob(first, second, entries)?[..]) == .Some(entries.slice(0, 6)) }
+    assert decode_overview(overview_blob(0, 0, [])?[..]) == .Some([])
+    for (first, second) in [(5u64, 5u64), (std.u64.MAX, 3), (3, std.u64.MAX)] { assert decode_overview(overview_blob(first, second, entries)?[..]).is_none() }
+    let short: Vec<u8> = [0, 0, 0, 1]
+    let plain: Vec<u8> = [0, 0, 0, 9, 1, 2, 3]
+    assert decode_overview(djtools.q_compress(short[..])?[..]).is_none() && decode_overview(plain[..]).is_none()
+}
+
+test "overviews and analysis states tell what is saved for each track" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-saved-analysis")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        for name in ["a", "b", "c"] { let _ = engine_library.insert_track(db, "$name.wav", "$name.wav", .Some(name.clone()))? }
+        let anchors: Vec<djtools.BeatAnchor> = [djtools.BeatAnchor { sample: 0.0, beat: 0, beats_until_next: 100 }, djtools.BeatAnchor { sample: 4800000.0, beat: 100, beats_until_next: 0 }]
+        let grid = std.enc.hex_str(djtools.encode_beat_data(djtools.new_beat_data(48000.0, 9600000.0, anchors[..])?)?[..])
+        let entries: Vec<u8> = [10, 20, 30]
+        let overview = std.enc.hex_str(overview_blob(1, 1, entries)?[..])
+        engine_library.transaction(db, "
+            INSERT OR REPLACE INTO PerformanceData(trackId,beatData,overviewWaveFormData) VALUES(1,x'$grid',x'$overview'),(2,x'0000000901',x'0000000901');
+            DELETE FROM PerformanceData WHERE trackId=3;
+            UPDATE Track SET bpmAnalyzed=120.5,key=0,isBeatGridLocked=1 WHERE id=1; UPDATE Track SET bpmAnalyzed=0,key=-1 WHERE id=2;
+            INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,isExplicitlyExported) VALUES(1,'Set',0,1,0,1),(2,'Empty',0,1,0,1);
+            INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                SELECT 1,1,originTrackId,originDatabaseUuid,0,0 FROM Track WHERE id=1 UNION ALL SELECT 2,1,originTrackId,originDatabaseUuid,3,0 FROM Track WHERE id=2
+                UNION ALL SELECT 3,1,77,'elsewhere',1,0;")?
+        assert observe_api_read(root, .Overviews { ids: [3i64, 1, 9, 2, 1].to_vec() })?
+            == "{\"overviews\":[{\"id\":3,\"error_code\":\"overview_unavailable\"},{\"id\":1,\"entries\":\"ChQe\"},{\"id\":9,\"error_code\":\"track_not_found\"},{\"id\":2,\"error_code\":\"invalid_overview\"}]}"
+        let first = "{\"track_id\":1,\"bpm\":true,\"key\":true,\"grid\":true,\"grid_locked\":true}"
+        let second = "{\"track_id\":2,\"bpm\":false,\"key\":false,\"grid\":false,\"grid_locked\":false}"
+        assert observe_api_read(root, .CollectionAnalysis)?.starts_with("[$first,$second,{\"track_id\":3,")
+        assert observe_api_read(root, .PlaylistAnalysis { playlist: 1 })? == "[$second,$first]"
+        assert observe_api_read(root, .PlaylistAnalysis { playlist: 2 })? == "[]"
+        engine_library.transaction(db, "UPDATE PlaylistEntity SET nextEntityId=2 WHERE id=1;")?
+        for (playlist, code) in [(0i64, "invalid_parameters"), (9, "not_found"), (1, "playlist_membership_order_invalid")] {
+            let failed: Result<str, str> = try { .Ok(observe_api_read(root, .PlaylistAnalysis { playlist })?) } catch { OperationError { message } => .Err(move message), error => fail error }
+            assert failed is .Err(message) && coded_failure(message) is .Some(reason) && reason.code == code
+        }
+        engine_library.transaction(db, "DROP TABLE PerformanceData;")?
+        assert observe_api_read(root, .CollectionAnalysis)?.starts_with("[${std.text.replace(first, "\"grid\":true", "\"grid\":false")},")
+    }
+}
+
+test "a content tag matches as a list, a wildcard or a weak tag" {
+    for (header, strong, weak) in [("\"a\"", true, true), ("\"b\", \"a\"", true, true), ("*", true, true), ("W/\"a\"", false, true), ("\"b\"", false, false), ("", false, false)] {
+        assert names_tag(header, "\"a\"", false) == strong && names_tag(header, "\"a\"", true) == weak
+    }
+}

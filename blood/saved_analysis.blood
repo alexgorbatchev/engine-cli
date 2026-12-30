@@ -1,0 +1,150 @@
+namespace engine_cli
+
+/// Bytes before the entries of an overview: two counts and the samples per entry.
+priv const OVERVIEW_HEADER: u64 = 24
+
+@derive(std.Json)
+priv struct OverviewRow { id: i64, found: i64, data: Option<str> }
+
+@derive(std.Json)
+priv struct AnalysisRow {
+    entity: Option<i64>, next: Option<i64>, id: Option<i64>, bpm: i64, key: i64, locked: i64, beat: Option<str>,
+}
+
+/// Decodes the entries of the overview waveform that Engine stored for a track,
+/// three bytes each for low, mid and high. Damaged data gives `None`.
+priv fn decode_overview(stored: [u8]) -> Option<Vec<u8>> {
+    let stream = try { djtools.q_uncompress(stored)? } catch { djtools.Error.Invalid { .. } => return .None }
+    if stream.len() < OVERVIEW_HEADER { return .None }
+    // The smaller of the two counts holds. They are signed, and a negative one is damage.
+    let (first, second) = (std.bytes.load_u64_be(stream[..], 0), std.bytes.load_u64_be(stream[..], 8))
+    let count = std.num.min(first, second)
+    if std.num.max(first, second) > std.i64.MAX.to_u64() || count > (stream.len() - OVERVIEW_HEADER) / 3 { return .None }
+    .Some(stream.slice(OVERVIEW_HEADER, OVERVIEW_HEADER + count * 3))
+}
+
+/// The stored overviews of the given tracks in request order, each track once.
+priv fn read_track_overviews(library: str, ids: Vec<i64>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let db = try { open_collection(library, false)? } catch {
+        _ => fail read_refusal("library_unavailable", "Could not open the library. Check the configured library folder."),
+    }
+    let wanted = Vec<i64>.new()
+    let seen = Set<i64>.new()
+    for id in ids { if seen.insert(id) { wanted.push(id) } }
+    let items = Vec<str>.new()
+    for row in std.json.decode<Vec<OverviewRow>>(engine_library.query_json(db, "
+        SELECT w.value AS id, EXISTS(SELECT 1 FROM Track t WHERE t.id=w.value) AS found,
+            (SELECT hex(p.overviewWaveFormData) FROM PerformanceData p WHERE p.trackId=w.value AND p.overviewWaveFormData IS NOT NULL) AS data
+        FROM json_each(${engine_library.sql_text(std.json.encode(wanted))}) w ORDER BY w.key;")?)? {
+        let stored = blob(row.data)?.unwrap_or([])
+        items.push("{\"id\":${row.id}${if row.found == 0 { overview_problem("track_not_found") } else if stored.is_empty() { overview_problem("overview_unavailable") }
+            else { match decode_overview(stored[..]) {
+                .None => overview_problem("invalid_overview"),
+                .Some(entries) => if entries.is_empty() { "" } else { ",\"entries\":\"${std.enc.base64_str(entries[..], .Standard)}\"" },
+            } }}}")
+    }
+    "{\"overviews\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn overview_problem(code: str) -> str { ",\"error_code\":\"$code\"" }
+
+/// Whether Engine would find a usable adjusted grid in saved beat data.
+priv fn has_usable_grid(hex: Option<str>) -> bool {
+    try {
+        let bytes = blob(hex)?.unwrap_or([])
+        if bytes.is_empty() { return false }
+        let anchors = djtools.decode_beat_data(bytes[..])?.adjusted_grid.clone()
+        normalize_grid_end(mut anchors)
+        djtools.validate_beat_anchors(anchors[..])?
+        true
+    } catch {
+        djtools.Error.Invalid { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn analysis_json(id: i64, row: AnalysisRow) -> str {
+    "{\"track_id\":$id,\"bpm\":${row.bpm != 0},\"key\":${row.key != 0},\"grid\":${has_usable_grid(row.beat)},\"grid_locked\":${row.locked != 0}}"
+}
+
+priv fn analysis_rows(db: engine_library.Database, members: str, source: str) -> Vec<AnalysisRow>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let (beat, join) = if has_performance_table(db)? { ("CASE WHEN pd.beatData IS NOT NULL THEN hex(pd.beatData) END", "LEFT JOIN PerformanceData pd ON pd.trackId=t.id") }
+        else { ("NULL", "") }
+    std.json.decode<Vec<AnalysisRow>>(engine_library.query_json(db, "
+        SELECT $members,t.id AS id,(t.bpmAnalyzed>0) IS TRUE AS bpm,(t.key>=0) IS TRUE AS key,
+            (t.isBeatGridLocked<>0) IS TRUE AS locked,$beat AS beat ${std.text.replace(source, "{performance}", join)};")?)?
+}
+
+/// What is saved for every track of the library, in ID order.
+priv fn read_collection_analysis(library: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let db = open_collection(library, false)?
+    let items = Vec<str>.new()
+    for row in analysis_rows(db, "NULL AS entity,NULL AS next", "FROM Track t {performance} ORDER BY t.id")? { items.push(analysis_json(row.id ?? 0, row)) }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// What is saved for the tracks of a playlist, in playlist order. Members that
+/// name no track of the library are left out.
+priv fn read_playlist_analysis(library: str, playlist: i64) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if playlist <= 0 { fail read_refusal("invalid_parameters", "playlist_id must be positive") }
+    let db = open_collection(library, false)?
+    let rows = analysis_rows(db, "pe.id AS entity,pe.nextEntityId AS next", "FROM Playlist p LEFT JOIN PlaylistEntity pe ON pe.listId=p.id
+        LEFT JOIN Track t ON t.originTrackId=pe.trackId AND t.originDatabaseUuid=pe.databaseUuid {performance} WHERE p.id=$playlist")?
+    if rows.is_empty() { fail read_refusal("not_found", "No playlist with ID $playlist") }
+    let links = Map<i64, i64>.new()
+    let found = Map<i64, str>.new()
+    for row in rows {
+        let .Some(entity) = row.entity else { continue }
+        if links.contains(entity) { fail invalid_membership_order() }
+        links.insert(entity, row.next ?? 0)
+        if row.id is .Some(id) { found.insert(entity, analysis_json(id, row)) }
+    }
+    let items = Vec<str>.new()
+    for entity in order_membership_links(links)? { if found.get_cloned(entity) is .Some(item) { items.push(move item) } }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// Whether an `If-None-Match` or `If-Match` header names a content tag.
+priv fn names_tag(header: str, tag: str, weak: bool) -> bool {
+    for part in header.split(",") {
+        let named = part.trim()
+        if named == "*" || named == tag || weak && named == "W/$tag" { return true }
+    }
+    false
+}
+
+/// An answer that a browser may keep but must check again before each use.
+priv fn revalidated_response(req: http.Request, body: str) -> http.Response {
+    let tag = "\"${sha256_hex(body)}\""
+    let changed = if req.header("If-Match") is .Some(header) { !names_tag(header, tag, false) } else { false }
+    let kept = if req.header("If-None-Match") is .Some(header) { names_tag(header, tag, true) } else { false }
+    let response = if changed { http.Response.empty(412).with_content_type("application/json") } else if kept { http.Response.empty(304) }
+        else { http.Response.text(200, body.clone()).with_content_type("application/json") }
+    response.with_header("Cache-Control", "private, no-cache").with_header("ETag", tag)
+}
+
+priv fn overviews_response(req: http.Request, library: str) -> http.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let ids = Vec<i64>.new()
+    for (key, value) in request_query(req) ?? [] {
+        if key != "ids" { return api_error(400, "invalid_ids", "Use the ids query parameter.") }
+        for part in value.split(",") {
+            ids.push(try { std.text.parse_i64(part)? } catch {
+                std.Malformed { .. } => return api_error(400, "invalid_ids", "Use positive numeric IDs."),
+                std.Overflow { .. } => return api_error(400, "invalid_ids", "Use positive numeric IDs."),
+            })
+        }
+    }
+    if selection_problem(ids, []) is .Some(message) { return api_error(400, "invalid_ids", message) }
+    match api_read(library, .Overviews { ids: move ids }, unreadable_library(), READ_FAILED) {
+        .Ok(body) => revalidated_response(req, body),
+        .Err(refusal) => move refusal,
+    }
+}

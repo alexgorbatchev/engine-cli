@@ -163,6 +163,7 @@ The global `--lib-dir` and `--no-backup` options apply to the server's default l
 | `GET /v1/tracks/{id}` | Reads one track by numeric ID or registered reference. |
 | `GET /v1/tracks/{id}/performance`, `GET /v1/tracks/{id}/beatgrid` | Reads saved cues and loops, or the saved beat grid and its lock. |
 | `GET /v1/tracks/revision` | Changes with every commit to the collection. |
+| `GET /v1/tracks/overviews?ids=` | Reads the overview waveforms that Engine stored for up to 500 tracks, in request order. A track without one has an `error_code`. Browsers may keep the answer and check it with its `ETag`. |
 | `GET /v1/sessions?q=&track=`, `GET /v1/sessions/{id}` | Searches played sessions or reads one with its tracks. |
 | `GET /v1/staging` | Lists staged items outside the incoming queue. |
 
@@ -170,13 +171,15 @@ Operations take the parameter names that the target revision documents. Review o
 
 | Area | Operations |
 | --- | --- |
-| Library | `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.undo`, `library.undo.status`, `system.check` |
-| Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
-| Tracks | `track.list`, `track.inspect`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
+| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `system.check` |
+| Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
+| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
 
 `track.update` accepts the `revision` of an earlier read as `expected_revision`, and `track.batch.update` accepts `expected_revisions`, a map from track ID to revision. Each revision is compared before the edit and again inside the transaction that saves it. When a track has changed or is missing, the edit saves nothing and fails with `track_changed_since_view`.
+
+`track.analysis.status` and `playlist.analysis.status` tell for each track whether a BPM, a key and a usable beat grid are saved, and whether the grid is locked. An unreadable grid counts as missing. A playlist lists its tracks in playlist order and leaves out members that name no track of the library.
 
 Collection writes run one at a time across all open libraries, in the order they arrive. Reads that arrive after a waiting write run after it.
 
