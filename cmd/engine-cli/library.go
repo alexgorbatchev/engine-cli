@@ -350,14 +350,22 @@ Arguments:
 		Example: `  engine-cli library restore <lib-dir>/.engine-cli/backups/backup-2026-08-23T20-30-00Z
   engine-cli -l "/Volumes/DJ_USB/Engine Library" library restore "/Backups/backup-2026-08-23T20-30-00Z"`,
 		Args: cobra.ExactArgs(1),
+		// The plan check takes the locks that the restore's history entry holds, so it runs before RunE. A stale plan
+		// is refused before the automatic backup.
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			if planToken == "" {
+				return nil
+			}
+			if dryRun {
+				return fmt.Errorf("--plan-token applies a reviewed restore; --dry-run returns a new one")
+			}
+			return backup.CheckRestorePlan(cmd.Context(), args[0], libDirFlag, planToken)
+		},
 		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			var result []byte
 			defer func() { err = errors.Join(err, writeLibraryResult(cmd, result)) }()
 			snapshotPath := args[0]
 			if dryRun {
-				if planToken != "" {
-					return fmt.Errorf("--plan-token applies a reviewed restore; --dry-run returns a new one")
-				}
 				review, err := backup.ReviewRestore(cmd.Context(), snapshotPath, libDirFlag)
 				if err != nil {
 					return err
@@ -365,11 +373,6 @@ Arguments:
 				result = fmt.Appendf(result, "backup: %s\nlabel: %s\ndatabases: %d\nartwork_files: %d\nrolls_back: %d\nkeeps_artwork: %d\nremoves_stores: %s\naudio_unchanged: true\nplan_token: %s\ndry_run: true\n",
 					review.Backup.Path, review.Backup.Label, review.Contents.Databases, review.Contents.ArtworkFiles, len(review.RollsBack), review.KeepsArtwork, strings.Join(review.RemovesStores, ","), review.PlanToken)
 				return nil
-			}
-			if planToken != "" {
-				if err := backup.CheckRestorePlan(cmd.Context(), snapshotPath, libDirFlag, planToken); err != nil {
-					return err
-				}
 			}
 			bkInfo, err := backup.AutoBackupIfNeeded(cmd.Context(), libDirFlag, noBackupFlag)
 			if err != nil {

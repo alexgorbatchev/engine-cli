@@ -27,6 +27,10 @@ func installHistory(root *cobra.Command) {
 		c.RunE = func(c *cobra.Command, args []string) (err error) {
 			operation := strings.ReplaceAll(strings.TrimPrefix(c.CommandPath(), root.Name()+" "), " ", ".")
 			if operation == "library.restore" {
+				// A review only reads, and takes the locks that a restore's history entry would hold.
+				if c.Flags().Lookup("dry-run").Value.String() == "true" {
+					return run(c, args)
+				}
 				lease, acquireErr := intakelease.Replace(c.Context(), libDirFlag)
 				if acquireErr != nil {
 					return acquireErr

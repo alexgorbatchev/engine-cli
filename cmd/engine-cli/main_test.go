@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alexgorbatchev/engine-cli/internal/backup"
 	"github.com/alexgorbatchev/engine-cli/internal/db"
+	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/testaudio"
 )
 
@@ -140,6 +142,59 @@ func TestRootCommand_HelpAndVersion(t *testing.T) {
 	}
 
 	_ = getDefaultLibraryDir()
+}
+
+func TestLibraryRestoreAppliesOnlyItsReviewedPlan(t *testing.T) {
+	t.Setenv("AGENT", "1")
+	libDir := createTestLibrary(t)
+	created, err := backup.CreateBackup(t.Context(), libDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backups := func() int {
+		t.Helper()
+		list, err := backup.ListBackups(libDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list)
+	}
+	before := backups()
+	review := func() string {
+		t.Helper()
+		out, err := executeCommand("-l", libDir, "library", "restore", created.Path, "--dry-run")
+		if err != nil {
+			t.Fatalf("restore review failed: %v\n%s", err, out)
+		}
+		_, token, found := strings.Cut(out, "plan_token: ")
+		if !found {
+			t.Fatalf("restore review has no plan token: %s", out)
+		}
+		token, _, _ = strings.Cut(token, "\n")
+		return token
+	}
+	token := review()
+	if _, err := executeCommand("-l", libDir, "library", "restore", created.Path, "--dry-run", "--plan-token", token); err == nil {
+		t.Fatal("a review accepted a plan token")
+	}
+	if backups() != before {
+		t.Fatal("a restore review created a backup")
+	}
+	if out, err := executeCommand("-l", libDir, "library", "restore", created.Path, "--plan-token", token); err != nil {
+		t.Fatalf("reviewed restore failed: %v\n%s", err, out)
+	}
+	restored := backups()
+	if restored != before+1 {
+		t.Fatalf("backups after the reviewed restore = %d, want %d", restored, before+1)
+	}
+	// The restore recorded history, so its own review is now stale.
+	if _, err := executeCommand("-l", libDir, "library", "restore", created.Path, "--plan-token", token); progress.ErrorCode(err) != backup.RestorePlanStaleCode {
+		t.Fatalf("stale restore error = %v, want %s", err, backup.RestorePlanStaleCode)
+	}
+	if backups() != restored {
+		t.Fatal("a refused restore created a backup")
+	}
+	review()
 }
 
 func TestLibraryBackupAndRestoreCommand(t *testing.T) {
