@@ -1824,3 +1824,15 @@ test "embedded tag selectors retain request order and duplicate paths" {
     assert selection.batch
     assert selection.items == ["x,y.wav", "a.wav", "x.wav"].to_vec()
 }
+
+test "spectral verification uses released JSON number spelling" {
+    let report = std.json.decode<SpectralVerification>(
+        r#"{"duration_seconds":1e-6,"bandwidth_hz":16000,"bandwidth_rating":"Test","peak_dbfs":-180.0,"rms_dbfs":-17.25,"gain_offset_db":168.0,"status":"Result 168.0"}"#)?
+    assert std.json.encode(report) ==
+        r#"{"duration_seconds":0.000001,"bandwidth_hz":16000,"bandwidth_rating":"Test","peak_dbfs":-180,"rms_dbfs":-17.25,"gain_offset_db":168,"status":"Result 168.0"}"#
+    assert std.json.encode_pretty(report).contains("\"gain_offset_db\": 168,")
+    assert std.json.encode(VerificationNumber { value: -0.0 }) == "-0"
+    assert std.json.encode(VerificationNumber { value: 1.5e-7 }) == "1.5e-7"
+    assert std.json.encode(VerificationNumber { value: 1.5e20 }) == "150000000000000000000"
+    assert std.json.encode(VerificationNumber { value: 1.5e21 }) == "1.5e+21"
+}

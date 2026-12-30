@@ -1,0 +1,246 @@
+namespace engine_cli
+
+@derive(Copy)
+priv struct VerificationNumber {
+    value: f64
+}
+
+priv fn verification_decimal(value: f64, fixed: bool) -> str {
+    let shortest = std.json.encode(value)
+    if shortest.ends_with(".0") { return shortest[0..shortest.len() - 2].clone() }
+    if !fixed { return move shortest }
+    let parts = try { shortest.split_once("e")? } catch { std.NotFound {} => return move shortest }
+    let exponent = try { std.num.parse_i64(parts.after)? } catch {
+        std.Malformed {} => return move shortest,
+        std.Overflow {} => return move shortest,
+    }
+    let negative = parts.before.starts_with("-")
+    let mantissa = if negative { parts.before[1..].clone() } else { parts.before.clone() }
+    let digits = std.text.replace(mantissa, ".", "")
+    let point = 1 + exponent
+    let sign = if negative { "-" } else { "" }
+    if point <= 0 { return "${sign}0.${std.text.repeat("0", (-point).to_u64())}$digits" }
+    let offset = point.to_u64()
+    if offset >= digits.len() { return "$sign$digits${std.text.repeat("0", offset - digits.len())}" }
+    "$sign${digits[0..offset]}.${digits[offset..]}"
+}
+
+impl std.Json for VerificationNumber {
+    fn to_json(number: VerificationNumber, mut out: [u8], mut at: u64) {
+        let magnitude = number.value.abs()
+        // The released CLI uses fixed notation from 1e-6 up to, but excluding, 1e21.
+        let fixed = magnitude >= 0.000001 && magnitude < 1.0e21
+        std.json.put_raw_or_null(mut out, mut at, verification_decimal(number.value, fixed))
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> VerificationNumber fails { std.json.Bad } {
+        VerificationNumber { value: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> VerificationNumber fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn absent() -> VerificationNumber fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "number", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+priv struct SpectralVerification {
+    duration_seconds: VerificationNumber = VerificationNumber { value: 0.0 }
+    bandwidth_hz: i64 = 0
+    bandwidth_rating: str = ""
+    peak_dbfs: VerificationNumber = VerificationNumber { value: 0.0 }
+    rms_dbfs: VerificationNumber = VerificationNumber { value: 0.0 }
+    gain_offset_db: VerificationNumber = VerificationNumber { value: 0.0 }
+    status: str = ""
+}
+
+@derive(std.Json)
+priv struct VerifiedMedia {
+    target: str = ""
+    status: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    verification: Option<SpectralVerification> = .None
+}
+
+priv fn verification_selection(matches: cli.Matches, cmd: cli.CmdId) -> (MediaSource, str, str)
+    fails { OperationError } {
+    let operand = value(matches, cmd, "media")
+    let identifier = if collection_argument(operand) { operand.clone() } else { "" }
+    let target = cli.texts(matches, cmd, "target").get_cloned(0) ?? if identifier.is_empty() { operand.clone() } else { "" }
+    let staging = value(matches, cmd, "staging-id")
+    let count: i64 = (if identifier.is_empty() { 0 } else { 1 }) + (if target.is_empty() { 0 } else { 1 }) +
+        (if staging.is_empty() { 0 } else { 1 })
+    if count != 1 { fail OperationError { message: "choose target, identifier, or staging_id" } }
+    let minimum = value(matches, cmd, "min-bandwidth-khz")
+    let bandwidth = if minimum.is_empty() { 0.0 } else {
+        try { std.num.parse_f64(minimum)? } catch { std.Malformed {} => -1.0 }
+    }
+    if !std.f64.is_finite(bandwidth) {
+        let special = if std.f64.is_nan(bandwidth) { "NaN" } else if bandwidth < 0.0 { "-Inf" } else { "+Inf" }
+        fail OperationError { message: "json: unsupported value: $special" }
+    }
+    if bandwidth < 0.0 || bandwidth > 100.0 {
+        fail OperationError { message: "min_bandwidth_khz must be between 0 and 100" }
+    }
+    let flag_value = if bandwidth == 0.0 { "" } else { verification_decimal(bandwidth, true) }
+    if !identifier.is_empty() { (.Library, move identifier, move flag_value) }
+    else if !staging.is_empty() { (.Staging, move staging, move flag_value) }
+    else { (.Path, move target, move flag_value) }
+}
+
+@derive(Copy)
+priv struct VerificationCancelled {}
+
+priv fn stop_media_verification(mut child: std.sys.IoChild)
+    needs { std.sys.ProcSys, std.sys.Clock } {
+    if std.os.target() is .Windows { return }
+    // Let the companion stop its workers, some of which have their own groups.
+    let pid = child.pid().to_i32()
+    if pid <= 0 || std.sys.ProcSys.kill(pid, std.os.SIGTERM) != 0 { return }
+    let deadline = std.sys.Clock.now() + 6_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if (child.try_wait() ?? .None).is_some() { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+priv fn capture_media_verification(command: std.sys.Command, signals: std.sys.SignalWatcher)
+    -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { std.sys.IoError, VerificationCancelled } {
+    let limit = 1_048_576u64
+    if std.sys.Signals.try_recv(signals)?.is_some() { fail VerificationCancelled {} }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.own_group = true
+    let deadline = std.sys.Clock.now() + command.timeout_ns
+    let process = command.clone()
+    process.timeout_ns = 0
+    let child = std.sys.spawn_io(process, options)?
+    defer std.sys.IoChild.abort(move child)
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_done = false
+    let stderr_done = false
+    let poll = 25_000_000u64
+    loop {
+        if std.sys.Signals.try_recv(signals)?.is_some() {
+            stop_media_verification(mut child)
+            fail VerificationCancelled {}
+        }
+        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        if remaining == 0 {
+            stop_media_verification(mut child)
+            return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true }
+        }
+        let wait = std.num.min(remaining, poll)
+        if !stdout_done {
+            stdout_done = try { child.read_stdout_within(mut stdout, wait)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if !stderr_done {
+            stderr_done = try { child.read_stderr_within(mut stderr, if stdout_done { wait } else { 0 })? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if stdout.len() > limit || stderr.len() > limit {
+            stop_media_verification(mut child)
+            return std.sys.BytesOutput { status: .Unknown, stdout: [], truncated: true }
+        }
+        if stdout_done && stderr_done {
+            if child.wait_within(wait)? is .Some(status) {
+                if std.sys.Signals.try_recv(signals)?.is_some() { fail VerificationCancelled {} }
+                return std.sys.BytesOutput { status,
+                    stdout: std.bytes.Bytes.into_vec(move stdout), stderr: std.bytes.Bytes.into_vec(move stderr) }
+            }
+        }
+    }
+}
+
+priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode: cli_command_kit.Mode,
+    signals: std.sys.SignalWatcher) -> (Option<VerifiedMedia>, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { VerificationCancelled } {
+    let (tool, found) = inspect_tool_requirement("fetch-track", mode)
+    if !tool.satisfied {
+        if auto_install { return (.None, "Install a Blood fetch-track build before verifying audio") }
+        return (.None, tool.error.clone())
+    }
+    let .Some(executable) = found else { return (.None, "Could not resolve fetch-track") }
+    let result = try {
+        let bin = cli_deps.managed_bin_dir("fetch-track")?
+        let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
+        let args = ["--json", "verify"].to_vec()
+        if !minimum.is_empty() {
+            args.push("--min-bandwidth-khz")
+            args.push(minimum.clone())
+        }
+        if auto_install { args.push("--auto-install") }
+        args.push("--")
+        args.push(path.clone())
+        let command = std.sys.command(executable)
+        command.args = move args
+        command.env = .Some(provider_environment(bin, .Some(tool_search_path("fetch-track", executable, engine_bin))))
+        command.timeout_ns = 330_000_000_000
+        capture_media_verification(command, signals)?
+    } catch {
+        VerificationCancelled {} => fail VerificationCancelled {},
+        std.sys.IoError { kind, .. } => return (.None, "Could not run fetch-track: ${kind.message()}"),
+        error => return (.None, "Could not resolve managed fetch-track directories: $error"),
+    }
+    if result.timed_out { return (.None, "fetch-track verification timed out") }
+    if result.truncated { return (.None, "fetch-track verification output exceeded 1 MiB") }
+    let child_error = if result.status is .Code { code: 0 } { "" }
+        else if result.status is .Code { code } {
+            let stderr = tool_diagnostic(std.text.from_utf8_lossy(result.stderr.view_of()))
+            "fetch-track failed: fetch-track: exit status $code; $stderr"
+        } else { "fetch-track stopped before returning its verification" }
+    let decoded = try {
+        std.json.decode<VerifiedMedia>(std.text.from_utf8_lossy(result.stdout.view_of()))?
+    } catch {
+        std.json.Bad { .. } => return (.Some(VerifiedMedia {}), if child_error.is_empty() {
+            "fetch-track did not return its machine JSON result; install a version supporting --json"
+        } else { child_error.clone() }),
+    }
+    if !decoded.error.is_empty() { decoded.error_code = "tool_failed" }
+    let diagnostic = if child_error.is_empty() { media_status_error(decoded.status, decoded.error) } else { child_error.clone() }
+    (.Some(move decoded), move diagnostic)
+}
+
+priv fn verify_media_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode)
+    -> cli_command_kit.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let (source, item, minimum) = try { verification_selection(matches, cmd)? } catch {
+        OperationError { message } => return tool_failure(mode, message),
+    }
+    media_phase(mode, "track.verify", "phase_start")?
+    let (entry, path) = resolve_media_item(matches, source, item)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let cancelled = false
+    let (result, diagnostic): (Option<VerifiedMedia>, str) = if path is .Some(resolved) {
+        try { run_media_verification(resolved, minimum, enabled(matches, cmd, "auto-install"), mode, signals)? } catch {
+            VerificationCancelled {} => {
+                cancelled = true
+                (.Some(VerifiedMedia {}), "context canceled")
+            },
+        }
+    } else { (.None, entry.error.clone()) }
+    let phase = if cancelled { "cancelled" } else if diagnostic.is_empty() { "complete" } else { "error" }
+    media_phase(mode, "track.verify", phase)?
+    if result is .Some(value) {
+        let output = if enabled(matches, cmd, "json") { std.json.encode(value) } else { std.json.encode_pretty(value) }
+        std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+    }
+    if !diagnostic.is_empty() { return tool_failure(mode, diagnostic) }
+    cli_command_kit.success("")
+}

@@ -290,7 +290,7 @@ priv fn run_tag_inspection(path: str, mode: cli_command_kit.Mode) -> (TagInspect
     (move decoded, move message, code)
 }
 
-priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str, mode: cli_command_kit.Mode) -> TagInspectionEntry
+priv fn resolve_media_item(matches: cli.Matches, source: MediaSource, item: str) -> (TagInspectionEntry, Option<str>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let entry = TagInspectionEntry {}
     match source {
@@ -311,7 +311,7 @@ priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str,
         OperationError { message } | engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => {
             entry.error = message.clone()
             entry.error_code = "operation_failed"
-            return move entry
+            return (move entry, .None)
         },
         std.sys.IoError { kind, path } => {
             if source is .Staging && kind == .NotFound {
@@ -323,19 +323,26 @@ priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str,
                 entry.error = "stat $path: ${kind.message()}"
                 entry.error_code = if kind == .NotFound { "resource_not_found" } else { "operation_failed" }
             }
-            return move entry
+            return (move entry, .None)
         },
         PublicationWaitCancelled {} => {
             entry.error = "context canceled"
             entry.error_code = "cancelled"
-            return move entry
+            return (move entry, .None)
         },
         std.json.Bad { .. } | std.Malformed { .. } | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => {
             entry.error = "could not resolve media path"
             entry.error_code = "operation_failed"
-            return move entry
+            return (move entry, .None)
         },
     }
+    (move entry, .Some(move path))
+}
+
+priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str, mode: cli_command_kit.Mode) -> TagInspectionEntry
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let (entry, resolved) = resolve_media_item(matches, source, item)
+    let .Some(path) = resolved else { return move entry }
     let (result, error, error_code) = run_tag_inspection(path, mode)
     entry.result = .Some(move result)
     entry.error = move error
@@ -343,21 +350,21 @@ priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str,
     move entry
 }
 
-priv fn media_phase(mode: cli_command_kit.Mode, phase: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn media_phase(mode: cli_command_kit.Mode, operation: str, phase: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let percent = if phase == "complete" { "100.0" } else { "0.0" }
     std.sys.Stdio.write_err_bytes_no_sigpipe(if mode == .Agent {
-        "progress: $percent phase: track.tags.inspect type: $phase\n"
-    } else { "$percent% track.tags.inspect\n" })?
+        "progress: $percent phase: $operation type: $phase\n"
+    } else { "$percent% $operation\n" })?
 }
 
 priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
     let selected = try { media_selection(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
     let compact = enabled(matches, cmd, "json")
-    media_phase(mode, "phase_start")?
+    media_phase(mode, "track.tags.inspect", "phase_start")?
     if !selected.batch {
         let entry = inspect_media_item(matches, selected.source, selected.items[0], mode)
-        media_phase(mode, if entry.error.is_empty() { "complete" } else { "error" })?
+        media_phase(mode, "track.tags.inspect", if entry.error.is_empty() { "complete" } else { "error" })?
         if entry.result is .Some(result) {
             let output = if compact { std.json.encode(result) } else { std.json.encode_pretty(result) }
             std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
@@ -375,7 +382,7 @@ priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_c
     let total = items.len()
     let status = if failures == 0 { "success" } else if failures == total { "failed" } else { "partial" }
     let batch = TagInspectionBatch { status: status.clone(), succeeded: total - failures, failed: failures, results: move items }
-    media_phase(mode, if status == "failed" { "error" } else { "complete" })?
+    media_phase(mode, "track.tags.inspect", if status == "failed" { "error" } else { "complete" })?
     let output = if compact { std.json.encode(batch) } else { std.json.encode_pretty(batch) }
     std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
     if failures == 0 { return cli_command_kit.success("") }

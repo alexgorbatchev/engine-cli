@@ -147,6 +147,13 @@ priv fn commands() -> Commands {
     }
     let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
+    let verify_media = subcommand(mut tree, track, "verify", "Verify the spectral quality of remote, local, collection, or staged audio")
+    operands(mut tree, verify_media, "media", "url|path|identifier", .Maybe)
+    option(mut tree, verify_media, "target", "", "Verify this URL or local path")
+    option(mut tree, verify_media, "staging-id", "", "Verify this staged item instead of a collection track")
+    option(mut tree, verify_media, "min-bandwidth-khz", "", "Minimum accepted bandwidth in kHz")
+    flag(mut tree, verify_media, "auto-install", "Install missing verification dependencies")
+    flag(mut tree, verify_media, "json", "Print compact structured results")
     let tags = subcommand(mut tree, track, "tags", "Inspect tags embedded in audio files")
     let _ = cli.default_sub(mut tree.spec, tags, "")
     let inspect_media = subcommand(mut tree, tags, "inspect", "Inspect actual audio file tags")
@@ -579,7 +586,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let mode = cli_command_kit.mode_from_env()
     let help = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
     let response = try {
@@ -678,6 +685,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Si
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
+                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
+                    verify_media_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
                     tag_inspection_command(matches, cli.chosen(matches, command), mode)?
                 } else {
