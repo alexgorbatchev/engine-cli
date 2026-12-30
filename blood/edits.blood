@@ -503,6 +503,12 @@ priv fn history_list(db: engine_library.Database, library: str, json: bool) -> s
                     let tracks = std.json.encode(assignment.track_ids)
                     rows.push("{\"id\":\"$id\",\"operation\":\"track.custom-tags.$action\",\"track_ids\":$tracks,\"status\":\"$state\",\"created_at\":$created}")
                     lines.push("$id track.custom-tags.$action $tracks $state")
+                } else if edit.prune is .Some(intent) {
+                    let operation = if intent.id.is_empty() { "tag.reconcile" }
+                        else if intent.category { "tag.category.delete" } else { "tag.value.delete" }
+                    let entity = if intent.id.is_empty() { "null" } else { std.json.encode(intent.id) }
+                    rows.push("{\"id\":\"$id\",\"operation\":\"$operation\",\"entity_id\":$entity,\"status\":\"$state\",\"created_at\":$created}")
+                    lines.push("$id $operation $entity $state")
                 }
                 continue
             }

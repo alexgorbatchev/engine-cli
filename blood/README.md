@@ -47,6 +47,8 @@ just build
 | `tag category create NAME --revision HASH` | Creates a category using the current revision from `tag category list`. |
 | `tag value create NAME --category ID --revision HASH` | Adds a named value to a category. |
 | `tag category update ID --name NAME --revision HASH`, `tag value update ID --name NAME --revision HASH` | Renames an existing category or value. Tag writes preserve assignments, take a backup by default, and print an undo ID when they change stored data. |
+| `tag category delete ID --revision HASH`, `tag value delete ID --revision HASH` | Run with `--dry-run` to review affected tracks and assignments, then repeat with `--plan-token TOKEN` in place of `--dry-run` to apply. Changes take a backup by default and return an undo ID. |
+| `tag reconcile --revision HASH` | Reviews custom-tag assignments for unavailable tracks with `--dry-run`. Apply the reviewed changes with `--plan-token TOKEN`. If nothing needs removal, no new backup or undo ID is created. |
 | `track custom-tags list` | Reads the same taxonomy and revision with saved assignments in local track order. |
 | `track custom-tags inspect ID\|REF\|PATH` | Reads a track's assigned values and the current taxonomy revision. |
 | `track custom-tags batch-inspect --tracks SELECTORS` | Reads per-value counts across up to 500 track selectors. Repeat `--tracks` or separate selectors with commas. Quote CSV fields containing commas. |
@@ -175,7 +177,6 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
-| `tag` | `category delete`, `reconcile`, `value delete` |
 | `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update`, `inspect` |
 | `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `candidates`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |

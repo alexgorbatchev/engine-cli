@@ -10,6 +10,7 @@ priv struct TagReceipt {
     previous: Option<TagName>
     replacement: Option<TagName>
     assignment: Option<TagAssignmentHistory> = .None
+    prune: Option<TagPruneIntent> = .None
 }
 
 @derive(std.Json)
@@ -162,6 +163,7 @@ priv fn write_tag_change(library: str, receipt: TagReceipt, reversing: bool)
         let before = if reversing { receipt.after.clone() } else { receipt.before.clone() }
         let after = if reversing { receipt.before.clone() } else { receipt.after.clone() }
         let sql = if receipt.replacement is .Some(name) { tag_row_change(receipt.previous, name, reversing) }
+            else if receipt.prune is .Some(intent) { tag_prune_sql(receipt, intent, reversing) }
             else { tag_assignment_change(after.state.assignments) }
         let db = engine_library.open_database(path, true, sqlite_program())?
         // Triggers could mutate unrelated data beyond the tag revision.
@@ -242,11 +244,14 @@ priv fn read_tag_receipt(path: str, id: str) -> TagReceipt
     validate_history_id(id)?
     if std.sys.Fs.lstat(path)?.kind != .File { fail tag_recovery(id) }
     let receipt = std.json.decode<TagReceipt>(std.sys.Fs.read_text(path)?)?
-    let expected = if receipt.replacement is .Some(name) { replace_tag_name(receipt.before, name) }
-        else { build_tag_store(receipt.before.names.clone(), receipt.after.state.assignments.clone()) }
-    if receipt.history_id != id || receipt.library_uuid.is_empty() || !receipt.after.present ||
-        (receipt.replacement.is_none() && (!receipt.before.present || receipt.previous.is_some() || receipt.assignment.is_none())) ||
-        !tag_stores_equal(receipt.after, expected) {
+    let valid = if receipt.prune is .Some(intent) { valid_tag_prune_receipt(receipt, intent) }
+        else if receipt.replacement is .Some(name) {
+            receipt.assignment.is_none() && tag_stores_equal(receipt.after, replace_tag_name(receipt.before, name))
+        } else {
+            receipt.before.present && receipt.previous.is_none() && receipt.assignment.is_some() &&
+                tag_stores_equal(receipt.after, build_tag_store(receipt.before.names.clone(), receipt.after.state.assignments.clone()))
+        }
+    if receipt.history_id != id || receipt.library_uuid.is_empty() || !receipt.after.present || !valid {
         fail tag_recovery(id)
     }
     receipt

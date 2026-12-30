@@ -1728,3 +1728,42 @@ test "custom-tag assignment review binds track order and undo preserves unrelate
         assert std.sys.Fs.read(main)? == main_bytes
     }
 }
+
+test "custom-tag deletion review checks live origins and undo restores removed assignments" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tag-prune")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let id = engine_library.insert_track(db, "live.wav", "live.wav", .None)?
+        engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='seen',originTrackId=1 WHERE id=$id;")?
+        std.sys.Fs.create_dir_mode(temp.join(".engine-cli")?, 0o700)?
+        let path = tag_store_path(root)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("")[..])?
+        let store = engine_library.open_database(path, true, sqlite_program())?
+        engine_library.transaction(store, "$TAG_SCHEMA
+            INSERT INTO Category VALUES ('mood','Mood','mood');
+            INSERT INTO Value VALUES ('deep','mood','Deep','deep');
+            INSERT INTO Assignment VALUES ('seen',1,'deep'),('missing',1,'deep');
+        ")?
+        let initial = read_tag_store(root)?
+        let delete = TagPruneRequest { intent: TagPruneIntent { id: "mood", category: true },
+            revision: tag_revision(initial.state), token: "" }
+        let (preview, _) = plan_tag_prune(root, initial, delete)?
+        delete.token = preview.plan_token.clone()
+        assert preview.tracks == 1 && preview.removed_assignments == 2 && preview.removed_values == 1
+        engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='changed' WHERE id=$id;")?
+        assert try { let _ = apply_tag_prune(root, delete, true, true)?; false }
+            catch { OperationError { message } => message.starts_with("tag_plan_stale"), _ => ? }
+        assert tag_stores_equal(initial, read_tag_store(root)?)
+        assert !std.sys.Fs.exists(temp.join(".engine-cli/blood-history")?)?
+        engine_library.transaction(db, "UPDATE Track SET originDatabaseUuid='seen' WHERE id=$id;")?
+        let outcome = apply_tag_prune(root, delete, false, false)?
+        let undo_id = outcome.split("\nUndo ID: ")[1].clone()
+        assert read_tag_store(root)?.names.is_empty()
+        assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$undo_id/.engine-cli/tags.db")?)?
+        let _ = undo(db, root, undo_id, false, true, true)?
+        assert tag_stores_equal(initial, read_tag_store(root)?)
+    }
+}

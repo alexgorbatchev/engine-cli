@@ -92,12 +92,21 @@ priv fn commands() -> Commands {
         let rename = subcommand(mut tree, group, "update", "Rename a custom tag $subject")
         operands(mut tree, rename, "id", "id", .One)
         option(mut tree, rename, "name", "", "New name")
+        let delete = subcommand(mut tree, group, "delete", "Review and delete a custom tag $subject and its assignments")
+        operands(mut tree, delete, "id", "id", .One)
+        flag(mut tree, delete, "dry-run", "Review affected tracks and assignments without changing the library")
+        option(mut tree, delete, "plan-token", "", "Exact deletion review token; required without --dry-run")
         if group == tag_value { option(mut tree, create, "category", "", "Destination category ID") }
-        for leaf in [create, rename] {
+        for leaf in [create, rename, delete] {
             option(mut tree, leaf, "revision", "", "Current custom-tag revision from category list; rejects concurrent changes")
             flag(mut tree, leaf, "json", "Print structured results")
         }
     }
+    let reconcile_tags = subcommand(mut tree, tag, "reconcile", "Review and remove assignments for tracks removed outside Engine CLI")
+    option(mut tree, reconcile_tags, "revision", "", "Current custom-tag revision")
+    flag(mut tree, reconcile_tags, "dry-run", "Review unavailable tracks without changing assignments")
+    option(mut tree, reconcile_tags, "plan-token", "", "Exact reconciliation review token; required without --dry-run")
+    flag(mut tree, reconcile_tags, "json", "Print structured results")
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
     let custom_tags = subcommand(mut tree, track, "custom-tags", "Inspect and change library-local custom values for selected tracks")
     let _ = cli.default_sub(mut tree.spec, custom_tags, "")
@@ -362,6 +371,20 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
     if domain == "session" && action != "import" {
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
         return read_with_history(library, .Sessions { id }, json)?
+    }
+    if domain == "tag" {
+        let leaf = if action == "reconcile" { command } else { cli.chosen(matches, command) }
+        if action == "reconcile" || matches.spec.command_name(leaf) == "delete" {
+            let id = if action == "reconcile" { "" } else { trim_tag_name(value(matches, leaf, "id")) }
+            if action != "reconcile" && id.is_empty() { fail OperationError { message: "id must not be empty" } }
+            let request = TagPruneRequest { intent: TagPruneIntent { id: move id, category: action == "category" },
+                revision: trim_tag_name(value(matches, leaf, "revision")), token: trim_tag_name(value(matches, leaf, "plan-token")) }
+            let as_json = enabled(matches, leaf, "json")
+            if enabled(matches, leaf, "dry-run") {
+                return read_with_history(library, HistoryRead.TagPrunePreview { request: move request }, as_json)?
+            }
+            return apply_tag_prune(library, request, no_backup, as_json)?
+        }
     }
     if domain == "tag" && (action == "category" || action == "value") {
         let leaf = cli.chosen(matches, command)

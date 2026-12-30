@@ -9,6 +9,7 @@ priv enum HistoryRead {
     TagInspection { track: str },
     TagBatch { tracks: Vec<str> },
     TagAssignmentPreview { request: TagAssignmentRequest },
+    TagPrunePreview { request: TagPruneRequest },
 }
 
 @derive(Copy)
@@ -32,6 +33,7 @@ priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
         .TagInspection { track } => inspect_custom_tags(library, track, json)?,
         .TagBatch { tracks } => batch_inspect_custom_tags(library, tracks, json)?,
         .TagAssignmentPreview { request: batch } => preview_tag_assignments(library, batch, json)?,
+        .TagPrunePreview { request: prune } => preview_tag_prune(library, prune, json)?,
     }
 }
 
