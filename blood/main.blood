@@ -77,7 +77,21 @@ priv fn commands() -> Commands {
     for leaf in [list_sessions, inspect_session, import_session] {
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
+    let tag = subcommand(mut tree, cli.ROOT_CMD, "tag", "Browse library-local custom categories and named values")
+    let _ = cli.default_sub(mut tree.spec, tag, "")
+    let category = subcommand(mut tree, tag, "category", "Browse custom tag categories")
+    let _ = cli.default_sub(mut tree.spec, category, "")
+    let list_categories = subcommand(mut tree, category, "list", "List categories, values, assignment counts and current revision")
+    flag(mut tree, list_categories, "json", "Print structured results")
     let track = subcommand(mut tree, cli.ROOT_CMD, "track", "Inspect and edit collection tracks")
+    let custom_tags = subcommand(mut tree, track, "custom-tags", "Inspect library-local custom values for selected tracks")
+    let _ = cli.default_sub(mut tree.spec, custom_tags, "")
+    let list_tags = subcommand(mut tree, custom_tags, "list", "List library taxonomy and current track assignments in one revision")
+    let inspect_tags = subcommand(mut tree, custom_tags, "inspect", "Inspect assigned custom values and current taxonomy revision")
+    operands(mut tree, inspect_tags, "track", "ID|REF|PATH", .One)
+    let batch_tags = subcommand(mut tree, custom_tags, "batch-inspect", "Inspect mixed custom-tag assignments on selected tracks")
+    repeat_option(mut tree, batch_tags, "tracks", "Selected track IDs or selectors, in selection order (1–500)")
+    for leaf in [list_tags, inspect_tags, batch_tags] { flag(mut tree, leaf, "json", "Print structured results") }
     let inspect_track = subcommand(mut tree, track, "inspect", "Read details for one or more track IDs")
     operands(mut tree, inspect_track, "id", "ID", .Many)
     let color = subcommand(mut tree, track, "color", "Inspect library-local track colors")
@@ -312,6 +326,16 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
         let id = if action == "inspect" { session_id(value(matches, command, "id"))? } else { 0 }
         return read_with_history(library, .Sessions { id }, json)?
     }
+    if (domain == "tag" && action == "category") || (domain == "track" && action == "custom-tags") {
+        let leaf = cli.chosen(matches, command)
+        let request = match matches.spec.command_name(leaf) {
+            "list" => HistoryRead.TagList { collection: domain == "track" },
+            "inspect" => HistoryRead.TagInspection { track: value(matches, leaf, "track") },
+            "batch-inspect" => HistoryRead.TagBatch { tracks: tag_batch_selectors(cli.texts(matches, leaf, "tracks"))? },
+            _ => fail OperationError { message: "Choose a command with --help" },
+        }
+        return read_with_history(library, request, enabled(matches, leaf, "json"))?
+    }
     if domain == "track" && action == "color" {
         let leaf = cli.chosen(matches, command)
         let as_json = enabled(matches, leaf, "json")
@@ -432,6 +456,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Si
                 matches.spec.command_name(group) == "session" &&
                     matches.spec.command_name(cli.chosen(matches, group)).is_empty()
             } => cli_command_kit.parse(app, ["session", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "tag" && matches.spec.command_name(command).is_empty()
+            } => cli_command_kit.parse(app, ["tag", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "tag" && matches.spec.command_name(command) == "category" &&
+                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
+            } => cli_command_kit.parse(app, ["tag", "category", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "track" && matches.spec.command_name(command) == "custom-tags" &&
+                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
+            } => cli_command_kit.parse(app, ["track", "custom-tags", "--help"].to_vec(), mode, help),
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)

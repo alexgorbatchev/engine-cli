@@ -4,6 +4,9 @@ priv enum HistoryRead {
     Sessions { id: i64 },
     Colors,
     Color { track: str },
+    TagList { collection: bool },
+    TagInspection { track: str },
+    TagBatch { tracks: Vec<str> },
 }
 
 @derive(Copy)
@@ -21,6 +24,9 @@ priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
         .Sessions { id } => session_read(library, id, json)?,
         .Colors => list_track_colors(open_collection(library, false)?, library, json)?,
         .Color { track } => inspect_track_color(open_collection(library, false)?, library, track, json)?,
+        .TagList { collection } => list_custom_tags(library, collection, json)?,
+        .TagInspection { track } => inspect_custom_tags(library, track, json)?,
+        .TagBatch { tracks } => batch_inspect_custom_tags(library, tracks, json)?,
     }
 }
 

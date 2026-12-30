@@ -1,0 +1,316 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct TagValue { id: str, name: str, track_count: u64 }
+
+@derive(std.Json)
+priv struct TagCategory { id: str, name: str, values: Vec<TagValue> }
+
+@derive(std.Json)
+priv struct TagAssignment { origin_uuid: str, origin_track_id: i64, value_id: str }
+
+@derive(std.Json)
+priv struct TagState { categories: Vec<TagCategory>, assignments: Vec<TagAssignment> }
+
+@derive(std.Json)
+priv struct TagStoreRead {
+    version: Option<i64>
+    missing_category: i64
+    categories: str
+    assignments: str
+}
+
+@derive(std.Json)
+priv struct TagTaxonomy { revision: str, categories: Vec<TagCategory>, unavailable_tracks: u64 }
+
+@derive(std.Json)
+priv struct TrackTagValues { track_id: i64, values: Vec<str> }
+
+@derive(std.Json)
+priv struct TagCollection {
+    revision: str
+    categories: Vec<TagCategory>
+    unavailable_tracks: u64
+    tracks: Vec<TrackTagValues>
+}
+
+@derive(std.Json)
+priv struct TagInspection { track_id: i64, revision: str, values: Vec<str> }
+
+@derive(std.Json)
+priv struct TagBatchValue { id: str, name: str, selected_tracks: u64 }
+
+@derive(std.Json)
+priv struct TagBatchCategory { id: str, name: str, values: Vec<TagBatchValue> }
+
+@derive(std.Json)
+priv struct TagBatch { revision: str, track_ids: Vec<i64>, categories: Vec<TagBatchCategory> }
+
+priv fn empty_tag_state() -> TagState {
+    TagState { categories: Vec<TagCategory>.new(), assignments: Vec<TagAssignment>.new() }
+}
+
+priv fn read_tag_state(library: str) -> TagState
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    try {
+        let directory = std.path.join(library, ".engine-cli")
+        if !real_directory(directory, false)? { return empty_tag_state() }
+        let path = std.path.join(directory, "tags.db")
+        let .Some(info) = stat_if_present(path)? else { return empty_tag_state() }
+        if info.kind != .File {
+            fail OperationError { message: "tag_store_unavailable: Expected a regular custom-tag database." }
+        }
+        let store = engine_library.open_database(path, false, sqlite_program())?
+        // Read the schema and every revision input in one SQLite snapshot.
+        let raw = engine_library.query_json(store, "SELECT
+            (SELECT version FROM Metadata WHERE id=1) AS version,
+            EXISTS(SELECT 1 FROM Value v LEFT JOIN Category c ON c.id=v.categoryId WHERE c.id IS NULL)
+                AS missing_category,
+            (SELECT json_group_array(json_object('id', c.id, 'name', c.name, 'values',
+                json((SELECT json_group_array(json_object('id', v.id, 'name', v.name, 'track_count',
+                    (SELECT COUNT(*) FROM Assignment a WHERE a.valueId=v.id))) FROM (
+                      SELECT id, name FROM Value WHERE categoryId=c.id ORDER BY id) v))))
+                FROM (SELECT id, name FROM Category ORDER BY id) c) AS categories,
+            (SELECT json_group_array(json_object('origin_uuid', originUUID, 'origin_track_id', originTrackId,
+                'value_id', valueId)) FROM (
+                  SELECT originUUID, originTrackId, valueId FROM Assignment ORDER BY originUUID, originTrackId, valueId))
+                AS assignments;")?
+        let .Some(row) = std.json.decode<Vec<TagStoreRead>>(raw)?.get_cloned(0) else {
+            fail OperationError { message: "tag_store_unavailable: Custom-tag storage has no metadata." }
+        }
+        if row.version != .Some(1) {
+            fail OperationError { message: "tag_store_unavailable: Custom-tag storage has an unsupported schema." }
+        }
+        if row.missing_category != 0 {
+            fail OperationError { message: "tag_store_unavailable: Custom-tag values reference a missing category." }
+        }
+        TagState { categories: std.json.decode<Vec<TagCategory>>(row.categories)?,
+            assignments: std.json.decode<Vec<TagAssignment>>(row.assignments)? }
+    } catch {
+        OperationError { message } => fail OperationError { message },
+        _ => fail OperationError { message: "tag_store_unavailable: Could not read custom-tag storage." },
+    }
+}
+
+priv fn tag_revision(state: TagState) -> str {
+    let encoded = escape_go_json(std.json.encode(state))
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(encoded)[..]))
+}
+
+priv fn tag_origin_key(id: i64, uuid: str) -> str { "$id:$uuid" }
+
+priv fn tag_collection_tracks(library: str) -> Vec<ColorTrackOrigin>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let db = open_collection(library, false)?
+    std.json.decode<Vec<ColorTrackOrigin>>(engine_library.query_json(db,
+        "SELECT id, originDatabaseUuid AS origin_uuid, originTrackId AS origin_track_id FROM Track ORDER BY id;")?)?
+}
+
+priv fn list_custom_tags(library: str, collection: bool, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let state = read_tag_state(library)?
+    let revision = tag_revision(state)
+    let identities = if collection || !state.assignments.is_empty() { tag_collection_tracks(library)? }
+        else { Vec<ColorTrackOrigin>.new() }
+    let present = Set<str>.new()
+    for track in identities { let _ = present.insert(tag_origin_key(track.origin_track_id, track.origin_uuid)) }
+    let unavailable = Set<str>.new()
+    let counts = Map<str, u64>.new()
+    let assigned = Map<str, Vec<str>>.new()
+    for entry in state.assignments {
+        let key = tag_origin_key(entry.origin_track_id, entry.origin_uuid)
+        if !present.contains(key) {
+            let _ = unavailable.insert(move key)
+            continue
+        }
+        counts.insert(entry.value_id.clone(), counts.get_cloned(entry.value_id).unwrap_or(0) + 1)
+        if collection {
+            let values = assigned.remove(key).unwrap_or(Vec<str>.new())
+            values.push(entry.value_id.clone())
+            assigned.insert(move key, move values)
+        }
+    }
+    let categories = Vec<TagCategory>.new()
+    for category in state.categories {
+        let values = Vec<TagValue>.new()
+        for entry in category.values {
+            values.push(TagValue { id: entry.id.clone(), name: entry.name.clone(),
+                track_count: counts.get_cloned(entry.id).unwrap_or(0) })
+        }
+        categories.push(TagCategory { id: category.id.clone(), name: category.name.clone(), values: move values })
+    }
+    let unavailable_tracks = unavailable.len()
+    let lines = ["Custom tags: ${categories.len()} categories"].to_vec()
+    if collection {
+        let tracks = Vec<TrackTagValues>.new()
+        for track in identities {
+            if assigned.get_cloned(tag_origin_key(track.origin_track_id, track.origin_uuid)) is .Some(values) {
+                tracks.push(TrackTagValues { track_id: track.id, values: move values })
+            }
+        }
+        if json {
+            return escape_go_json(std.json.encode(TagCollection { revision: move revision, categories: move categories,
+                unavailable_tracks, tracks: move tracks }))
+        }
+        lines.push("Assigned tracks: ${tracks.len()}")
+        lines.push("Unavailable tracks: $unavailable_tracks")
+        lines.push("Revision: $revision")
+        for track in tracks { lines.push("Track ${track.track_id}: ${std.text.join(track.values, ", ")}") }
+    } else {
+        if json {
+            return escape_go_json(std.json.encode(TagTaxonomy { revision: move revision, categories: move categories,
+                unavailable_tracks }))
+        }
+        lines.push("Unavailable tracks: $unavailable_tracks")
+        lines.push("Revision: $revision")
+        for category in categories {
+            lines.push("${category.name} [${category.id}]")
+            for entry in category.values {
+                lines.push("  ${entry.name} [${entry.id}] — ${entry.track_count} tracks")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn select_tag_tracks(library: str, args: Vec<str>) -> Vec<ColorTrackOrigin>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let selectors = membership_track_selectors(db, library, args)?
+    let requested = engine_library.sql_text(std.json.encode(selectors))
+    // A stored path resolves to the first matching local row. Different local
+    // rows may share the same origin and still count separately in a selection.
+    let raw = engine_library.query_json(db, "SELECT t.id,
+        COALESCE(t.originDatabaseUuid, '') AS origin_uuid, COALESCE(t.originTrackId, 0) AS origin_track_id
+        FROM json_each($requested) s JOIN Track t ON t.id=COALESCE(json_extract(s.value,'$.id'),
+            (SELECT id FROM Track WHERE path=json_extract(s.value,'$.path') ORDER BY id LIMIT 1))
+        ORDER BY s.key;")?
+    let rows = std.json.decode<Vec<ColorTrackOrigin>>(raw)?
+    if rows.len() != selectors.len() {
+        fail OperationError { message: "track_not_found: The selected track no longer exists." }
+    }
+    let tracks = Vec<ColorTrackOrigin>.new()
+    let seen = Set<i64>.new()
+    for track in rows {
+        if track.origin_uuid.is_empty() || track.origin_track_id <= 0 {
+            fail OperationError { message: "tag_track_identity_invalid: The selected track has no stable origin identity." }
+        }
+        if seen.insert(track.id) { tracks.push(track.clone()) }
+    }
+    move tracks
+}
+
+priv fn inspect_custom_tags(library: str, selector: str, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let .Some(track) = select_tag_tracks(library, [selector.clone()].to_vec())?.get_cloned(0) else {
+        fail OperationError { message: "track_not_found: The selected track no longer exists." }
+    }
+    let state = read_tag_state(library)?
+    let revision = tag_revision(state)
+    let values = Vec<str>.new()
+    for entry in state.assignments {
+        if entry.origin_uuid == track.origin_uuid && entry.origin_track_id == track.origin_track_id {
+            values.push(entry.value_id.clone())
+        }
+    }
+    if json { return escape_go_json(std.json.encode(TagInspection { track_id: track.id, revision: move revision, values: move values })) }
+    "Track: ${track.id}\nCustom values: ${std.text.join(values, ", ")}\nRevision: $revision"
+}
+
+priv fn batch_inspect_custom_tags(library: str, selectors: Vec<str>, json: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let tracks = select_tag_tracks(library, selectors)?
+    let state = read_tag_state(library)?
+    let revision = tag_revision(state)
+    let track_ids = Vec<i64>.new()
+    let origins = Map<str, u64>.new()
+    for track in tracks {
+        track_ids.push(track.id)
+        let key = tag_origin_key(track.origin_track_id, track.origin_uuid)
+        origins.insert(key.clone(), origins.get_cloned(key).unwrap_or(0) + 1)
+    }
+    let counts = Map<str, u64>.new()
+    for entry in state.assignments {
+        let selected = origins.get_cloned(tag_origin_key(entry.origin_track_id, entry.origin_uuid)).unwrap_or(0)
+        counts.insert(entry.value_id.clone(), counts.get_cloned(entry.value_id).unwrap_or(0) + selected)
+    }
+    let categories = Vec<TagBatchCategory>.new()
+    for category in state.categories {
+        let values = Vec<TagBatchValue>.new()
+        for entry in category.values {
+            values.push(TagBatchValue { id: entry.id.clone(), name: entry.name.clone(),
+                selected_tracks: counts.get_cloned(entry.id).unwrap_or(0) })
+        }
+        categories.push(TagBatchCategory { id: category.id.clone(), name: category.name.clone(), values: move values })
+    }
+    if json { return escape_go_json(std.json.encode(TagBatch { revision: move revision, track_ids: move track_ids, categories: move categories })) }
+    let labels = Vec<str>.new()
+    for id in track_ids { labels.push("$id") }
+    let lines = ["Selected tracks: [${std.text.join(labels, " ")}]", "Revision: $revision"].to_vec()
+    for category in categories {
+        lines.push("${category.name} [${category.id}]")
+        for entry in category.values {
+            lines.push("  ${entry.name} [${entry.id}] — ${entry.selected_tracks} of ${track_ids.len()} selected tracks")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn tag_batch_selectors(flags: Vec<str>) -> Vec<str> fails { OperationError } {
+    let selectors = Vec<str>.new()
+    for raw in flags {
+        if raw.is_empty() { continue }
+        read_tag_selector_record(raw, mut selectors)?
+    }
+    if selectors.is_empty() { fail OperationError { message: "tracks must not be empty" } }
+    if selectors.len() > 500 { fail OperationError { message: "tag_tracks_invalid: Select between one and 500 tracks." } }
+    move selectors
+}
+
+priv fn tag_selector_csv_error() -> OperationError {
+    OperationError { message: "Invalid CSV for --tracks. Quote exact paths that contain a comma." }
+}
+
+priv fn read_tag_selector_record(raw: str, mut selectors: Vec<str>) fails { OperationError } {
+    let text = std.text.replace(raw, "\r\n", "\n")
+    let bytes = std.bytes.of_str(text)
+    let cursor = 0u64
+    while cursor < bytes.len() && bytes[cursor] == 10 { cursor += 1 }
+    if cursor == bytes.len() { fail tag_selector_csv_error() }
+    // A repeated string-slice flag contributes the first CSV record. Quoted
+    // fields may contain commas, newlines and escaped double quotes.
+    loop {
+        let start = cursor
+        let field = if cursor < bytes.len() && bytes[cursor] == 34 {
+            cursor += 1
+            let value = std.text.Builder.new()
+            loop {
+                if cursor >= bytes.len() { fail tag_selector_csv_error() }
+                let next = std.bytes.find_byte(bytes[..], cursor, bytes.len(), 34)
+                value.push_str_range(text, cursor, next - cursor)
+                if next == bytes.len() { fail tag_selector_csv_error() }
+                cursor = next + 1
+                if cursor == bytes.len() || bytes[cursor] != 34 { break }
+                value.push_byte(34)
+                cursor += 1
+            }
+            value.finish()
+        } else {
+            while cursor < bytes.len() && bytes[cursor] != 10 && bytes[cursor] != 44 {
+                if bytes[cursor] == 34 { fail tag_selector_csv_error() }
+                cursor += 1
+            }
+            text[start..cursor].clone()
+        }
+        if field.trim().is_empty() { fail OperationError { message: "tracks contains an empty item" } }
+        selectors.push(move field)
+        if cursor == bytes.len() || bytes[cursor] == 10 { break }
+        if bytes[cursor] != 44 { fail tag_selector_csv_error() }
+        cursor += 1
+    }
+}

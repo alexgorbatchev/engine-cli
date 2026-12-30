@@ -41,6 +41,10 @@ just build
 | `track batch capitalize ID\|REF\|PATH...` | Reviews neutral ASCII upper or lower casing and Turkish dotted and dotless I. |
 | `track color list` | Lists color assignments in local track order and counts assignments whose origin is absent. |
 | `track color inspect ID\|REF\|PATH` | Reads one track color and the shared track-color revision. |
+| `tag category list` | Reads the custom-tag taxonomy, per-value counts, and revision. |
+| `track custom-tags list` | Reads the same taxonomy and revision with saved assignments in local track order. |
+| `track custom-tags inspect ID\|REF\|PATH` | Reads a track's assigned values and the current taxonomy revision. |
+| `track custom-tags batch-inspect --tracks SELECTORS` | Reads per-value counts across up to 500 track selectors. Repeat `--tracks` or separate selectors with commas. Quote CSV fields containing commas. |
 | `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. Returns the Go-compatible revision when stored beat data exists. |
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
@@ -57,9 +61,11 @@ just build
 | `library undo HISTORY-ID` | Reverts a supported edit when its original library and affected values match. Use `--dry-run --json` to check the receipt without making changes. An explicit ID is required. |
 | `ai list`, `ai inspect PROVIDER` | Reads provider information from fetch-mix 2.1.4 or newer. Use `--json` for compact output. Requires no selected Engine library. |
 | `system check` | Desktop status requires no library. macOS uses the OS process table. Linux reports Desktop absent. Unavailable status fails closed. |
-| `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh and Fish. The skill links to this reference for the Blood build. |
+| `help`, `--help`, `--version`, `completion`, `skill` | Native command-tree help and version. Completion supports Bash, Zsh, Fish and PowerShell. The skill links to this reference for the Blood build. |
 
-Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. Structured reorder previews report `playlist_id`, `track_ids`, `can_apply` and `plan_token`. Applied membership edits return the affected playlist and track IDs plus an `undo_id`. An unchanged add or same-playlist move creates no receipt. Membership batches commit together and accept up to 500 local track IDs, exact stored paths or registered references. Create, move, removal, reorder and membership commands accept stable playlist references. Create and move return the playlist ID, title, parent ID and undo ID in JSON. An unchanged move returns an empty undo ID and creates no backup or receipt. Playlist reads and checked reorder resolve native origins first, then use the local track ID for memberships with the collection UUID. Individual add, remove and move still require a unique native origin for each selected track. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. This build emits no progress events. Other commands use numeric selectors in the chosen library. PowerShell completion, Go's `--progress-json` and global state flags are unavailable.
+Except where shown above, native command spelling and help may differ. Use `--json` for structured results on the inspect, edit, verify, history, undo and system-check commands. Structured reorder previews report `playlist_id`, `track_ids`, `can_apply` and `plan_token`. Applied membership edits return the affected playlist and track IDs plus an `undo_id`. An unchanged add or same-playlist move creates no receipt. Membership batches commit together and accept up to 500 local track IDs, exact stored paths or registered references. Create, move, removal, reorder and membership commands accept stable playlist references. Create and move return the playlist ID, title, parent ID and undo ID in JSON. An unchanged move returns an empty undo ID and creates no backup or receipt. Playlist reads and checked reorder resolve native origins first, then use the local track ID for memberships with the collection UUID. Individual add, remove and move still require a unique native origin for each selected track. `--lib-dir PATH` or `-l PATH` chooses the library and defaults to `~/Music/Engine Library`. `AGENT=1` selects compact agent output. This build emits no progress events. Other commands use numeric selectors in the chosen library. Go's `--progress-json` and global state flags are unavailable.
+
+Custom-tag inspection opens the released CLI’s companion store read-only and leaves an absent store uncreated. Counts in the taxonomy reflect available track origins, and batch counts reflect distinct selected local tracks. All four commands support `--json` and report the same revision for a given store.
 
 ## Played sessions
 
@@ -155,13 +161,12 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | Area | Command paths relative to the area |
 | --- | --- |
 | `api` | `serve` |
-| `completion` | `powershell` |
 | `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
 | `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `refresh`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
 | `migrate` | `export`, `import` |
 | `mix` | `candidates`, `fetch`, `inspect` |
 | `staging` | `import`, `inspect`, `list`, `retry`, `rm` |
-| `tag` | `category create`, `category delete`, `category list`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |
+| `tag` | `category create`, `category delete`, `category update`, `reconcile`, `value create`, `value delete`, `value update` |
 | `tool` | `dependencies inspect`, `dependencies install`, `dependencies update`, `inspect`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update`, `inspect` |
-| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `candidates`, `color reconcile`, `color update`, `custom-tags batch-inspect`, `custom-tags batch-update`, `custom-tags inspect`, `custom-tags list`, `custom-tags update`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |
+| `track` | `add`, `analyze`, `artwork embed`, `artwork normalize`, `candidates`, `color reconcile`, `color update`, `custom-tags batch-update`, `custom-tags update`, `duplicate inspect`, `duplicate list`, `duplicate merge`, `duplicate scan`, `fetch`, `move`, `relocate`, `rm`, `suggest`, `tags inspect`, `tags update`, `upgrade`, `verify` |
