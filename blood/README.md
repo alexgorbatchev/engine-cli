@@ -79,7 +79,7 @@ just build
 | `track custom-tags batch-inspect --tracks SELECTORS` | Reads per-value counts across up to 500 track selectors. Repeat `--tracks` or separate selectors with commas. Quote CSV fields containing commas. |
 | `track custom-tags update ID\|REF\|PATH --values VALUES` | Replaces all values on one track. Use `--values=` to clear them. |
 | `track custom-tags batch-update --tracks SELECTORS --add VALUES --remove VALUES` | Adds and removes values on up to 500 tracks, after a review. Use an explicit empty list for the action you want to omit. |
-| `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. Returns the Go-compatible revision when stored beat data exists. |
+| `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. The revision equals the Go build's when beat data is stored. |
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
 | `track grid update ID\|REF\|PATH` | Edits native saved beat timing and updates the track BPM. Use `--dry-run --json` to preview the edited grid. |
@@ -222,7 +222,7 @@ Differences from the target revision:
 - At most 16 jobs run at the same time. Others wait in the queue.
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
 - `quality` in track records is always null because this build has no quality cache.
-- Saved performance has no `revision` for a track without saved beat data, so its cues cannot be edited.
+- The cues of a track without saved beat data cannot be edited. Its saved performance has a `revision` of this build's own.
 - Staged items have no `matches`. They show `duration`, `bitrate`, `genre` and `year` only when their manifest holds them, because the server does not probe staged audio.
 - `/v1/libraries/{key}` without a further path answers 404 without a redirect.
 - A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.

@@ -34,8 +34,7 @@ priv struct SavedLoop {
 @derive(std.Json)
 priv struct SavedCues {
     track_id: i64
-    @std.Json(omit_empty)
-    revision: Option<str>
+    revision: str
     cues: Vec<Cue>
     loops: Vec<SavedLoop>
 }
@@ -84,8 +83,7 @@ priv fn cue_revision(id: i64, row: CueStorage) -> str fails { std.Malformed } {
     let data = std.bytes.Bytes.new()
     data.push_u64_be(id.to_u64())
     data.push_u64_be((row.origin_id ?? 0).to_u64())
-    // This revision is available only for a saved row with an existing beat blob.
-    data.push_byte(1)
+    data.push_byte(if row.has_row == 1 { 1 } else { 0 })
     data.push_byte(1)
     for value in [row.origin.clone().unwrap_or(""), row.path.clone(), row.filename.clone()] {
         revision_field(mut data, std.bytes.of_str(value)[..], true)
@@ -95,7 +93,10 @@ priv fn cue_revision(id: i64, row: CueStorage) -> str fails { std.Malformed } {
         // The released Go SQLite driver scans a zero-length BLOB into a nil slice.
         revision_field(mut data, bytes[..], !bytes.is_empty())
     }
-    revision_field(mut data, [], true)
+    // Without beat data the Go build also covers the audio file, which this
+    // build does not read here. The mark keeps the two revisions apart.
+    let media = if (row.beat ?? "").is_empty() { "no beat data" } else { "" }
+    revision_field(mut data, std.bytes.of_str(media)[..], true)
     std.enc.hex_32(std.crypto.sha256(data.view_of()))
 }
 
@@ -117,13 +118,12 @@ priv fn inspect_cues(db: Database, id: i64, json: bool) -> str
     needs { Store }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     let row = cue_storage(db, id, has_performance_table(db)?)?
-    let revision: Option<str> = if (row.beat ?? "").is_empty() { .None } else { .Some(cue_revision(id, row)?) }
+    let revision = cue_revision(id, row)?
     let saved = decode_cues(row)?
     let hot_cues = Vec<Cue>.new()
     let saved_loops = Vec<SavedLoop>.new()
     let lines = ["Track: $id"].to_vec()
-    if revision is .Some(hash) { lines.push("Revision: $hash") }
-    else { lines.push("Revision unavailable: This track has no saved beat data.") }
+    lines.push("Revision: $revision")
     lines.push("Hot cues: ${saved.hot_cues.len()}")
     lines.push("Saved loops: ${saved.loops.len()}")
     for marker in saved.hot_cues {
