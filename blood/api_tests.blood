@@ -389,6 +389,79 @@ test "a batch edit writes only changed values and a removal needs its review" {
     }
 }
 
+/// Changes track 1 as soon as an edit has written its receipt. The probe runs
+/// last before the write transaction, so only that transaction can notice.
+priv layer DesktopProbe.Intruding(move library: str, move change: str): DesktopProbe needs { std.sys.Fs, std.sys.Process } {
+    fn status() -> DesktopStatus {
+        let receipts = std.path.join(library, ".engine-cli/blood-history")
+        try {
+            for file in (if std.sys.Fs.exists(receipts)? { std.sys.Fs.list(receipts)? } else { [] }) {
+                if !file.name.ends_with(".json") { continue }
+                let db = engine_library.open(std.path.join(library, "Database2/m.db"), true)?
+                engine_library.transaction(db, "UPDATE Track SET $change WHERE id=1;")?
+            }
+            DesktopStatus { status: "ok", running: .Some(false), pids: [], error: .None }
+        } catch { _ => DesktopStatus { status: "unknown", running: .None, pids: [], error: .Some(CheckError { code: "probe_failed", message: "the collection could not be changed" }) } }
+    }
+}
+
+/// Runs an operation while another writer applies `change`, and returns its error code.
+priv fn refused_while_saving(root: str, change: str, operation: str, body: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery } fails { ApiFailure, std.NotFound } {
+    provide { DesktopProbe.Intruding(move root.clone(), move change.clone()) } { test_run(root, operation, body)?.0 }
+}
+
+test "an edit refuses a track that changed after it was opened, even while the edit is being saved" {
+    provide { std.sys.Host, std.sys.ProcSys, NativeDiscovery } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-revision")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        for name in ["one", "two"] { let _ = engine_library.insert_track(db, "../$name.wav", "$name.wav", .Some(name.clone()))? }
+        let one = "{\"identifier\":\"1\",\"rating_stars\":4,\"expected_revision\":"
+        let both = "{\"identifiers\":[\"1\",\"2\"],\"genre\":\"G\",\"expected_revisions\":"
+        let opened = opened_revision(db, 1)?
+        let batch = "{\"1\":\"$opened\",\"2\":\"${opened_revision(db, 2)?}\"}"
+        let ratings = "SELECT group_concat(COALESCE(rating,'-')||COALESCE(genre,'-')) AS data FROM Track;"
+
+        // A batch compares paths anyway; only the revision covers the cover's source.
+        for change in ["path='../moved.wav'", "albumArtSourceHash='x'"] {
+            for (operation, body) in [("track.update", "$one\"$opened\"}"), ("track.batch.update", "$both$batch}")] {
+                engine_library.transaction(db, "UPDATE Track SET path='../one.wav',albumArtSourceHash=NULL WHERE id=1;")?
+                assert refused_while_saving(root, change, operation, body)? == "track_changed_since_view"
+                assert engine_library.query_json(db, ratings)?.contains("\"--,--\"")
+                assert !history_list(db, root, true)?.contains("\"applied\"")
+                // A refusal leaves nothing that would block the next write.
+                std.sys.Fs.remove_tree(temp.join(".engine-cli/blood-history")?)?
+            }
+        }
+        provide { DesktopProbe.Closed } {
+            for (operation, body) in [("track.update", "$one\"$opened\"}"), ("track.batch.update", "$both$batch}"),
+                ("track.update", "{\"identifier\":\"9\",\"year\":1,\"expected_revision\":\"x\"}"),
+                ("track.batch.update", "{\"identifiers\":[\"1\",\"9\"],\"genre\":\"G\",\"expected_revisions\":{\"1\":\"x\"}}"),
+                ("track.batch.update", "$both{}}"),
+                ("track.batch.update", "{\"identifiers\":[\"2\"],\"genre\":\"G\",\"expected_revisions\":{\"1\":\"${opened_revision(db, 1)?}\",\"2\":\"${opened_revision(db, 2)?}\"}}"),
+                ("track.batch.update", "$both{\"1\":\"$opened\"},\"dry_run\":true}")] {
+                assert test_run(root, operation, body)?.0 == "track_changed_since_view"
+            }
+            assert engine_library.query_json(db, ratings)?.contains("\"--,--\"")
+            assert !test_run(root, "track.update", "$one\"${opened_revision(db, 1)?}\"}")?.1.is_empty()
+            let current = "{\"1\":\"${opened_revision(db, 1)?}\",\"2\":\"${opened_revision(db, 2)?}\"}"
+            assert !test_run(root, "track.batch.update", "$both$current}")?.1.is_empty()
+            assert engine_library.query_json(db, ratings)?.contains("\"80G,-G\"")
+            // An empty revision asks for no check, as at the pin.
+            assert !test_run(root, "track.update", "{\"identifier\":\"1\",\"year\":1,\"expected_revision\":\"\"}")?.1.is_empty()
+        }
+    }
+}
+
+priv fn opened_revision(db: engine_library.Database, id: i64) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound } {
+    let shown = api_tracks(db, [id].to_vec(), .None)?.get(id)?
+    json_text(json_member("${shown.data}}", "metadataRevision")) ?? ""
+}
+
 test "the playlist tree places Smartlists, names the unplaceable ones and protects tag playlists" {
     provide { std.sys.Host, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-tree")?

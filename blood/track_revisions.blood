@@ -1,0 +1,66 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct ApiTrackRow {
+    data: str, id: i64, path: Option<str>, filename: Option<str>, edited: Option<str>,
+    title: Option<str>, artist: Option<str>, album: Option<str>, genre: Option<str>, comment: Option<str>,
+    label: Option<str>, composer: Option<str>, remixer: Option<str>, year: Option<i64>, rating: Option<i64>,
+    key: Option<i64>, art_id: Option<i64>, art: Option<str>, art_hash: Option<str>,
+    length: Option<i64>, bpm: Option<str>, added: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct TrackState { id: i64, stored: str }
+
+/// The columns a metadata revision covers, selected from `Track t`.
+priv const REVISION_COLUMNS: str = "t.id,t.path,t.filename,CAST(t.lastEditTime AS TEXT) AS edited,t.title,t.artist,t.album,t.genre,t.comment,
+    t.label,t.composer,t.remixer,t.year,t.rating,t.key,t.albumArtId AS art_id,t.albumArt AS art,t.albumArtSourceHash AS art_hash"
+
+/// The same columns as one text that keeps each value's storage class.
+priv const REVISION_STATE: str = "quote(t.path)||','||quote(t.filename)||','||quote(t.lastEditTime)||','||quote(t.title)||','||quote(t.artist)||','||
+    quote(t.album)||','||quote(t.genre)||','||quote(t.comment)||','||quote(t.label)||','||quote(t.composer)||','||quote(t.remixer)||','||
+    quote(t.year)||','||quote(t.rating)||','||quote(t.key)||','||quote(t.albumArtId)||','||quote(t.albumArt)||','||quote(t.albumArtSourceHash)"
+
+/// Text and integer values as the pin's revision encodes them.
+priv fn revision_text(value: Option<str>) -> str {
+    if value is .Some(text) { "{\"String\":${api_string(text)},\"Valid\":true}" } else { "{\"String\":\"\",\"Valid\":false}" }
+}
+
+priv fn revision_integer(value: Option<i64>) -> str { "{\"Int64\":${value ?? 0},\"Valid\":${value.is_some()}}" }
+
+priv fn metadata_revision(row: ApiTrackRow) -> str {
+    let values = ["${row.id}"].to_vec()
+    for text in [row.path.clone(), row.filename.clone(), row.edited.clone(), row.title.clone(), row.artist.clone(),
+        row.album.clone(), row.genre.clone(), row.comment.clone(), row.label.clone(), row.composer.clone(), row.remixer.clone()] {
+        values.push(revision_text(text))
+    }
+    for number in [row.year, row.rating, row.key, row.art_id] { values.push(revision_integer(number)) }
+    values.push(revision_text(row.art))
+    values.push(revision_text(row.art_hash))
+    sha256_hex("[${std.text.join(values, ",")}]")
+}
+
+priv fn track_changed(message: str = "track information changed after it was opened") -> OperationError {
+    OperationError { message: "track_changed_since_view: $message" }
+}
+
+/// Refuses tracks that differ from the revisions a client read. The answer is a
+/// SQL condition that holds only while those tracks keep the values just
+/// checked, so the write can test them again inside its own transaction.
+priv fn require_track_revisions(db: engine_library.Database, expected: Map<i64, str>) -> str
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let ids = engine_library.sql_text(std.json.encode(expected.keys()))
+    // One statement reads the revision's input and the values the write tests.
+    let rows = std.json.decode<Vec<ApiTrackRow>>(engine_library.query_json(db, "
+        SELECT $REVISION_STATE AS data,$REVISION_COLUMNS,NULL AS length,NULL AS bpm,NULL AS added
+        FROM Track t WHERE t.id IN (SELECT value FROM json_each($ids)) ORDER BY t.id;")?)?
+    if rows.len() != expected.len() { fail track_changed("the track is no longer in the collection") }
+    let states = Vec<TrackState>.new()
+    for row in rows {
+        if expected.get_cloned(row.id) != .Some(metadata_revision(row)) { fail track_changed() }
+        states.push(TrackState { id: row.id, stored: row.data.clone() })
+    }
+    "NOT EXISTS(SELECT 1 FROM json_each(${engine_library.sql_text(std.json.encode(states))}) seen
+        LEFT JOIN Track t ON t.id=json_extract(seen.value,'$.id')
+        WHERE t.id IS NULL OR ($REVISION_STATE) IS NOT json_extract(seen.value,'$.stored'))"
+}

@@ -268,7 +268,7 @@ priv fn condition(edit: Edit, fields: Vec<Field>) -> str {
     std.text.join(parts, " AND ")
 }
 
-priv fn guarded_edit(db: engine_library.Database, edit: Edit, reverse: bool)
+priv fn guarded_edit(db: engine_library.Database, edit: Edit, reverse: bool, unchanged: str = "1")
     needs { std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let expected = if reverse { edit.after } else { edit.before }
     let desired = if reverse { edit.before } else { edit.after }
@@ -293,11 +293,14 @@ priv fn guarded_edit(db: engine_library.Database, edit: Edit, reverse: bool)
     require_desktop_closed(DesktopProbe.status())?
     engine_library.transaction(db, "
         CREATE TEMP TABLE blood_edit_check (ok INTEGER CHECK(ok=1) NOT NULL);
-        INSERT INTO blood_edit_check SELECT ($guard)
+        INSERT INTO blood_edit_check SELECT ($guard) AND ($unchanged)
             AND EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=$uuid)
             AND EXISTS(SELECT 1 FROM $table WHERE $where_clause);
         UPDATE $table SET ${std.text.join(set, ",")} WHERE $where_clause; $finalize")?
 }
+
+/// Whether a write's own check stopped it, which SQLite answers by rolling back.
+priv fn edit_refused(message: str) -> bool { message.contains("CHECK constraint failed: ok=1") }
 
 // Renames also rewrite Smartlist paths in the released CLI. Until that operation
 // is available, refuse a database with Smartlists even if none appear affected.
@@ -313,7 +316,10 @@ priv fn smartlist_guard(db: engine_library.Database, playlist: bool) -> str
     empty
 }
 
-priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id: i64, requested: Vec<Field>, no_backup: bool) -> str
+/// With `expected`, the edit applies only while the track still has that
+/// metadata revision.
+priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id: i64, requested: Vec<Field>, no_backup: bool,
+        expected: str = "") -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     require_desktop_closed(DesktopProbe.status())?
@@ -321,6 +327,9 @@ priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
     let _ = smartlist_guard(db, playlist)?
+    let revision = Map<i64, str>.new()
+    if !expected.is_empty() { revision.insert(id, expected.clone()) }
+    let unchanged = if revision.is_empty() { "1" } else { require_track_revisions(db, revision)? }
     let before = Vec<Field>.new()
     let after = Vec<Field>.new()
     for field in requested {
@@ -347,9 +356,22 @@ priv fn apply_edit(db: engine_library.Database, library: str, playlist: bool, id
         before: move before, after: move after }
     if !no_backup { snapshot_edit(db, library, token)? }
     require_desktop_closed(DesktopProbe.status())?
-    write_history_file(std.path.join(history, "$token.json"), std.json.encode(edit))?
+    let receipt = std.path.join(history, "$token.json")
+    write_history_file(receipt, std.json.encode(edit))?
     let writer = open_collection(library, true)?
-    guarded_edit(writer, edit, false)?
+    try { guarded_edit(writer, edit, false, unchanged)? } catch {
+        engine_library.Error.Sqlite { message } => {
+            // A track that changed since its revision was checked is refused
+            // like one that changed earlier.
+            if edit_refused(message) && !cue_matches(db, unchanged)? {
+                std.sys.Fs.remove(receipt)?
+                sync_directory(history)?
+                fail track_changed()
+            }
+            fail engine_library.Error.Sqlite { message }
+        },
+        error => fail error,
+    }
     token
 }
 
@@ -364,10 +386,10 @@ priv fn rename_playlist(db: engine_library.Database, library: str, id: i64, raw_
     "Renamed playlist to ${std.json.encode(title)}.${undo_hint(token)}"
 }
 
-priv fn update_track(db: engine_library.Database, library: str, id: i64, fields: Vec<Field>, no_backup: bool, json: bool) -> str
+priv fn update_track(db: engine_library.Database, library: str, id: i64, fields: Vec<Field>, no_backup: bool, json: bool, expected: str = "") -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let token = apply_edit(db, library, false, id, fields, no_backup)?
+    let token = apply_edit(db, library, false, id, fields, no_backup, expected)?
     if json { return "{\"track_id\":$id,\"undo_id\":${std.json.encode(token)}}" }
     "Updated track $id.${undo_hint(token)}"
 }

@@ -240,7 +240,9 @@ priv fn batch_update_operation(db: engine_library.Database, library: str, bound:
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let selected = text_parameters(bound, "identifiers")
-    let plan = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, true, "", no_backup, true, .Agent)?
+    let expected = text_map_parameter(bound, "expected_revisions")
+    if expected.is_some() { require_tracks(db, library, selected, "track_changed_since_view")? }
+    let plan = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, true, "", no_backup, true, .Agent, expected)?
     if bound.preview { return batch_plan_result(db, plan, false)? }
     let token = text_parameter(bound, "plan_token")
     let current = json_text(json_member(plan, "plan_token")) ?? ""
@@ -253,7 +255,7 @@ priv fn batch_update_operation(db: engine_library.Database, library: str, bound:
     }
     let rows = Vec<str>.new()
     for row in named_batch_tracks(db, plan, false)? { if json_member(row, "changes") != "[]" { rows.push(row.clone()) } }
-    let applied = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, false, current, no_backup, true, .Agent)?
+    let applied = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, false, current, no_backup, true, .Agent, expected)?
     extended_object(applied, "\"tracks\":[${std.text.join(rows, ",")}]")
 }
 

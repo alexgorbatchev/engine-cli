@@ -13,15 +13,6 @@ priv enum ApiRead {
 }
 
 @derive(std.Json)
-priv struct ApiTrackRow {
-    data: str, id: i64, path: Option<str>, filename: Option<str>, edited: Option<str>,
-    title: Option<str>, artist: Option<str>, album: Option<str>, genre: Option<str>, comment: Option<str>,
-    label: Option<str>, composer: Option<str>, remixer: Option<str>, year: Option<i64>, rating: Option<i64>,
-    key: Option<i64>, art_id: Option<i64>, art: Option<str>, art_hash: Option<str>,
-    length: Option<i64>, bpm: Option<str>, added: Option<i64>,
-}
-
-@derive(std.Json)
 priv struct ApiPlayRow { identity: str, count: i64, last: str }
 
 @derive(Copy)
@@ -60,25 +51,6 @@ priv fn coded_failure(text: str) -> Option<ApiFailure> {
         if !(byte == '_' || byte >= 'a' && byte <= 'z') { return .None }
     }
     .Some(ApiFailure { code: text[0..end].clone(), message: text[end + 2..text.len()].clone() })
-}
-
-/// Text and integer values as the pin's revision encodes them.
-priv fn revision_text(value: Option<str>) -> str {
-    if value is .Some(text) { "{\"String\":${api_string(text)},\"Valid\":true}" } else { "{\"String\":\"\",\"Valid\":false}" }
-}
-
-priv fn revision_integer(value: Option<i64>) -> str { "{\"Int64\":${value ?? 0},\"Valid\":${value.is_some()}}" }
-
-priv fn metadata_revision(row: ApiTrackRow) -> str {
-    let values = ["${row.id}"].to_vec()
-    for text in [row.path.clone(), row.filename.clone(), row.edited.clone(), row.title.clone(), row.artist.clone(),
-        row.album.clone(), row.genre.clone(), row.comment.clone(), row.label.clone(), row.composer.clone(), row.remixer.clone()] {
-        values.push(revision_text(text))
-    }
-    for number in [row.year, row.rating, row.key, row.art_id] { values.push(revision_integer(number)) }
-    values.push(revision_text(row.art))
-    values.push(revision_text(row.art_hash))
-    sha256_hex("[${std.text.join(values, ",")}]")
 }
 
 /// Recorded plays by library track, or `None` without a readable history.
@@ -124,9 +96,7 @@ priv fn api_tracks(db: engine_library.Database, ids: Vec<i64>, plays: Option<Map
     if ids.is_empty() { return move tracks }
     let rows = std.json.decode<Vec<ApiTrackRow>>(engine_library.query_json(db, "
         SELECT json_remove(${track_projection("t.path")},'$.playCount','$.lastPlayed','$.bpmAnalyzed') AS data,
-            t.id,t.path,t.filename,CAST(t.lastEditTime AS TEXT) AS edited,t.title,t.artist,t.album,t.genre,t.comment,
-            t.label,t.composer,t.remixer,t.year,t.rating,t.key,t.albumArtId AS art_id,t.albumArt AS art,
-            t.albumArtSourceHash AS art_hash,t.length,CASE WHEN t.bpmAnalyzed IS NOT NULL THEN printf('%!.17g',t.bpmAnalyzed) END AS bpm,t.dateAdded AS added
+            $REVISION_COLUMNS,t.length,CASE WHEN t.bpmAnalyzed IS NOT NULL THEN printf('%!.17g',t.bpmAnalyzed) END AS bpm,t.dateAdded AS added
         FROM Track t WHERE t.id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)?
     for row in rows {
         let bpm = if row.bpm is .Some(text) { std.json.encode(std.num.parse_f64(text)?) } else { "null" }

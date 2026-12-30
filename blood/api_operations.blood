@@ -114,6 +114,13 @@ priv fn accepts_type(kind: str, raw: str) -> bool {
         for item in items { if !accepts_type(item_kind, item) { return false } }
         return true
     }
+    if kind == "map[int64]string" {
+        let .Some(entries) = object_fields(raw) else { return false }
+        for key in entries.keys_view() {
+            if json_integer(key).is_none() || !accepts_type("string", entries.get_cloned(key) ?? "null") { return false }
+        }
+        return true
+    }
     match kind {
         "string" => json_text(raw).is_some(),
         "bool" => raw == "true" || raw == "false",
@@ -202,6 +209,14 @@ priv fn text_parameters(bound: BoundOperation, key: str) -> Vec<str> {
     let out = Vec<str>.new()
     for item in json_items(raw_parameter(bound, key)) ?? [] { out.push(json_text(item) ?? "") }
     move out
+}
+
+/// Text by integer key, or nothing when the request leaves the parameter out.
+priv fn text_map_parameter(bound: BoundOperation, key: str) -> Option<Map<i64, str>> {
+    let .Some(entries) = object_fields(raw_parameter(bound, key)) else { return .None }
+    let out = Map<i64, str>.new()
+    for name in entries.keys_view() { out.insert(json_integer(name) ?? 0, json_text(entries.get_cloned(name) ?? "null") ?? "") }
+    .Some(move out)
 }
 
 priv fn integer_parameters(bound: BoundOperation, key: str) -> Vec<i64> {

@@ -134,11 +134,24 @@ priv fn batch_result(ids: Vec<i64>, count: u64, id: str, json: bool, mode: cli_c
     "Updated $count fields across ${ids.len()} tracks. One undo restores the complete edit.${undo_hint(id)}"
 }
 
+/// Checks the revisions a client read for its whole selection.
+priv fn batch_revision_guard(db: engine_library.Database, review: BatchReview, expected: Option<Map<i64, str>>) -> str
+    needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let .Some(revisions) = expected else { return "1" }
+    let selected = for row in review.tracks {
+        if !revisions.contains(row.id) { break false }
+    } else { revisions.len() == review.tracks.len() }
+    if !selected { fail track_changed("the track selection changed after it was opened") }
+    require_track_revisions(db, revisions)?
+}
+
 priv fn edit_batch(db: engine_library.Database, library: str, args: Vec<str>, intent: BatchIntent,
-        dry_run: bool, token: str, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
+        dry_run: bool, token: str, no_backup: bool, json: bool, mode: cli_command_kit.Mode,
+        expected: Option<Map<i64, str>> = .None) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let first = batch_review(db, library, args, intent)?
+    let _ = batch_revision_guard(db, first, expected)?
     if dry_run { return batch_preview(first, json, mode)? }
     if token != first.token { fail batch_stale() }
     let changed = for row in first.tracks {
@@ -167,6 +180,7 @@ priv fn edit_batch(db: engine_library.Database, library: str, args: Vec<str>, in
     // selection and its exact preimage are checked again under SQLite's writer lock.
     let review = batch_review(db, library, args, intent)?
     if token != review.token { fail batch_stale() }
+    let unchanged = batch_revision_guard(db, review, expected)?
     let tracks = Vec<BatchTrack>.new()
     let ids = Vec<i64>.new()
     let count = 0u64
@@ -182,12 +196,15 @@ priv fn edit_batch(db: engine_library.Database, library: str, args: Vec<str>, in
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()), operation: batch_operation(intent.transform),
         after_stamp: review.read.stamp.clone(), tracks: move tracks }
     write_history_file(batch_receipt_path(history, id), std.json.encode(edit))?
-    try { batch_write(writer, edit, review.read.layout, guard, false)? } catch {
+    try { batch_write(writer, edit, review.read.layout, "$guard AND $unchanged", false)? } catch {
         engine_library.Error.Sqlite { message } => {
             // A confirmed rollback leaves a usable history entry marked unchanged.
             // Process failures or unclassifiable state keep the durable fence active.
-            if cue_matches(db, batch_receipt_guard(edit, false))? {
+            // A failed check ends the transaction before it changes anything,
+            // so another writer's change to the track needs no recovery.
+            if edit_refused(message) || cue_matches(db, batch_receipt_guard(edit, false))? {
                 write_history_file(batch_done_path(history, id), "rolled back\n")?
+                if !cue_matches(db, unchanged)? { fail track_changed() }
                 if !cue_matches(db, guard)? { fail batch_stale() }
                 fail engine_library.Error.Sqlite { message }
             }

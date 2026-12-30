@@ -173,7 +173,12 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             if dry { extended_object(result, undo_coverage("", 0, "")) } else { move result }
         },
         "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" => membership_operation(db, library, bound, no_backup)?,
-        "track.update" => update_track(db, library, cue_target(db, library, text_parameter(bound, "identifier"))?.id, metadata_fields(bound), no_backup, true)?,
+        "track.update" => {
+            let selector = text_parameter(bound, "identifier")
+            let expected = text_parameter(bound, "expected_revision")
+            if !expected.is_empty() { require_tracks(db, library, [selector.clone()].to_vec(), "track_changed_since_view")? }
+            update_track(db, library, cue_target(db, library, selector)?.id, metadata_fields(bound), no_backup, true, expected)?
+        },
         "track.batch.update" => batch_update_operation(db, library, bound, no_backup)?,
         "track.batch.find-replace" => {
             let result = edit_batch(db, library, text_parameters(bound, "identifiers"), transform_intent(bound)?, dry, token, no_backup, true, .Agent)?
