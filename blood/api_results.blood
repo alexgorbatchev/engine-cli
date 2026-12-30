@@ -1,0 +1,317 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct TrackLabel { id: i64, title: str, artist: str, filename: str }
+
+@derive(std.Json)
+priv struct RemovalFacts { title: str, parent: i64, path: Option<str>, children: i64, removed: i64 }
+
+@derive(Copy, std.Json)
+priv struct TransformTrack { track_id: i64 }
+
+/// The raw JSON of one member, or `null`.
+priv fn json_member(document: str, name: str) -> str {
+    let .Some(fields) = object_fields(document) else { return "null" }
+    fields.get_cloned(name) ?? "null"
+}
+
+/// Adds encoded members to the end of a JSON object.
+priv fn extended_object(document: str, members: str) -> str {
+    "${document[0..document.len() - 1]},$members}"
+}
+
+/// What one undo would reverse, in the pin's vocabulary. A write that changes
+/// nothing records no history.
+priv fn undo_coverage(kind: str, count: i64, unit: str) -> str {
+    if count <= 0 { return "\"undo_coverage\":{\"scope\":\"none\",\"single_record\":false,\"effects\":[]}" }
+    "\"undo_coverage\":{\"scope\":\"collection\",\"single_record\":true,\"effects\":[{\"kind\":\"$kind\",\"count\":$count,\"unit\":\"$unit\"}]}"
+}
+
+priv fn playlist_record(db: engine_library.Database, id: i64) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let .Some(row) = playlist_title(db, id)? else { return "null" }
+    "{\"id\":$id,\"title\":${api_string(row.title ?? "")},\"parentListId\":${row.parentId}}"
+}
+
+priv fn track_labels(db: engine_library.Database, ids: Vec<i64>) -> Map<i64, TrackLabel>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let labels = Map<i64, TrackLabel>.new()
+    for row in std.json.decode<Vec<TrackLabel>>(engine_library.query_json(db, "
+        SELECT id,COALESCE(title,'') AS title,COALESCE(artist,'') AS artist,COALESCE(filename,'') AS filename
+        FROM Track WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)? {
+        labels.insert(row.id, row.clone())
+    }
+    move labels
+}
+
+priv fn track_label(labels: Map<i64, TrackLabel>, id: i64) -> TrackLabel {
+    labels.get_cloned(id) ?? TrackLabel { id, title: "", artist: "", filename: "" }
+}
+
+/// A title for a review row: the track's title, or its file name without an extension.
+priv fn review_title(label: TrackLabel) -> str {
+    if !trim_tag_name(label.title).is_empty() { return label.title.clone() }
+    let end = label.filename.len()
+    for index in 0..label.filename.len() { if label.filename.byte(index) == '.' { end = index } }
+    label.filename[0..end].clone()
+}
+
+priv fn create_playlist_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let parent = text_parameter(bound, "parent")
+    if !parent.trim().is_empty() && playlist_title(db, playlist_selector(db, library, parent)?)?.is_none() {
+        fail OperationError { message: "playlist_not_found: parent playlist ${std.json.encode(parent)} not found" }
+    }
+    let made = edit_structure(db, library, StructureRequest { creating: true, subject: text_parameter(bound, "name"), parent: move parent,
+        before: "", folder: flag_parameter(bound, "folder") }, no_backup, true, .Agent)?
+    "{\"id\":${json_member(made, "id")},\"title\":${json_member(made, "title")},\"parentListId\":${json_member(made, "parent_id")},\"isFolder\":${json_member(made, "is_folder")},\"undo_id\":${json_member(made, "undo_id")}}"
+}
+
+priv fn move_playlist_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let to = text_parameter(bound, "to")
+    if to.trim().is_empty() { to = "0" }
+    let moved = edit_structure(db, library, StructureRequest { creating: false, subject: text_parameter(bound, "identifier"), parent: move to,
+        before: text_parameter(bound, "before"), folder: false }, no_backup, true, .Agent)?
+    let id = json_integer(json_member(moved, "id")) ?? 0
+    let parent = json_integer(json_member(moved, "parent_id")) ?? 0
+    "{\"parent\":${playlist_record(db, parent)?},\"playlist\":${playlist_record(db, id)?},\"undo_id\":${json_member(moved, "undo_id")}}"
+}
+
+/// Reviews or applies one playlist's removal. The token covers what the review
+/// shows, as at the pin.
+priv fn remove_playlist_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let selector = text_parameter(bound, "identifier")
+    let force = flag_parameter(bound, "force")
+    let token = text_parameter(bound, "plan_token")
+    let id = playlist_selector(db, library, selector)?
+    let rows = std.json.decode<Vec<RemovalFacts>>(engine_library.query_json(db, "
+        WITH RECURSIVE above(id,title,parent,depth) AS (
+            SELECT p.id,p.title,p.parentListId,1 FROM Playlist p WHERE p.id=(SELECT parentListId FROM Playlist WHERE id=$id)
+            UNION SELECT p.id,p.title,p.parentListId,a.depth+1 FROM Playlist p JOIN above a ON p.id=a.parent WHERE a.depth<128),
+        below(id) AS (SELECT $id UNION SELECT p.id FROM Playlist p JOIN below b ON p.parentListId=b.id)
+        SELECT COALESCE(title,'') AS title,COALESCE(parentListId,0) AS parent,
+            (SELECT group_concat(title,' / ') FROM (SELECT title FROM above ORDER BY depth DESC)) AS path,
+            (SELECT count(*) FROM Playlist c WHERE c.parentListId=$id) AS children,
+            (SELECT count(*) FROM below) AS removed FROM Playlist WHERE id=$id;")?)?
+    let .Some(facts) = rows.get_cloned(0) else {
+        // Only a reviewed removal has a code for this at the pin.
+        let code = if bound.preview || !token.is_empty() { "playlist_not_found: " } else { "" }
+        fail OperationError { message: "${code}playlist ${std.json.encode(selector)} not found" }
+    }
+    let managed = tag_playlists(library)?
+    if managed.len() > 0 {
+        for row in std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "
+            WITH RECURSIVE below(id) AS (SELECT $id UNION SELECT p.id FROM Playlist p JOIN below b ON p.parentListId=b.id)
+            SELECT id AS highest FROM below;")?)? {
+            if managed.contains(row.highest) {
+                fail OperationError { message: "tag_playlist_unsupported: playlist ${row.highest} is kept by tags; remove it with a version that supports tag playlists" }
+            }
+        }
+    }
+    let tracks = local_ids(db, id)?.len()
+    let place = if facts.path is .Some(path) { if path.is_empty() { "" } else { ",\"parent_path\":${api_string(path)}" } } else { "" }
+    let item = "{\"id\":$id,\"title\":${api_string(facts.title)}$place,\"track_count\":$tracks,\"has_children\":${facts.children > 0},\"excluded\":false}"
+    let review = sha256_hex("[$item]")
+    if bound.preview || !token.is_empty() {
+        if !force && (facts.children > 0 || tracks > 0) {
+            fail OperationError { message: "playlist_not_empty: playlist ${std.json.encode(facts.title)} (ID $id) is not empty" }
+        }
+    }
+    if bound.preview {
+        return "{\"total_count\":1,\"included_count\":1,\"excluded_count\":0,\"items\":[$item],\"plan_token\":\"$review\",${undo_coverage("restores_removed", facts.removed, "playlist")}}"
+    }
+    if !token.is_empty() && token != review {
+        fail OperationError { message: "playlist_remove_plan_stale: playlists changed since removal was reviewed" }
+    }
+    let removed = remove_playlist(db, library, "$id", force, false, no_backup, true, .Agent)?
+    let history = json_member(removed, "undo_id")
+    if token.is_empty() { return "{\"id\":$id,\"title\":${api_string(facts.title)},\"parentListId\":${facts.parent},\"undo_id\":$history}" }
+    "{\"deleted\":[$item],\"count\":1,\"undo_id\":$history}"
+}
+
+/// Adds, removes or moves playlist tracks and reports each requested track.
+priv fn membership_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let moving = bound.name == "playlist.track.move"
+    let adding = bound.name == "playlist.track.add"
+    let source = text_parameter(bound, if moving { "from" } else { "playlist" })
+    let target = if moving { text_parameter(bound, "to") } else { source.clone() }
+    require_manual_playlist(db, library, source)?
+    if moving { require_manual_playlist(db, library, target)? }
+    let from = playlist_selector(db, library, source)?
+    let to = playlist_selector(db, library, target)?
+    for (id, name) in [(from, source.clone()), (to, target.clone())] {
+        if playlist_title(db, id)?.is_none() { fail OperationError { message: "playlist_not_found: playlist ${std.json.encode(name)} not found" } }
+    }
+    let before = Set<i64>.new()
+    for id in local_ids(db, to)? { let _ = before.insert(id) }
+    let requested = text_parameters(bound, "tracks")
+    require_tracks(db, library, requested)?
+    let action = if moving { "move" } else if adding { "add" } else { "rm" }
+    let result = edit_playlist_tracks(db, library, action, from, to, requested, no_backup, true, .Agent)?
+    let ids = std.json.decode<Vec<i64>>(json_member(result, "track_ids"))?
+    let labels = track_labels(db, ids)?
+    let changed = 0i64
+    let present = 0i64
+    let items = Vec<str>.new()
+    for index in 0..ids.len() {
+        let id = ids[index]
+        let label = track_label(labels, id)
+        let title = if trim_tag_name(label.title).is_empty() { trim_tag_name(label.filename) } else { trim_tag_name(label.title) }
+        let known = (adding || moving) && before.contains(id)
+        if known { present += 1 } else { changed += 1 }
+        let status = if known { "already_present\",\"already_present\":true" } else if moving { "moved\"" } else if adding { "added\"" } else { "removed\"" }
+        let place = if moving { "\"from_playlist_id\":$from,\"to_playlist_id\":$to" } else { "\"playlist_id\":$from" }
+        let name = if requested.len() == ids.len() { requested[index].clone() } else { "$id" }
+        items.push("{\"identifier\":${api_string(name)},$place,\"track_id\":$id,\"title\":${api_string(title)},\"status\":\"$status}")
+    }
+    let from_title = if playlist_title(db, from)? is .Some(row) { row.title ?? "" } else { "" }
+    let to_title = if playlist_title(db, to)? is .Some(row) { row.title ?? "" } else { "" }
+    let lists = if moving {
+        "\"from_playlist_id\":$from,\"from_playlist_title\":${api_string(from_title)},\"to_playlist_id\":$to,\"to_playlist_title\":${api_string(to_title)}"
+    } else { "\"playlist_id\":$from,\"playlist_title\":${api_string(from_title)}" }
+    "{$lists,\"changed\":$changed,\"already_present\":$present,\"failed\":0,\"items\":[${std.text.join(items, ",")}],\"undo_id\":${json_member(result, "undo_id")}}"
+}
+
+/// Field changes as a metadata review shows them: stars for a rating and `null`
+/// for every empty value.
+priv fn review_changes(changes: str) -> str {
+    let shown = Vec<str>.new()
+    for change in json_items(changes) ?? [] {
+        let field = json_text(json_member(change, "field")) ?? ""
+        let before = review_value(field, json_member(change, "before"))
+        let after = review_value(field, json_member(change, "after"))
+        shown.push("{\"field\":\"${if field == "rating" { "rating_stars" } else { field }}\",\"before\":$before,\"after\":$after}")
+    }
+    "[${std.text.join(shown, ",")}]"
+}
+
+priv fn review_value(field: str, raw: str) -> str {
+    let .Some(number) = json_integer(raw) else { return if raw == "\"\"" { "null" } else { raw.clone() } }
+    let shown = batch_meaning("i$number", field)
+    if shown.is_empty() { "null" } else { move shown }
+}
+
+/// Names each track of a batch review. Text transforms also give the artist.
+priv fn named_batch_tracks(db: engine_library.Database, plan: str, with_artist: bool) -> Vec<str>
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let raw = json_member(plan, "tracks")
+    let ids = Vec<i64>.new()
+    for row in std.json.decode<Vec<TransformTrack>>(raw)? { ids.push(row.track_id) }
+    let labels = track_labels(db, ids)?
+    let rows = json_items(raw) ?? []
+    let named = Vec<str>.new()
+    for index in 0..rows.len() {
+        let id = ids[index]
+        let label = track_label(labels, id)
+        let names = if with_artist { "${api_string(label.title)},\"artist\":${api_string(label.artist)}" } else { api_string(review_title(label)) }
+        let changes = json_member(rows[index], "changes")
+        named.push("{\"track_id\":$id,\"title\":$names,\"changes\":${if with_artist { changes } else { review_changes(changes) }}}")
+    }
+    move named
+}
+
+priv fn batch_plan_result(db: engine_library.Database, plan: str, transform: bool) -> str
+    needs { std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let tracks = named_batch_tracks(db, plan, transform)?
+    let changed = json_integer(json_member(plan, "changed_tracks")) ?? 0
+    let unresolved = if transform { "" } else { "\"unresolved\":[]," }
+    let cleared = 0i64
+    if !transform {
+        for track in tracks {
+            for change in json_items(json_member(track, "changes")) ?? [] {
+                if json_member(change, "before") != "null" && json_member(change, "after") == "null" { cleared += 1 }
+            }
+        }
+    }
+    let clearing = if cleared > 0 { "\"cleared_fields\":$cleared," } else { "" }
+    "{\"tracks\":[${std.text.join(tracks, ",")}],$unresolved\"selected_tracks\":${json_member(plan, "selected_tracks")},\"changed_tracks\":$changed,\"changed_fields\":${json_member(plan, "changed_fields")},$clearing\"can_apply\":${json_member(plan, "can_apply")},\"plan_token\":${json_member(plan, "plan_token")},${undo_coverage("restores_values", changed, "track")}}"
+}
+
+/// Applies shared fields to the selected tracks. Without a reviewed plan it
+/// applies the current one, which the command still guards against changes.
+priv fn batch_update_operation(db: engine_library.Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let selected = text_parameters(bound, "identifiers")
+    let plan = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, true, "", no_backup, true, .Agent)?
+    if bound.preview { return batch_plan_result(db, plan, false)? }
+    let token = text_parameter(bound, "plan_token")
+    let current = json_text(json_member(plan, "plan_token")) ?? ""
+    if !token.is_empty() && token != current {
+        fail OperationError { message: "metadata_edit_stale: review the current track information before applying the edit" }
+    }
+    if json_member(plan, "can_apply") != "true" {
+        if !token.is_empty() { fail OperationError { message: "metadata_edit_unchanged: the reviewed edit changes nothing" } }
+        return "{\"track_ids\":[],\"changed_fields\":0,\"tracks\":[]}"
+    }
+    let rows = Vec<str>.new()
+    for row in named_batch_tracks(db, plan, false)? { if json_member(row, "changes") != "[]" { rows.push(row.clone()) } }
+    let applied = edit_batch(db, library, selected, BatchIntent { fields: metadata_fields(bound), transform: .Update, by_meaning: true }, false, current, no_backup, true, .Agent)?
+    extended_object(applied, "\"tracks\":[${std.text.join(rows, ",")}]")
+}
+
+priv fn metadata_problem(bound: BoundOperation) -> Option<str> {
+    if raw_parameter(bound, "title") != "null" && text_parameter(bound, "title").trim().is_empty() { return .Some("track title must not be empty") }
+    let year = integer_parameter(bound, "year")
+    if year < 0 || year > 9999 { return .Some("year must be between 0 and 9999") }
+    let stars = integer_parameter(bound, "rating_stars")
+    if stars < 0 || stars > 5 { return .Some("rating must be between 0 and 5 stars") }
+    let key = integer_parameter(bound, "key")
+    if key < -1 || key > 23 { return .Some("key must be between 0 and 23, or -1 to clear it") }
+    .None
+}
+
+priv fn batch_selection_problem(identifiers: Vec<str>) -> Option<str> {
+    if identifiers.is_empty() || identifiers.len() > 500 { return .Some("choose between 1 and 500 tracks") }
+    for id in identifiers { if id.trim().is_empty() { return .Some("choose a track for every identifier") } }
+    .None
+}
+
+/// Parameter combinations the pin refuses before it accepts a job.
+priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
+    let reviewed = !text_parameter(bound, "plan_token").is_empty()
+    match bound.name {
+        "system.check" => unknown_check(text_parameters(bound, "checks")),
+        "track.inspect" | "playlist.inspect" => selection_problem(integer_parameters(bound, "ids"), text_parameters(bound, "refs")),
+        "session.inspect" | "session.import" =>
+            if integer_parameter(bound, "session") <= 0 { .Some("session must be a positive history session ID") } else { .None },
+        "track.update" => {
+            if text_parameter(bound, "identifier").trim().is_empty() { return .Some("choose a track to edit") }
+            if metadata_problem(bound) is .Some(problem) { return .Some(problem) }
+            if metadata_fields(bound).is_empty() { .Some("choose at least one field to update") } else { .None }
+        },
+        "track.batch.update" => {
+            if batch_selection_problem(text_parameters(bound, "identifiers")) is .Some(problem) { return .Some(problem) }
+            if metadata_problem(bound) is .Some(problem) { return .Some(problem) }
+            if metadata_fields(bound).is_empty() { return .Some("choose at least one field to update") }
+            if bound.preview && reviewed { .Some("review without a plan token, then apply with it") } else { .None }
+        },
+        "track.batch.find-replace" => transform_problem(bound),
+        "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() { .Some("identifier or identifiers is required") } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn transform_problem(bound: BoundOperation) -> Option<str> {
+    if batch_selection_problem(text_parameters(bound, "identifiers")) is .Some(problem) { return .Some(problem) }
+    let fields = text_parameters(bound, "fields")
+    let supported = batch_text_fields()
+    if fields.is_empty() || fields.len() > supported.len() { return .Some("choose text fields to transform") }
+    let seen = Set<str>.new()
+    for field in fields {
+        if !supported.contains(field) || !seen.insert(field.clone()) { return .Some("choose each supported text field at most once") }
+    }
+    if raw_parameter(bound, "replacement") == "null" || text_parameter(bound, "replacement").len() > 65536 {
+        return .Some("supply replacement text, including an empty string to remove matches")
+    }
+    let find = text_parameter(bound, "find")
+    if find.is_empty() || find.len() > 4096 { return .Some("supply nonempty find text of at most 4096 bytes") }
+    if text_parameter(bound, "mode") is "" | "literal" | "regex" { .None } else { .Some("choose literal or regex matching") }
+}

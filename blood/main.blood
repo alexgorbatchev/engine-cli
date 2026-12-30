@@ -578,11 +578,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
                 let .Some(color) = cli.texts(matches, leaf, "color").get_cloned(0) else {
                     fail OperationError { message: "color_invalid: Supply --color, or --color= to clear." }
                 }
-                let canonical = std.text.ascii_upper_str(color)
-                if !canonical.is_empty() && !canonical_track_color(canonical) {
-                    fail OperationError { message: "color_invalid: Provide a six-digit RGB color or an empty value to clear." }
-                }
-                ColorIntent.Update { selector: value(matches, leaf, "track"), color: move canonical }
+                ColorIntent.Update { selector: value(matches, leaf, "track"), color: requested_track_color(color)? }
             }
             return edit_colors(open_collection(library, false)?, library, intent, value(matches, leaf, "revision"),
                 value(matches, leaf, "plan-token"), no_backup, as_json)?

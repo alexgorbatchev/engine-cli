@@ -1,0 +1,229 @@
+namespace engine_cli
+
+/// Text fields a metadata request can hold, with the names the pin uses.
+priv fn metadata_fields(bound: BoundOperation) -> Vec<Field> {
+    let fields = Vec<Field>.new()
+    for name in batch_text_fields() {
+        let raw = raw_parameter(bound, name)
+        if raw != "null" { fields.push(Field { name: name.clone(), encoded: move raw }) }
+    }
+    if raw_parameter(bound, "year") != "null" { fields.push(Field { name: "year", encoded: "${integer_parameter(bound, "year")}" }) }
+    if raw_parameter(bound, "rating_stars") != "null" {
+        fields.push(Field { name: "rating", encoded: "${integer_parameter(bound, "rating_stars") * 20}" })
+    }
+    if raw_parameter(bound, "key") != "null" {
+        let key = integer_parameter(bound, "key")
+        fields.push(Field { name: "key", encoded: if key < 0 { "null" } else { "$key" } })
+    }
+    move fields
+}
+
+priv fn transform_intent(bound: BoundOperation) -> BatchIntent fails { OperationError } {
+    let find = text_parameter(bound, "find")
+    let replacement = text_parameter(bound, "replacement")
+    let match_case = flag_parameter(bound, "match_case")
+    let transform = if text_parameter(bound, "mode") == "regex" { BatchTransform.Regex { find: move find, replacement: move replacement, match_case } }
+        else { BatchTransform.Replace { find: move find, replacement: move replacement, match_case } }
+    BatchIntent { fields: batch_fields(text_parameters(bound, "fields"))?, transform: move transform, by_meaning: false }
+}
+
+priv fn cue_request(bound: BoundOperation) -> CueEdit {
+    let slot = integer_parameter(bound, "slot")
+    CueEdit { slot, revision: text_parameter(bound, "revision"), cue: if bound.name == "track.cue.clear" { .None } else {
+        .Some(djtools.HotCue { position: slot, offset: json_number(raw_parameter(bound, "position")) ?? 0.0,
+            name: text_parameter(bound, "name"), color: text_parameter(bound, "color") })
+    } }
+}
+
+/// Fails with the pin's code when a selector names no track.
+priv fn require_tracks(db: engine_library.Database, library: str, selectors: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let requested = membership_track_selectors(db, library, selectors)?
+    let missing = std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "
+        SELECT s.key AS highest FROM json_each(${engine_library.sql_text(std.json.encode(requested))}) s
+        WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.id=json_extract(s.value,'$.id') OR t.path=json_extract(s.value,'$.path'))
+        ORDER BY s.key LIMIT 1;")?)?
+    if missing.is_empty() { return }
+    fail OperationError { message: "track_not_found: track ${std.json.encode(selectors[missing[0].highest.to_u64()])} not found in collection" }
+}
+
+priv fn cue_track(db: engine_library.Database, library: str, bound: BoundOperation) -> CueTarget
+    needs { std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let selector = text_parameter(bound, "identifier")
+    require_tracks(db, library, [selector.clone()].to_vec())?
+    cue_target(db, library, selector)?
+}
+
+/// Reads that keep one consistent view of the collection and its stores.
+priv fn read_operation(library: str, bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let request: HistoryRead = match bound.name {
+        "track.inspect" => .Api { request: .Details { kind: "track", ids: integer_parameters(bound, "ids"), refs: text_parameters(bound, "refs") } },
+        "playlist.inspect" => .Api { request: .Details { kind: "playlist", ids: integer_parameters(bound, "ids"), refs: text_parameters(bound, "refs") } },
+        "playlist.list" | "playlist.tree" => .Api { request: .Playlists { mixed: bound.name == "playlist.tree" } },
+        "track.list" => .Api { request: .TrackList },
+        "session.list" => .Api { request: .Sessions { query: "", track: 0 } },
+        "session.inspect" => .Api { request: .Session { id: integer_parameter(bound, "session") } },
+        "track.color.list" => .Colors,
+        "track.color.inspect" => .Color { track: text_parameter(bound, "track") },
+        "track.color.reconcile" => .ColorCleanup { revision: text_parameter(bound, "revision") },
+        "track.duplicate.list" => .DuplicateList { kind: if text_parameter(bound, "type").is_empty() { "all" } else { text_parameter(bound, "type") }, mode: .Agent },
+        _ => fail OperationError { message: "operation not found" },
+    }
+    read_with_history(library, request, true)?
+}
+
+/// Runs the command behind one operation. A write's result names its history
+/// record as `undo_id`.
+priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    let token = text_parameter(bound, "plan_token")
+    let dry = bound.preview
+    match bound.name {
+        "system.check" => return system_check(true),
+        "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
+        "library.undo" => {
+            let id = text_parameter(bound, "id")
+            // Staged files keep their own history, whose IDs have no dashes.
+            let _ = if valid_staged_id(id) { undo_staging(library, id, false, false, true, no_backup)? }
+                else { undo(open_collection(library, false)?, library, id, false, no_backup, true)? }
+            return "{\"id\":\"$id\",\"operation\":\"library.undo\",\"state\":\"complete\",\"undo_of\":\"$id\"}"
+        },
+        "staging.list" => return escape_go_json(read_staging(library)?),
+        "staging.inspect" => return escape_go_json(read_staged_item_json(library, text_parameter(bound, "id"))?),
+        "staging.rm" => {
+            let (removed, history) = remove_staged_items(library, text_parameters(bound, "ids"))?
+            return "{\"removed\":${std.json.encode(removed)},\"undo_id\":\"$history\"}"
+        },
+        "track.color.update" | "track.color.reconcile" => {
+            let reconciling = bound.name == "track.color.reconcile"
+            let intent = if reconciling { ColorIntent.Reconcile }
+                else { ColorIntent.Update { selector: text_parameter(bound, "track"), color: requested_track_color(text_parameter(bound, "color"))? } }
+            let result = if dry { read_operation(library, bound)? }
+                else { edit_colors(open_collection(library, false)?, library, intent, text_parameter(bound, "revision"), token, no_backup, true)? }
+            if !reconciling { return move result }
+            let removed = json_integer(json_member(result, "removed_assignments")) ?? 0
+            return extended_object(result, undo_coverage("restores_removed", removed, "value"))
+        },
+        _ => {},
+    }
+    let db = open_collection(library, false)?
+    match bound.name {
+        "library.entity.list" => list_entities(db, library, true)?,
+        "library.register" => {
+            let (registry, history) = save_registration(db, library, flag_parameter(bound, "new_copy"), no_backup)?
+            extended_object(std.json.encode(registry), "\"undo_id\":${std.json.encode(history)}")
+        },
+        "playlist.create" => create_playlist_operation(db, library, bound, no_backup)?,
+        "playlist.move" => move_playlist_operation(db, library, bound, no_backup)?,
+        "playlist.rename" => rename_playlist(db, library, playlist_selector(db, library, text_parameter(bound, "identifier"))?, text_parameter(bound, "title"), no_backup, true)?,
+        "playlist.rm" => remove_playlist_operation(db, library, bound, no_backup)?,
+        "playlist.reorder" => {
+            let result = reorder_playlist(db, library, playlist_selector(db, library, text_parameter(bound, "playlist"))?,
+                ReorderIntent { view: integer_parameters(bound, "view"), rows: integer_parameters(bound, "rows"),
+                    drop: integer_parameter(bound, "drop"), descending: flag_parameter(bound, "descending") }, dry, token, no_backup, true, .Agent)?
+            if !dry { return move result }
+            extended_object(result, undo_coverage("restores_values", if json_member(result, "can_apply") == "true" { 1 } else { 0 }, "playlist"))
+        },
+        "playlist.import" => {
+            let result = import_m3u(db, library, ImportRequest { path: text_parameter(bound, "path"), name: text_parameter(bound, "name"), parent: text_parameter(bound, "parent"),
+                encoding: text_parameter(bound, "encoding"), skip_missing: flag_parameter(bound, "skip_missing") }, dry, token, no_backup, true)?
+            if dry { return extended_object(result, "\"requested_name\":${json_member(result, "name")},${undo_coverage("removes_added", 1, "playlist")}") }
+            let made = json_integer(json_member(result, "playlist_id")) ?? 0
+            extended_object(result, "\"name\":${json_member(playlist_record(db, made)?, "title")}")
+        },
+        "playlist.export" => {
+            let result = export_playlist(db, library, text_parameter(bound, "identifier"), ExportRequest { path: text_parameter(bound, "path"), encoding: text_parameter(bound, "encoding"),
+                path_mode: text_parameter(bound, "path_mode"), skip_unavailable: flag_parameter(bound, "skip_unavailable") }, dry, token, true)?
+            if dry { extended_object(result, undo_coverage("", 0, "")) } else { move result }
+        },
+        "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" => membership_operation(db, library, bound, no_backup)?,
+        "track.update" => update_track(db, library, cue_target(db, library, text_parameter(bound, "identifier"))?.id, metadata_fields(bound), no_backup, true)?,
+        "track.batch.update" => batch_update_operation(db, library, bound, no_backup)?,
+        "track.batch.find-replace" => {
+            let result = edit_batch(db, library, text_parameters(bound, "identifiers"), transform_intent(bound)?, dry, token, no_backup, true, .Agent)?
+            if dry { batch_plan_result(db, result, true)? } else { move result }
+        },
+        "track.cue.inspect" => inspect_cues(db, cue_track(db, library, bound)?.id, true)?,
+        "track.cue.set" | "track.cue.clear" => {
+            let request = cue_request(bound)
+            if request.slot < 1 || request.slot > 8 || request.revision.is_empty() {
+                fail OperationError { message: "cue_invalid: select a slot A through H and inspect its current revision" }
+            }
+            try { edit_cue(db, library, cue_track(db, library, bound)?, request, false, no_backup, true)? } catch {
+                djtools.Error.Invalid { message } => fail OperationError { message: "cue_invalid: $message" },
+                error => fail error,
+            }
+        },
+        "session.import" => {
+            let result = import_session(db, library, SessionImportRequest { id: integer_parameter(bound, "session"), name: text_parameter(bound, "name"),
+                parent: text_parameter(bound, "parent"), skip_missing: flag_parameter(bound, "skip_missing") }, dry, token, no_backup, true)?
+            if dry { extended_object(result, undo_coverage("removes_added", 1, "playlist")) } else { move result }
+        },
+        _ => read_operation(library, bound)?,
+    }
+}
+
+/// The first line of a message, short enough to publish.
+priv fn public_message(message: str) -> str {
+    let end = message.find("\n") ?? message.len()
+    let line = message[0..end]
+    if line.len() <= 1024 { line.clone() } else { line[0..line.floor_char_boundary(1024)].clone() }
+}
+
+priv fn command_failure(message: str) -> ApiFailure {
+    if message.contains("database is locked") { return ApiFailure { code: "library_busy", message: public_message(message) } }
+    if message == SESSION_GONE { return ApiFailure { code: "session_not_found", message: SESSION_GONE } }
+    match coded_failure(message) {
+        .Some(reason) => ApiFailure {
+            code: if reason.code == "playlist_membership_missing" { "track_not_in_playlist" } else { reason.code.clone() },
+            message: public_message(reason.message),
+        },
+        .None => ApiFailure { code: "operation_failed", message: public_message(message) },
+    }
+}
+
+priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
+    let code = match kind { .NotFound => "resource_not_found", .Denied => "permission_denied", _ => "operation_failed" }
+    ApiFailure { code: code.clone(), message: public_message("$path: ${kind.message()}") }
+}
+
+priv fn run_operation(library: str, config: ApiConfig, bound: BoundOperation) -> ApiExecution
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
+    let answer: Result<str, ApiFailure> = try { .Ok(run_command(library, config.state_path, bound, config.no_backup)?) } catch {
+        OperationError { message } => .Err(command_failure(message)),
+        PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
+        std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Err(command_failure(message)),
+        engine_library.Error.Collision { path } => .Err(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => .Err(command_failure(operation)),
+        djtools.Error.Invalid { message } => .Err(command_failure(message)),
+        std.json.Bad { .. } => .Err(command_failure("saved library data could not be read")),
+        std.Malformed { .. } => .Err(command_failure("saved library data could not be read")),
+    }
+    match move answer {
+        .Err(reason) => ApiExecution { result: "", history_id: "", failure: .Some(move reason) },
+        .Ok(result) => {
+            // A job must never publish a result that breaks its JSON.
+            let readable = try { let _ = std.json.decode_value_bytes(std.bytes.of_str(result)[..], 64)?; true } catch { std.json.Bad { .. } => false }
+            if !readable { return ApiExecution { result: "", history_id: "", failure: .Some(command_failure("the operation gave no readable result")) } }
+            let (text, history) = published_result(result)
+            ApiExecution { result: move text, history_id: move history, failure: .None }
+        },
+    }
+}
+
+/// A write's history ID belongs on the job, not in its result.
+priv fn published_result(result: str) -> (str, str) {
+    let .Some(fields) = object_fields(result) else { return (result.clone(), "") }
+    let history = json_text(fields.get_cloned("undo_id") ?? "null") ?? ""
+    let parts = Vec<str>.new()
+    for name in fields.keys_view() {
+        if name != "undo_id" { parts.push("${std.json.encode(name)}:${fields.get_cloned(name) ?? "null"}") }
+    }
+    ("{${std.text.join(parts, ",")}}", move history)
+}

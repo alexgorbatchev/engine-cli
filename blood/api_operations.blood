@@ -164,9 +164,9 @@ priv fn bind_operation(spec: OperationSpec, document: str) -> BoundOperation fai
         name: spec.name.clone(), effect: spec.effect.clone(), writes: false, preview: false,
         parameters: move values, admitted: spec.parameters.keys_view().to_vec(),
     }
+    bound.preview = operation_previews(bound)
     if operation_problem(bound) is .Some(problem) { fail move problem }
     for key in spec.required.clone() ?? [] { require_parameter(bound, key)? }
-    bound.preview = operation_previews(bound)
     // A dry run only reads, so it never waits behind writes.
     if bound.preview { bound.effect = "read" }
     bound.writes = bound.effect != "read" || flag_parameter(bound, "auto_install") || bound.name == "library.backup"

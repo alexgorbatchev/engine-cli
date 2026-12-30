@@ -8,6 +8,8 @@ priv enum ApiRead {
     BeatGrid { id: str },
     Sessions { query: str, track: i64 },
     Session { id: i64 },
+    Playlists { mixed: bool },
+    TrackList,
 }
 
 @derive(std.Json)
@@ -408,6 +410,8 @@ priv fn observe_api_read(library: str, request: ApiRead) -> str
         },
         .Sessions { query, track } => read_api_sessions(library, query, track)?,
         .Session { id } => read_api_session(library, id)?,
+        .Playlists { mixed } => read_playlist_hierarchy(library, mixed)?,
+        .TrackList => read_track_list(library)?,
     }
 }
 
@@ -543,33 +547,55 @@ priv struct StagedMediaFacts {
     file_size: i64 = 0
 }
 
-/// Acquired items with the media facts their files and manifests give.
+/// One staged item with the media facts its files and manifest give, and the
+/// same for the items of a mix.
+priv fn staged_media_json(root: str, item: StagedMedia) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let manifest = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(root, item.id), "item.json"), 4_194_304)?
+    let facts = std.json.decode<StagedMediaFacts>(std.text.from_utf8_lossy(manifest.view_of()))?
+    let ready = item.kind != "mix" && item.status == "ready" && !item.audio_path.is_empty()
+    if ready {
+        let audio = std.path.join(root, item.audio_path)
+        if facts.format.is_empty() { facts.format = std.text.ascii_lower_str(std.path.extension(item.audio_path) ?? "") }
+        if facts.file_size == 0 { facts.file_size = (std.sys.Fs.lstat(audio)?).len.to_i64() }
+    }
+    let single = item.clone()
+    let children = std.mem.replace(mut single.items, Vec<StagedMedia>.new())
+    let text = std.json.encode(single)
+    let fields = Vec<str>.new()
+    if !facts.genre.is_empty() { fields.push(",\"genre\":${std.json.encode(facts.genre)}") }
+    if facts.year != 0 { fields.push(",\"year\":${facts.year}") }
+    if facts.duration != 0.0 { fields.push(",\"duration\":${std.json.encode(facts.duration)}") }
+    if !facts.format.is_empty() { fields.push(",\"format\":${std.json.encode(facts.format)}") }
+    if facts.bitrate != 0 { fields.push(",\"bitrate\":${facts.bitrate}") }
+    if facts.file_size != 0 { fields.push(",\"file_size\":${facts.file_size}") }
+    if ready && !item.artwork_path.is_empty() { fields.push(",\"has_artwork\":true") }
+    if !children.is_empty() {
+        let nested = Vec<str>.new()
+        for child in children { nested.push(staged_media_json(root, child)?) }
+        fields.push(",\"items\":[${std.text.join(nested, ",")}]")
+    }
+    "${text[0..text.len() - 1]}${std.text.join(fields, "")}}"
+}
+
+/// Acquired items; the incoming queue keeps its own.
 priv fn read_staging(library: str) -> str
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
     let .Some(root) = storage(library, "staging", false)? else { return "[]" }
     let items = Vec<str>.new()
     for item in list_staged_items(root)? {
-        if item.owner == "intake" { continue }
-        let manifest = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(root, item.id), "item.json"), 4_194_304)?
-        let facts = std.json.decode<StagedMediaFacts>(std.text.from_utf8_lossy(manifest.view_of()))?
-        let ready = item.kind != "mix" && item.status == "ready" && !item.audio_path.is_empty()
-        if ready {
-            let audio = std.path.join(root, item.audio_path)
-            if facts.format.is_empty() { facts.format = std.text.ascii_lower_str(std.path.extension(item.audio_path) ?? "") }
-            if facts.file_size == 0 { facts.file_size = (std.sys.Fs.lstat(audio)?).len.to_i64() }
-        }
-        let text = std.json.encode(item)
-        let fields = Vec<str>.new()
-        if !facts.genre.is_empty() { fields.push(",\"genre\":${std.json.encode(facts.genre)}") }
-        if facts.year != 0 { fields.push(",\"year\":${facts.year}") }
-        if facts.duration != 0.0 { fields.push(",\"duration\":${std.json.encode(facts.duration)}") }
-        if !facts.format.is_empty() { fields.push(",\"format\":${std.json.encode(facts.format)}") }
-        if facts.bitrate != 0 { fields.push(",\"bitrate\":${facts.bitrate}") }
-        if facts.file_size != 0 { fields.push(",\"file_size\":${facts.file_size}") }
-        if ready && !item.artwork_path.is_empty() { fields.push(",\"has_artwork\":true") }
-        items.push("${text[0..text.len() - 1]}${std.text.join(fields, "")}}")
+        if item.owner != "intake" { items.push(staged_media_json(root, item)?) }
     }
     "[${std.text.join(items, ",")}]"
+}
+
+priv fn read_staged_item_json(library: str, id: str) -> str
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
+    }
+    staged_media_json(root, inspect_staged_item(root, id)?)?
 }
 
 priv fn staging_response(library: str) -> http.Response needs { std.sys.Fs } {

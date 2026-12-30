@@ -1,5 +1,42 @@
 namespace engine_cli
 
+/// Operations of the pinned server that this build can run, with the parameters it supports.
 priv const API_CATALOG: str = r#"[
-{"name":"system.check","mutates":false,"effect":"read","parameters":{"checks":"[]string"},"required":null}
+{"name":"library.entity.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"library.preferences.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"library.register","mutates":true,"effect":"collection","parameters":{"new_copy":"bool"},"required":null,"history_parameters":["group_id","history_source"]},
+{"name":"library.undo","mutates":true,"effect":"collection","parameters":{"id":"string"},"required":["id"],"history_parameters":["group_id","history_source"]},
+{"name":"playlist.create","mutates":true,"effect":"collection","parameters":{"folder":"bool","name":"string","parent":"string"},"required":["name"],"history_parameters":["group_id","history_source"]},
+{"name":"playlist.export","mutates":false,"effect":"read","parameters":{"dry_run":"bool","encoding":"string","identifier":"string","path":"string","path_mode":"string","plan_token":"string","skip_unavailable":"bool"},"required":["identifier","path"]},
+{"name":"playlist.import","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","encoding":"string","name":"string","parent":"string","path":"string","plan_token":"string","skip_missing":"bool"},"required":["path","name"],"history_parameters":["group_id","history_source"]},
+{"name":"playlist.inspect","mutates":false,"effect":"read","parameters":{"ids":"[]int64","refs":"[]string"},"required":null,"limits":{"ids":500,"refs":500}},
+{"name":"playlist.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"playlist.move","mutates":true,"effect":"collection","parameters":{"before":"string","identifier":"string","to":"string"},"required":["identifier"],"history_parameters":["group_id","history_source"]},
+{"name":"playlist.rename","mutates":true,"effect":"collection","parameters":{"identifier":"string","title":"string"},"required":["identifier","title"],"history_parameters":["group_id","history_source"]},
+{"name":"playlist.reorder","mutates":true,"effect":"collection","parameters":{"descending":"bool","drop":"int","dry_run":"bool","plan_token":"string","playlist":"string","rows":"[]int","view":"[]int64"},"required":["playlist","rows","drop"],"history_parameters":["group_id","history_source"]},
+{"name":"playlist.rm","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","force":"bool","identifier":"string","plan_token":"string"},"required":["identifier"],"history_parameters":["group_id","history_source"]},
+{"name":"playlist.track.add","mutates":true,"effect":"collection","parameters":{"playlist":"string","tracks":"[]string"},"required":["playlist","tracks"],"limits":{"tracks":500},"history_parameters":["group_id","history_source"]},
+{"name":"playlist.track.move","mutates":true,"effect":"collection","parameters":{"from":"string","to":"string","tracks":"[]string"},"required":["from","to","tracks"],"limits":{"tracks":500},"history_parameters":["group_id","history_source"]},
+{"name":"playlist.track.rm","mutates":true,"effect":"collection","parameters":{"playlist":"string","tracks":"[]string"},"required":["playlist","tracks"],"limits":{"tracks":500},"history_parameters":["group_id","history_source"]},
+{"name":"playlist.tree","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"session.import","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","name":"string","parent":"string","plan_token":"string","session":"int64","skip_missing":"bool"},"required":["session"],"history_parameters":["group_id","history_source"]},
+{"name":"session.inspect","mutates":false,"effect":"read","parameters":{"session":"int64"},"required":["session"]},
+{"name":"session.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"staging.inspect","mutates":false,"effect":"read","parameters":{"id":"string"},"required":["id"]},
+{"name":"staging.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"staging.rm","mutates":true,"effect":"staging","parameters":{"ids":"[]string"},"required":["ids"],"history_parameters":["group_id","history_source"]},
+{"name":"system.check","mutates":false,"effect":"read","parameters":{"checks":"[]string"},"required":null},
+{"name":"track.batch.find-replace","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","fields":"[]string","find":"string","identifiers":"[]string","match_case":"bool","mode":"string","plan_token":"string","replacement":"*string"},"required":["identifiers","fields","find"],"limits":{"identifiers":500},"history_parameters":["group_id","history_source"]},
+{"name":"track.batch.update","mutates":true,"effect":"collection","parameters":{"album":"*string","artist":"*string","comment":"*string","composer":"*string","dry_run":"bool","genre":"*string","identifiers":"[]string","key":"*int64","label":"*string","plan_token":"string","rating_stars":"*int64","remixer":"*string","title":"*string","year":"*int64"},"required":["identifiers"],"limits":{"identifiers":500},"history_parameters":["group_id","history_source"]},
+{"name":"track.color.inspect","mutates":false,"effect":"read","parameters":{"track":"string"},"required":["track"]},
+{"name":"track.color.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"track.color.reconcile","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","plan_token":"string","revision":"string"},"required":["revision"],"history_parameters":["group_id","history_source"]},
+{"name":"track.color.update","mutates":true,"effect":"collection","parameters":{"color":"string","revision":"string","track":"string"},"required":["track","revision","color"],"history_parameters":["group_id","history_source"]},
+{"name":"track.cue.clear","mutates":true,"effect":"collection","parameters":{"identifier":"string","revision":"string","slot":"int"},"required":["identifier","slot","revision"],"history_parameters":["group_id","history_source"]},
+{"name":"track.cue.inspect","mutates":false,"effect":"read","parameters":{"identifier":"string"},"required":["identifier"]},
+{"name":"track.cue.set","mutates":true,"effect":"collection","parameters":{"color":"string","identifier":"string","name":"string","position":"float64","revision":"string","slot":"int"},"required":["identifier","slot","position","color","revision"],"history_parameters":["group_id","history_source"]},
+{"name":"track.duplicate.list","mutates":false,"effect":"read","parameters":{"type":"string"},"required":null},
+{"name":"track.inspect","mutates":false,"effect":"read","parameters":{"ids":"[]int64","refs":"[]string"},"required":null,"limits":{"ids":500,"refs":500}},
+{"name":"track.list","mutates":false,"effect":"read","parameters":{},"required":null},
+{"name":"track.update","mutates":true,"effect":"collection","parameters":{"album":"*string","artist":"*string","comment":"*string","composer":"*string","genre":"*string","identifier":"string","key":"*int64","label":"*string","rating_stars":"*int64","remixer":"*string","title":"*string","year":"*int64"},"required":["identifier"],"history_parameters":["group_id","history_source"]}
 ]"#

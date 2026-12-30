@@ -126,7 +126,7 @@ test "entity listing preserves saved lineage and rejects missing or foreign regi
     }
 }
 
-priv layer DesktopProbe.Closed: DesktopProbe {
+pub layer DesktopProbe.Closed: DesktopProbe {
     fn status() -> DesktopStatus {
         DesktopStatus { status: "ok", running: .Some(false), pids: [], error: .None }
     }
@@ -1225,7 +1225,7 @@ test "metadata batch binds exact rows, rolls back later failures and restores th
         let intent = BatchIntent { fields: [
             Field { name: "title", encoded: std.json.encode("  Set  ") },
             Field { name: "artist", encoded: std.json.encode("") },
-        ].to_vec(), transform: .Update }
+        ].to_vec(), transform: .Update, by_meaning: false }
         let review = batch_review(db, root, args, intent)?
         assert review.tracks.len() == 2 && review.tracks[0].id == two
         engine_library.transaction(db, "UPDATE Track SET title='Intervening' WHERE id=$one;")?

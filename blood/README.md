@@ -172,12 +172,32 @@ The global `--lib-dir` and `--no-backup` options apply to the server's default l
 | `GET /v1/sessions?q=&track=`, `GET /v1/sessions/{id}` | Searches played sessions or reads one with its tracks. |
 | `GET /v1/staging` | Lists staged items outside the incoming queue. |
 
+Operations take the parameter names that the target revision documents. Review operations take `dry_run` and return a `plan_token`, which applies exactly that review.
+
+| Area | Operations |
+| --- | --- |
+| Library | `library.entity.list`, `library.preferences.list`, `library.register`, `library.undo`, `system.check` |
+| Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
+| Tracks | `track.list`, `track.inspect`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.duplicate.list` |
+| Cues and colors | `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.reconcile` |
+| Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.rm` |
+
 Collection writes run one at a time across all open libraries, in the order they arrive. Reads that arrive after a waiting write run after it.
 
 Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for audio, PCM, waveforms, artwork, intake, upgrades, browsing and companion access also answer 404.
 - `GET /v1/requests` reports `track_upload: false` because track uploads are unavailable.
+- Some commands have no operation yet. Custom tags are missing because the target revision saves them in a newer format than this build reads. `track.batch.capitalize` is missing because this build cannot change the case of accented text or use title case. `library.backup`, `library.restore`, `library.history`, `library.verify`, `track.duplicate.inspect`, `track.grid.update` and the acquisition, analysis and import commands are not offered yet.
+- These parameters are refused as unknown fields: `tracks` for `playlist.create`; `identifiers` and `exclude` for `playlist.rm`; `unique_name` for `playlist.import`; `identifiers`, `source`, `tracks`, `folder`, `name` and `resume_names` for `playlist.export`; `artwork_path`, `clear_artwork` and `expected_revision` for `track.update`; `tracks`, `exclude`, `artwork_image`, `clear_artwork`, `expected_revisions` and `report_id` for `track.batch.update`; `exclude` for `track.batch.find-replace`; `plays` for `session.import`; and every parameter except `id` for `library.undo`.
+- `library.undo` reverts Blood edits, staging removals and completed staging imports. It cannot revert other edits recorded by the Go server, and the Go server cannot revert Blood collection edits. Its result has only `id`, `operation`, `state` and `undo_of`, and its job has no `history_id`.
+- `group_id` and `history_source` are accepted but not recorded.
+- Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
+- Reviewing a batch edit fails when a track is missing. The target revision lists it as `unresolved`.
+- Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
+- The tracks of a playlist kept by tags are read-only, as at the target revision. This build also refuses to delete such a playlist, and rating edits do not update it.
+- Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved.
+- A failed job has no `result`.
 - Jobs report `queued`, `phase_start` and their final event. They send no intermediate phases or percentages.
 - At most 16 jobs run at the same time. Others wait in the queue.
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.

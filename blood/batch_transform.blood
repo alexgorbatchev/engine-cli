@@ -12,6 +12,8 @@ priv enum BatchTransform {
 priv struct BatchIntent {
     fields: Vec<Field>
     transform: BatchTransform
+    // Leaves a field alone when both values mean the same, such as no text and empty text.
+    by_meaning: bool
 }
 
 priv fn batch_text_fields() -> Vec<str> {
@@ -59,7 +61,7 @@ priv fn batch_operation(transform: BatchTransform) -> str {
 priv fn batch_intent(matches: cli.Matches, leaf: cli.CmdId, action: str) -> BatchIntent
     fails { OperationError } {
     if action == "update" {
-        return BatchIntent { fields: track_changes(matches, leaf)?, transform: .Update }
+        return BatchIntent { fields: track_changes(matches, leaf)?, transform: .Update, by_meaning: false }
     }
     let fields = batch_fields(cli.texts(matches, leaf, "fields"))?
     let transform = if action == "find-replace" {
@@ -86,7 +88,7 @@ priv fn batch_intent(matches: cli.Matches, leaf: cli.CmdId, action: str) -> Batc
         }
         BatchTransform.Capitalize { recipe: move recipe, language: move language }
     }
-    BatchIntent { fields: move fields, transform: move transform }
+    BatchIntent { fields: move fields, transform: move transform, by_meaning: false }
 }
 
 priv fn batch_size_error() -> OperationError {

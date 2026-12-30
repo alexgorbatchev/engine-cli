@@ -65,6 +65,17 @@ priv fn registration_receipt_path(history: str, token: str) -> str {
 priv fn register_library(db: engine_library.Database, library: str, new_copy: bool, no_backup: bool, json: bool) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let (registry, token) = save_registration(db, library, new_copy, no_backup)?
+    if json { return std.json.encode(registry) }
+    let output = "library_id: ${registry.id}"
+    if token.is_empty() { move output } else { "$output${undo_hint(token)}" }
+}
+
+/// Registers a library and answers its identity with the history ID, which is
+/// empty when nothing changed.
+priv fn save_registration(db: engine_library.Database, library: str, new_copy: bool, no_backup: bool) -> (RegisteredLibrary, str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     require_desktop_closed(DesktopProbe.status())?
     require_repair_clear(library)?
     let history = storage(library, "blood-history", true)?.unwrap_or("")
@@ -99,8 +110,7 @@ priv fn register_library(db: engine_library.Database, library: str, new_copy: bo
         dirty = true
     }
     let encoded = std.json.encode(registry)
-    let output = if json { encoded.clone() } else { "library_id: ${registry.id}" }
-    if !dirty { return move output }
+    if !dirty { return (move registry, "") }
     let token = edit_id()?
     if !no_backup { snapshot_edit(db, library, token)? }
     require_desktop_closed(DesktopProbe.status())?
@@ -114,7 +124,7 @@ priv fn register_library(db: engine_library.Database, library: str, new_copy: bo
     }
     write_history_file(registration_receipt_path(history, token), std.json.encode(receipt))?
     write_edit_status(path, encoded)?
-    if json { move output } else { "$output${undo_hint(token)}" }
+    (move registry, move token)
 }
 
 priv fn read_registration_receipt(path: str, token: str) -> RegistrationReceipt

@@ -146,6 +146,14 @@ priv fn batch_select(selectors: Vec<TrackSelector>, columns: Vec<str>, ref_posit
         FROM selected s JOIN Track t ON t.id=s.id WHERE s.largest<=65536 AND s.bytes<=4194304)"
 }
 
+/// What a stored value shows: nothing for no text, year 0, no stars or no key.
+priv fn batch_meaning(cell: str, field: str) -> str {
+    if !cell.starts_with("i") { return if cell == "t" || cell == "n" { "" } else { cell.clone() } }
+    let .Some(number) = json_integer(cell[1..]) else { return cell.clone() }
+    if field == "rating" { number = std.num.clamp(number / 20, 0, 5) }
+    if number == (if field == "key" { -1 } else { 0 }) { "" } else { "$number" }
+}
+
 priv fn batch_requested(field: Field) -> str fails { std.json.Bad } {
     if field.encoded == "null" { return "n" }
     if field.name == "year" || field.name == "rating" || field.name == "key" { return "i${field.encoded}" }
@@ -228,7 +236,7 @@ priv fn batch_review(db: engine_library.Database, library: str, args: Vec<str>, 
                 else { batch_text(batch_transform_text(batch_decode(before)?, intent.transform, compiled)?) }
             output_bytes += after.len()
             if output_bytes > 8388608 { fail batch_size_error() }
-            if before != after {
+            if before != after && !(intent.by_meaning && batch_meaning(before, field) == batch_meaning(after, field)) {
                 let invalid_title = !update && field == "title" && trim_metadata_space(batch_decode(after)?).is_empty()
                 changes.push(BatchChange { field, before, after, invalid_title })
             }

@@ -207,6 +207,8 @@ priv fn history_origin(track: SessionTrack) -> str fails { OperationError } {
     if origin is .Some(id) && id > 0 && !track.origin_uuid.is_empty() { "$id:${track.origin_uuid}" } else { "" }
 }
 
+priv const SESSION_GONE: str = "this played session is no longer in the history"
+
 priv fn session_snapshot(history: engine_library.Database, id: i64) -> SessionSnapshot
     needs { std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let identity = history_identity("t")
@@ -222,7 +224,7 @@ priv fn session_snapshot(history: engine_library.Database, id: i64) -> SessionSn
         )) AS plays FROM (${session_summary_sql(id)});")?
     let snapshots = std.json.decode<Vec<SessionSnapshot>>(rows)?
     let .Some(snapshot) = snapshots.get_cloned(0) else {
-        fail OperationError { message: "this played session is no longer in the history" }
+        fail OperationError { message: SESSION_GONE }
     }
     move snapshot
 }
@@ -329,7 +331,7 @@ priv fn session_read(root: str, id: i64, json: bool) -> str
     let (zone, city) = session_zone(row.timezone, local)
     let summary = session_summary(row, zone, city)?
     let .Some(collection) = db else {
-        fail OperationError { message: "this played session is no longer in the history" }
+        fail OperationError { message: SESSION_GONE }
     }
     let entries = session_plays(import_track_rows(collection)?, snapshot.plays)?
     if json {

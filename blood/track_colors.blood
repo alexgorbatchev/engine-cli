@@ -62,6 +62,13 @@ priv fn read_color_store(library: str) -> ColorState
     }
 }
 
+/// The stored form of a requested color; empty clears it.
+priv fn requested_track_color(value: str) -> str fails { OperationError } {
+    let canonical = std.text.ascii_upper_str(value)
+    if canonical.is_empty() || canonical_track_color(canonical) { return move canonical }
+    fail OperationError { message: "color_invalid: Provide a six-digit RGB color or an empty value to clear." }
+}
+
 priv fn canonical_track_color(color: str) -> bool {
     let bytes = std.bytes.of_str(color)
     if bytes.len() != 7 || bytes[0] != 35 { return false }

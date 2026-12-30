@@ -1,0 +1,227 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct TreeMember { list: i64, track: Option<i64>, origin: str }
+
+@derive(std.Json)
+priv struct TreeSmartlist { id: str, title: str, parent: str, next: str, next_id: str, rules: str }
+
+@derive(std.Json)
+priv struct TagPlaylistRow { id: str, playlist: i64 }
+
+/// Everything a playlist hierarchy is built from.
+priv struct PlaylistForest {
+    playlists: Vec<PlaylistNode>
+    index: Map<i64, PlaylistNode>
+    counts: Map<i64, i64>
+    /// Distinct tracks per playlist, named so that equal names are equal tracks.
+    tracks: Map<i64, Vec<str>>
+    managed: Map<i64, str>
+    /// Smartlist nodes to place before a sibling, by parent and sibling ID.
+    /// Sibling 0 is the end of the folder.
+    smartlists: Map<str, Vec<str>>
+    mixed: bool
+}
+
+/// Playlists that tag queries keep, with the tag playlist that owns each one.
+priv fn tag_playlists(library: str) -> Map<i64, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let managed = Map<i64, str>.new()
+    try {
+        if !real_directory(std.path.join(library, ".engine-cli"), false)? { return move managed }
+        let path = tag_store_path(library)
+        if stat_if_present(path)?.is_none() { return move managed }
+        let store = engine_library.open_database(path, false, sqlite_program())?
+        if engine_library.query_json(store, "SELECT 1 AS data FROM sqlite_schema WHERE type='table' AND name='TagPlaylist';")? == "[]" { return move managed }
+        for row in std.json.decode<Vec<TagPlaylistRow>>(engine_library.query_json(store,
+            "SELECT id,playlistId AS playlist FROM TagPlaylist ORDER BY rowid;")?)? {
+            managed.insert(row.playlist, row.id.clone())
+        }
+        return move managed
+    } catch {
+        _ => fail OperationError { message: "tag_store_unavailable: Could not read custom-tag storage." },
+    }
+}
+
+/// Refuses to edit the tracks of a playlist that tags keep.
+priv fn require_manual_playlist(db: engine_library.Database, library: str, selector: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let managed = tag_playlists(library)?
+    if managed.len() == 0 { return }
+    let id = playlist_selector(db, library, selector)?
+    if !managed.contains(id) { return }
+    let title = if playlist_title(db, id)? is .Some(row) { row.title ?? "" } else { "" }
+    fail OperationError { message: "tag_playlist_read_only: playlist ${std.json.encode(title)} is kept by tags; change tags instead" }
+}
+
+/// Saved Smartlists that cannot be placed, by UUID, with the pin's codes.
+priv fn smartlist_issues(playlists: Vec<PlaylistNode>, ids: Map<str, Vec<i64>>, saved: Vec<TreeSmartlist>) -> Map<str, str> {
+    let issues = Map<str, str>.new()
+    let parents = Map<i64, i64>.new()
+    for row in playlists { parents.insert(row.id, row.parent ?? 0) }
+    let known = Map<str, TreeSmartlist>.new()
+    for row in saved { known.insert(row.id.clone(), row.clone()) }
+    let anchors = Map<str, str>.new()
+    for row in saved {
+        let owners = ids.get_cloned(row.parent) ?? []
+        let code = ""
+        if owners.len() != 1 { code = "parent_path_unresolved" }
+        else if row.id.is_empty() { code = "identity_invalid" }
+        else if !row.next_id.is_empty() {
+            let same_folder = if known.get_view(row.next_id) is .Some(next) { next.parent == row.parent } else { false }
+            if !same_folder || !row.next.is_empty() { code = "sibling_link_invalid" }
+        } else if !row.next.is_empty() {
+            let targets = ids.get_cloned(row.next) ?? []
+            if targets.len() != 1 || (parents.get_cloned(targets[0]) ?? 0) != owners[0] { code = "next_path_unresolved" }
+        }
+        if !code.is_empty() && !issues.contains(row.id) { issues.insert(row.id.clone(), move code) }
+        let anchor = std.json.encode([row.parent.clone(), row.next.clone(), row.next_id.clone()].to_vec())
+        if anchors.get_cloned(anchor) is .Some(first) {
+            for id in [move first, row.id.clone()] { if !issues.contains(id) { issues.insert(id.clone(), "sibling_link_invalid") } }
+        } else { anchors.insert(move anchor, row.id.clone()) }
+    }
+    let finished = Set<str>.new()
+    for row in saved {
+        let chain = Vec<str>.new()
+        let id = row.id.clone()
+        while !id.is_empty() && !finished.contains(id) {
+            let repeated = false
+            for member in chain {
+                if member == id { repeated = true }
+                if repeated && !issues.contains(member) { issues.insert(member.clone(), "sibling_cycle") }
+            }
+            if repeated { break }
+            let .Some(next) = known.get_view(id) else { break }
+            chain.push(id.clone())
+            id = next.next_id.clone()
+        }
+        for member in move chain { let _ = finished.insert(move member) }
+    }
+    move issues
+}
+
+priv fn rules_editable(rules: str) -> bool {
+    let .Some(fields) = object_fields(rules) else { return false }
+    (fields.get_cloned("rv") ?? "") is "1" | "2"
+}
+
+/// Smartlist nodes by the place they take, and the issue records of the rest.
+priv fn place_smartlists(playlists: Vec<PlaylistNode>, saved: Vec<TreeSmartlist>) -> (Map<str, Vec<str>>, Vec<str>) fails { OperationError } {
+    let ids = Map<str, Vec<i64>>.new()
+    for (id, path) in structure_paths(playlists)?.entries() {
+        let owners = ids.remove(path) ?? []
+        owners.push(id)
+        ids.insert(path.clone(), move owners)
+    }
+    let issues = smartlist_issues(playlists, ids, saved)
+    let known = Map<str, TreeSmartlist>.new()
+    let previous = Map<str, str>.new()
+    for row in saved {
+        known.insert(row.id.clone(), row.clone())
+        if !issues.contains(row.id) && !row.next_id.is_empty() { previous.insert(row.next_id.clone(), row.id.clone()) }
+    }
+    let places = Map<str, Vec<str>>.new()
+    let placed = Set<str>.new()
+    for row in saved {
+        if issues.contains(row.id) || !row.next_id.is_empty() { continue }
+        let parent = (ids.get_cloned(row.parent) ?? [0])[0]
+        let next = if row.next.is_empty() { 0 } else { (ids.get_cloned(row.next) ?? [0])[0] }
+        let chain = [row.id.clone()].to_vec()
+        while previous.get_cloned(chain[chain.len() - 1]) is .Some(before) {
+            if chain.contains(before) { break }
+            chain.push(move before)
+        }
+        chain.reverse()
+        let nodes = Vec<str>.new()
+        for id in chain {
+            let .Some(member) = known.get_view(id) else { continue }
+            let _ = placed.insert(id.clone())
+            nodes.push("{\"kind\":\"smartlist\",\"uuid\":${api_string(id)},\"title\":${api_string(member.title)},\"parentId\":$parent,\"readOnly\":${!rules_editable(member.rules)}}")
+        }
+        places.insert("$parent/$next", move nodes)
+    }
+    let unplaced = Vec<str>.new()
+    for row in saved {
+        if placed.contains(row.id) { continue }
+        unplaced.push("{\"uuid\":${api_string(row.id)},\"title\":${api_string(row.title)},\"code\":\"${issues.get_cloned(row.id) ?? "sibling_link_invalid"}\"}")
+    }
+    (move places, move unplaced)
+}
+
+/// JSON nodes below one playlist in native order, and the tracks they hold.
+priv fn forest_nodes(forest: PlaylistForest, parent: i64, depth: u64) -> (Vec<str>, Set<str>) fails { OperationError } {
+    if depth > 128 { fail OperationError { message: "Playlist hierarchy exceeds 128 levels" } }
+    let nodes = Vec<str>.new()
+    let combined = Set<str>.new()
+    for id in sibling_ids(forest.playlists, parent)? {
+        for node in forest.smartlists.get_cloned("$parent/$id") ?? [] { nodes.push(node.clone()) }
+        let (children, held) = forest_nodes(forest, id, depth + 1)?
+        for track in forest.tracks.get_cloned(id) ?? [] { let _ = held.insert(track.clone()) }
+        let playlist = require_node(forest.index, id)?
+        let text = if forest.mixed { "{\"kind\":\"playlist\"," } else { "{" }
+        text.push("\"id\":$id,\"title\":${api_string(playlist.title)},\"parentId\":$parent,\"trackCount\":${forest.counts.get_cloned(id) ?? 0}")
+        if !children.is_empty() { text.push(",\"subtreeTrackCount\":${held.len()}") }
+        if forest.managed.get_view(id) is .Some(owner) { text.push(",\"tagPlaylistId\":${api_string(owner)}") }
+        if !children.is_empty() { text.push(",\"children\":[${std.text.join(children, ",")}]") }
+        text.push("}")
+        nodes.push(move text)
+        for track in held.items_view() { let _ = combined.insert(track.clone()) }
+    }
+    for node in forest.smartlists.get_cloned("$parent/0") ?? [] { nodes.push(node.clone()) }
+    (move nodes, move combined)
+}
+
+/// The playlist hierarchy. The mixed form also holds saved Smartlists and marks
+/// playlists kept by tags; the plain form counts only tracks in the collection.
+priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let db = open_collection(library, false)?
+    let playlists = std.json.decode<Vec<PlaylistNode>>(engine_library.query_json(db,
+        "SELECT id,COALESCE(title,'') AS title,COALESCE(parentListId,0) AS parent,nextListId AS next,NULL AS persisted,'' AS edited,NULL AS exported FROM Playlist ORDER BY id;")?)?
+    let members = std.json.decode<Vec<TreeMember>>(engine_library.query_json(db, if mixed {
+        "SELECT listId AS list,trackId AS track,COALESCE(databaseUuid,'') AS origin FROM PlaylistEntity;"
+    } else {
+        "SELECT e.listId AS list,t.id AS track,'' AS origin FROM PlaylistEntity e
+            LEFT JOIN Track t ON t.originTrackId=e.trackId AND t.originDatabaseUuid=e.databaseUuid;"
+    })?)?
+    let counts = Map<i64, i64>.new()
+    let tracks = Map<i64, Vec<str>>.new()
+    for member in members {
+        let .Some(track) = member.track else { continue }
+        counts.insert(member.list, (counts.get_cloned(member.list) ?? 0) + 1)
+        let held = tracks.remove(member.list) ?? []
+        held.push("$track:${member.origin}")
+        tracks.insert(member.list, move held)
+    }
+    if !mixed {
+        let forest = PlaylistForest { index: node_index(playlists), playlists: move playlists, counts: move counts, tracks: move tracks,
+            managed: Map<i64, str>.new(), smartlists: Map<str, Vec<str>>.new(), mixed }
+        let (nodes, _) = forest_nodes(forest, 0, 0)?
+        return if nodes.is_empty() { "null" } else { "[${std.text.join(nodes, ",")}]" }
+    }
+    let saved = if smartlist_schema(db)? {
+        std.json.decode<Vec<TreeSmartlist>>(engine_library.query_json(db,
+            "SELECT listUuid AS id,COALESCE(title,'') AS title,COALESCE(parentPlaylistPath,'') AS parent,COALESCE(nextPlaylistPath,'') AS next,
+                COALESCE(nextListUuid,'') AS next_id,COALESCE(rules,'') AS rules FROM Smartlist ORDER BY listUuid;")?)?
+    } else { Vec<TreeSmartlist>.new() }
+    let (smartlists, issues) = place_smartlists(playlists, saved)?
+    let forest = PlaylistForest { index: node_index(playlists), playlists: move playlists, counts: move counts, tracks: move tracks,
+        managed: tag_playlists(library)?, smartlists: move smartlists, mixed }
+    let (nodes, _) = forest_nodes(forest, 0, 0)?
+    "{\"nodes\":[${std.text.join(nodes, ",")}],\"issues\":[${std.text.join(issues, ",")}]}"
+}
+
+/// Every collection track in ID order.
+priv fn read_track_list(library: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let ids = Vec<i64>.new()
+    for row in std.json.decode<Vec<MemberHighwater>>(engine_library.query_json(db, "SELECT id AS highest FROM Track ORDER BY id;")?)? { ids.push(row.highest) }
+    let tracks = api_tracks(db, ids, track_plays(library, db)?)?
+    let items = Vec<str>.new()
+    for id in ids { if tracks.get_view(id) is .Some(track) { items.push("${track.data}}") } }
+    "[${std.text.join(items, ",")}]"
+}

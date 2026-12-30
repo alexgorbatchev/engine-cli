@@ -6,7 +6,7 @@ priv layer ApiWork: http.WorkerHandler
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let response = match api_target(req, meta.route_id) {
             .Err(refusal) => move refusal,
-            .Ok(target) => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, JobSignals("") } { answer_blocking(req, target) },
+            .Ok(target) => provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, std.sys.Signals.Test, JobSignals("") } { answer_blocking(req, target) },
         }
         .Reply(finish_response(req, response))
     }
@@ -76,24 +76,20 @@ priv fn system_check_response(req: http.Request) -> http.Response needs { Deskto
 }
 
 priv fn operation_problem(bound: BoundOperation) -> Option<ApiFailure> {
-    match bound.name {
-        "system.check" => match unknown_check(text_parameters(bound, "checks")) {
-            .Some(message) => .Some(invalid_parameters(message)), .None => .None,
-        },
-        _ => .None,
-    }
+    match parameter_problem(bound) { .Some(message) => .Some(invalid_parameters(message)), .None => .None }
 }
 
 priv fn api_catalog() -> str { std.text.from_utf8_lossy(compact_json(std.bytes.of_str(API_CATALOG)[..])[..]) }
 
 priv fn run_job(run: ApiRun) -> ApiExecution
-    needs { ApiState, std.sys.Process, std.sys.Clock } {
-    provide { std.sys.Env.Fixed(ApiState.config().environment.clone()), DesktopProbe.Live, JobSignals(run.id) } {
-        ApiExecution { result: system_check(true), history_id: "", failure: .None }
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let config = ApiState.config()
+    provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, std.sys.Signals.Test, JobSignals(run.id) } {
+        run_operation(run.library, config, run.operation)
     }
 }
 
-priv fn job_task() needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn job_task() needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     loop {
         match ApiState.take() {
             .Run { run } => {

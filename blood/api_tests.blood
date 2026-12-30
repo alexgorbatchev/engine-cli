@@ -255,3 +255,155 @@ test "the state database opens below a linked folder but not through a linked fi
             catch { OperationError { .. } => true, error => fail error }
     }
 }
+
+priv fn test_bound(operation: str, body: str) -> BoundOperation fails { ApiFailure, std.NotFound } {
+    bind_operation(operation_specs().get(operation)?, body)?
+}
+
+priv fn test_refusal(operation: str, body: str) -> str fails { std.NotFound } {
+    try { let _ = test_bound(operation, body)?; "" } catch {
+        ApiFailure { message, .. } => move message,
+        error => fail error,
+    }
+}
+
+test "operations refuse parameters the pin refuses before a job starts" {
+    for (operation, body, message) in [
+        ("track.update", "{\"identifier\":\"1\"}", "choose at least one field to update"),
+        ("track.update", "{\"identifier\":\"1\",\"title\":\" \"}", "track title must not be empty"),
+        ("track.update", "{\"identifier\":\"1\",\"rating_stars\":6}", "rating must be between 0 and 5 stars"),
+        ("track.update", "{\"identifier\":\"1\",\"key\":-2}", "key must be between 0 and 23, or -1 to clear it"),
+        ("track.batch.update", "{\"identifiers\":[\" \"],\"genre\":\"x\"}", "choose a track for every identifier"),
+        ("track.batch.update", "{\"identifiers\":[\"1\"],\"genre\":\"x\",\"dry_run\":true,\"plan_token\":\"x\"}", "review without a plan token, then apply with it"),
+        ("track.batch.find-replace", "{\"identifiers\":[\"1\"],\"fields\":[\"title\",\"title\"],\"find\":\"a\",\"replacement\":\"\"}", "choose each supported text field at most once"),
+        ("track.batch.find-replace", "{\"identifiers\":[\"1\"],\"fields\":[\"title\"],\"find\":\"a\"}", "supply replacement text, including an empty string to remove matches"),
+        ("session.import", "{\"session\":0}", "session must be a positive history session ID"),
+        ("playlist.rm", "{\"identifier\":\" \"}", "identifier or identifiers is required"),
+    ] { assert test_refusal(operation, body)? == message }
+    assert test_refusal("track.update", "{\"identifier\":\"1\",\"key\":-1}")?.is_empty()
+    assert test_refusal("track.batch.update", "{\"identifiers\":[\"1\"],\"year\":0,\"plan_token\":\"x\"}")?.is_empty()
+}
+
+test "metadata reviews compare values by what they show" {
+    for (cell, field, shown) in [("n", "genre", ""), ("t", "genre", ""), ("i0", "year", ""), ("i0", "key", "0"), ("i-1", "key", ""),
+        ("i50", "rating", "2"), ("i500", "rating", "5"), ("i19", "rating", ""), ("t41", "genre", "t41")] {
+        assert batch_meaning(cell, field) == shown
+    }
+    assert review_changes("[{\"field\":\"rating\",\"before\":null,\"after\":100},{\"field\":\"genre\",\"before\":\"A\",\"after\":\"\"},{\"field\":\"year\",\"before\":1999,\"after\":0}]")
+        == "[{\"field\":\"rating_stars\",\"before\":null,\"after\":5},{\"field\":\"genre\",\"before\":\"A\",\"after\":null},{\"field\":\"year\",\"before\":1999,\"after\":null}]"
+}
+
+test "a result's history record moves to its job and failures keep pinned codes" {
+    assert published_result("{\"id\":1,\"undo_id\":\"abc\"}") == ("{\"id\":1}", "abc")
+    assert published_result("{\"undo_id\":null}") == ("{}", "") && published_result("[1]") == ("[1]", "")
+    for (message, code) in [("plain words", "operation_failed"), ("playlist_membership_missing: gone", "track_not_in_playlist"),
+        ("database is locked", "library_busy"), (SESSION_GONE, "session_not_found"), ("color_invalid: x", "color_invalid")] {
+        assert command_failure(message).code == code
+    }
+    assert command_failure("first\nsecond").message == "first"
+    assert public_message(std.text.repeat("\u{e9}", 600)).len() == 1024
+}
+
+/// Runs one operation as a job does and returns its result and history ID, or its failure code.
+priv fn test_run(library: str, operation: str, body: str) -> (str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { ApiFailure, std.NotFound } {
+    let config = ApiConfig { library: library.clone(), origins: [], state_path: "", no_backup: true, environment: std.sys.Env.snapshot() }
+    let ended = run_operation(library, config, test_bound(operation, body)?)
+    if ended.failure is .Some(reason) { return (reason.code.clone(), "") }
+    (ended.result.clone(), ended.history_id.clone())
+}
+
+test "operations edit a library below a linked folder and one undo restores it" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-operations")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Fs.create_dir_mode(temp.join("real")?, 0o700)?
+        std.sys.Fs.create_dir_mode(temp.join("real/Database2")?, 0o700)?
+        std.sys.Fs.symlink(temp.join("real")?, temp.join("linked")?)?
+        let root = temp.join("linked")?
+        let db = engine_library.create(temp.join("real/Database2/m.db")?)?
+        let track = engine_library.insert_track(db, "../one.wav", "one.wav", .Some("\u{2028}One "))?
+
+        let (created, _) = test_run(root, "playlist.create", "{\"name\":\"Set <1>\"}")?
+        assert created == "{\"id\":1,\"title\":\"Set <1>\",\"parentListId\":0,\"isFolder\":false}"
+        let (added, history) = test_run(root, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"$track\"]}")?
+        assert added.contains("\"changed\":1,\"already_present\":0") && added.contains("\"title\":\"One\",\"status\":\"added\"")
+        let (undone, _) = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+        assert undone.contains("\"undo_of\":\"$history\"")
+        assert engine_library.query_json(db, "SELECT id FROM PlaylistEntity;")? == "[]"
+
+        // A color edit reads the collection again under the publication lock.
+        let (colors, _) = test_run(root, "track.color.list", "{}")?
+        let revision = json_text(json_member(colors, "revision")) ?? ""
+        assert test_run(root, "track.color.update", "{\"track\":\"1\",\"color\":\"red\",\"revision\":\"$revision\"}")?.0 == "color_invalid"
+        assert test_run(root, "track.color.update", "{\"track\":\"1\",\"color\":\"#ff0000\",\"revision\":\"$revision\"}")?.0.contains("#FF0000")
+        assert test_run(root, "track.color.inspect", "{\"track\":\"1\"}")?.0.contains("#FF0000")
+
+        for (operation, body, code) in [("playlist.track.add", "{\"playlist\":\"99\",\"tracks\":[\"1\"]}", "playlist_not_found"),
+            ("playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"1\",\"99\"]}", "track_not_found"),
+            ("track.cue.inspect", "{\"identifier\":\"99\"}", "track_not_found"),
+            ("track.cue.clear", "{\"identifier\":\"1\",\"slot\":9,\"revision\":\"x\"}", "cue_invalid"),
+            ("playlist.rm", "{\"identifier\":\"99\"}", "operation_failed"),
+            ("playlist.rm", "{\"identifier\":\"99\",\"dry_run\":true}", "playlist_not_found")] {
+            assert test_run(root, operation, body)?.0 == code
+        }
+    }
+}
+
+test "a batch edit writes only changed values and a removal needs its review" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-batch")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let _ = engine_library.insert_track(db, "../one.wav", "one.wav", .Some("One"))?
+        engine_library.transaction(db, "UPDATE Track SET rating=50,year=NULL,comment=NULL;")?
+        let (plan, _) = test_run(root, "track.batch.update", "{\"identifiers\":[\"1\"],\"genre\":\"G\",\"comment\":\"\",\"year\":0,\"rating_stars\":2,\"dry_run\":true}")?
+        assert plan.contains("\"changes\":[{\"field\":\"genre\",\"before\":null,\"after\":\"G\"}]") && plan.contains("\"changed_fields\":1")
+        let token = json_text(json_member(plan, "plan_token")) ?? ""
+        let body = "{\"identifiers\":[\"1\"],\"genre\":\"G\",\"comment\":\"\",\"year\":0,\"rating_stars\":2,\"plan_token\":\"$token\"}"
+        assert !test_run(root, "track.batch.update", body)?.1.is_empty()
+        assert engine_library.query_json(db, "SELECT genre,comment,year,rating FROM Track;")?.trim() == "[{\"genre\":\"G\",\"comment\":null,\"year\":null,\"rating\":50}]"
+        assert test_run(root, "track.batch.update", body)?.0 == "metadata_edit_stale"
+
+        let _ = test_run(root, "playlist.create", "{\"name\":\"Folder\",\"folder\":true}")?
+        let _ = test_run(root, "playlist.create", "{\"name\":\"Child\",\"parent\":\"1\"}")?
+        assert test_run(root, "playlist.rm", "{\"identifier\":\"1\",\"dry_run\":true}")?.0 == "playlist_not_empty"
+        let (review, _) = test_run(root, "playlist.rm", "{\"identifier\":\"1\",\"dry_run\":true,\"force\":true}")?
+        assert review.contains("\"effects\":[{\"kind\":\"restores_removed\",\"count\":2,\"unit\":\"playlist\"}]")
+        let _ = test_run(root, "playlist.rename", "{\"identifier\":\"1\",\"title\":\"Other\"}")?
+        let removal = json_text(json_member(review, "plan_token")) ?? ""
+        assert test_run(root, "playlist.rm", "{\"identifier\":\"1\",\"force\":true,\"plan_token\":\"$removal\"}")?.0 == "playlist_remove_plan_stale"
+        // Without a destination a playlist moves to the top level.
+        assert test_run(root, "playlist.move", "{\"identifier\":\"2\"}")?.0.contains("\"parent\":null")
+    }
+}
+
+test "the playlist tree places Smartlists, names the unplaceable ones and protects tag playlists" {
+    provide { std.sys.Host, DesktopProbe.Closed } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-tree")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = engine_library.create(temp.join("Database2/m.db")?)?
+        let _ = engine_library.insert_track(db, "../one.wav", "one.wav", .Some("One"))?
+        for name in ["First", "Second"] { let _ = test_run(root, "playlist.create", "{\"name\":\"$name\"}")? }
+        engine_library.transaction(db, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules) VALUES
+            ('a','Before second','','Second;','','{\"rv\":1}'),('b','Last','','','','{\"rv\":9}'),('c','Lost','Gone;','','','{}');")?
+        let (tree, _) = test_run(root, "playlist.tree", "{}")?
+        assert tree.contains("\"issues\":[{\"uuid\":\"c\",\"title\":\"Lost\",\"code\":\"parent_path_unresolved\"}]")
+        let order = Vec<str>.new()
+        for node in json_items(json_member(tree, "nodes")) ?? [] { order.push("${json_text(json_member(node, "title")) ?? ""}:${json_member(node, "readOnly")}") }
+        assert order == ["First:null", "Before second:false", "Second:null", "Last:true"]
+
+        std.sys.Fs.write_atomic(temp.join(".engine-cli/tags.db")?, std.bytes.of_str("")[..])?
+        let tags = engine_library.open_database(temp.join(".engine-cli/tags.db")?, true, sqlite_program())?
+        engine_library.transaction(tags, "CREATE TABLE TagPlaylist (id TEXT,playlistId INTEGER); INSERT INTO TagPlaylist VALUES('kept',2);")?
+        assert test_run(root, "playlist.tree", "{}")?.0.contains("\"tagPlaylistId\":\"kept\"")
+        assert test_run(root, "playlist.track.add", "{\"playlist\":\"2\",\"tracks\":[\"1\"]}")?.0 == "tag_playlist_read_only"
+        assert test_run(root, "playlist.rm", "{\"identifier\":\"2\"}")?.0 == "tag_playlist_unsupported"
+        assert test_run(root, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"1\"]}")?.0.contains("\"changed\":1")
+    }
+}

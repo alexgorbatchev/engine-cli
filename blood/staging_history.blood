@@ -200,6 +200,14 @@ priv fn select_staging_removal(root: str, ids: Vec<str>) -> Vec<str>
 priv fn remove_staging(library: str, ids: Vec<str>) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let (removed, _) = remove_staged_items(library, ids)?
+    "{\"removed\":${std.json.encode(removed)}}"
+}
+
+/// Removes staged items and returns their IDs and the history record's ID.
+priv fn remove_staged_items(library: str, ids: Vec<str>) -> (Vec<str>, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     for id in ids {
         if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
     }
@@ -258,7 +266,7 @@ priv fn remove_staging(library: str, ids: Vec<str>) -> str
     write_edit_status(receipt, "${std.json.encode(entry)}\n")?
     release_publication_lock(mut staging)?
     release_publication_lock(mut publisher)?
-    "{\"removed\":${std.json.encode(selected)}}"
+    (move selected, entry.id.clone())
 }
 
 priv fn staging_undo_target(operations: Vec<StagingOperation>, id: str) -> StagingOperation
