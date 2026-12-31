@@ -201,6 +201,23 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if integer_parameter(bound, "session") <= 0 { .Some("session must be a positive history session ID") } else { .None },
         "track.update" => metadata_edit_problem(bound),
         "track.batch.update" => metadata_batch_problem(bound),
+        "track.artwork.apply-album" => {
+            if integer_parameter(bound, "source_id") <= 0 { return .Some("choose a source track") }
+            if bound.preview == reviewed { .Some("review without a plan token, then apply with it") } else { .None }
+        },
+        "track.artwork.probe" =>
+            if text_parameter(bound, "path").is_empty() == text_parameter(bound, "url").is_empty() { .Some("provide either path or url") } else { .None },
+        "track.artwork.import" => {
+            let identifiers = text_parameters(bound, "identifiers")
+            if identifiers.is_empty() { return .Some("identifiers must name at least one track") }
+            if identifiers.len() > 200 { return .Some("batch_limit_exceeded: identifiers accepts at most 200 tracks") }
+            let seen = Set<str>.new()
+            for identifier in identifiers {
+                if identifier.trim().is_empty() { return .Some("identifiers cannot contain an empty value") }
+                if !seen.insert(identifier.clone()) { return .Some("identifiers repeats ${std.json.encode(identifier)}") }
+            }
+            .None
+        },
         "track.batch.find-replace" | "track.batch.capitalize" | "track.batch.transform" | "track.genre.merge" =>
             try { let _ = text_edit(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) },
         "track.tags.inspect" => media_problem(bound),

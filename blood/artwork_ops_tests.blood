@@ -1,0 +1,76 @@
+namespace engine_cli
+
+/// Two tracks of one album with sounding files that name the same album artist,
+/// the first with a picture inside it.
+priv fn album_library(root: str) -> Database
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+    let db = created(std.path.join(root, "Database2/m.db"))?
+    for (name, picture) in [("one", true), ("two", false)] {
+        let args = ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1"].to_vec()
+        if picture { for arg in ["-f", "lavfi", "-i", "color=red:size=64x48", "-map", "0:a", "-map", "1:v", "-frames:v", "1", "-c:v", "png", "-disposition:v", "attached_pic"] { args.push(arg.clone()) } }
+        for arg in ["-metadata", "album_artist=Band", "-c:a", "libmp3lame"] { args.push(arg.clone()) }
+        args.push(std.path.join(root, "$name.mp3"))
+        let _ = audio_tool("ffmpeg", args, "making test audio", 1024)?
+        let _ = engine_library.insert_track(native(db)?, "$name.mp3", "$name.mp3", .Some(name.clone()))?
+    }
+    transaction(db, "UPDATE Track SET album='Night';")?
+    db
+}
+
+priv fn cover_links(db: Database) -> str needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    query_json(db, "SELECT id,albumArtId,albumArt,albumArtSourceHash FROM Track ORDER BY id;")?
+}
+
+test "a file's picture becomes its library cover, the album takes it, and undo removes both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-album-art")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = album_library(root)?
+        let audio = std.sys.Fs.read(std.path.join(root, "one.mp3"))?
+        let bare = cover_links(db)?
+        assert test_run(root, "track.artwork.apply-album", "{\"source_id\":1,\"dry_run\":true}")?.0 == "album_artwork_missing_cover"
+
+        let (review, none) = test_run(root, "track.artwork.import", "{\"identifiers\":[\"1\",\"2\"],\"dry_run\":true}")?
+        assert review.contains("\"changed\":1") && review.contains("\"error_code\":\"file_no_artwork\"") && none.is_empty()
+        assert cover_links(db)? == bare
+        assert test_run(root, "track.artwork.import", "{\"identifiers\":[\"1\",\"2\"],\"plan_token\":\"stale\"}")?.0 == "artwork_import_plan_stale"
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+        let (made, imported) = test_run(root, "track.artwork.import", "{\"identifiers\":[\"1\",\"2\"],\"plan_token\":\"$token\"}")?
+        assert made == "{\"track_ids\":[1],\"changed\":1}" && !imported.is_empty()
+        assert std.sys.Fs.read(std.path.join(root, "one.mp3"))? == audio
+        let covered = cover_links(db)?
+
+        let (album, _) = test_run(root, "track.artwork.apply-album", "{\"source_id\":1,\"dry_run\":true}")?
+        assert album.contains("\"album_artist\":\"Band\"") && album.contains("\"changed_tracks\":1")
+        assert cover_links(db)? == covered
+        let agreed = json_text(json_member(album, "plan_token")) ?? ""
+        let (_, applied) = test_run(root, "track.artwork.apply-album", "{\"source_id\":1,\"plan_token\":\"$agreed\"}")?
+        assert query_json(db, "SELECT COUNT(DISTINCT albumArtId) AS covers, COUNT(albumArtId) AS linked FROM Track;")? == "[{\"covers\":1,\"linked\":2}]"
+
+        let _ = test_run(root, "library.undo", "{\"id\":\"$applied\"}")?
+        assert cover_links(db)? == covered
+        let _ = test_run(root, "library.undo", "{\"id\":\"$imported\"}")?
+        assert cover_links(db)? == bare
+    }
+}
+
+test "a cover preview describes a picture and refuses anything else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-cover-probe")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = album_library(root)?
+        let picture = std.path.join(root, "cover.png")
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=blue:size=30x20", "-frames:v", "1", picture.clone()].to_vec(), "making a cover", 1024)?
+        let (seen, _) = test_run(root, "track.artwork.probe", "{\"path\":${std.json.encode(picture)}}")?
+        assert seen.contains("\"width\":30,\"height\":20") && seen.contains("\"mime_type\":\"image/png\",\"is_square\":false")
+        assert test_run(root, "track.artwork.probe", "{\"path\":${std.json.encode(root)}}")?.0 == "path_is_directory"
+        assert test_run(root, "track.artwork.probe", "{\"path\":${std.json.encode(std.path.join(root, "one.mp3"))}}")?.0 == "invalid_artwork"
+        assert test_run(root, "track.artwork.probe", "{\"url\":\"file:///etc/hosts\"}")?.0 == "invalid_artwork"
+        assert url_image_name("https://example.invalid/art/front.jpg?size=1") == "front.jpg"
+        assert url_image_name("https://example.invalid") == "cover"
+    }
+}

@@ -131,6 +131,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "system.check" => return system_check(true),
         "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
+        "track.artwork.probe" => return probe_cover(bound)?,
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
         "library.preferences.update" => {

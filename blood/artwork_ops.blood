@@ -1,0 +1,424 @@
+namespace engine_cli
+
+/// Operations that set library covers from pictures the library or its audio
+/// files already hold.
+priv fn is_artwork_edit(operation: str) -> bool { operation is "track.artwork.apply-album" | "track.artwork.import" }
+
+priv const MAX_ALBUM_TRACKS: u64 = 500
+
+/// The picture type of an image file, or nothing for a type that is not a cover.
+priv fn cover_mime(data: [u8]) -> Option<str> {
+    if data.len >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' { return .Some("image/png") }
+    if data.len >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff { return .Some("image/jpeg") }
+    if data.len >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' { return .Some("image/gif") }
+    if data.len >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' { return .Some("image/webp") }
+    .None
+}
+
+/// Describes a cover image on this machine or at a web address. It writes
+/// nothing to any library.
+priv fn probe_cover(bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let path = text_parameter(bound, "path")
+    let url = text_parameter(bound, "url")
+    let name = if path.is_empty() { url_image_name(url) } else { discovery_name(path) }
+    let data = if path.is_empty() { fetch_image(url)? } else { read_named_image(path)? }
+    let refused = OperationError { message: "invalid_artwork: choose a PNG, JPEG, or GIF image no larger than 40 megapixels" }
+    let mime = cover_mime(data[..]) ?? fail refused
+    let .Size { width, height } = picture_header(data[..]) else { fail refused }
+    if mime == "image/webp" || width == 0 || height == 0 || width > COVER_PIXELS / height { fail refused }
+    let encoded = std.enc.base64_str(data[..], .Standard)
+    "{\"name\":${api_string(name)},\"width\":$width,\"height\":$height,\"size_bytes\":${data.len()},\"mime_type\":\"$mime\",\"is_square\":${width == height},\"thumbnail\":\"data:$mime;base64,$encoded\",\"artwork_image\":\"$encoded\"}"
+}
+
+priv fn image_too_large() -> OperationError { OperationError { message: "invalid_artwork: choose an image smaller than 8 MB" } }
+
+priv fn read_named_image(path: str) -> Vec<u8> needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let info = try { discovery_stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail OperationError { message: "artwork_not_found: image not found: $path" },
+        std.sys.IoError { kind: .Denied, .. } => fail OperationError { message: "permission_denied: permission denied: $path" },
+        error => fail error,
+    }
+    if info.kind == .Dir { fail OperationError { message: "path_is_directory: image path is a folder: $path" } }
+    if info.kind != .File { fail OperationError { message: "artwork_not_found: image is not a regular file: $path" } }
+    if info.len > COVER_BYTES { fail image_too_large() }
+    let data = try { read_cover(path)? } catch {
+        std.sys.IoError { kind: .Denied, .. } => fail OperationError { message: "permission_denied: permission denied: $path" },
+        error => fail error,
+    }
+    if data.is_empty() || data.len() > COVER_BYTES { fail image_too_large() }
+    move data
+}
+
+/// The last part of an address's path.
+priv fn url_image_name(url: str) -> str {
+    let end = url.find("?") ?? url.find("#") ?? url.len()
+    let address = url[0..end].clone()
+    let start = address.find("://") ?? return "cover"
+    let segments = 0u64
+    let last = ""
+    for index in start + 3..address.len() {
+        if address.byte(index) == '/' {
+            segments += 1
+            last = address[index + 1..address.len()].clone()
+        }
+    }
+    let slash = last.find("/") ?? last.len()
+    let name = last[0..slash].clone()
+    if segments == 0 || name is "" | "." { "cover" } else { move name }
+}
+
+/// Downloads an image with curl, which follows redirects between web addresses
+/// only.
+priv fn fetch_image(url: str) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let lowered = std.text.ascii_lower_str(url)
+    let rest = if lowered.starts_with("http://") { url[7..url.len()] } else if lowered.starts_with("https://") { url[8..url.len()] } else { "" }
+    if rest.is_empty() || rest.starts_with("/") { fail OperationError { message: "invalid_artwork: image url must use http or https" } }
+    let work = private_workspace("probe")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let saved = std.path.join(work, "image")
+    let command = std.sys.command("curl")
+    command.args = ["--silent", "--show-error", "--location", "--max-redirs", "10", "--proto", "=http,https", "--proto-redir", "=http,https",
+        "--max-time", "15", "--max-filesize", "${COVER_BYTES}", "--output", saved.clone(), "--write-out", "%{http_code}", "--globoff", "--", url.clone()]
+    command.timeout_ns = 20000000000
+    let made = try { std.sys.run_bytes(command, 4096)? } catch {
+        std.sys.IoError { kind, .. } => fail OperationError { message: "source_unreachable: curl: ${kind.message()}" },
+    }
+    // curl reports a body over its limit with this status.
+    if made.status is .Code { code: 63 } { fail image_too_large() }
+    if !(made.status is .Code { code: 0 }) {
+        fail OperationError { message: "source_unreachable: ${tool_diagnostic(std.text.from_utf8_lossy(made.stderr.view_of()))}" }
+    }
+    let status = std.text.from_utf8_lossy(made.stdout.view_of())
+    if status == "404" { fail OperationError { message: "artwork_not_found: image returned status 404" } }
+    if !status.starts_with("2") { fail OperationError { message: "source_unreachable: image returned status $status" } }
+    if !std.sys.Fs.exists(saved)? { fail image_too_large() }
+    let data = read_cover(saved)?
+    if data.is_empty() || data.len() > COVER_BYTES { fail image_too_large() }
+    move data
+}
+
+// ---- Apply album cover ----
+
+@derive(std.Json)
+priv struct AlbumSource { album: str, art_id: i64, art_source: Option<str>, art_hash: str, thumbnail: str }
+
+@derive(std.Json)
+priv struct AlbumCandidate { id: i64, path: str }
+
+priv struct AlbumPlan {
+    tracks: Vec<MetadataTrack> = []
+    album: str = ""
+    artist: str = ""
+    unverified: i64 = 0
+    changed: i64 = 0
+    token: str = ""
+    guard: str = ""
+    /// The assignments that link a track to the source's cover.
+    link: str = ""
+}
+
+/// The one album artist a file's tags name, or nothing.
+priv fn embedded_album_artist(library: str, stored: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if stored.is_empty() { return "" }
+    let path = stored_audio(library, stored)
+    let found = stat_if_present(path)?
+    if !(found is .Some(info) && info.kind == .File) { return "" }
+    let probe = try { probe_tagged(path)? } catch { OperationError { .. } => return "" }
+    let values = Vec<str>.new()
+    let tags = probe.format.tags ?? Map<str, str>.new()
+    for key in tags.keys_view() {
+        if !(std.text.ascii_lower_str(key) is "album_artist" | "albumartist") { continue }
+        let value = (tags.get_cloned(key) ?? "").trim()
+        if !value.is_empty() { values.push(move value) }
+    }
+    values.sort()
+    for value in values { if !same_artist(value, values[0]) { return "" } }
+    values.get_cloned(0) ?? ""
+}
+
+priv fn same_artist(left: str, right: str) -> bool { std.text.lower(left) == std.text.lower(right) }
+
+priv fn album_refusal(code: str, message: str) -> OperationError { OperationError { message: "$code: $message" } }
+
+/// The stored cover of the source track, which must be a picture.
+priv fn album_cover_bytes(library: str, source: AlbumSource) -> Vec<u8>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.Malformed } {
+    let missing = album_refusal("album_artwork_missing_cover", "the source track has no stored library cover")
+    if source.art_id <= 0 { fail missing }
+    let data = cached_artwork(library, [source.art_hash.clone(), std.enc.hex_str(std.bytes.of_str(source.art_source.clone() ?? "")[..])].to_vec())?
+    if data.is_empty() { data = std.enc.hex_decode_vec(source.thumbnail)? }
+    if cover_mime(data[..]).is_none() { fail missing }
+    move data
+}
+
+/// Which tracks of the source's album Engine can give its cover. It writes
+/// nothing.
+priv fn plan_album_cover(db: Database, library: str, source_id: i64) -> AlbumPlan
+    needs { Store, Progress, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let found = std.json.decode<Vec<AlbumSource>>(query_json(db, "SELECT COALESCE(t.album,'') AS album,
+        COALESCE((SELECT a.id FROM AlbumArt a WHERE a.id=t.albumArtId AND a.id>0),0) AS art_id,CAST(t.albumArtSourceHash AS TEXT) AS art_source,
+        COALESCE((SELECT CAST(a.hash AS TEXT) FROM AlbumArt a WHERE a.id=t.albumArtId),'') AS art_hash,
+        COALESCE((SELECT hex(a.albumArt) FROM AlbumArt a WHERE a.id=t.albumArtId),'') AS thumbnail
+        FROM Track t WHERE t.id=$source_id;")?)?
+    if found.is_empty() { fail album_refusal("not_found", "the source track is no longer in this library") }
+    let source = found[0].clone()
+    let album = source.album.trim()
+    if album.is_empty() { fail album_refusal("album_artwork_missing_album", "the source track has no album") }
+    let cover = album_cover_bytes(library, source)?
+    let paths = std.json.decode<Vec<AlbumCandidate>>(query_json(db, "SELECT id,COALESCE(path,'') AS path FROM Track WHERE id=$source_id;")?)?
+    let artist = embedded_album_artist(library, paths[0].path)?
+    if artist.is_empty() { fail album_refusal("album_artwork_missing_artist", "the source audio has no verified album artist") }
+    let candidates = std.json.decode<Vec<AlbumCandidate>>(query_json(db, "SELECT id,COALESCE(path,'') AS path FROM Track
+        WHERE trim(album)=${engine_library.sql_text(album)} COLLATE NOCASE AND id<>$source_id ORDER BY id LIMIT ${MAX_ALBUM_TRACKS + 1};")?)?
+    if candidates.len() > MAX_ALBUM_TRACKS { fail album_refusal("album_artwork_too_many_tracks", "more than 500 library tracks have this album title") }
+    let plan = AlbumPlan { album: album.clone(), artist: artist.clone() }
+    let matching = Vec<i64>.new()
+    for index in 0..candidates.len() {
+        stop_when_cancelled() catch { PublicationWaitCancelled {} => fail OperationError { message: "cancelled: context canceled" } }
+        let other = embedded_album_artist(library, candidates[index].path)?
+        progress_item("track.artwork.apply-album", index + 1, candidates.len())
+        if other.is_empty() { plan.unverified += 1 } else if same_artist(other, artist) { matching.push(candidates[index].id) }
+    }
+    let ids = [source_id].to_vec()
+    for id in matching { ids.push(id) }
+    let rows = text_rows_sql(text_scope_sql(TextScope.Named([]), ids), METADATA_MEMBERS)
+    let read = std.json.decode<Vec<MetadataRead>>(query_json(db, "SELECT (SELECT uuid FROM Information WHERE id=1) AS uuid,$rows AS rows;")?)?
+    if read.len() != 1 { fail OperationError { message: "the library has no identity" } }
+    let shown = read[0].clone()
+    let uri = "image://planck/${source.art_id}"
+    for row in std.json.decode<Vec<MetadataRow>>(shown.rows)? {
+        if !matching.contains(row.id) { continue }
+        let track = MetadataTrack { id: row.id, title: review_title(TrackLabel { id: row.id, title: row.values[0].clone() ?? "", artist: "", filename: row.filename.clone() ?? "" }) }
+        if !((row.art_id ?? 0) == source.art_id && row.art == .Some(uri.clone()) && row.art_source == source.art_source) {
+            track.changes.push(FieldChange { field: "artwork", before: current_cover(row), after: "true" })
+            plan.changed += 1
+        }
+        plan.tracks.push(move track)
+    }
+    let kept = match source.art_source { .Some(text) => engine_library.sql_text(text), .None => "NULL" }
+    plan.link = "albumArtId=${source.art_id},albumArt=${engine_library.sql_text(uri)},albumArtSourceHash=$kept"
+    plan.guard = "(SELECT uuid FROM Information WHERE id=1) IS ${engine_library.sql_text(shown.uuid)} AND $rows IS ${engine_library.sql_text(shown.rows)}"
+    plan.token = sha256_hex(std.json.encode(["album.v1", library.clone(), shown.uuid.clone(), album.clone(), artist.clone(), "$source_id",
+        std.enc.hex_32(std.crypto.sha256(cover[..])), shown.rows.clone(), "${plan.unverified}"].to_vec()))
+    move plan
+}
+
+priv fn album_plan_json(plan: AlbumPlan) -> str {
+    let tracks = Vec<str>.new()
+    for track in plan.tracks { tracks.push(metadata_track_json(track)) }
+    "{\"tracks\":[${std.text.join(tracks, ",")}],\"unresolved\":[],\"selected_tracks\":${plan.tracks.len()},\"changed_tracks\":${plan.changed},\"changed_fields\":${plan.changed},\"can_apply\":${plan.changed > 0},\"plan_token\":\"${plan.token}\",${undo_coverage("restores_values", plan.changed, "cover")},\"album\":${api_string(plan.album)},\"album_artist\":${api_string(plan.artist)},\"unverified_tracks\":${plan.unverified}}"
+}
+
+priv fn reviewed_album_plan(db: Database, library: str, bound: BoundOperation) -> AlbumPlan
+    needs { Store, Progress, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = plan_album_cover(db, library, integer_parameter(bound, "source_id"))?
+    if text_parameter(bound, "plan_token") != plan.token { fail album_refusal("album_artwork_plan_stale", "review the current album and cover before applying") }
+    if plan.changed == 0 { fail album_refusal("album_artwork_unchanged", "no verified album tracks need this cover") }
+    move plan
+}
+
+priv fn apply_album_cover(db: Database, library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Fs, std.sys.Process, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = reviewed_album_plan(db, library, bound)?
+    let updates = std.text.Builder.new()
+    let ids = Vec<i64>.new()
+    let tracks = Vec<str>.new()
+    for track in plan.tracks {
+        if track.changes.is_empty() { continue }
+        updates.push_str("UPDATE Track SET ${plan.link},lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${track.id};
+            INSERT INTO temp.blood_edit_check VALUES (changes()=1);\n")
+        ids.push(track.id)
+        tracks.push(metadata_track_json(track))
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    checked_transaction(library, plan.guard, updates.finish(), album_refusal("album_artwork_plan_stale", "review the current album and cover before applying"))?
+    "{\"track_ids\":${std.json.encode(ids)},\"changed_fields\":${ids.len()},\"tracks\":[${std.text.join(tracks, ",")}]}"
+}
+
+// ---- Use file covers ----
+
+priv struct FileCoverTrack {
+    identifier: str
+    id: i64 = 0
+    title: str = ""
+    replaces: bool = false
+    unchanged: bool = false
+    code: str = ""
+    error: str = ""
+    /// What the file and the library held when the plan read them.
+    observed: str = ""
+    /// The row the write expects to find.
+    state: str = ""
+    cover: Option<PreparedCover> = .None
+}
+
+priv struct FileCoverPlan { tracks: Vec<FileCoverTrack> = [], changed: i64 = 0, replaced: i64 = 0, token: str = "", guard: str = "" }
+
+@derive(std.Json)
+priv struct FileCoverRow { id: i64, title: str, path: str, art_id: i64, art_source: str, state: str }
+
+priv const FILE_COVER_STATE: str = "quote(path)||'|'||quote(albumArtId)||'|'||quote(albumArtSourceHash)"
+
+priv fn plan_file_cover(db: Database, library: str, identifier: str, mut item: FileCoverTrack)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let id = named_track_ids(db, library, [identifier.clone()].to_vec())?[0]
+    let found = std.json.decode<Vec<FileCoverRow>>(query_json(db, "SELECT id,COALESCE(title,'') AS title,COALESCE(path,'') AS path,
+        COALESCE(albumArtId,0) AS art_id,COALESCE(CAST(albumArtSourceHash AS TEXT),'') AS art_source,$FILE_COVER_STATE AS state FROM Track WHERE id=$id;")?)?
+    if found.is_empty() { fail OperationError { message: "not_found: track ${std.json.encode(identifier)} not found" } }
+    let row = found[0].clone()
+    item.id = row.id
+    item.title = row.title.clone()
+    let path = track_audio(library, TaggedTrack { id: row.id, path: row.path.clone(), title: "", artist: "", album: "", genre: "", comment: "", year: 0, state: "", origin_database: "", origin_track: 0 }, "file_not_found")?
+    let info = discovery_stat(path)?
+    let probe = try { probe_tagged(path)? } catch {
+        OperationError { .. } => fail OperationError { message: "tool_failed: ffprobe failed; run ffprobe separately for details" },
+    }
+    let cover = embedded_cover(path, probe)? ?? fail OperationError { message: "file_no_artwork: the audio file has no embedded cover" }
+    item.unchanged = row.art_source == cover.hash
+    item.replaces = !item.unchanged && row.art_id != 0
+    item.observed = "$path:${info.len}:${info.modified.ns}:${row.state}:${cover.hash}"
+    item.state = row.state.clone()
+    item.cover = .Some(move cover)
+}
+
+priv fn plan_file_covers(db: Database, library: str, identifiers: Vec<str>) -> FileCoverPlan
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = FileCoverPlan {}
+    let bound = Vec<str>.new()
+    let guard = ["1"].to_vec()
+    for index in 0..identifiers.len() {
+        stop_when_cancelled() catch { PublicationWaitCancelled {} => fail OperationError { message: "cancelled: context canceled" } }
+        let item = FileCoverTrack { identifier: identifiers[index].clone() }
+        try { plan_file_cover(db, library, identifiers[index], mut item)? } catch {
+            OperationError { message } => {
+                let reason = coded_failure(message) ?? ApiFailure { code: "operation_failed", message: message.clone() }
+                item.code = reason.code.clone()
+                item.error = reason.message.clone()
+            },
+            error => fail error,
+        }
+        if item.cover.is_some() && !item.unchanged {
+            plan.changed += 1
+            if item.replaces { plan.replaced += 1 }
+            guard.push("(SELECT $FILE_COVER_STATE FROM Track WHERE id=${item.id}) IS ${engine_library.sql_text(item.state)}")
+        }
+        bound.push(std.json.encode([item.identifier.clone(), item.observed.clone(), item.code.clone()].to_vec()))
+        plan.tracks.push(move item)
+        progress_item("track.artwork.import", index + 1, identifiers.len())
+    }
+    plan.guard = std.text.join(guard, " AND ")
+    plan.token = sha256_hex(std.json.encode(bound))
+    move plan
+}
+
+priv fn file_cover_json(item: FileCoverTrack) -> str {
+    let out = "{\"identifier\":${api_string(item.identifier)}"
+    if item.id != 0 { out.push(",\"track_id\":${item.id}") }
+    if !item.title.is_empty() { out.push(",\"title\":${api_string(item.title)}") }
+    out.push(",\"replaces\":${item.replaces},\"unchanged\":${item.unchanged}")
+    if !item.error.is_empty() { out.push(",\"error\":${api_string(item.error)},\"error_code\":\"${item.code}\"") }
+    out.push("}")
+    move out
+}
+
+priv fn file_cover_plan_json(plan: FileCoverPlan) -> str {
+    let tracks = Vec<str>.new()
+    for item in plan.tracks { tracks.push(file_cover_json(item)) }
+    "{\"tracks\":[${std.text.join(tracks, ",")}],\"changed\":${plan.changed},\"replaced\":${plan.replaced},\"can_apply\":${plan.changed > 0},\"plan_token\":\"${plan.token}\",${undo_coverage("restores_values", plan.changed, "cover")}}"
+}
+
+priv fn reviewed_file_covers(db: Database, library: str, bound: BoundOperation) -> FileCoverPlan
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = plan_file_covers(db, library, text_parameters(bound, "identifiers"))?
+    if text_parameter(bound, "plan_token").is_empty() { fail OperationError { message: "plan_token is required; review the import with dry_run first" } }
+    if text_parameter(bound, "plan_token") != plan.token {
+        fail OperationError { message: "artwork_import_plan_stale: a file or cover changed since review; review the import again" }
+    }
+    if plan.changed == 0 { fail OperationError { message: "artwork_import_unchanged: the library already shows these covers" } }
+    move plan
+}
+
+/// Sets each planned track's library cover from its file in one transaction.
+/// The audio files are only read.
+priv fn apply_file_covers(db: Database, library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = reviewed_file_covers(db, library, bound)?
+    let writes = Vec<CoverWrite>.new()
+    let ids = Vec<i64>.new()
+    for item in plan.tracks {
+        if item.unchanged { continue }
+        let .Some(cover) = item.cover.clone() else { continue }
+        ids.push(item.id)
+        writes.push(CoverWrite { id: item.id, cover: move cover })
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    write_covers(library, writes, plan.guard,
+        OperationError { message: "artwork_import_plan_stale: a file or cover changed since review; review the import again" })?
+    "{\"track_ids\":${std.json.encode(ids)},\"changed\":${ids.len()}}"
+}
+
+priv struct CoverWrite { id: i64, cover: PreparedCover }
+
+/// Publishes covers with the rows that show them. A refused write puts back
+/// what the artwork folder held.
+priv fn write_covers(library: str, writes: Vec<CoverWrite>, guard: str, stale: OperationError)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let signals = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(library)?
+    let published = Vec<(str, SavedFile)>.new()
+    let held = Set<str>.new()
+    let updates = std.text.Builder.new()
+    for write in writes {
+        let cover = write.cover.clone()
+        let hash = engine_library.sql_text(cover.hash)
+        if held.insert(cover.hash.clone()) {
+            let before = publish_cover(mut open, cover, signals)?
+            published.push((cover_file(cover.hash)?, move before))
+            updates.push_str("INSERT INTO AlbumArt(hash,albumArt) SELECT $hash,${engine_library.sql_blob(cover.thumbnail[..])}
+                WHERE NOT EXISTS(SELECT 1 FROM AlbumArt WHERE hash=$hash);\n")
+        }
+        updates.push_str("UPDATE Track SET ${metadata_assignment(cover_value(cover.hash))},lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${write.id};
+            INSERT INTO temp.blood_edit_check VALUES (changes()=1);\n")
+    }
+    try { checked_transaction(library, guard, updates.finish(), stale)? } catch {
+        error => {
+            for (name, before) in published {
+                try { restore_file(open.library, open.history, name, before, true, open.entry.id, signals)? } catch {
+                    _ => fail OperationError { message: "$HALFWAY: the tracks did not change but the artwork folder did; use library undo --force to recover" },
+                }
+            }
+            fail error
+        },
+    }
+}
+
+// ---- Dispatch ----
+
+/// Refuses a stale or empty review before anything is saved.
+priv fn check_artwork_edit(db: Database, library: str, bound: BoundOperation)
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if bound.name == "track.artwork.apply-album" { let _ = reviewed_album_plan(db, library, bound)? }
+    else { let _ = reviewed_file_covers(db, library, bound)? }
+}
+
+priv fn run_artwork_edit(library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    if bound.name == "track.artwork.apply-album" {
+        return if bound.preview { album_plan_json(plan_album_cover(db, library, integer_parameter(bound, "source_id"))?) }
+            else { apply_album_cover(db, library, bound)? }
+    }
+    if bound.preview { return file_cover_plan_json(plan_file_covers(db, library, text_parameters(bound, "identifiers"))?) }
+    apply_file_covers(db, library, bound)?
+}
