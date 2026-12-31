@@ -193,7 +193,7 @@ priv fn restored_sizes(session: UndoSession, image: str, live: str, mut plan: Un
             let restored = path == own && sizes.contains(path)
             let .Some(bytes) = final_audio_size(session, path, mut plan, signals)? else { continue }
             // A file this undo does not restore matters only to rows it changes.
-            if !restored && changed.is_none() { changed = .Some(changed_tracks(session, live, image)?) }
+            if !restored && changed.is_none() { changed = .Some(changed_tracks(session.sqlite, live, image)?) }
             if !restored && !(changed is .Some(rows) && rows.contains(track.id)) { continue }
             let kept = audio.clone()
             kept.reconciled = .Some(true)
@@ -212,12 +212,21 @@ priv fn restored_sizes(session: UndoSession, image: str, live: str, mut plan: Un
     edits.entries()
 }
 
-/// The tracks an image changes in or adds to the library's collection.
-priv fn changed_tracks(session: UndoSession, live: str, image: str) -> Set<i64>
+/// The tracks an image changes in or adds to the library's collection. A row
+/// that differs only in bookkeeping has not changed.
+priv fn changed_tracks(sqlite: str, live: str, image: str) -> Set<i64>
     needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let ids = Set<i64>.new()
     if live.is_empty() || live == image { return move ids }
-    for change in diff_databases(session.sqlite, live, image)?.rows { if change.table == "Track" && change.op != "delete" { let _ = ids.insert(row_id(change.key)) } }
+    let diff = diff_databases(sqlite, live, image)?
+    for change in diff.rows {
+        if change.table != "Track" || change.op == "delete" { continue }
+        if change.op == "update" {
+            let .Some(table) = diff.tables.get_view(change.table) else { continue }
+            if changed_columns(table, change.before, change.after).is_empty() { continue }
+        }
+        let _ = ids.insert(row_id(change.key))
+    }
     move ids
 }
 

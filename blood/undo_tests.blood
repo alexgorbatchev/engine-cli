@@ -318,3 +318,19 @@ test "a change without row identities is undone only as a whole" {
         assert query_json(db, "SELECT label FROM Fixture;")?.trim() == "[{\"label\":\"before\"}]"
     }
 }
+
+test "a track that differs only in bookkeeping is not a changed track" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let scratch = std.r#test.TempDir.with_prefix("engine-cli-undo-bookkeeping")?
+        defer std.r#test.TempDir.close(move scratch)?
+        let root = std.sys.Fs.resolve(scratch.path())?
+        let _ = undo_library(root)?
+        let live = std.path.join(root, COLLECTION_DATABASE)
+        let image = std.path.join(root, "image.db")
+        snapshot_database(live, image)?
+        undo_test_sql(sqlite_program(), image,
+            "UPDATE Track SET lastEditTime=1 WHERE id=1; UPDATE Track SET rating=80 WHERE id=2;")?
+        let changed = changed_tracks(sqlite_program(), live, image)?
+        assert changed.len() == 1 && changed.contains(2)
+    }
+}
