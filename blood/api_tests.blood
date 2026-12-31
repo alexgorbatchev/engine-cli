@@ -389,6 +389,22 @@ test "a batch edit writes only changed values and a removal needs its review" {
         assert test_run(root, "playlist.rm", "{\"identifier\":\"1\",\"force\":true,\"plan_token\":\"$removal\"}")?.0 == "playlist_remove_plan_stale"
         // Without a destination a playlist moves to the top level.
         assert test_run(root, "playlist.move", "{\"identifier\":\"2\"}")?.0.contains("\"parent\":null")
+
+        // A reviewed removal of several playlists leaves out the excluded one and
+        // comes back with one undo.
+        let chosen = "\"identifiers\":[\"2\",\"1\"],\"exclude\":[\"1\"]"
+        let (batch, _) = test_run(root, "playlist.rm", "{$chosen,\"dry_run\":true}")?
+        assert batch.contains("\"total_count\":2,\"included_count\":1,\"excluded_count\":1")
+        let both = json_text(json_member(batch, "plan_token")) ?? ""
+        let (removed, _) = test_run(root, "playlist.rm", "{$chosen,\"plan_token\":\"$both\"}")?
+        assert removed.contains("\"count\":1") && query_json(db, "SELECT group_concat(id) AS ids FROM Playlist;")?.trim() == "[{\"ids\":\"1\"}]"
+        let (every, _) = test_run(root, "playlist.create", "{\"name\":\"Third\"}")?
+        assert !every.is_empty()
+        let (emptied, _) = test_run(root, "playlist.rm", "{\"identifiers\":[\"1\",\"3\"]}")?
+        assert emptied.contains("\"count\":2") && query_json(db, "SELECT count(*) AS n FROM Playlist;")?.trim() == "[{\"n\":0}]"
+        let batch_history = json_text(json_member(emptied, "undo_id")) ?? ""
+        let _ = test_run(root, "library.undo", "{\"id\":\"$batch_history\"}")?
+        assert query_json(db, "SELECT group_concat(id) AS ids FROM (SELECT id FROM Playlist ORDER BY id);")?.trim() == "[{\"ids\":\"1,3\"}]"
     }
 }
 

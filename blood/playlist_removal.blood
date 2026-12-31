@@ -184,16 +184,25 @@ priv fn plan_removal(db: Database, library: str, subject: str) -> RemovalPlan
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
     require_repair_clear(library)?
     let id = playlist_selector(db, library, subject)?
+    plan_removals(db, [id].to_vec())?
+}
+
+/// One removal of several playlists. A playlist inside another chosen one goes
+/// with its folder.
+priv fn plan_removals(db: Database, ids: Vec<i64>) -> RemovalPlan
+    needs { Store }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let has_smartlists = smartlist_schema(db)?
     if query_json(db, "SELECT 1 AS supported WHERE ${removal_schema(has_smartlists)};")? == "[]" {
         fail structure_error("Playlist removal cannot restore every column in this database schema. Use the released CLI.")
     }
     let removed = "SELECT id FROM removed"
-    let state = structure_sql(has_smartlists, id, "listId IN ($removed)")
+    let state = structure_sql(has_smartlists, ids[0], "listId IN ($removed)")
     let invalid_links = external_membership_link(removed)
     let invalid_values = unsupported_removal_values(removed, has_smartlists)
+    let chosen = std.json.encode(ids.clone())
     let read = query_json(db, "WITH RECURSIVE removed(id) AS (
-        SELECT $id UNION SELECT p.id FROM Playlist p JOIN removed r ON p.parentListId=r.id
+        SELECT value FROM json_each('$chosen') UNION SELECT p.id FROM Playlist p JOIN removed r ON p.parentListId=r.id
     )
     SELECT uuid,$state AS state,$invalid_links AS cross_membership_link,$invalid_values AS unsupported_values,
         (SELECT count(*) FROM PlaylistEntity WHERE listId IN ($removed)) AS removed_members
@@ -209,8 +218,15 @@ priv fn plan_removal(db: Database, library: str, subject: str) -> RemovalPlan
         fail structure_error("Removal cannot restore the stored value types in this library. Use the released CLI.")
     }
     let before = std.json.decode<StructureState>(row.state)?
-    let target = require_node(node_index(before.playlists), id)?
+    let target = require_node(node_index(before.playlists), ids[0])?
     let after = removed_structure(before, target)?
+    for index in 1..ids.len() {
+        if node_index(after.playlists).contains(ids[index]) {
+            after = removed_structure(after, require_node(node_index(after.playlists), ids[index])?)?
+        } else {
+            let _ = require_node(node_index(before.playlists), ids[index])?
+        }
+    }
     RemovalPlan { before: move before, after: move after, target: move target,
         library_uuid: row.uuid, has_smartlists, removed_members: row.removed_members }
 }
@@ -342,6 +358,7 @@ priv fn remove_playlist(db: Database, library: str, subject: str, force: bool, d
     let plan = plan_removal(db, library, subject)?
     let id = plan.target.id
     let title = std.json.encode(plan.target.title)
+    let deleted_title = plan.target.title.clone()
     let playlists = plan.before.playlists.len() - plan.after.playlists.len()
     let smartlists = plan.before.smartlists.len() - plan.after.smartlists.len()
     let requires_force = playlists > 1 || smartlists > 0
@@ -359,6 +376,19 @@ priv fn remove_playlist(db: Database, library: str, subject: str, force: bool, d
     if requires_force && !force {
         fail structure_error("playlist_not_empty: Playlist ID $id has child playlists or saved Smartlists. Use --force to delete them.")
     }
+    let token = apply_removal(db, library, move plan, [id].to_vec(), no_backup)?
+    if json { return "{\"deleted_id\":$id,\"deleted_title\":$title,\"undo_id\":\"$token\"}" }
+    if mode == .Agent {
+        return "status: ok\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(deleted_title)}\nundo_id: $token"
+    }
+    "[OK] Deleted playlist $title [id:$id]${undo_hint(token)}"
+}
+
+/// Writes a planned removal under one receipt and returns its undo token.
+priv fn apply_removal(db: Database, library: str, move plan: RemovalPlan, ids: Vec<i64>, no_backup: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let id = ids[0]
     let token = edit_id()?
     let receipt = StructureReceipt { version: 1, history_id: token.clone(), library_uuid: plan.library_uuid,
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()), operation: "playlist.rm", id,
@@ -369,7 +399,7 @@ priv fn remove_playlist(db: Database, library: str, subject: str, force: bool, d
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
     require_repair_clear(library)?
-    if playlist_selector(db, library, subject)? != id || structure_receipt_state(db, history, receipt)? != "unchanged" {
+    if structure_receipt_state(db, history, receipt)? != "unchanged" {
         fail structure_error("The playlist removal plan changed. Preview the current collection and try again.")
     }
     if !no_backup { snapshot_edit(db, library, token)? }
@@ -385,9 +415,5 @@ priv fn remove_playlist(db: Database, library: str, subject: str, force: bool, d
             fail error
         },
     }
-    if json { return "{\"deleted_id\":$id,\"deleted_title\":$title,\"undo_id\":\"$token\"}" }
-    if mode == .Agent {
-        return "status: ok\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(plan.target.title)}\nundo_id: $token"
-    }
-    "[OK] Deleted playlist $title [id:$id]${undo_hint(token)}"
+    move token
 }

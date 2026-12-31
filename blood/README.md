@@ -1,6 +1,6 @@
 # Engine CLI in Blood
 
-This review build targets Engine CLI at `f59c2020bd528b5cea2885256f9fb9c45c9c6a25`, the revision Engine UI uses. The HTTP API was compared with `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, and the later changes up to the target were compared with it. Track removal, relocation between overlapping folders and parallel cover uploads were also compared with `4e34717`. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
+This review build targets Engine CLI at `f59c2020bd528b5cea2885256f9fb9c45c9c6a25`, the revision Engine UI uses. The HTTP API was compared with `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, and the later changes up to the target were compared with it. Track removal, relocation between overlapping folders and parallel cover uploads were also compared with `4e34717`. Separators for a bare relocation destination and batch playlist removal were compared with `01153c0`. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
 
 ## Build
 
@@ -249,7 +249,7 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
 - Some commands have no operation yet. `track.duplicate.inspect`, `track.tags.lookup` and the acquisition commands are not offered yet.
-- These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `report_id` for `track.batch.update`, because this build saves no suggestion reports; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
+- These parameters are refused as unknown fields: `report_id` for `track.batch.update`, because this build saves no suggestion reports; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.artwork.normalize` applies only a reviewed plan, or one with exclusions. It refuses the unreviewed request, which the target revision runs by reading every audio file again.
 - `track.tags.edit`, `track.tags.update` and `track.artwork.embed` refuse `auto_install: true` with `tool_install_failed`. They do not pass on the progress steps of `tag-track`.
@@ -262,6 +262,7 @@ Differences from the target revision:
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`.
 - The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved. Writes of file tags stop between files, as at the target revision.
+- `playlist.rm` with `identifiers` removes the chosen playlists as one change, even when one chosen playlist is inside another. The target revision reports a failure when the folder has the lower ID, after it has removed them. As there, `force` also removes an excluded playlist that is inside a chosen folder.
 - `track.rm` removes all requested tracks or none, and accepts a track named twice. The target revision keeps the removals that succeed.
 - `track.move` puts the file back when the collection refuses its new path. The target revision leaves it at the new name. `track.move` of a missing file fails with `resource_not_found`, not `operation_failed`.
 - `track.relocate` changes all paths together, also when the old and new prefixes overlap. The target revision fails when one track's new path is another's old one.

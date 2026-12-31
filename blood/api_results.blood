@@ -4,7 +4,7 @@ namespace engine_cli
 priv struct TrackLabel { id: i64, title: str, artist: str, filename: str }
 
 @derive(std.Json)
-priv struct RemovalFacts { title: str, parent: i64, path: Option<str>, children: i64, removed: i64 }
+priv struct RemovalFacts { title: str, parent: i64, path: Option<str>, children: i64 }
 
 /// The raw JSON of one member, or `null`.
 priv fn json_member(document: str, name: str) -> str {
@@ -95,49 +95,108 @@ priv fn move_playlist_operation(db: Database, library: str, bound: BoundOperatio
     "{\"parent\":${playlist_record(db, parent)?},\"playlist\":${playlist_record(db, id)?},\"undo_id\":${json_member(moved, "undo_id")}}"
 }
 
-/// Reviews or applies one playlist's removal. The token covers what the review
-/// shows, as at the pin.
+/// One chosen playlist as a removal review shows it.
+priv struct RemovalItem { id: i64, facts: RemovalFacts, tracks: u64, excluded: bool }
+
+priv fn removal_item_json(item: RemovalItem) -> str {
+    let place = if item.facts.path is .Some(path) { if path.is_empty() { "" } else { ",\"parent_path\":${api_string(path)}" } } else { "" }
+    "{\"id\":${item.id},\"title\":${api_string(item.facts.title)}$place,\"track_count\":${item.tracks},\"has_children\":${item.facts.children > 0},\"excluded\":${item.excluded}}"
+}
+
+priv fn removal_facts(db: Database, id: i64) -> Option<RemovalFacts>
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let rows = std.json.decode<Vec<RemovalFacts>>(query_json(db, "
+        WITH RECURSIVE above(id,title,parent,depth) AS (
+            SELECT p.id,p.title,p.parentListId,1 FROM Playlist p WHERE p.id=(SELECT parentListId FROM Playlist WHERE id=$id)
+            UNION SELECT p.id,p.title,p.parentListId,a.depth+1 FROM Playlist p JOIN above a ON p.id=a.parent WHERE a.depth<128)
+        SELECT COALESCE(title,'') AS title,COALESCE(parentListId,0) AS parent,
+            (SELECT group_concat(title,' / ') FROM (SELECT title FROM above ORDER BY depth DESC)) AS path,
+            (SELECT count(*) FROM Playlist c WHERE c.parentListId=$id) AS children
+        FROM Playlist WHERE id=$id;")?)?
+    rows.get_cloned(0)
+}
+
+/// How many playlists removing these takes away, with all they hold.
+priv fn removal_reach(db: Database, ids: Vec<i64>) -> i64
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let chosen = std.json.encode(ids.clone())
+    let counted = query_json(db, "WITH RECURSIVE below(id) AS (SELECT value FROM json_each('$chosen')
+        UNION SELECT p.id FROM Playlist p JOIN below b ON p.parentListId=b.id) SELECT count(*) AS removed FROM below;")?
+    json_integer(json_member(counted.trim()[1..counted.trim().len() - 1], "removed")) ?? 0
+}
+
+/// Reviews or applies a playlist removal. A list of identifiers, a preview or a
+/// token takes the reviewed form, as at the pin, and the token covers what the
+/// review shows.
 priv fn remove_playlist_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe, Progress }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let selector = text_parameter(bound, "identifier")
     let force = flag_parameter(bound, "force")
     let token = text_parameter(bound, "plan_token")
-    let id = playlist_selector(db, library, selector)?
-    let rows = std.json.decode<Vec<RemovalFacts>>(query_json(db, "
-        WITH RECURSIVE above(id,title,parent,depth) AS (
-            SELECT p.id,p.title,p.parentListId,1 FROM Playlist p WHERE p.id=(SELECT parentListId FROM Playlist WHERE id=$id)
-            UNION SELECT p.id,p.title,p.parentListId,a.depth+1 FROM Playlist p JOIN above a ON p.id=a.parent WHERE a.depth<128),
-        below(id) AS (SELECT $id UNION SELECT p.id FROM Playlist p JOIN below b ON p.parentListId=b.id)
-        SELECT COALESCE(title,'') AS title,COALESCE(parentListId,0) AS parent,
-            (SELECT group_concat(title,' / ') FROM (SELECT title FROM above ORDER BY depth DESC)) AS path,
-            (SELECT count(*) FROM Playlist c WHERE c.parentListId=$id) AS children,
-            (SELECT count(*) FROM below) AS removed FROM Playlist WHERE id=$id;")?)?
-    let .Some(facts) = rows.get_cloned(0) else {
-        // Only a reviewed removal has a code for this at the pin.
-        let code = if bound.preview || !token.is_empty() { "playlist_not_found: " } else { "" }
-        fail OperationError { message: "${code}playlist ${std.json.encode(selector)} not found" }
+    let identifiers = text_parameters(bound, "identifiers")
+    if identifiers.is_empty() && !bound.preview && token.is_empty() {
+        let id = playlist_selector(db, library, selector)?
+        let .Some(facts) = removal_facts(db, id)? else {
+            fail OperationError { message: "playlist ${std.json.encode(selector)} not found" }
+        }
+        let removed = remove_playlist(db, library, "$id", force, false, no_backup, true, .Agent)?
+        prune_tag_playlists(db, library)?
+        return "{\"id\":$id,\"title\":${api_string(facts.title)},\"parentListId\":${facts.parent},\"undo_id\":${json_member(removed, "undo_id")}}"
     }
-    let tracks = local_ids(db, id)?.len()
-    let place = if facts.path is .Some(path) { if path.is_empty() { "" } else { ",\"parent_path\":${api_string(path)}" } } else { "" }
-    let item = "{\"id\":$id,\"title\":${api_string(facts.title)}$place,\"track_count\":$tracks,\"has_children\":${facts.children > 0},\"excluded\":false}"
-    let review = sha256_hex("[$item]")
-    if bound.preview || !token.is_empty() {
+    if identifiers.is_empty() && !selector.trim().is_empty() { identifiers.push(selector) }
+    let excluded = Set<i64>.new()
+    for raw in text_parameters(bound, "exclude") {
+        let found: Option<i64> = try { playlist_selector(db, library, raw)? }
+        if found is .Some(id) { excluded.insert(id) }
+    }
+    let seen = Set<i64>.new()
+    let items = Vec<RemovalItem>.new()
+    for identifier in identifiers {
+        let id = playlist_selector(db, library, identifier)?
+        let .Some(facts) = removal_facts(db, id)? else {
+            fail OperationError { message: "playlist_not_found: playlist ${std.json.encode(identifier)} not found" }
+        }
+        if !seen.insert(id) { continue }
+        let tracks = local_ids(db, id)?.len()
         if !force && (facts.children > 0 || tracks > 0) {
             fail OperationError { message: "playlist_not_empty: playlist ${std.json.encode(facts.title)} (ID $id) is not empty" }
         }
+        items.push(RemovalItem { id, facts: move facts, tracks, excluded: excluded.contains(id) })
     }
+    items.sort_by { a, b => a.id.cmp(b.id) }
+    let listed = Vec<str>.new()
+    let chosen = Vec<str>.new()
+    let ids = Vec<i64>.new()
+    for index in 0..items.len() {
+        let shown = removal_item_json(items[index].clone())
+        listed.push(shown.clone())
+        if !items[index].excluded {
+            chosen.push(move shown)
+            ids.push(items[index].id)
+        }
+    }
+    let shown = "[${std.text.join(listed, ",")}]"
+    let review = sha256_hex(shown)
     if bound.preview {
-        return "{\"total_count\":1,\"included_count\":1,\"excluded_count\":0,\"items\":[$item],\"plan_token\":\"$review\",${undo_coverage("restores_removed", facts.removed, "playlist")}}"
+        let reach = if ids.is_empty() { 0i64 } else { removal_reach(db, ids)? }
+        return "{\"total_count\":${items.len()},\"included_count\":${ids.len()},\"excluded_count\":${items.len() - ids.len()},\"items\":$shown,\"plan_token\":\"$review\",${undo_coverage("restores_removed", reach, "playlist")}}"
     }
     if !token.is_empty() && token != review {
         fail OperationError { message: "playlist_remove_plan_stale: playlists changed since removal was reviewed" }
     }
-    let removed = remove_playlist(db, library, "$id", force, false, no_backup, true, .Agent)?
+    if ids.is_empty() { return "{\"deleted\":[],\"count\":0,\"unchanged\":true}" }
+    require_desktop_closed(DesktopProbe.status())?
+    let plan = plan_removals(db, ids)?
+    let dropped = plan.before.playlists.len() - plan.after.playlists.len()
+    if !force && (dropped > ids.len() || plan.before.smartlists.len() > plan.after.smartlists.len()) {
+        fail structure_error("playlist_not_empty: a chosen playlist holds child playlists or saved Smartlists. Use force to delete them.")
+    }
+    let count = ids.len()
+    let history = apply_removal(db, library, move plan, ids, no_backup)?
     prune_tag_playlists(db, library)?
-    let history = json_member(removed, "undo_id")
-    if token.is_empty() { return "{\"id\":$id,\"title\":${api_string(facts.title)},\"parentListId\":${facts.parent},\"undo_id\":$history}" }
-    "{\"deleted\":[$item],\"count\":1,\"undo_id\":$history}"
+    for index in 0..count { progress_item("playlist.rm", index + 1, count) }
+    "{\"deleted\":[${std.text.join(chosen, ",")}],\"count\":$count,\"undo_id\":\"$history\"}"
 }
 
 /// Adds, removes or moves playlist tracks and reports each requested track.
@@ -258,7 +317,7 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         },
         "tag.playlist.create" => if tag_query(raw_parameter(bound, "query"), true).is_some() || raw_parameter(bound, "query") == "null" { .None }
             else { .Some("query must name tag, color and rating criteria") },
-        "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() { .Some("identifier or identifiers is required") } else { .None },
+        "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() && text_parameters(bound, "identifiers").is_empty() { .Some("identifier or identifiers is required") } else { .None },
         _ => .None,
     }
 }
