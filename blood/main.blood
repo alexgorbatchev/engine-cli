@@ -492,9 +492,33 @@ priv fn given_library_path(matches: cli.Matches) -> str needs { std.sys.Env } fa
     std.path.join(home, "Music/Engine Library")
 }
 
+/// Refuses a selected folder that is not there, in the released command's words.
+priv fn require_library(library: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if stat_if_present(library)?.is_none() { fail OperationError { message: "stat $library: no such file or directory" } }
+}
+
+/// Refuses a selected folder that holds no Engine database.
+priv fn require_collection(library: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    require_library(library)?
+    let database = std.path.join(library, COLLECTION_DATABASE)
+    if stat_if_present(database)?.is_none() {
+        fail OperationError { message: "sqlite: open ${std.json.encode(database)}: unable to open database file" }
+    }
+}
+
+/// The released playlist reads each name a missing database in their own way.
+priv fn require_readable_playlists(library: str, operation: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let database = std.path.join(library, COLLECTION_DATABASE)
+    if stat_if_present(database)?.is_some() { return }
+    if operation == "playlist.export" { fail OperationError { message: "stat $database: no such file or directory" } }
+    if operation == "playlist.tree" { require_library(library)? }
+    fail OperationError { message: "pinging database $database: unable to open database file (14)" }
+}
+
 priv fn open_collection(root: str, writable: bool) -> Database
     needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error } {
+    require_collection(root)?
     let directory = std.path.join(root, "Database2")
     if std.sys.Fs.lstat(directory)?.kind != .Dir {
         fail OperationError { message: "Expected a Database2 directory inside the selected library" }
@@ -690,6 +714,8 @@ priv fn domain_response(app: cli_command_kit.App, matches: cli.Matches, routes: 
     fails { PublicationWaitCancelled, OperationError, std.sys.IoError, engine_library.Error, djtools.Error, std.json.Bad, std.Malformed } {
     let domain = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, domain)
+    let named = selected_operation(matches).0
+    if named is "playlist.list" | "playlist.tree" | "playlist.export" { require_readable_playlists(library_path(matches)?, named)? }
     if domain == completion {
         shell_completion(app, matches, domain, mode, help)
     } else if matches.spec.command_name(domain) == "ai" {

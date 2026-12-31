@@ -39,6 +39,7 @@ priv fn observe_history(library: str, request: HistoryRead, json: bool) -> str
 
 priv fn enrolled_history(library: str) -> Option<str>
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    require_library(library)?
     require_repair_clear(library)?
     let .Some(directory) = storage(library, "history", false)? else { return .None }
     let entries = std.sys.Fs.list_lossless(directory)?

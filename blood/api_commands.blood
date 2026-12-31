@@ -523,6 +523,8 @@ priv fn public_message(message: str) -> str {
 
 priv fn command_failure(message: str) -> ApiFailure {
     if message.contains("database is locked") { return ApiFailure { code: "library_busy", message: public_message(message) } }
+    // A missing database is named whole; its "sqlite" is not a failure code.
+    if message.starts_with("sqlite: open ") { return ApiFailure { code: "operation_failed", message: public_message(message) } }
     if message == SESSION_GONE { return ApiFailure { code: "session_not_found", message: SESSION_GONE } }
     if message.starts_with("staged item ") && message.ends_with(STAGED_IN_QUEUE) {
         return ApiFailure { code: "staging_queue_owned", message: public_message(message) }

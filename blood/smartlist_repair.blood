@@ -168,6 +168,7 @@ priv fn preview_smart_repair(library: str) -> str
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
+    require_collection(library)?
     let history = enrolled_history(library)?
     if history is .Some(directory) {
         let lock = hold_publication_lock(directory, signals)?

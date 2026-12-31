@@ -23,6 +23,8 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     let unreviewed = operation == "playlist.import" && value(matches, command, "plan-token").is_empty()
     if !records_collection(operation) || enabled(matches, command, "dry-run") || unreviewed { return run(matches, mode)? }
     let library = library_path(matches)?
+    // A refusal here keeps its whole wording and takes no snapshot.
+    if !(operation is "library.create" | "library.restore" | "library.undo") { require_collection(library)? }
     let checked = is_checked(operation)
     let request: Option<BoundOperation> = if checked { .Some(command_request(matches)?) } else { .None }
     if request is .Some(bound) { provide { QuietProgress } { check_operation(library, value(matches, command, "state-db"), bound)? } }
@@ -111,6 +113,7 @@ priv fn backup_line(path: str, mode: cli_command_kit.Mode) -> str needs { std.sy
 priv fn undo_command(library: str, matches: cli.Matches, command: cli.CmdId, no_backup: bool, json: bool) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    require_library(library)?
     let request = UndoRequest { ids: cli.texts(matches, command, "history-ids"), exclude: cli.texts(matches, command, "exclude"),
         keep_later: enabled(matches, command, "keep-later"), force: enabled(matches, command, "force"), plan_token: value(matches, command, "plan-token") }
     if enabled(matches, command, "dry-run") {

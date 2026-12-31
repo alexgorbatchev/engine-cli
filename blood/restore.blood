@@ -312,6 +312,7 @@ priv fn install_artwork(source: str, destination: str, signals: std.sys.SignalWa
 priv fn restore_command(library: str, matches: cli.Matches, command: cli.CmdId, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, std.sys.Stdio, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    require_library(library)?
     let path = value(matches, command, "path")
     let token = value(matches, command, "plan-token")
     if enabled(matches, command, "dry-run") {

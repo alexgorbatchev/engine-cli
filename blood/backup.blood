@@ -415,6 +415,7 @@ priv fn backup_command(library: str, request: BackupRequest, listing: bool, mode
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     if listing { return backup_listing(library, request.folder, mode)? }
     if mode != .Agent { std.sys.Stdio.eprintln("Creating backup snapshot from ${cli_command_kit.display_message(library)}...") }
+    require_library(library)?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
     let made = create_backup(library, request, signals)?

@@ -1845,3 +1845,25 @@ test "playlist import matches a path written through a link to the collection's 
         assert review.plan.track_ids == [track].to_vec() && review.plan.unresolved_count == 0
     }
 }
+
+test "a folder that is not a library is named before anything is written" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-missing-library")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let gone = std.path.join(root, "gone")
+        assert try { require_library(gone)?; false }
+            catch { OperationError { message } => message == "stat $gone: no such file or directory", _ => false }
+        assert try { let _ = library_history(gone)?; false }
+            catch { OperationError { message } => message.starts_with("stat "), _ => false }
+        assert try { require_readable_playlists(root, "playlist.list")?; false }
+            catch { OperationError { message } => message.starts_with("pinging database "), _ => false }
+        let refused = command_failure("sqlite: open \"x\": unable to open database file")
+        assert refused.message == "sqlite: open \"x\": unable to open database file"
+        let write = provide { QuietProgress } {
+            record_write(root, WriteOrigin { operation: "playlist.create" }) { .Ok("must not run") }
+        }
+        assert write.outcome is .Err(_)
+        assert !std.sys.Fs.exists(std.path.join(root, ".engine-cli"))?
+    }
+}

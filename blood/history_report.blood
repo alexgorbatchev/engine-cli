@@ -2,6 +2,7 @@ namespace engine_cli
 
 /// Every recorded operation, newest first.
 priv fn library_history(library: str) -> Vec<HistoryEntry> needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    require_library(library)?
     require_repair_clear(library)?
     match storage(library, "history", false)? { .Some(history) => history_entries(history)?, .None => [] }
 }

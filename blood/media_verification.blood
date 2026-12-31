@@ -89,7 +89,7 @@ priv fn verification_selection(matches: cli.Matches, cmd: cli.CmdId) -> (MediaSo
     let staging = value(matches, cmd, "staging-id")
     let count: i64 = (if identifier.is_empty() { 0 } else { 1 }) + (if target.is_empty() { 0 } else { 1 }) +
         (if staging.is_empty() { 0 } else { 1 })
-    if count != 1 { fail OperationError { message: "choose target, identifier, or staging_id" } }
+    if count != 1 { fail OperationError { message: "choose exactly one of identifier, staging_id, path, identifiers, staging_ids, or paths" } }
     let minimum = value(matches, cmd, "min-bandwidth-khz")
     let bandwidth = if minimum.is_empty() { 0.0 } else {
         try { std.num.parse_f64(minimum)? } catch { std.Malformed {} => -1.0 }

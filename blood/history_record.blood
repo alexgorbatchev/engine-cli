@@ -81,6 +81,9 @@ priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Re
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     // Files outside a library can have tags before there is a library.
     if origin.scope == "files" { std.sys.Fs.make_dir_all(folder)? }
+    if origin.scope != "files" && origin.operation != "library.create" {
+        if origin.operation is "library.restore" | "library.undo" { require_library(folder)? } else { require_collection(folder)? }
+    }
     let .Some(history) = storage(folder, "history", true)? else {
         fail OperationError { message: "Cannot open the library history directory." }
     }
