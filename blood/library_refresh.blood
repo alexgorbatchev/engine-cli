@@ -74,7 +74,7 @@ priv fn refresh_scope(db: Database, library: str, bound: BoundOperation) -> Vec<
         let seen = Set<i64>.new()
         for start in 0..(named.len() + 499) / 500 {
             let part = named.slice(start * 500, std.num.min(named.len(), start * 500 + 500))
-            let found = named_track_ids(db, library, part.clone())?
+            let found = named_track_ids(db, library, part)?
             for index in 0..found.len() {
                 if found[index] == 0 || refresh_tracks(db, [found[index]].to_vec())?.is_empty() {
                     fail OperationError { message: "track_not_found: track ${std.json.encode(part[index])} not found" }
@@ -257,7 +257,7 @@ priv fn refresh_statement(track: i64, assignments: Vec<str>) -> str {
 /// Saves the reviewed changes. A plan token must name the files and tracks as
 /// they are now.
 priv fn apply_refresh(library: str, plan: RefreshPlan, token: str) -> str
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error } {
     if !token.is_empty() && token != plan.token {
         fail OperationError { message: "refresh_plan_stale: tracks or files changed since refresh was reviewed" }
@@ -273,13 +273,13 @@ priv fn apply_refresh(library: str, plan: RefreshPlan, token: str) -> str
     }
     let ids = changes.keys()
     // The tracks with clearing changes lead the plan, so they are saved first.
-    write_refresh(library, ids.clone(), changes)?
+    write_refresh(library, ids, changes)?
     let unchanged = if ids.is_empty() { ",\"unchanged\":true" } else { "" }
     "{\"totalDbTracks\":${plan.total},\"updatedCount\":${ids.len()},\"missingCount\":${plan.missing},\"unindexedCount\":0,\"track_ids\":${std.json.encode(ids)},\"changes_applied\":$applied$unchanged}"
 }
 
 priv fn write_refresh(library: str, ids: Vec<i64>, changes: Map<i64, Vec<str>>)
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error } {
     if ids.is_empty() { return }
     require_desktop_closed(DesktopProbe.status())?
@@ -319,7 +319,7 @@ priv struct RefreshSummary {
 /// Copies every tag a file has over the track's values, then lists the files
 /// that are on disk and not in the collection.
 priv fn sync_tags(db: Database, library: str) -> RefreshSummary
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
     let tracks = refresh_tracks(db, all_track_ids(db)?)?
     let root = std.path.normalize(library)
@@ -362,7 +362,7 @@ priv fn refresh_summary_json(summary: RefreshSummary) -> str {
 
 /// What `library refresh` prints. Only the first unlisted files are named for people.
 priv fn refresh_command(library: str, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
     let summary = sync_tags(open_collection(library, false)?, library)?
     if mode == .Agent {
@@ -389,7 +389,7 @@ priv fn refresh_is_unreviewed(bound: BoundOperation) -> bool {
 }
 
 priv fn run_refresh(library: str, bound: BoundOperation) -> str
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let db = open_collection(library, false)?
     if !bound.preview && refresh_is_unreviewed(bound) { return refresh_summary_json(sync_tags(db, library)?) }
