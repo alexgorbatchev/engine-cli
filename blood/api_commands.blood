@@ -93,6 +93,64 @@ priv fn analysis_request(bound: BoundOperation) -> TrackAnalysisRequest {
         plan_token: text_parameter(bound, "plan_token"), review_id: text_parameter(bound, "review_id"), compute: flag_parameter(bound, "compute") }
 }
 
+/// Gives each per-track edit without a baseline the values the saved cleanup
+/// report was made from, so a review can tell what changed since.
+priv fn with_report_baselines(library: str, state: str, bound: BoundOperation) -> BoundOperation
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let id = text_parameter(bound, "report_id").trim().clone()
+    let missing = OperationError { message: "not_found: cleanup report ${std.json.encode(text_parameter(bound, "report_id"))} was not found" }
+    if !std.sys.Fs.exists(state)? { fail missing }
+    let db = open_database(state, false)?
+    if query_json(db, "SELECT 1 AS present FROM sqlite_schema WHERE name='suggestion_reports';")? == "[]" { fail missing }
+    let folder = engine_library.sql_text(std.path.normalize(library))
+    let found = query_json(db, "SELECT items_json AS items FROM suggestion_reports
+        WHERE library_path=$folder AND id=${engine_library.sql_text(id)};")?
+    let .Some(row) = (json_items(found.trim()) ?? []).get_cloned(0) else { fail missing }
+    let by_id = Map<i64, str>.new()
+    let by_ref = Map<str, str>.new()
+    for item in json_items(json_text(json_member(row, "items")) ?? "[]") ?? [] {
+        by_id.insert(json_integer(json_member(item, "id")) ?? 0, item.clone())
+        let reference = json_text(json_member(item, "ref")) ?? ""
+        if !reference.is_empty() { by_ref.insert(move reference, item.clone()) }
+    }
+    let tracks = Vec<str>.new()
+    for track in json_items(raw_parameter(bound, "tracks")) ?? [] {
+        let identifier = json_text(json_member(track, "identifier")) ?? ""
+        let saved = if json_integer(identifier) is .Some(number) { by_id.get_cloned(number) } else { by_ref.get_cloned(identifier) }
+        if json_member(track, "baseline") == "null" && saved is .Some(item) {
+            let kept = Vec<str>.new()
+            let members = object_fields(track) ?? Map<str, str>.new()
+            for name in members.keys_view() {
+                if name != "baseline" { kept.push("${api_string(name)}:${members.get_cloned(name) ?? "null"}") }
+            }
+            kept.push("\"baseline\":${report_baseline(item)}")
+            tracks.push("{${std.text.join(kept, ",")}}")
+        } else {
+            tracks.push(track.clone())
+        }
+    }
+    let hydrated = bound.clone()
+    hydrated.parameters.insert("tracks", "[${std.text.join(tracks, ",")}]")
+    hydrated.admitted.push("report")
+    move hydrated
+}
+
+/// Title and artist always count; album, genre and year only where the report
+/// proposed one.
+priv fn report_baseline(item: str) -> str {
+    let current = json_member(item, "current")
+    let proposed = json_member(item, "suggestion")
+    let fields = Vec<str>.new()
+    for name in ["title", "artist", "album", "genre", "year"] {
+        if !(name is "title" | "artist") && json_member(proposed, name) == "null" { continue }
+        let value = json_member(current, name)
+        let held = if value != "null" { move value } else if name == "year" { "0" } else { "\"\"" }
+        fields.push("\"$name\":$held")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
 /// Analyzes the tracks a staged import added, when asked. The imports stay when
 /// the analysis stops early, so the job keeps their report.
 priv fn import_analysis(library: str, bound: BoundOperation, move report: StagedImportReport, history: str, no_backup: bool) -> str
@@ -166,6 +224,10 @@ priv fn folder_export_request(bound: BoundOperation) -> FolderExportRequest fail
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    if bound.name == "track.batch.update" && !text_parameter(bound, "report_id").trim().is_empty() &&
+        !bound.admitted.contains("report") {
+        return run_command(library, state, with_report_baselines(library, state, bound)?, no_backup)?
+    }
     let token = text_parameter(bound, "plan_token")
     let dry = bound.preview
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }

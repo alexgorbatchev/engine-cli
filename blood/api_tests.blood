@@ -379,6 +379,16 @@ test "a batch edit writes only changed values and a removal needs its review" {
         assert query_json(db, "SELECT genre,comment,year,rating FROM Track;")?.trim() == "[{\"genre\":\"G\",\"comment\":null,\"year\":null,\"rating\":50}]"
         assert test_run(root, "track.batch.update", body)?.0 == "metadata_edit_stale"
 
+        // A saved cleanup report supplies the baseline a request leaves out.
+        let named = "{\"report_id\":\"r1\",\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"genre\":\"H\"}}],\"dry_run\":true}"
+        assert test_run(root, "track.batch.update", named)?.0 == "not_found"
+        let reports = created(temp.join("state.db")?)?
+        let items = engine_library.sql_text("[{\"id\":1,\"current\":{\"title\":\"Before\",\"artist\":null},\"suggestion\":{\"genre\":\"H\"}}]")
+        transaction(reports, "CREATE TABLE suggestion_reports(id TEXT, library_path TEXT, items_json TEXT);
+            INSERT INTO suggestion_reports VALUES('r1',${engine_library.sql_text(root)},$items);")?
+        let (compared, _) = test_run(root, "track.batch.update", named)?
+        assert compared.contains("\"suggestion_state\":\"edited_since\"")
+
         let _ = test_run(root, "playlist.create", "{\"name\":\"Folder\",\"folder\":true}")?
         let _ = test_run(root, "playlist.create", "{\"name\":\"Child\",\"parent\":\"1\"}")?
         assert test_run(root, "playlist.rm", "{\"identifier\":\"1\",\"dry_run\":true}")?.0 == "playlist_not_empty"
