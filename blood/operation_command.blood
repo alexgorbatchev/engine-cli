@@ -60,7 +60,9 @@ priv fn command_parameters(matches: cli.Matches, leaf: cli.CmdId, operation: str
 priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, operation: str, agent: bool) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, std.sys.Stdio, DesktopProbe, NativeDiscovery, std.tasks.Tasks, Progress }
     fails { OperationError, std.sys.IoError, engine_library.Error } {
-    let config = ApiConfig { library: library.clone(), origins: [], state_path: local_state_path(value(matches, leaf, "state-db"))?,
+    // The pinned suggestion command keeps no report; only the server does.
+    let state = if operation == "track.suggest" { "" } else { local_state_path(value(matches, leaf, "state-db"))? }
+    let config = ApiConfig { library: library.clone(), origins: [], state_path: move state,
         no_backup: enabled(matches, cli.ROOT_CMD, "no-backup"), environment: std.sys.Env.snapshot() }
     let ended = try {
         let spec = operation_specs().get(operation)?
@@ -96,6 +98,14 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
     if operation == "track.artwork.normalize" && !agent && !enabled(matches, leaf, "json") {
         std.sys.Stdio.write_out(std.bytes.of_str("Normalizing collection artwork to 1:1 square (1400x1400)...\n")[..])?
     }
+    // A suggestion command already printed each finished batch.
+    if operation == "track.suggest" && (ended.failure.is_some() || ended.result.contains("\"batch_count\":")) {
+        if ended.failure is .Some(reason) {
+            if reporting { progress_mark("error", operation, ProgressFailure { message: reason.message.clone(), code: reason.code.clone() }) }
+            fail OperationError { message: reason.message.clone() }
+        }
+        return ""
+    }
     // A failed operation prints what it reported before the failure, as the pinned command does.
     if ended.failure is .Some(reason) {
         if reporting {
@@ -108,7 +118,8 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
         if listed_last { std.sys.Stdio.write_out(std.bytes.of_str(history)[..])? }
         fail OperationError { message: reason.message.clone() }
     }
-    let text = result_text(library, matches, leaf, operation, ended.result, agent)?
+    let result = if operation == "track.suggest" { without_report_id(ended.result) } else { ended.result.clone() }
+    let text = result_text(library, matches, leaf, operation, result, agent)?
     if listed_last && !enabled(matches, leaf, "json") { "$text$history" } else { move text }
 }
 

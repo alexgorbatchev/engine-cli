@@ -61,3 +61,11 @@ test "the released install and update-check options parse" {
         }
     }
 }
+
+test "a suggestion batch prints as its own record, without a report name" {
+    let batch = "{\"report_id\":\"a1\",\"items\":[{\"id\":3,\"ref\":\"r\",\"current\":{\"title\":\"A <b>\",\"artist\":null},\"suggestion\":{\"title\":\"A\",\"artist\":null,\"reason\":\"why\"}},{\"id\":4,\"current\":{\"title\":\"B\",\"artist\":\"C\"}}],\"processed\":2,\"total\":30,\"batch_count\":2}"
+    assert batch_record(.Json, batch).starts_with("{\"items\":[{\"id\":3,") && batch_record(.Json, batch).ends_with("\"batch_count\":2}\n")
+    assert batch_record(.Json, batch).contains("A \\u003cb\\u003e")
+    assert batch_record(.AgentText, batch) == "track: 3 ref: \"r\" title_before: \"A <b>\" title_after: \"A\" artist_before: \"\" artist_after: \"\" reason: \"why\"\ntrack: 4 ref: \"\" status: unchanged title: \"B\" artist: \"C\"\n"
+    assert batch_record(.Text, batch).starts_with("Track 3\n  Title: \"A <b>\" -> \"A\"\n  Artist: \"\" -> \"\"\n  Reason: \"why\"\n")
+}

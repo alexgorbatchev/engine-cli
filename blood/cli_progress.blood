@@ -9,13 +9,40 @@ priv enum ProgressFormat {
     Lines,
 }
 
+/// Whether a command prints each finished batch as it arrives, and how.
+@derive(Copy, std.Eq)
+priv enum BatchRecords {
+    Held,
+    Json,
+    Text,
+    AgentText,
+}
+
+/// One finished suggestion batch as the command prints it.
+priv fn batch_record(records: BatchRecords, batch: str) -> str {
+    let record = without_report_id(batch)
+    if records == .Json { return "${escape_go_json(record)}\n" }
+    // A record that cannot be laid out still prints as it is.
+    try { suggestion_text(record, records == .AgentText)? } catch {
+        OperationError { .. } | std.json.Bad { .. } => "$record\n",
+    }
+}
+
+/// A command keeps no saved report, so its records name none.
+priv fn without_report_id(batch: str) -> str {
+    if !batch.starts_with("{\"report_id\":\"") { return batch.clone() }
+    let end = try { Option<u64>.Some(batch.find("\",\"")?) } catch { NotFound => .None }
+    let .Some(at) = end else { return batch.clone() }
+    "{${batch[at + 2..batch.len()]}"
+}
+
 /// The command groups that report progress.
 priv fn reports_progress(group: str) -> bool { group is "library" | "playlist" | "track" | "migrate" }
 
 /// Progress of one command on stderr. Percentages never go back, only a
 /// completed command reaches 100 and nothing follows its final event. The
 /// terminal ends a command with a signal.
-priv layer CliProgress(format: ProgressFormat, job: str): Progress needs { std.sys.Stdio, std.sys.Clock } {
+priv layer CliProgress(format: ProgressFormat, job: str, records: BatchRecords): Progress needs { std.sys.Stdio, std.sys.Clock } {
     let sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let reached: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -28,6 +55,9 @@ priv layer CliProgress(format: ProgressFormat, job: str): Progress needs { std.s
         let offered = if step.kind == "complete" { 100.0 } else { std.num.min(limit, step.percent) }
         let percent = std.num.max(std.f64.from_bits(reached.load(.SeqCst)), offered)
         reached.store(std.f64.to_bits(percent), .SeqCst)
+        if records != .Held && step.phase == "track.suggest" && !step.result.is_empty() {
+            std.sys.Stdio.write_out(std.bytes.of_str(batch_record(records, step.result))[..]) ?? ()
+        }
         let line = match format {
             .Silent => return,
             .Lines => progress_line(job, sequence.fetch_add(1u64, .SeqCst) + 1, api_now(), step, percent),

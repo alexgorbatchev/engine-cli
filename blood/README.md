@@ -443,4 +443,4 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 
 The queue commands (`intake ...`, `intake watch ...`), `library create`, `library prune`, `library smartlist-repair preview`/`apply`/`recover`, `playlist tree`, `track add`, `track suggest`, `track artwork embed`/`import`/`normalize` and the helper installation commands run the API operation of the same name in this process. `--json` prints the operation's result; without it the queue, watch, repair, cleanup, artwork cropping, playlist tree and `track add` commands print text, and the others print indented JSON.
 
-Differences from the Go commands: `track suggest --json` prints one result instead of one record per batch; and the backup snapshot path is not printed.
+`track suggest` prints each batch of up to 25 tracks as it finishes, as text or as one `--json` record, and saves no report. Reports are kept for runs started through the API.

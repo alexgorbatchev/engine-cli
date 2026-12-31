@@ -830,12 +830,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 let group = matches.spec.command_name(domain)
                 let operation = selected_operation(matches).0
                 let named = command_operation_name(operation)
-                let phase = if !reports_progress(group) { "" } else if named.is_empty() { move operation } else { move named }
+                let phase = if !reports_progress(group) { "" } else if named.is_empty() { move operation } else { named.clone() }
                 let format = if enabled(matches, cli.ROOT_CMD, "progress-json") { ProgressFormat.Lines }
                     else if phase.is_empty() { ProgressFormat.Silent }
                     else if mode == .Agent { ProgressFormat.Agent }
                     else { ProgressFormat.Human }
-                provide { CliProgress(format, new_job_id() ?? "") } {
+                let records = if named != "track.suggest" { BatchRecords.Held }
+                    else if enabled(matches, selected_operation(matches).1, "json") { BatchRecords.Json }
+                    else if mode == .Agent { BatchRecords.AgentText }
+                    else { BatchRecords.Text }
+                provide { CliProgress(format, new_job_id() ?? "", records) } {
                     if !phase.is_empty() { progress_mark("phase_start", phase) }
                     let answered = try {
                         provide { std.tasks.PoolTasks, NativeDiscovery, NativeBrowse, NativeProcesses } { domain_response(app, matches, tree.routes, completion, mode, help)? }

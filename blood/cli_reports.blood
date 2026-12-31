@@ -131,6 +131,7 @@ priv fn report_text(operation: str, result: str, agent: bool, dry_run: bool) -> 
     let at = std.json.Cursor.new(std.bytes.of_str(result).view_of())
     match operation {
         "track.duplicate.scan" => .Some(audio_scan_text(result, agent)?),
+        "track.suggest" => .Some(suggestion_text(result, agent)?),
         "track.duplicate.merge" => {
             let survivor = at.get_field("kept")? ?? at
             .Some("kept_id: ${printed_number(survivor, "id")?}\nmerged: ${printed_items(result, "removed").len()}\naudio_files: retained\n")

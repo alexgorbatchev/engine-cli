@@ -724,6 +724,7 @@ priv fn unfinished_ids(requested: Vec<i64>, items: Vec<SuggestionItem>) -> Vec<i
 priv fn save_report(state: str, library: str, bound: BoundOperation, record: SuggestionRecord, total: u64,
         status: str, failure: Option<ApiFailure>) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if state.is_empty() { return false }
     let now = api_now()
     let cutoff = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns - SUGGEST_RETENTION_NS })
     let proposals = 0u64
@@ -886,4 +887,29 @@ priv fn gathered_suggestions(current: str, batch: str) -> str {
     } catch {
         std.json.Bad { .. } => current.clone()
     }
+}
+
+/// The suggestions of a report as a command prints them without `--json`.
+priv fn suggestion_text(result: str, agent: bool) -> str fails { OperationError, std.json.Bad } {
+    let items = std.json.decode<SuggestionReport>(result)?.items.clone()
+    if items.is_empty() { return "No tracks selected by these playlists.\n" }
+    let nonprintable = duplicate_nonprintable()?
+    let lines = Vec<str>.new()
+    for item in items {
+        let title = item.current.title ?? ""
+        let artist = item.current.artist ?? ""
+        let head = "track: ${item.id} ref: ${duplicate_quote(item.ref, nonprintable)}"
+        if item.suggestion is .Some(offered) {
+            let title_after = offered.title ?? ""
+            let artist_after = offered.artist ?? ""
+            if agent {
+                lines.push("$head title_before: ${duplicate_quote(title, nonprintable)} title_after: ${duplicate_quote(title_after, nonprintable)} artist_before: ${duplicate_quote(artist, nonprintable)} artist_after: ${duplicate_quote(artist_after, nonprintable)} reason: ${duplicate_quote(offered.reason, nonprintable)}\n")
+            } else {
+                lines.push("Track ${item.id}\n  Title: ${duplicate_quote(title, nonprintable)} -> ${duplicate_quote(title_after, nonprintable)}\n  Artist: ${duplicate_quote(artist, nonprintable)} -> ${duplicate_quote(artist_after, nonprintable)}\n  Reason: ${duplicate_quote(offered.reason, nonprintable)}\n")
+            }
+        } else {
+            lines.push("$head status: unchanged title: ${duplicate_quote(title, nonprintable)} artist: ${duplicate_quote(artist, nonprintable)}\n")
+        }
+    }
+    std.text.join(lines, "")
 }
