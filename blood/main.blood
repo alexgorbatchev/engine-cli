@@ -375,6 +375,17 @@ priv fn commands() -> Commands {
     tree
 }
 
+/// A refused line is one failure event when progress was asked for, and one
+/// line of text otherwise.
+priv fn refused_line(message: str, args: Vec<str>, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let response = cli_command_kit.Response { text: if mode == .Agent { "ERR: $message\n" } else { "[ERROR] $message\n" }, code: 1 }
+    if !args.contains("--progress-json") { return move response }
+    provide { CliProgress(ProgressFormat.Lines, new_job_id() ?? "", BatchRecords.Held) } {
+        progress_finished(move response, "", ProgressFormat.Lines)
+    }
+}
+
 /// The pinned command exits 1 for every refused command line.
 priv fn usage_exit(move response: cli_command_kit.Response) -> cli_command_kit.Response {
     if response.code == 2 { response.code = 1 }
@@ -435,7 +446,7 @@ priv fn operands(mut tree: Commands, cmd: cli.CmdId, name: str, label: str, coun
     let bounds = match count {
         .One => (least + 1, if most == std.u64.MAX { most } else { most + 1 }),
         .Maybe => (least, if most == std.u64.MAX { most } else { most + 1 }),
-        _ => (least + 1, std.u64.MAX),
+        _ => (least, std.u64.MAX),
     }
     let _ = tree.operands.insert(cmd, bounds)
 }
@@ -729,8 +740,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
         })?
         let completion = register_completion(mut app.spec)
         let routed = match command_line_check(tree.routes, tree.operands, std.os.args()) {
-            .Refuse { message } => cli_command_kit.Action.Print { response: cli_command_kit.Response {
-                text: if mode == .Agent { "ERR: $message\n" } else { "[ERROR] $message\n" }, code: 1 } },
+            .Refuse { message } => cli_command_kit.Action.Print { response: refused_line(message, std.os.args(), mode) },
             .GroupHelp { words } => {
                 let asked = words.clone()
                 asked.push("--help")

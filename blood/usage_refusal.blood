@@ -44,7 +44,11 @@ priv fn operand_bounds(path: str, declared: (u64, u64)) -> (u64, u64) {
     match path {
         "playlist inspect" | "track inspect" | "track analyze" | "track batch capitalize" |
         "track batch find-replace" | "track batch update" => (1u64, 500u64),
-        "library undo" | "library discover" => (0u64, std.u64.MAX),
+        // A repeated argument is optional unless the pinned command says otherwise.
+        "intake enqueue" | "staging import" | "staging rm" | "track add" | "track rm" |
+        "track duplicate inspect" | "track duplicate merge" => (1u64, std.u64.MAX),
+        "playlist track add" | "playlist track rm" => (2u64, std.u64.MAX),
+        "playlist track move" => (3u64, std.u64.MAX),
         "track suggest" | "track batch transform" => (0u64, 500u64),
         _ => declared,
     }

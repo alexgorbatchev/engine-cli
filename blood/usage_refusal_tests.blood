@@ -24,6 +24,8 @@ test "a command line is refused in the pinned command's words" {
         ("track rm --lib-dir /x", "requires at least 1 arg(s), only received 0"),
         ("playlist track move 1 2", "requires at least 3 arg(s), only received 2"),
         ("playlist export 1 2", "accepts at most 1 arg(s), received 2"),
+        ("track duplicate inspect", "requires at least 1 arg(s), only received 0"),
+        ("playlist track add 1", "requires at least 2 arg(s), only received 1"),
         ("playlist rename 1", "accepts 2 arg(s), received 1"),
         ("track cue clear 1", "required flag(s) \"revision\", \"slot\" not set"),
         ("track duplicate merge 1 2", "at least one of the flags in the group [keep keep-ref] is required"),
@@ -51,6 +53,8 @@ test "a bare group asks for help and a complete line goes to the parser" {
         ("track rm -- --odd-name", "proceed"),
         ("track --help", "proceed"),
         ("completion zsh", "proceed"),
+        ("track tags update --path /a.flac --title L", "proceed"),
+        ("library undo", "proceed"),
         ("skill install", "proceed"),
     ] {
         assert checked(line) == wanted
