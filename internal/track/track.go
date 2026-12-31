@@ -107,7 +107,7 @@ func AddTrack(
 			return nil, err
 		}
 		if targetPlaylist == nil {
-			return nil, fmt.Errorf("playlist ID %s not found", toPlaylist)
+			return nil, &progress.Error{Code: "playlist_not_found", Cause: fmt.Errorf("playlist ID %s not found", toPlaylist)}
 		}
 	}
 
