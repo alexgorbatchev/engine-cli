@@ -786,7 +786,7 @@ func InsertTrack(ctx context.Context, database Executor, t *Track) (int64, error
 	return id, nil
 }
 
-// DeleteTrack deletes a track from the Track table and removes all its PlaylistEntity references.
+// DeleteTrack deletes a track with its playlist, prepare list and performance rows.
 func DeleteTrack(ctx context.Context, database *sql.DB, id int64) error {
 	if database == nil {
 		return fmt.Errorf("database cannot be nil")
@@ -801,6 +801,21 @@ func DeleteTrack(ctx context.Context, database *sql.DB, id int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM PlaylistEntity WHERE (trackId,databaseUuid) IN
 	(SELECT originTrackId,originDatabaseUuid FROM Track WHERE id=?)`, id); err != nil {
 		return fmt.Errorf("deleting playlist entities for track %d: %w", id, err)
+	}
+
+	// Engine's schema cascades these rows with the track, which SQLite only
+	// does with foreign keys enabled. Older libraries may lack a table.
+	for _, table := range []string{"PerformanceData", "PreparelistEntity"} {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", table).Scan(&exists); err != nil {
+			return fmt.Errorf("inspecting %s: %w", table, err)
+		}
+		if !exists {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE trackId = ?", id); err != nil {
+			return fmt.Errorf("deleting %s rows for track %d: %w", table, id, err)
+		}
 	}
 
 	result, err := tx.ExecContext(ctx, "DELETE FROM Track WHERE id = ?", id)

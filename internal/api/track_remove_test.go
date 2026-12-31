@@ -170,3 +170,27 @@ func TestTrackRemovalFailsWhenKnownLibrariesCannotBeListed(t *testing.T) {
 	}
 	requireAudio(t, song, "audio")
 }
+
+func TestTrackRemoveUndoRestoresDependentRows(t *testing.T) {
+	s, lib := testAPI(t)
+	execAPIFixture(t, lib, `CREATE TABLE PerformanceData(trackId INTEGER PRIMARY KEY,quickCues BLOB); CREATE TABLE IF NOT EXISTS PreparelistEntity(id INTEGER PRIMARY KEY,trackId INTEGER,trackNumber INTEGER); INSERT INTO PerformanceData(trackId,quickCues) VALUES(1,X'0102'); INSERT INTO PreparelistEntity(trackId,trackNumber) VALUES(1,0)`)
+	rows := func() (performance, prepared int) {
+		d, err := db.Open(filepath.Join(lib, "Database2", "m.db"), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if err := d.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM PerformanceData WHERE trackId=1 AND quickCues=X'0102'),(SELECT count(*) FROM PreparelistEntity WHERE trackId=1)`).Scan(&performance, &prepared); err != nil {
+			t.Fatal(err)
+		}
+		return performance, prepared
+	}
+	removed := runAPIJob(t, s, "track.rm", `{"tracks":["1"]}`)
+	if performance, prepared := rows(); performance != 0 || prepared != 0 {
+		t.Fatalf("removal left performance=%d prepared=%d", performance, prepared)
+	}
+	runAPIJob(t, s, "library.undo", `{"id":"`+removed["history_id"].(string)+`"}`)
+	if performance, prepared := rows(); performance != 1 || prepared != 1 {
+		t.Fatalf("undo restored performance=%d prepared=%d", performance, prepared)
+	}
+}
