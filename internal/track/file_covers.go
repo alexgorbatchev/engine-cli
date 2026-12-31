@@ -235,6 +235,13 @@ func (target *FileCoverTarget) observeTarget(ctx context.Context, d *sql.DB, sel
 				if found != nil {
 					t = found
 					target.TrackID, target.Title = found.ID, found.Title.String
+					// The write reaches a collection file by the library's path to
+					// it, so review it by that path. The chosen path can spell the
+					// same file differently when a directory on the way is a link.
+					target.path, err = originalUpgradePath(found, opts.Library)
+					if err != nil {
+						return err
+					}
 				}
 			}
 		}
