@@ -287,6 +287,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "system.check" => return system_check(true),
         "library.prune" => return run_prune(library, bound)?,
         "library.refresh" => return run_refresh(library, bound)?,
+        "library.tag-copies.repair" => return run_tag_copies(library, bound)?,
         "library.smartlist-repair.preview" => return preview_smart_repair(library)?,
         "library.smartlist-repair.apply" => return apply_smart_repair(library, token)?,
         "library.smartlist-repair.recover" => return recover_smart_repair(library)?,
@@ -505,7 +506,7 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
         else if tagging { run_file_tags(library, bound, origin, .Agent) }
         else if covering { run_cover_write(library, bound, origin) }
         // A write that repairs first may be refused only for what the repair fixes.
-        else if recorded && is_checked(bound.name) && checked_operation(library, config, bound) is .Err(reason)
+        else if recorded && (is_checked(bound.name) || bound.name == "library.tag-copies.repair") && checked_operation(library, config, bound) is .Err(reason)
             && reason.code != "smartlist_repair_required" {
             RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
         }

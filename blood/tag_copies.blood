@@ -1,0 +1,209 @@
+namespace engine_cli
+
+// Earlier tag and artwork writes installed "<name>-upgraded-<digits>.<ext>"
+// beside the original and pointed the track at it. The repair folds such a copy
+// back into the original name when both hold the same audio.
+
+priv const TAG_COPIES: str = "library.tag-copies.repair"
+priv const COPY_MARK: str = "-upgraded-"
+
+priv struct CopyName {
+    name: str
+    /// The number of each stacked suffix, the oldest first.
+    numbers: Vec<str>
+    extension: str
+}
+
+/// The original name and stacked suffixes of a tag-edit copy.
+priv fn tag_copy_name(base: str) -> Option<CopyName> {
+    let dot = base.len()
+    for index in 0..base.len() { if base.byte(index) == '.' { dot = index } }
+    if dot == base.len() || dot + 1 == base.len() { return .None }
+    let stem = base[0..dot].clone()
+    let numbers = Vec<str>.new()
+    loop {
+        let start = stem.len()
+        while start > 0 && stem.byte(start - 1) >= '0' && stem.byte(start - 1) <= '9' { start -= 1 }
+        // Something must remain before the suffix.
+        if start == stem.len() || start <= COPY_MARK.len() || !stem[0..start].ends_with(COPY_MARK) { break }
+        numbers.push(stem[start..stem.len()].clone())
+        stem = stem[0..start - COPY_MARK.len()].clone()
+    }
+    if numbers.is_empty() { return .None }
+    let ordered = Vec<str>.new()
+    for index in 0..numbers.len() { ordered.push(numbers[numbers.len() - 1 - index].clone()) }
+    .Some(CopyName { name: move stem, numbers: move ordered, extension: base[dot..base.len()].clone() })
+}
+
+priv struct CopyFold {
+    track: i64
+    title: str
+    from: str
+    to: str
+    replaces: bool = false
+    removes: Vec<str> = []
+}
+
+priv struct CopySkip { track: i64, title: str, path: str, reason: str }
+
+priv struct CopyPlan {
+    folds: Vec<CopyFold> = []
+    skipped: Vec<CopySkip> = []
+    files: Vec<str> = []
+    token: str = ""
+}
+
+priv fn same_audio(left: str, right: str) -> bool needs { std.sys.Process } {
+    try { audio_packets(left)? == audio_packets(right)? } catch { OperationError { .. } => false }
+}
+
+priv fn stored_folder_end(stored: str) -> u64 {
+    let end = 0u64
+    for index in 0..stored.len() { if stored.byte(index) == '/' || stored.byte(index) == '\\' { end = index + 1 } }
+    end
+}
+
+priv fn copy_folds_json(folds: Vec<CopyFold>) -> str {
+    let shown = Vec<str>.new()
+    for fold in folds {
+        let members = ["\"track_id\":${fold.track}"].to_vec()
+        push_text(mut members, "title", fold.title)
+        members.push("\"from\":${api_string(fold.from)}")
+        members.push("\"to\":${api_string(fold.to)}")
+        members.push("\"replaces_original\":${fold.replaces}")
+        if !fold.removes.is_empty() { members.push("\"removes\":${api_string_list(fold.removes)}") }
+        shown.push("{${std.text.join(members, ",")}}")
+    }
+    "[${std.text.join(shown, ",")}]"
+}
+
+/// Finds the tracks stored as tag-edit copies.
+priv fn plan_tag_copies(db: Database, library: str) -> CopyPlan
+    needs { Store, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let tracks = audio_tracks(db)?
+    let referenced = Set<str>.new()
+    for track in tracks { if !track.path.is_empty() { let _ = referenced.insert(stored_audio(library, track.path)) } }
+    let plan = CopyPlan {}
+    for track in tracks {
+        if track.path.is_empty() { continue }
+        let end = stored_folder_end(track.path)
+        let .Some(copy) = tag_copy_name(track.path[end..track.path.len()].clone()) else { continue }
+        let path = stored_audio(library, track.path)
+        if stat_if_present(path)?.is_none() {
+            plan.skipped.push(CopySkip { track: track.id, title: track.title.clone(), path: track.path.clone(), reason: "tag_copy_missing" })
+            continue
+        }
+        let folder = std.path.parent(path) catch { std.NotFound {} => "/" }
+        let directory = track.path[0..end].clone()
+        let original = "${copy.name}${copy.extension}"
+        let target = std.path.join(folder, original)
+        let fold = CopyFold { track: track.id, title: track.title.clone(), from: track.path.clone(), to: "$directory$original" }
+        if stat_if_present(target)?.is_some() {
+            let reason = if referenced.contains(target) { "tag_copy_original_in_use" }
+                else if !same_audio(target, path) { "tag_copy_audio_differs" } else { "" }
+            if !reason.is_empty() {
+                plan.skipped.push(CopySkip { track: track.id, title: track.title.clone(), path: track.path.clone(), reason })
+                continue
+            }
+            fold.replaces = true
+        }
+        // Older copies from stacked edits go too, when nothing else uses them
+        // and they hold the same audio.
+        let name = copy.name.clone()
+        for index in 0..copy.numbers.len() - 1 {
+            name = "$name$COPY_MARK${copy.numbers[index]}"
+            let older = std.path.join(folder, "$name${copy.extension}")
+            if stat_if_present(older)?.is_none() || referenced.contains(older) || !same_audio(older, path) { continue }
+            fold.removes.push("$directory$name${copy.extension}")
+        }
+        plan.files.push(path)
+        plan.files.push(target)
+        for removed in fold.removes { plan.files.push(stored_audio(library, removed)) }
+        plan.folds.push(move fold)
+    }
+    // The token holds what the review saw of every file.
+    let seen = Vec<str>.new()
+    for path in plan.files {
+        let found = if stat_if_present(path)? is .Some(info) { "${info.len}:${info.modified.ns}" } else { "-1" }
+        seen.push("{\"path\":${api_string(path)},\"file\":\"$found\"}")
+    }
+    plan.token = sha256_hex("{\"folds\":${copy_folds_json(plan.folds)},\"files\":[${std.text.join(seen, ",")}]}")
+    move plan
+}
+
+priv fn copy_plan_json(plan: CopyPlan) -> str {
+    let skipped = Vec<str>.new()
+    for skip in plan.skipped {
+        let members = ["\"track_id\":${skip.track}"].to_vec()
+        push_text(mut members, "title", skip.title)
+        members.push("\"path\":${api_string(skip.path)}")
+        members.push("\"reason\":\"${skip.reason}\"")
+        skipped.push("{${std.text.join(members, ",")}}")
+    }
+    let (removed, replaced, created) = (0i64, 0i64, 0i64)
+    for fold in plan.folds {
+        removed += 1 + fold.removes.len().to_i64()
+        if fold.replaces { replaced += 1 } else { created += 1 }
+    }
+    let coverage = undo_effects([("restores_deleted_files", removed, "file"), ("restores_file_contents", replaced, "file"),
+        ("deletes_created_files", created, "file"), ("restores_values", plan.folds.len().to_i64(), "path")])
+    "{\"folds\":${copy_folds_json(plan.folds)},\"skipped\":[${std.text.join(skipped, ",")}],\"can_apply\":${!plan.folds.is_empty()},\"plan_token\":\"${plan.token}\",\"undo_coverage\":$coverage}"
+}
+
+/// The plan of a write, which must be the reviewed one.
+priv fn reviewed_tag_copies(db: Database, library: str, token: str) -> CopyPlan
+    needs { Store, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let plan = plan_tag_copies(db, library)?
+    if token != plan.token { fail OperationError { message: "tag_copies_stale: review the tag-edit copies again before folding them" } }
+    if plan.folds.is_empty() { fail OperationError { message: "tag_copies_none: no tag-edit copies to fold" } }
+    move plan
+}
+
+/// Moves each copy onto the original name and stores the new path. Every file
+/// that changes is saved first, so one undo restores them all.
+priv fn fold_tag_copies(db: Database, library: str, token: str) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let plan = reviewed_tag_copies(db, library, token)?
+    require_desktop_closed(DesktopProbe.status())?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(library)?
+    let ids = Vec<i64>.new()
+    let removed = 0u64
+    for fold in plan.folds {
+        let copy = stored_audio(library, fold.from)
+        let target = stored_audio(library, fold.to)
+        let changed = [copy.clone(), target.clone()].to_vec()
+        for older in fold.removes { changed.push(stored_audio(library, older)) }
+        for path in changed { let _ = preserve_file(mut open, recorded_name(open.library, resolved_entry(path)?), signals)? }
+        let bytes = discovery_stat(copy)?.len
+        // The copy's content takes the original name with the original's permissions.
+        if fold.replaces {
+            let before = discovery_stat(target)?
+            give_mode(copy, before.mode & 0o777, target)?
+            keep_owner(copy, target)?
+        }
+        std.sys.Fs.rename(copy, target)?
+        sync_directory(std.path.parent(target) catch { std.NotFound {} => "/" })?
+        for older in fold.removes { std.sys.Fs.remove(stored_audio(library, older))? }
+        let sql = "CREATE TEMP TABLE blood_fold_check(ok INTEGER NOT NULL CHECK(ok=1));
+            UPDATE Track SET path=${engine_library.sql_text(fold.to)},filename=${engine_library.sql_text(discovery_name(target))},fileBytes=$bytes,
+                lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${fold.track} AND path=${engine_library.sql_text(fold.from)};
+            INSERT INTO temp.blood_fold_check VALUES (changes()=1);"
+        transaction(open_collection(library, true)?, sql)?
+        ids.push(fold.track)
+        removed += fold.removes.len()
+    }
+    "{\"track_ids\":${std.json.encode(ids)},\"folded\":${ids.len()},\"removed\":$removed}"
+}
+
+priv fn run_tag_copies(library: str, bound: BoundOperation) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_collection(library, false)?
+    if bound.preview { return copy_plan_json(plan_tag_copies(db, library)?) }
+    fold_tag_copies(db, library, text_parameter(bound, "plan_token"))?
+}

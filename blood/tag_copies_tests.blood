@@ -1,0 +1,30 @@
+namespace engine_cli
+
+test "a tag-edit copy folds back onto its original name and one undo restores both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        assert tag_copy_name("A-upgraded-1-upgraded-2.mp3").is_some() && tag_copy_name("-upgraded-1.mp3").is_none() && tag_copy_name("A-upgraded-.mp3").is_none()
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tag-copies")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let original = temp.join("one.wav")?
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=0.2", original.clone()].to_vec(), "making audio", 4096)?
+        let copy = temp.join("one-upgraded-7.wav")?
+        std.sys.Fs.write(copy, std.sys.Fs.read(original)?)?
+        let db = created(temp.join("Database2/m.db")?)?
+        let _ = engine_library.insert_track(native(db)?, "one-upgraded-7.wav", "one-upgraded-7.wav", .Some("One"))?
+
+        let review = test_run(root, "library.tag-copies.repair", "{\"dry_run\":true}")?.0
+        assert review.contains("\"from\":\"one-upgraded-7.wav\",\"to\":\"one.wav\",\"replaces_original\":true")
+        assert test_run(root, "library.tag-copies.repair", "{\"plan_token\":\"stale\"}")?.0 == "tag_copies_stale"
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+        let (applied, history) = test_run(root, "library.tag-copies.repair", "{\"plan_token\":\"$token\"}")?
+        assert applied.contains("\"folded\":1,\"removed\":0")
+        assert stat_if_present(copy)?.is_none()
+        assert query_json(db, "SELECT path FROM Track;")? == "[{\"path\":\"one.wav\"}]"
+
+        let _ = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+        assert stat_if_present(copy)?.is_some()
+        assert query_json(db, "SELECT path FROM Track;")? == "[{\"path\":\"one-upgraded-7.wav\"}]"
+    }
+}

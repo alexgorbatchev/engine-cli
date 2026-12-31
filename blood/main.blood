@@ -292,6 +292,13 @@ priv fn commands() -> Commands {
     let _ = cli.default_sub(mut tree.spec, entity, "")
     let entity_list = subcommand(mut tree, entity, "list", "List stable track and playlist references")
     flag(mut tree, entity_list, "json", "Return entity references as JSON")
+    let tag_copies = subcommand(mut tree, library, "tag-copies", "Fold the copies earlier tag edits left beside tracks")
+    let _ = cli.default_sub(mut tree.spec, tag_copies, "")
+    let repair_copies = subcommand(mut tree, tag_copies, "repair", "Fold '-upgraded-' tag-edit copies back into their original files")
+    flag(mut tree, repair_copies, "dry-run", "Review the renames and removals without changing anything")
+    option(mut tree, repair_copies, "plan-token", "", "Apply the exact reviewed plan")
+    option(mut tree, repair_copies, "state-db", "", "Library preferences database (default: XDG state directory)")
+    flag(mut tree, repair_copies, "json", "Print compact structured results")
     let _ = subcommand(mut tree, library, "refresh", "Update track info from the audio files on disk")
     let verify = subcommand(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
     let backup = subcommand(mut tree, library, "backup", "Save Engine databases and artwork to a snapshot")
@@ -719,6 +726,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             .Domain { matches } if {
                 let group = cli.chosen(matches, cli.ROOT_CMD)
                 let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "tag-copies" &&
+                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
+            } => cli_command_kit.parse(app, ["library", "tag-copies", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
                 matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "preferences" &&
                     matches.spec.command_name(cli.chosen(matches, command)).is_empty()
             } => cli_command_kit.parse(app, ["library", "preferences", "--help"].to_vec(), mode, help),
@@ -738,6 +751,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
                 } else if matches.spec.command_name(domain) is "tool" | "tools" {
                     tool_command(matches, domain, mode)?
+                } else if !command_operation_name(selected_operation(matches).0).is_empty() {
+                    let (operation, leaf) = selected_operation(matches)
+                    let result = provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
+                        operation_command(library_path(matches)?, matches, leaf, command_operation_name(operation))?
+                    }
+                    cli_command_kit.success("$result\n")
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
                     provide { std.tasks.PoolTasks, std.os.Libc, NativeProcesses } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {

@@ -1,0 +1,46 @@
+namespace engine_cli
+
+// Commands that are one API operation: the same checks, guards, backup and
+// undo record as a job, with the result printed.
+
+/// The operations whose commands run this way, by command path.
+priv fn command_operation_name(command: str) -> str {
+    match command {
+        "library.tag-copies.repair" => "library.tag-copies.repair",
+        _ => "",
+    }
+}
+
+/// The parameters a command line names. A flag that was not given is left out.
+priv fn command_parameters(matches: cli.Matches, leaf: cli.CmdId, operation: str) -> str {
+    let members = Vec<str>.new()
+    match operation {
+        "library.tag-copies.repair" => {
+            if enabled(matches, leaf, "dry-run") { members.push("\"dry_run\":true") }
+            push_text(mut members, "plan_token", value(matches, leaf, "plan-token"))
+        },
+        _ => {},
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, operation: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, std.sys.Stdio, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    fails { OperationError, std.sys.IoError } {
+    let config = ApiConfig { library: library.clone(), origins: [], state_path: local_state_path(value(matches, leaf, "state-db"))?,
+        no_backup: enabled(matches, cli.ROOT_CMD, "no-backup"), environment: std.sys.Env.snapshot() }
+    let ended = try {
+        let spec = operation_specs().get(operation)?
+        let bound = bind_operation(spec, command_parameters(matches, leaf, operation))?
+        provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(library, config, bound) }
+    } catch {
+        std.NotFound {} => fail OperationError { message: "operation not found" },
+        ApiFailure { code, message, .. } => fail OperationError { message: "$code: $message" },
+    }
+    if !ended.history_id.is_empty() { std.sys.Stdio.eprintln("operation_id: ${ended.history_id}") }
+    if ended.failure is .Some(reason) {
+        fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } }
+    }
+    if enabled(matches, leaf, "json") { return ended.result.clone() }
+    try { std.json.format_pretty(ended.result)? } catch { std.json.Bad { .. } => ended.result.clone() }
+}
