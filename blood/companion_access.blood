@@ -1,0 +1,55 @@
+namespace engine_cli
+
+/// CompanionProtocol changes when the companion protocol breaks compatibility.
+priv const COMPANION_PROTOCOL: u64 = 1
+priv const COMPANION_PAIR_PATH: str = "/v1/companion/pair"
+priv const COMPANION_VERSION_PATH: str = "/v1/companion/version"
+
+/// The parameter names a mix operation may carry as its lookup selection.
+priv fn mix_lookup() -> Vec<str> { ["query", "extractor", "llm_provider", "llm_model", "sources", "no_cache", "skip_verify", "skip_metadata"].to_vec() }
+
+/// Labels a grant for the local approval list. It never affects access. Other
+/// Chromium browsers can present themselves as Chrome.
+priv fn browser_name(user_agent: str) -> str {
+    if user_agent.contains("Edg/") { return "Edge" }
+    if user_agent.contains("OPR/") { return "Opera" }
+    if user_agent.contains("Firefox/") { return "Firefox" }
+    if user_agent.contains("Chrome/") { return "Chrome" }
+    if user_agent.contains("Version/") { return "Safari" }
+    ""
+}
+
+/// Whether a grant may run an operation, and which parameters it may name. An
+/// empty field list admits every parameter.
+priv fn companion_operation_fields(name: str, access: BrowserAccess) -> Option<Vec<str>> {
+    match name {
+        "track.list" | "playlist.list" | "playlist.tree" => .Some([]),
+        "playlist.inspect" => .Some(["ids"].to_vec()),
+        "smartlist.get" => .Some(["uuid", "time_zone"].to_vec()),
+        "smartlist.tracks" => .Some(["uuid"].to_vec()),
+        "track.update" => if access.allow_edits { .Some(["identifier", "rating_stars", "expected_revision"].to_vec()) } else { .None },
+        "library.undo" => if access.allow_edits { .Some(["id", "plan_token", "dry_run"].to_vec()) } else { .None },
+        "playlist.create" => if access.allow_fetch { .Some(["name", "parent"].to_vec()) } else { .None },
+        "mix.candidates" => if access.allow_fetch { .Some(mix_lookup()) } else { .None },
+        "mix.inspect" => if access.allow_fetch { .Some(mix_extra(["with_plan", "selection_token", "candidate_url"].to_vec())) } else { .None },
+        "mix.fetch" => if access.allow_fetch { .Some(mix_extra(["selection_token", "candidate_url", "plan_token", "tracks", "owned", "import", "to_playlist", "analyze", "bpm_range"].to_vec())) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The mix lookup selection plus the fields one operation adds beyond it.
+priv fn mix_extra(extra: Vec<str>) -> Vec<str> {
+    let fields = mix_lookup()
+    for field in extra { fields.push(field.clone()) }
+    fields
+}
+
+/// Whether an undo falls inside what one companion session may undo. A grant is
+/// scoped to its own changes: its own fetch, its own playlist, its own updates.
+priv fn companion_undoable(operation: str, state: str) -> bool {
+    match operation {
+        "track.update" | "library.undo" => state == "succeeded",
+        "mix.fetch" | "playlist.create" => state is "succeeded" | "failed" | "cancelled",
+        _ => false,
+    }
+}

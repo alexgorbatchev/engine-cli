@@ -1,0 +1,157 @@
+namespace engine_cli
+
+/// Stable failure codes of the remote access contract. They never carry a
+/// server's own text.
+priv const FAILURE_UNREACHABLE: str = "remote_unreachable"
+priv const FAILURE_ALREADY_ENROLLED: str = "device_already_enrolled"
+priv const FAILURE_REMOVED: str = "device_revoked"
+priv const FAILURE_NOT_ENROLLED: str = "device_not_enrolled"
+priv const FAILURE_ACCOUNT_CHANGED: str = "enrollment_account_changed"
+priv const FAILURE_NO_ENROLLMENT: str = "enrollment_not_found"
+priv const FAILURE_INVALID_ORIGIN: str = "invalid_origin"
+priv const FAILURE_UNREADABLE_STATE: str = "remote_state_unreadable"
+priv const FAILURE_NO_LIBRARIES: str = "libraries_required"
+priv const FAILURE_STATE_UNWRITABLE: str = "remote_state_unwritable"
+
+priv const DEVICE_PATH: str = "/api/device/v1/"
+priv const MAX_REPLY: u64 = 262_144
+priv const MAX_LABEL: u64 = 80
+
+/// One approval. The service receives it without the library's path.
+@derive(std.Json, Show)
+priv struct RemoteLibrary {
+    key: str = "",
+    name: str = "",
+    allow_edits: bool = false,
+}
+
+@derive(std.Json, Show)
+priv struct RemoteAccount {
+    id: str = "",
+    name: str = "",
+    email: str = "",
+    email_verified: bool = false,
+    provider: str = "",
+}
+
+@derive(std.Json, Show)
+priv struct RemoteEnrollment {
+    code: str = "",
+    expires_at: str = "",
+    browser_url: str = "",
+}
+
+/// What the desktop may show. It never contains the credential.
+@derive(std.Json, Show)
+priv struct RemoteStatus {
+    state: str = "",
+    reachable: bool = false,
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(omit_empty) account: Option<RemoteAccount> = .None,
+    @std.Json(omit_empty) libraries: Vec<RemoteLibrary> = [],
+}
+
+/// The saved credential and approvals, as one JSON file beside the state db.
+@derive(std.Json)
+priv struct RemoteSaved {
+    origin: str = "",
+    seed: str = "",
+    @std.Json(omit_empty) device_id: str = "",
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(omit_empty) account: Option<RemoteAccount> = .None,
+    @std.Json(omit_empty) libraries: Vec<RemoteLibrary> = [],
+}
+
+/// A name the service accepts: control and direction marks removed, then cut to
+/// 80 UTF-16 code units. Empty becomes the fallback.
+priv fn remote_label(text: str, fallback: str) -> str {
+    let cleaned = ""
+    for char in text.chars() { if keep_label_char(char) { cleaned.push_char(char) } }
+    let trimmed = std.text.trim(cleaned)
+    let bounded = truncate_label(trimmed)
+    if bounded.is_empty() { fallback.clone() } else { move bounded }
+}
+
+/// The characters a service name keeps. Control, format, line/paragraph
+/// separators and the replacement rune are dropped.
+priv fn keep_label_char(char: std.text.Char) -> bool {
+    let c: u32 = char
+    if c <= 0x1F || (c >= 0x7F && c <= 0x9F) { return false }
+    if c == 0x00AD || (c >= 0x0600 && c <= 0x0605) || c == 0x061C || c == 0x06DD || c == 0x070F
+        || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F)
+        || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB) { return false }
+    if c == 0x2028 || c == 0x2029 { return false }
+    c != 0xFFFD
+}
+
+/// Cuts to 80 UTF-16 code units on a rune boundary.
+priv fn truncate_label(text: str) -> str {
+    let units: u64 = 0
+    let kept = ""
+    for char in text.chars() {
+        let width: u64 = if char > 0xFFFF { 2 } else { 1 }
+        if units + width > MAX_LABEL { break }
+        units += width
+        kept.push_char(char)
+    }
+    move kept
+}
+
+priv fn remote_platform() -> str {
+    if std.os.target() == .MacOs { return "macOS" }
+    if std.os.target() == .Windows { return "Windows" }
+    if std.os.target() == .Linux { return "Linux" }
+    "other"
+}
+
+/// The parts of a signed request message, in the service's fixed order.
+priv struct SignedRequest {
+    origin: str,
+    method: str,
+    path: str,
+    challenge: str,
+    body: Vec<u8>,
+}
+
+/// The text the device signs, as defined by the service's contract.
+priv fn signed_message(req: SignedRequest) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(req.body[..])[..])
+    "engine-device-v1\n${req.origin}\n${req.method}\n${req.path}\n${req.challenge}\n$digest"
+}
+
+/// Whether an origin is an exact http(s) origin (local http allowed).
+priv fn valid_origin(origin: str) -> bool {
+    let rest = if origin.starts_with("http://") { origin[7..origin.len()] }
+        else if origin.starts_with("https://") { origin[8..origin.len()] } else { return false }
+    if rest.is_empty() || rest.starts_with(":") { return false }
+    for index in 0..rest.len() {
+        let byte = rest.byte(index)
+        if byte == '/' || byte == '?' || byte == '#' || byte == '@' || byte <= ' ' || byte == '\\' || byte == '%' { return false }
+    }
+    true
+}
+
+/// Turns a refused HTTP answer into a stable code, or the generic unreachable.
+priv fn remote_refusal(status: u16, body: [u8]) -> str {
+    if status >= 400 && status < 500 {
+        let parsed = try { std.json.decode<RemoteErrorEnvelope>(std.text.from_utf8_lossy(body))? } catch { std.json.Bad { .. } => return FAILURE_UNREACHABLE }
+        if failure_code_ok(parsed.error.code) { return parsed.error.code.clone() }
+    }
+    FAILURE_UNREACHABLE
+}
+
+@derive(std.Json)
+priv struct RemoteErrorEnvelope { error: RemoteErrorBody }
+
+@derive(std.Json)
+priv struct RemoteErrorBody { code: str = "" }
+
+/// A service failure code: lowercase letters and underscores, at most 64 bytes.
+priv fn failure_code_ok(code: str) -> bool {
+    if code.is_empty() || code.len() > 64 { return false }
+    for index in 0..code.len() {
+        let byte = code.byte(index)
+        if !(byte >= 'a' && byte <= 'z') && byte != '_' { return false }
+    }
+    true
+}

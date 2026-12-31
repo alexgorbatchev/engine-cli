@@ -1,0 +1,54 @@
+namespace engine_cli
+
+test "remote_label drops control marks, trims, and falls back when empty" {
+    assert remote_label("", "Laptop") == "Laptop"
+    assert remote_label("  My Laptop  ", "x") == "My Laptop"
+    assert remote_label("line\u{2028}break", "x") == "linebreak"
+    assert remote_label("\u{0001}\u{0007}name", "x") == "name"
+}
+
+test "remote_label cuts a name to 80 utf-16 code units" {
+    let long = ""
+    for _ in 0..50 { long.push("a") }
+    assert remote_label(long, "x").len() == 50
+    let astral = ""
+    for _ in 0..45 { astral.push("\u{1F600}") }
+    // 40 astral characters make 80 code units; the 41st would exceed it.
+    assert remote_label(astral, "x").len() == 160
+    let bounded = remote_label(astral, "x")
+    let units: u64 = 0
+    for char in bounded.chars() { units += if char > 0xFFFF { 2 } else { 1 } }
+    assert units <= 80
+}
+
+test "valid_origin accepts exact http origins and rejects ports, paths and schemes" {
+    assert valid_origin("https://engine.example")
+    assert valid_origin("http://127.0.0.1:8788")
+    assert !valid_origin("https://engine.example/path")
+    assert !valid_origin("ftp://engine.example")
+    assert !valid_origin("https://")
+    assert !valid_origin("not an origin")
+}
+
+test "remote_refusal maps a structured error code and rejects unknown text" {
+    assert remote_refusal(401, std.bytes.of_str("{\"error\":{\"code\":\"device_revoked\"}}")[..]) == "device_revoked"
+    assert remote_refusal(404, std.bytes.of_str("{\"error\":{\"code\":\"device_not_enrolled\"}}")[..]) == "device_not_enrolled"
+    assert remote_refusal(200, std.bytes.of_str("{\"error\":{\"code\":\"device_revoked\"}}")[..]) == "remote_unreachable"
+    assert remote_refusal(500, std.bytes.of_str("{\"error\":{\"code\":\"device_revoked\"}}")[..]) == "remote_unreachable"
+    assert remote_refusal(400, std.bytes.of_str("not json")[..]) == "remote_unreachable"
+}
+
+test "failure_code_ok accepts lowercase snake codes only" {
+    assert failure_code_ok("device_revoked")
+    assert !failure_code_ok("a_1")
+    assert !failure_code_ok("")
+    assert !failure_code_ok("DeviceRevoked")
+    assert !failure_code_ok("has space")
+    assert !failure_code_ok("a_b-")
+}
+
+test "signed_message is the pinned six-line text" {
+    let text = signed_message(SignedRequest { origin: "https://engine.example", method: "POST", path: "/api/device/v1/self", challenge: "challenge", body: std.bytes.of_str("{}") })
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("{}"))[..])
+    assert text == "engine-device-v1\nhttps://engine.example\nPOST\n/api/device/v1/self\nchallenge\n$digest"
+}

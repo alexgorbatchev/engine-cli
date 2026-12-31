@@ -1,0 +1,64 @@
+namespace engine_cli
+
+test "pairing approves a code, exchanges it, authorizes, and revokes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, LivePairing("https://engine.example") } {
+        let access = BrowserAccess { library_key: "lib-1", allow_edits: true, allow_browse: true, allow_fetch: false }
+        let .Ok(code) = Pairing.approve(access) else { assert false; return }
+        assert code.len() == 9 && code.byte(4) == ' '
+        for index in 0..4 { assert code.byte(index) >= 'A' && code.byte(index) <= 'Z' }
+        for index in 5..9 { assert code.byte(index) >= '0' && code.byte(index) <= '9' }
+        // A fetch-only scope is refused: it never describes an approved library.
+        assert Pairing.approve(BrowserAccess { library_key: "lib-1", allow_fetch: true }).is_err()
+        let .Ok(pair) = Pairing.exchange("https://engine.example", code, "Chrome") else { assert false; return }
+        assert pair.0.access.library_key == "lib-1" && pair.0.browser == "Chrome"
+        // The same code cannot be exchanged twice.
+        assert Pairing.exchange("https://engine.example", code, "Chrome").is_err()
+        let .Ok(session) = Pairing.authorize("https://engine.example", pair.1) else { assert false; return }
+        assert session.id == pair.0.id
+        // A different origin, or an empty secret, is denied.
+        assert Pairing.authorize("https://other.example", pair.1).is_err()
+        assert Pairing.authorize("https://engine.example", "").is_err()
+        assert Pairing.revoke(session.id)
+        assert Pairing.authorize("https://engine.example", pair.1).is_err()
+    }
+}
+
+test "a wrong pairing guess spends attempts against every live code" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, LivePairing("https://engine.example") } {
+        let .Ok(code) = Pairing.approve(BrowserAccess { library_key: "lib-2", allow_edits: true }) else { assert false; return }
+        // B1: nine wrong guesses leave one attempt; the code still exchanges.
+        for _ in 0..9 { let _ = Pairing.exchange("https://engine.example", "ZZZZ 0000", "Chrome") }
+        let .Ok(pair) = Pairing.exchange("https://engine.example", code, "Chrome") else { assert false; return }
+        assert pair.0.access.library_key == "lib-2"
+    }
+}
+
+test "a pairing code normalizes whitespace and case before it is keyed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, LivePairing("https://engine.example") } {
+        let .Ok(code) = Pairing.approve(BrowserAccess { library_key: "lib-3", allow_edits: true }) else { assert false; return }
+        let .Ok(pair) = Pairing.exchange("https://engine.example", "  ${std.text.ascii_lower_str(code.replace(" ", ""))} ", "Chrome") else { assert false; return }
+        assert pair.0.access.library_key == "lib-3"
+    }
+}
+
+test "a stopped pairing resumes a grant a fresh instance still holds" {
+    let carried = provide { std.sys.Clock.Live, std.sys.Random.Fixed, LivePairing("https://engine.example") } {
+        let .Ok(code) = Pairing.approve(BrowserAccess { library_key: "lib-4", allow_edits: true }) else { assert false; return }
+        let .Ok(pair) = Pairing.exchange("https://engine.example", code, "Chrome") else { assert false; return }
+        let saved = Pairing.stop_for_update()
+        assert saved.origin == "https://engine.example" && saved.grants.len() == 1
+        // A stopped pairing refuses new approval and forgets its grants.
+        assert Pairing.approve(BrowserAccess { library_key: "lib-4", allow_edits: true }).is_err()
+        assert Pairing.authorize("https://engine.example", pair.1).is_err()
+        (saved, pair.1)
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, LivePairing("https://engine.example") } {
+        let .Ok(()) = Pairing.resume(carried.0.clone(), { _ => true }) else { assert false; return }
+        let .Ok(session) = Pairing.authorize("https://engine.example", carried.1) else { assert false; return }
+        assert session.access.library_key == "lib-4" && session.browser == "Chrome"
+    }
+    // A library that is no longer open refuses the resumed grant.
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, LivePairing("https://engine.example") } {
+        assert Pairing.resume(carried.0, { _ => false }).is_err()
+    }
+}

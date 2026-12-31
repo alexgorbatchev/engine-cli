@@ -1,0 +1,78 @@
+namespace engine_cli
+
+/// One library this machine offers for remote approval, with its local path kept
+/// out of what the service sees.
+priv struct OfferedLibrary {
+    key: str,
+    path: str,
+    name: str,
+}
+
+/// A remote control line: one action about the enrolled computer.
+@derive(std.Json)
+priv struct RemoteControlRequest {
+    action: str = "",
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(omit_empty) account_id: str = "",
+    @std.Json(omit_empty) libraries: Vec<RemoteLibrary> = [],
+}
+
+/// A companion control line: local approval and revocation.
+@derive(std.Json)
+priv struct CompanionControlRequest {
+    action: str = "",
+    @std.Json(omit_empty) library_key: str = "",
+    allow_edits: bool = false,
+    allow_browse: bool = false,
+    allow_fetch: bool = false,
+    @std.Json(omit_empty) session_id: str = "",
+}
+
+priv const ERR_LIBRARY_NOT_OFFERED: str = "library_not_offered"
+
+/// Resolves an approval against this process's own open libraries. A library the
+/// desktop names that this process does not offer is refused.
+priv fn offered_libraries(offered: Vec<OfferedLibrary>, approved: Vec<RemoteLibrary>) -> Result<Vec<RemoteLibrary>, str> {
+    let result = Vec<RemoteLibrary>.new()
+    let seen = Set<str>.new()
+    for want in approved {
+        let found = false
+        for library in offered {
+            if library.key == want.key && !seen.contains(want.key) {
+                found = true
+                seen.insert(want.key.clone())
+                result.push(RemoteLibrary { key: library.key.clone(), name: library.name.clone(), allow_edits: want.allow_edits })
+            }
+        }
+        if !found { return .Err(ERR_LIBRARY_NOT_OFFERED) }
+    }
+    .Ok(result)
+}
+
+/// Decodes a remote control line. A malformed line is the single `invalid_request`
+/// refusal rather than an error.
+priv fn decode_remote_control(line: str) -> Result<RemoteControlRequest, str> {
+    try { .Ok(std.json.decode<RemoteControlRequest>(line)?) } catch { std.json.Bad { .. } => .Err("invalid_request") }
+}
+
+/// Decodes a companion control line.
+priv fn decode_companion_control(line: str) -> Result<CompanionControlRequest, str> {
+    try { .Ok(std.json.decode<CompanionControlRequest>(line)?) } catch { std.json.Bad { .. } => .Err("invalid_request") }
+}
+
+/// Whether a remote action is one the control loop understands.
+priv fn remote_action_known(action: str) -> bool {
+    action is "status" | "enroll" | "poll" | "approve" | "libraries" | "cancel" | "remove"
+}
+
+/// Whether a companion action is one the control loop understands.
+priv fn companion_action_known(action: str) -> bool {
+    action is "stop_for_update" | "resume_after_update" | "approve" | "sessions" | "revoke"
+}
+
+/// The exact HTTPS origin a companion or remote command accepts. An empty or
+/// non-HTTPS origin names no hosted app.
+priv fn companion_origin(origin: str) -> Result<str, str> {
+    if !origin.starts_with("https://") || !valid_origin(origin) { return .Err("origin must be the exact HTTPS origin of the hosted app") }
+    .Ok(origin.clone())
+}

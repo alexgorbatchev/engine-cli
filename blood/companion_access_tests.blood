@@ -1,0 +1,40 @@
+namespace engine_cli
+
+test "browser_name picks the most specific engine token" {
+    assert browser_name("Mozilla/5.0 (X11; Linux) AppleWebKit/537.36 Chrome/120.0 Safari/537.36") == "Chrome"
+    assert browser_name("Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Edg/120.0") == "Edge"
+    assert browser_name("Mozilla/5.0 AppleWebKit/537.36 OPR/104.0") == "Opera"
+    assert browser_name("Mozilla/5.0 Firefox/121.0") == "Firefox"
+    assert browser_name("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/17.2 Safari/605.1.15") == "Safari"
+    assert browser_name("curl/8.4.0") == ""
+}
+
+test "the companion operation allowlist scopes each grant" {
+    let edits = BrowserAccess { library_key: "k", allow_edits: true, allow_fetch: false }
+    let fetch = BrowserAccess { library_key: "k", allow_edits: true, allow_fetch: true }
+    // Reads are always offered.
+    assert companion_operation_fields("track.list", edits).is_some()
+    assert companion_operation_fields("playlist.list", edits).is_some()
+    assert companion_operation_fields("playlist.tree", edits).is_some()
+    // Edits gate track.update and library.undo; fetch gates playlists and mixes.
+    let .Some(fields) = companion_operation_fields("track.update", edits) else { assert false; return }
+    assert fields.contains("identifier") && fields.contains("rating_stars") && fields.contains("expected_revision")
+    assert companion_operation_fields("mix.fetch", edits).is_none()
+    assert companion_operation_fields("track.update", fetch).is_some()
+    assert companion_operation_fields("mix.fetch", fetch).is_some()
+    let .Some(fetch_fields) = companion_operation_fields("mix.fetch", fetch) else { assert false; return }
+    assert fetch_fields.contains("candidate_url") && fetch_fields.contains("to_playlist") && fetch_fields.contains("analyze")
+    // Unknown operations are never offered.
+    assert companion_operation_fields("library.delete", edits).is_none()
+    assert companion_operation_fields("library.delete", fetch).is_none()
+}
+
+test "a companion may undo only its own finished changes" {
+    assert companion_undoable("track.update", "succeeded")
+    assert !companion_undoable("track.update", "failed")
+    assert companion_undoable("library.undo", "succeeded")
+    assert companion_undoable("mix.fetch", "cancelled")
+    assert companion_undoable("playlist.create", "failed")
+    assert !companion_undoable("mix.fetch", "running")
+    assert !companion_undoable("track.list", "succeeded")
+}

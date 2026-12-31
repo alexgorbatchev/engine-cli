@@ -1,0 +1,42 @@
+namespace engine_cli
+
+test "offered libraries resolve an approval to this process's open paths" {
+    let offered = [OfferedLibrary { key: "a", path: "/A", name: "Alpha" }, OfferedLibrary { key: "b", path: "/B", name: "Beta" }].to_vec()
+    let .Ok(resolved) = offered_libraries(offered, [RemoteLibrary { key: "b", name: "ignored", allow_edits: true }].to_vec()) else { assert false; return }
+    assert resolved.len() == 1 && resolved[0].key == "b" && resolved[0].name == "Beta" && resolved[0].allow_edits
+    // A key this process does not offer is refused.
+    assert offered_libraries(offered, [RemoteLibrary { key: "missing", name: "x", allow_edits: false }].to_vec()).is_err()
+    // A duplicate request refuses, exactly as a library not offered does.
+    let twice = [RemoteLibrary { key: "a", name: "x", allow_edits: true }, RemoteLibrary { key: "a", name: "y", allow_edits: false }].to_vec()
+    assert offered_libraries(offered, twice).is_err()
+    // Two distinct keys resolve in order.
+    let distinct = [RemoteLibrary { key: "a", name: "x", allow_edits: true }, RemoteLibrary { key: "b", name: "y", allow_edits: false }].to_vec()
+    let .Ok(both) = offered_libraries(offered, distinct) else { assert false; return }
+    assert both.len() == 2 && both[0].key == "a" && both[1].key == "b" && both[1].name == "Beta"
+}
+
+test "remote control decodes actions and refuses malformed lines" {
+    let .Ok(status) = decode_remote_control("{\"action\":\"status\"}") else { assert false; return }
+    assert status.action == "status"
+    let .Ok(enroll) = decode_remote_control("{\"action\":\"enroll\",\"name\":\"Laptop\"}") else { assert false; return }
+    assert enroll.name == "Laptop"
+    assert decode_remote_control("not json").is_err()
+    assert decode_remote_control("{\"action\":\"status\"}").is_ok()
+    for action in ["status", "enroll", "poll", "approve", "libraries", "cancel", "remove"] { assert remote_action_known(action) }
+    assert !remote_action_known("unknown")
+}
+
+test "companion control decodes actions" {
+    let .Ok(approve) = decode_companion_control("{\"action\":\"approve\",\"library_key\":\"k\",\"allow_edits\":true}") else { assert false; return }
+    assert approve.action == "approve" && approve.library_key == "k" && approve.allow_edits
+    assert decode_companion_control("").is_err()
+    for action in ["stop_for_update", "resume_after_update", "approve", "sessions", "revoke"] { assert companion_action_known(action) }
+    assert !companion_action_known("nope")
+}
+
+test "the companion origin must be an exact https origin" {
+    assert companion_origin("https://engine.example").is_ok()
+    assert companion_origin("http://engine.example").is_err()
+    assert companion_origin("engine.example").is_err()
+    assert companion_origin("https://engine.example/path").is_err()
+}

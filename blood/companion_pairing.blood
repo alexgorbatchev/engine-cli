@@ -1,0 +1,247 @@
+namespace engine_cli
+
+/// The scope a local controller approves for one browser session. `allow_fetch`
+/// is approved apart from `allow_edits`, so a controller that only knows edits
+/// never grants it.
+@derive(Show, Eq)
+priv struct BrowserAccess {
+    library_key: str = "",
+    allow_edits: bool = false,
+    allow_browse: bool = false,
+    allow_fetch: bool = false,
+}
+
+/// Safe metadata for the local application. The credential is never held here.
+@derive(Show, Eq)
+priv struct BrowserSession {
+    id: str = "",
+    browser: str = "",
+    access: BrowserAccess = BrowserAccess {},
+    expires_at: std.time.Timestamp = std.time.Timestamp { ns: 0 },
+}
+
+/// A grant that survives one managed update and is restored verbatim.
+priv struct RestartGrant {
+    digest: str,
+    id: str,
+    browser: str,
+    access: BrowserAccess,
+    expires_at: std.time.Timestamp,
+}
+
+priv struct Restart {
+    origin: str,
+    grants: Vec<RestartGrant>,
+}
+
+/// A pending approval and the guesses its code still accepts.
+priv struct PendingApproval {
+    access: BrowserAccess,
+    expires_at: std.time.Timestamp,
+    attempts: u64,
+}
+
+priv const CODE_LIFETIME_NS: u64 = 300_000_000_000
+priv const SESSION_LIFETIME_NS: u64 = 43_200_000_000_000
+priv const MAX_PAIRINGS: u64 = 32
+priv const MAX_CODE_ATTEMPTS: u64 = 10
+
+priv struct PairingStore {
+    origin: str,
+    closed: bool = false,
+    pending: Map<str, PendingApproval>,
+    grants: Map<str, BrowserSession>,
+}
+
+/// Binds pairing codes and grants to one HTTPS origin for their whole lifetime.
+/// Codes and grants live in memory, so a restart invalidates them.
+pub shareable service Pairing {
+    fn approve(access: BrowserAccess) -> Result<str, str>
+    fn exchange(origin: str, code: str, browser: str) -> Result<(BrowserSession, str), str>
+    fn authorize(origin: str, secret: str) -> Result<BrowserSession, str>
+    fn sessions() -> Vec<BrowserSession>
+    fn revoke(id: str) -> bool
+    fn stop_for_update() -> Restart
+    fn resume(saved: Restart, allowed: (str) -> bool) -> Result<(), str>
+}
+
+priv layer LivePairing(origin: str): Pairing needs { std.sys.Random, std.sys.Clock } {
+    let store: std.sync.Mutex<PairingStore> = new_pairing_store(origin)
+    defer drop_pairing_store(move store)
+
+    fn approve(access: BrowserAccess) -> Result<str, str> {
+        if access.library_key.is_empty() || (access.allow_fetch && !access.allow_edits) { return .Err("pairing denied") }
+        let draw = try { std.sys.Random.bytes(128)? } catch { std.os.Errno { .. } => return .Err("pairing unavailable") }
+        std.sync.Mutex.with(store, { mut s =>
+            let now = std.sys.Clock.wall()
+            prune_pairings(mut s, now)
+            if s.closed || s.pending.len() + s.grants.len() >= MAX_PAIRINGS { return .Err("pairing unavailable") }
+            for index in 0..16 {
+                let start = index * 8
+                let code = pairing_code(draw[start..start + 4], draw[start + 4..start + 8])
+                let key = pairing_code_key(code)
+                if !s.pending.contains(key) {
+                    s.pending.insert(key, PendingApproval { access: access.clone(), expires_at: std.time.add(now, std.time.nanos(CODE_LIFETIME_NS)) ?? now, attempts: MAX_CODE_ATTEMPTS })
+                    return .Ok(move code)
+                }
+            }
+            .Err("pairing unavailable")
+        })
+    }
+
+    fn exchange(origin: str, code: str, browser: str) -> Result<(BrowserSession, str), str> {
+        if code.is_empty() { return .Err("pairing denied") }
+        let id = try { std.enc.hex_str(std.sys.Random.bytes(16)?[..]) } catch { std.os.Errno { .. } => return .Err("pairing denied") }
+        let secret = try { std.enc.hex_str(std.sys.Random.bytes(24)?[..]) } catch { std.os.Errno { .. } => return .Err("pairing denied") }
+        std.sync.Mutex.with(store, { mut s =>
+            if origin != s.origin { return .Err("pairing denied") }
+            let now = std.sys.Clock.wall()
+            prune_pairings(mut s, now)
+            let key = pairing_code_key(code)
+            match s.pending.get_cloned(key) {
+                .None => {
+                    // Every incorrect guess uses an attempt against each live code.
+                    let keys = Vec<str>.new()
+                    for (pending_key, _) in s.pending.entries() { keys.push(pending_key.clone()) }
+                    for pending_key in keys {
+                        let found = s.pending.get_cloned(pending_key)
+                        if found is .Some(pending) {
+                            let remaining = pending.attempts - 1
+                            if remaining == 0 { let _ = s.pending.remove(pending_key.clone()) }
+                            else {
+                                let kept = PendingApproval { access: pending.access.clone(), expires_at: std.time.Timestamp { ns: pending.expires_at.ns }, attempts: remaining }
+                                s.pending.insert(pending_key.clone(), move kept)
+                            }
+                        }
+                    }
+                    .Err("pairing denied")
+                },
+                .Some(approved) => {
+                    let _ = s.pending.remove(key)
+                    let expires_at = std.time.add(now, std.time.nanos(SESSION_LIFETIME_NS)) ?? now
+                    let session = BrowserSession { id, browser: browser.clone(), access: approved.access.clone(), expires_at }
+                    s.grants.insert(pairing_secret_key(secret), session.clone())
+                    .Ok((session, secret))
+                },
+            }
+        })
+    }
+
+    fn authorize(origin: str, secret: str) -> Result<BrowserSession, str> {
+        if secret.is_empty() { return .Err("pairing denied") }
+        std.sync.Mutex.with(store, { mut s =>
+            if origin != s.origin { return .Err("pairing denied") }
+            prune_pairings(mut s, std.sys.Clock.wall())
+            let key = pairing_secret_key(secret)
+            s.grants.get_cloned(key).ok_or("pairing denied")
+        })
+    }
+
+    fn sessions() -> Vec<BrowserSession> {
+        std.sync.Mutex.with(store, { mut s =>
+            prune_pairings(mut s, std.sys.Clock.wall())
+            let result = Vec<BrowserSession>.new()
+            for (_, session) in s.grants.entries() { result.push(session.clone()) }
+            result.sort_by { left, right => by_expiry_then_id(left, right) }
+            move result
+        })
+    }
+
+    fn revoke(id: str) -> bool {
+        std.sync.Mutex.with(store, { mut s =>
+            let found = ""
+            for (digest, session) in s.grants.entries() { if session.id == id { found = digest.clone() } }
+            if found.is_empty() { false } else { let _ = s.grants.remove(found); true }
+        })
+    }
+
+    fn stop_for_update() -> Restart {
+        std.sync.Mutex.with(store, { mut s =>
+            prune_pairings(mut s, std.sys.Clock.wall())
+            let grants = Vec<RestartGrant>.new()
+            for (digest, session) in s.grants.entries() {
+                grants.push(RestartGrant { digest: digest.clone(), id: session.id.clone(), browser: session.browser.clone(), access: session.access.clone(), expires_at: session.expires_at })
+            }
+            let result = Restart { origin: s.origin.clone(), grants }
+            s.closed = true
+            s.pending = Map.new()
+            s.grants = Map.new()
+            move result
+        })
+    }
+
+    fn resume(saved: Restart, allowed: (str) -> bool) -> Result<(), str> {
+        std.sync.Mutex.with(store, { mut s =>
+            if s.closed || s.grants.len() != 0 || s.pending.len() != 0 || saved.origin != s.origin || saved.grants.len() > MAX_PAIRINGS { return .Err("pairing denied") }
+            let now = std.sys.Clock.wall()
+            let limit = std.time.add(now, std.time.nanos(SESSION_LIFETIME_NS)) ?? now
+            for grant in saved.grants {
+                if grant.id.is_empty() || !allowed(grant.access.library_key.clone()) || grant.expires_at.ns > limit.ns { return .Err("pairing denied") }
+            }
+            for grant in saved.grants {
+                if now.ns >= grant.expires_at.ns { continue }
+                s.grants.insert(grant.digest.clone(), BrowserSession { id: grant.id.clone(), browser: grant.browser.clone(), access: grant.access.clone(), expires_at: grant.expires_at })
+            }
+            .Ok(())
+        })
+    }
+}
+
+priv fn new_pairing_store(origin: str) -> std.sync.Mutex<PairingStore> {
+    std.sync.Mutex.new(PairingStore { origin: origin.clone(), pending: Map.new(), grants: Map.new() })
+}
+
+priv fn by_expiry_then_id(left: BrowserSession, right: BrowserSession) -> Ordering {
+    if left.expires_at.ns != right.expires_at.ns {
+        if left.expires_at.ns < right.expires_at.ns { return .Less }
+        return .Greater
+    }
+    if left.id < right.id { return .Less }
+    if left.id > right.id { return .Greater }
+    .Equal
+}
+
+/// Drops dead codes and grants whose time ran out.
+priv fn prune_pairings(mut s: PairingStore, now: std.time.Timestamp) {
+    let dead = Vec<str>.new()
+    for (key, approval) in s.pending.entries() { if now.ns >= approval.expires_at.ns { dead.push(key.clone()) } }
+    for key in dead { let _ = s.pending.remove(key) }
+    let gone = Vec<str>.new()
+    for (key, session) in s.grants.entries() { if now.ns >= session.expires_at.ns { gone.push(key.clone()) } }
+    for key in gone { let _ = s.grants.remove(key) }
+}
+
+priv fn drop_pairing_store(move store: std.sync.Mutex<PairingStore>) { let _ = std.sync.Mutex.into_inner(move store) }
+
+/// A fresh code: four uppercase letters, a space and four digits.
+priv fn pairing_code(letters: [u8], digits: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let numeral = "0123456789"
+    let code = ""
+    for index in 0..4 {
+        let offset = (letters[index] % 26).to_u64()
+        code.push(alphabet[offset..offset + 1])
+    }
+    code.push(" ")
+    for index in 0..4 {
+        let offset = (digits[index] % 10).to_u64()
+        code.push(numeral[offset..offset + 1])
+    }
+    move code
+}
+
+/// The hashed form of a code: upper-case, whitespace removed, then SHA-256.
+priv fn pairing_code_key(code: str) -> str {
+    let body = ""
+    for index in 0..code.len() {
+        let byte = code.byte(index)
+        let whitespace = byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 11 || byte == 12
+        if !whitespace { body.push(code[index..index + 1]) }
+    }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.text.ascii_upper_str(body)))[..])
+}
+
+/// A credential is keyed by the hash of its plaintext.
+priv fn pairing_secret_key(secret: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret))[..])
+}
