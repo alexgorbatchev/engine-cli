@@ -210,6 +210,11 @@ test "a relocated path keeps the separators of its new prefix" {
     assert relocated("C:\\Music\\a\\b.wav", "C:\\Music", "/Volumes/M")? == "/Volumes/M/a/b.wav|b.wav"
     assert relocated("/old/a/b.wav", "/old", "D:\\")? == "D:\\a\\b.wav|b.wav"
     assert relocated("/old/a/b.wav", "/old", "D:/M")? == "D:/M/a/b.wav|b.wav"
+    // A bare destination names no separator, so the source's stands, or else
+    // the stored path's.
+    assert relocated("D:/Music/Set/song.mp3", "D:/Music", "Archive")? == "Archive/Set/song.mp3|song.mp3"
+    assert relocated("D:Music/song.mp3", "D:Music", "Archive")? == "Archive/song.mp3|song.mp3"
+    assert relocated("D:Music\\song.mp3", "D:Music", "Archive")? == "Archive\\song.mp3|song.mp3"
     assert try { let _ = relocated("/old/a\\b.wav", "/old", "D:\\M")?; false } catch { OperationError { .. } => true }
     for (from, to) in [("", "/new"), ("D:", "/new"), ("/old", "D:")] {
         assert try { check_relocation_prefixes(from, to)?; false } catch { OperationError { .. } => true }

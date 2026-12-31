@@ -48,7 +48,11 @@ priv fn check_relocation_prefixes(from: str, to: str) fails { OperationError } {
 /// The new stored path and file name of a path at or below the old prefix.
 priv fn relocated_path(stored: str, from: str, to: str) -> Option<(str, str)> fails { OperationError } {
     let source_windows = windows_path(from)
-    let target_windows = if to.contains("/") || to.contains("\\") || to.contains(":") { windows_path(to) } else { source_windows }
+    // A bare destination names no separator, so it keeps the one the source
+    // prefix uses, or else the one the stored path uses.
+    let bare = !(to.contains("/") || to.contains("\\") || to.contains(":"))
+    let target_windows = if bare { source_windows } else { windows_path(to) }
+    let style = if !bare { to.clone() } else if from.contains("/") || from.contains("\\") { from.clone() } else { stored.clone() }
     let old = without_final_slashes(forward_slashes(from, source_windows))
     let new = without_final_slashes(forward_slashes(to, target_windows))
     let path = forward_slashes(stored, source_windows)
@@ -64,7 +68,7 @@ priv fn relocated_path(stored: str, from: str, to: str) -> Option<(str, str)> fa
     }
     let parts = without_final_slashes(if target_windows && drive_prefix(target) { target[2..].clone() } else { target.clone() }).split("/")
     let name = parts[parts.len() - 1].clone()
-    if target_windows && !to.contains("/") { target = std.text.replace(target, "/", "\\") }
+    if target_windows && !style.contains("/") { target = std.text.replace(target, "/", "\\") }
     .Some((move target, move name))
 }
 
