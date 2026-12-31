@@ -111,6 +111,22 @@ priv fn import_track_rows(db: Database) -> Vec<ImportTrackRow>
         "SELECT id,path,originTrackId AS origin_track_id,originDatabaseUuid AS origin_database_uuid FROM Track ORDER BY id;")?)?
 }
 
+/// The collection by the file each path reaches, so that a playlist written
+/// through a link still names the same tracks. A file two rows reach is
+/// ambiguous.
+priv fn import_physical_paths(library: str, rows: Vec<ImportTrackRow>) -> Map<str, Option<ImportTrackRow>> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let by_file = Map<str, Option<ImportTrackRow>>.new()
+    for row in rows {
+        let .Some(stored) = row.path else { continue }
+        if stored.is_empty() { continue }
+        let file = try { std.sys.Fs.resolve(std.path.join_in(flavor, library, stored))? } catch { std.sys.IoError { .. } => continue }
+        let candidate: Option<ImportTrackRow> = if by_file.contains(file) { .None } else { .Some(row.clone()) }
+        by_file.insert(file, move candidate)
+    }
+    move by_file
+}
+
 priv fn review_import(db: Database, library: str, request: ImportRequest) -> ImportReview
     needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
@@ -133,7 +149,8 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
     }
     let destination = review_import_destination(db, library, free, parent)?
     let by_path = Map<str, Option<ImportTrackRow>>.new()
-    for row in import_track_rows(db)? {
+    let rows = import_track_rows(db)?
+    for row in rows {
         let .Some(stored) = row.path else { continue }
         if stored.is_empty() { continue }
         let keys = [std.path.normalize_in(flavor, std.path.join_in(flavor, library, stored))].to_vec()
@@ -146,6 +163,9 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
             by_path.insert(key, move candidate)
         }
     }
+    // Built only when a spelling does not match, because it reads every
+    // collection path from disk.
+    let by_file: Option<Map<str, Option<ImportTrackRow>>> = .None
     let entries = Vec<ImportEntry>.new()
     let tracks = Vec<ImportTrackRow>.new()
     let ids = Vec<i64>.new()
@@ -168,8 +188,15 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
             fail import_error("format", "only local paths and local file URIs are supported")
         }
         let candidate = by_path.get_cloned(media)
+        let exists = import_regular(media)
+        if exists && candidate.is_none() {
+            if by_file.is_none() { by_file = .Some(import_physical_paths(library, rows)) }
+            if by_file is .Some(files) {
+                try { candidate = files.get_cloned(std.sys.Fs.resolve(media)?) } catch { std.sys.IoError { .. } => () }
+            }
+        }
         let id: Option<i64> = .None
-        let status = if !import_regular(media) { "missing" }
+        let status = if !exists { "missing" }
             else if candidate.is_none() { "unregistered" }
             else if candidate is .Some(.Some(track)) {
                 id = .Some(track.id)
