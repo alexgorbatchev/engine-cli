@@ -109,6 +109,11 @@ priv fn run_job(run: ApiRun) -> ApiExecution
     // receipt would block every later write until somebody recovers it.
     let observed: Option<str> = if run.operation.writes && run.operation.name != "track.suggest" { .None } else { .Some(run.id.clone()) }
     provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(config.environment)), std.sys.Signals.Test, JobSignals(observed), JobProgress(run.id) } {
+        // The server's own walk and a change to the folders take turns, so
+        // that neither is refused as if another process were watching.
+        let walks = run.operation.name.starts_with("intake.watch.") && run.operation.name != "intake.watch.list"
+        if walks { while !ApiState.claim_watch(run.library) { std.sys.Clock.sleep(std.time.millis(50)) } }
+        defer if walks { ApiState.release_watch(run.library) }
         let execution = run_operation(run.library, config, run.operation)
         if run.operation.name.starts_with("intake.watch.") {
             let (phase, code) = ApiState.watch_status(run.library)

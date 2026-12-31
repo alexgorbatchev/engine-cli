@@ -55,6 +55,9 @@ priv shareable service ApiState {
     /// Keeps what the polling of a library's watched folders last found.
     fn record_watch(library: str, phase: str, code: str)
     fn watch_status(library: str) -> (str, str)
+    /// Takes the server's one turn at a library's watched folders, if it is free.
+    fn claim_watch(library: str) -> bool
+    fn release_watch(library: str)
 }
 
 priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiState needs { std.sys.Clock } {
@@ -200,6 +203,20 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
         let kept = std.sync.Mutex.with(preparation, { mut kept => kept.get_cloned("watch\0$library") ?? "\0" })
         let parts = kept.split("\0")
         (parts[0].clone(), parts[1].clone())
+    }
+
+    fn claim_watch(library: str) -> bool {
+        std.sync.Mutex.with(preparation, { mut kept =>
+            let key = "walk\0$library"
+            if kept.contains(key) { false } else {
+                kept.insert(key, "")
+                true
+            }
+        })
+    }
+
+    fn release_watch(library: str) {
+        std.sync.Mutex.with(preparation, { mut kept => { let _ = kept.remove("walk\0$library") } })
     }
 
     fn owns_request(library: str, job: str, request: str) -> bool {

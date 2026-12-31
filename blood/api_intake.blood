@@ -394,6 +394,9 @@ priv fn intake_watch_response(library: str) -> http.Response
 /// Answers how long to wait before the next walk.
 priv fn watch_round(library: str, mut memory: WatchMemory) -> i64
     needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    // A requested change is using the folders; look again shortly.
+    if !ApiState.claim_watch(library) { return 250 }
+    defer ApiState.release_watch(library)
     let environment = ApiState.config().environment.clone()
     provide { std.sys.Env.Fixed(environment.clone()), LiveStore(sqlite_in(environment)), std.sys.Signals.Test, JobSignals(.Some("")), JobProgress("") } {
         let started = std.sys.Clock.wall().ns
