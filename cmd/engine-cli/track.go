@@ -81,6 +81,15 @@ Automatically saves a safety backup of your library before making changes unless
   engine-cli track add --move --to-playlist 3 "/Downloads/song1.mp3" "/Downloads/song2.mp3"`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Refuse the options before anything is written, the safety backup included.
+			if !analyzeFlag && cmd.Flags().Changed("bpm-range") {
+				return fmt.Errorf("choose --analyze to use a BPM range")
+			}
+			if analyzeFlag {
+				if err := (track.AnalysisSelection{BPM: true, BPMRange: bpmRangeFlag}).Validate(); err != nil {
+					return err
+				}
+			}
 			bkInfo, err := backup.AutoBackupIfNeeded(cmd.Context(), libDirFlag, noBackupFlag)
 			if err != nil {
 				return fmt.Errorf("automatic backup before track add: %w", err)
@@ -100,9 +109,6 @@ Automatically saves a safety backup of your library before making changes unless
 			}
 			defer database.Close()
 
-			if !analyzeFlag && cmd.Flags().Changed("bpm-range") {
-				return fmt.Errorf("choose --analyze to use a BPM range")
-			}
 			var added []int64
 			for _, filePath := range args {
 				res, err := track.AddTrack(cmd.Context(), database, libDirFlag, filePath, toPlaylistFlag, moveFlag)
