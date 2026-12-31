@@ -294,10 +294,60 @@ func restoreImageWith(ctx context.Context, current, before, after, dst string, o
 	// This is an offline restoration image. Changesets already contain trigger
 	// effects; replaying triggers a second time would corrupt the restored state.
 	// The published image always has the original trigger definitions restored.
+	allowed, err := existingDanglingReferences(c)
+	if err != nil {
+		return err
+	}
 	if err = withoutTriggers(c, func() error { return applyInverse(ctx, c, delta, current, opts) }); err != nil {
 		return err
 	}
-	return sqlitex.ExecuteTransient(c, "PRAGMA foreign_key_check", &sqlitex.ExecOptions{ResultFunc: func(s *sqlite.Stmt) error { return fmt.Errorf("undo would break a reference in %s", s.ColumnText(0)) }})
+	return checkReferences(c, allowed)
+}
+
+// danglingReference identifies a row whose foreign key names nothing.
+type danglingReference struct {
+	table, parent string
+	rowID, key    int64
+}
+
+func danglingReferences(c *sqlite.Conn, schema string) (map[danglingReference]int, error) {
+	found := map[danglingReference]int{}
+	err := sqlitex.ExecuteTransient(c, "PRAGMA "+schema+".foreign_key_check", &sqlitex.ExecOptions{ResultFunc: func(s *sqlite.Stmt) error {
+		found[danglingReference{table: s.ColumnText(0), rowID: s.ColumnInt64(1), parent: s.ColumnText(2), key: s.ColumnInt64(3)}]++
+		return nil
+	}})
+	return found, err
+}
+
+// existingDanglingReferences lists what an undo may leave behind: references that
+// already dangle now, and those that dangled before the operation being undone.
+// Libraries carry such rows, and restoring one is not damage.
+func existingDanglingReferences(c *sqlite.Conn) (map[danglingReference]int, error) {
+	allowed, err := danglingReferences(c, "main")
+	if err != nil {
+		return nil, err
+	}
+	original, err := danglingReferences(c, "original")
+	if err != nil {
+		return nil, err
+	}
+	for reference, count := range original {
+		allowed[reference] = max(allowed[reference], count)
+	}
+	return allowed, nil
+}
+
+func checkReferences(c *sqlite.Conn, allowed map[danglingReference]int) error {
+	found, err := danglingReferences(c, "main")
+	if err != nil {
+		return err
+	}
+	for reference, count := range found {
+		if count > allowed[reference] {
+			return fmt.Errorf("undo would break a reference in %s", reference.table)
+		}
+	}
+	return nil
 }
 
 // withoutTriggers runs fn with the database's triggers dropped and recreates
