@@ -98,20 +98,29 @@ priv const MOVE_COPY: str = ".engine-cli-move-"
 priv const UNDO_COPY: str = ".engine-cli-undo-"
 priv const TAG_COPY: str = ".engine-cli-tag-"
 
+/// Follows a file's name in the temporary file a write to it fills first.
+priv const PARTIAL_FILE: str = ".blood-tmp-"
+
 /// Deletes the unfinished copies an interrupted operation left beside its
 /// files. Its recovery does not depend on them.
 priv fn clear_unfinished_copies(library: str, entry: HistoryEntry) needs { std.sys.Fs } fails { std.json.Bad } {
     let names = entry.before.files.keys()
     for moved in entry_moves(entry)? { names.push(moved.to.clone()) }
-    let folders = Set<str>.new()
-    for name in names { let _ = folders.insert(std.path.parent(located_path(library, name)) catch { std.NotFound {} => continue }) }
-    for folder in folders.items_view() {
+    let folders = Map<str, Vec<str>>.new()
+    for name in names {
+        let path = located_path(library, name)
+        let folder = std.path.parent(path) catch { std.NotFound {} => continue }
+        let unfinished = folders.get_cloned(folder) ?? []
+        unfinished.push(".${std.path.file_name(path) ?? ""}$PARTIAL_FILE")
+        folders.insert(folder, unfinished)
+    }
+    for folder in folders.keys() {
+        let unfinished = folders.get_cloned(folder) ?? []
         // A drive that is gone keeps its copy.
         for file in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue } {
-            for kind in [MOVE_COPY.clone(), UNDO_COPY.clone(), TAG_COPY.clone()] {
-                // The copy itself, or a temporary file that would have become it.
-                if file.name.contains("$kind${entry.id}") { let _ = remove_copy(std.path.join(folder, file.name)) }
-            }
+            // The copy itself, or a temporary file that would have become it or the recorded file.
+            let copied = [MOVE_COPY.clone(), UNDO_COPY.clone(), TAG_COPY.clone()].any({ kind => file.name.contains("$kind${entry.id}") })
+            if copied || unfinished.any({ start => file.name.starts_with(start) }) { let _ = remove_copy(std.path.join(folder, file.name)) }
         }
     }
 }

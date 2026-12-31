@@ -162,6 +162,8 @@ test "an interrupted move blocks later writes until its forced undo" {
                 let open = open_recording(root)?
                 move_recorded(mut open, "music/one.wav", "music/moved.wav", signals)?
                 std.sys.write_text(std.path.join(root, "music/$MOVE_COPY${open.entry.id}"), "half a copy")?
+                std.sys.write_text(std.path.join(root, "music/.moved.wav${PARTIAL_FILE}1-2"), "half a file")?
+                std.sys.write_text(std.path.join(root, "music/.two.wav${PARTIAL_FILE}1-2"), "another program's")?
             } catch { _ => return .Err(ApiFailure { code: "failed", message: "" }) }
             .Err(ApiFailure { code: HALFWAY, message: "the power went" })
         }
@@ -172,7 +174,9 @@ test "an interrupted move blocks later writes until its forced undo" {
         for entry in history_entries(history)? { if entry.after.is_none() { id = entry.id.clone() } }
         let _ = apply_undo(root, UndoRequest { ids: [id.clone()].to_vec(), exclude: [], keep_later: false, force: true, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
         assert std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "audio of one" && !std.sys.Fs.exists(std.path.join(root, "music/moved.wav"))?
-        for entry in std.sys.Fs.list(std.path.join(root, "music"))? { assert !entry.name.starts_with(".") }
+        // Only the recorded files' leftovers go.
+        for entry in std.sys.Fs.list(std.path.join(root, "music"))? { assert !entry.name.starts_with(".") || entry.name.starts_with(".two.wav") }
+        assert std.sys.Fs.exists(std.path.join(root, "music/.two.wav${PARTIAL_FILE}1-2"))?
         assert stored_paths(root)? == before && file_edit(root, "track.rm", "\"tracks\":[\"2\"]")?.outcome.is_ok()
     }
 }

@@ -299,7 +299,7 @@ An undo restores only the rows and fields the operation changed and keeps unrela
 
 `library undo ID --dry-run` lists what the undo changes, the later edits it meets and a plan token. Repeat the command with `--plan-token TOKEN` instead of `--dry-run` to apply exactly that review, keeping the later edits it showed. If the library or its history changed since, the undo stops with `undo_plan_stale`. To leave out a row or a field, pass its selector from the review to `--exclude`, both in the review and when applying. Repeat the option for several selectors.
 
-A write that was interrupted, for example by a power loss, leaves an entry without a result. Every other write then stops with `history_recovery_required`. Review the interrupted entry with `--dry-run` and recover it with `library undo ID --force`.
+A write that was interrupted, for example by a power loss, leaves an entry without a result. Every other write then stops with `history_recovery_required`. Review the interrupted entry with `--dry-run` and recover it with `library undo ID --force`. The recovery also deletes half-written copies that the write left beside its files.
 
 An entry of a file move names the old and the new path and holds no copy of the audio. Its undo moves the file back and stops if the file changed or if another file has its old name. An entry of a deletion holds a copy of the audio, so it takes as much space as the file.
 
