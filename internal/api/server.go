@@ -98,6 +98,13 @@ func New(config Config) (*Server, error) {
 	if err == nil && !info.IsDir() {
 		return nil, fmt.Errorf("library path must be a directory")
 	}
+	// Every record of this library uses its physical path, as opening it by name does. A link spelling would list
+	// it a second time once an Undo saved it again. A directory that does not exist yet resolves through its parent.
+	if physical, err := filepath.EvalSymlinks(path); err == nil {
+		path = physical
+	} else if parent, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		path = filepath.Join(parent, filepath.Base(path))
+	}
 	config.LibraryDir = path
 	if config.StatePath != "" {
 		config.StatePath, err = filepath.Abs(config.StatePath)

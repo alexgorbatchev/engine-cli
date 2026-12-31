@@ -93,19 +93,19 @@ In AGENT=1 mode, displays a compact token-conservative bulleted list.`,
 
 			if len(tree) == 0 {
 				if agent.IsAgentMode() {
-					cmd.Println("status: empty")
+					fmt.Fprintln(cmd.OutOrStdout(), "status: empty")
 					return nil
 				}
-				cmd.Println("No playlists found in database.")
+				fmt.Fprintln(cmd.OutOrStdout(), "No playlists found in database.")
 				return nil
 			}
 
 			if agent.IsAgentMode() {
-				cmd.Print(playlist.FormatPlaylistBulletList(tree))
+				fmt.Fprint(cmd.OutOrStdout(), playlist.FormatPlaylistBulletList(tree))
 				return nil
 			}
 
-			cmd.Print(playlist.FormatPlaylistTree(tree))
+			fmt.Fprint(cmd.OutOrStdout(), playlist.FormatPlaylistTree(tree))
 			return nil
 		},
 	}
@@ -139,16 +139,16 @@ In AGENT=1 mode, displays a compact indented list.`,
 			}
 			if len(tree.Nodes) == 0 && len(tree.Issues) == 0 {
 				if agent.IsAgentMode() {
-					cmd.Println("status: empty")
+					fmt.Fprintln(cmd.OutOrStdout(), "status: empty")
 				} else {
-					cmd.Println("No playlists found in database.")
+					fmt.Fprintln(cmd.OutOrStdout(), "No playlists found in database.")
 				}
 				return nil
 			}
 			if agent.IsAgentMode() {
-				cmd.Print(playlist.FormatTreeBulletList(tree))
+				fmt.Fprint(cmd.OutOrStdout(), playlist.FormatTreeBulletList(tree))
 			} else {
-				cmd.Print(playlist.FormatTree(tree))
+				fmt.Fprint(cmd.OutOrStdout(), playlist.FormatTree(tree))
 			}
 			return nil
 		},
@@ -179,9 +179,9 @@ Arguments:
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -203,22 +203,22 @@ Arguments:
 			}
 
 			if agent.IsAgentMode() {
-				cmd.Println("status: ok")
-				cmd.Printf("id: %d\n", created.ID)
-				cmd.Printf("title: %s\n", created.Title)
-				cmd.Printf("parent_id: %d\n", created.ParentListID)
-				cmd.Printf("is_folder: %t\n", created.IsFolder)
+				fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+				fmt.Fprintf(cmd.OutOrStdout(), "id: %d\n", created.ID)
+				fmt.Fprintf(cmd.OutOrStdout(), "title: %s\n", created.Title)
+				fmt.Fprintf(cmd.OutOrStdout(), "parent_id: %d\n", created.ParentListID)
+				fmt.Fprintf(cmd.OutOrStdout(), "is_folder: %t\n", created.IsFolder)
 				if len(created.TrackIDs) > 0 {
-					cmd.Printf("added_tracks: %d\n", len(created.TrackIDs))
+					fmt.Fprintf(cmd.OutOrStdout(), "added_tracks: %d\n", len(created.TrackIDs))
 				}
 				return nil
 			}
 
 			if len(created.TrackIDs) > 0 {
-				cmd.Printf("[OK] Created %s %q [id:%d tracks:%d]\n", kind, created.Title, created.ID, len(created.TrackIDs))
+				fmt.Fprintf(cmd.OutOrStdout(), "[OK] Created %s %q [id:%d tracks:%d]\n", kind, created.Title, created.ID, len(created.TrackIDs))
 				return nil
 			}
-			cmd.Printf("[OK] Created %s %q [id:%d]\n", kind, created.Title, created.ID)
+			fmt.Fprintf(cmd.OutOrStdout(), "[OK] Created %s %q [id:%d]\n", kind, created.Title, created.ID)
 			return nil
 		},
 	}
@@ -252,9 +252,9 @@ Arguments:
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -271,13 +271,13 @@ Arguments:
 			}
 
 			if agent.IsAgentMode() {
-				cmd.Println("status: ok")
-				cmd.Printf("deleted_id: %d\n", deleted.ID)
-				cmd.Printf("deleted_title: %s\n", deleted.Title)
+				fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+				fmt.Fprintf(cmd.OutOrStdout(), "deleted_id: %d\n", deleted.ID)
+				fmt.Fprintf(cmd.OutOrStdout(), "deleted_title: %s\n", deleted.Title)
 				return nil
 			}
 
-			cmd.Printf("[OK] Deleted playlist %q [id:%d]\n", deleted.Title, deleted.ID)
+			fmt.Fprintf(cmd.OutOrStdout(), "[OK] Deleted playlist %q [id:%d]\n", deleted.Title, deleted.ID)
 			return nil
 		},
 	}
@@ -311,9 +311,9 @@ Arguments:
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -335,14 +335,14 @@ Arguments:
 			}
 
 			if agent.IsAgentMode() {
-				cmd.Println("status: ok")
-				cmd.Printf("id: %d\n", target.ID)
-				cmd.Printf("title: %s\n", target.Title)
-				cmd.Printf("parent_id: %d\n", target.ParentListID)
+				fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+				fmt.Fprintf(cmd.OutOrStdout(), "id: %d\n", target.ID)
+				fmt.Fprintf(cmd.OutOrStdout(), "title: %s\n", target.Title)
+				fmt.Fprintf(cmd.OutOrStdout(), "parent_id: %d\n", target.ParentListID)
 				return nil
 			}
 
-			cmd.Printf("[OK] Moved playlist %q [id:%d] under %q\n", target.Title, target.ID, parentName)
+			fmt.Fprintf(cmd.OutOrStdout(), "[OK] Moved playlist %q [id:%d] under %q\n", target.Title, target.ID, parentName)
 			return nil
 		},
 	}
@@ -395,9 +395,9 @@ Arguments:
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -416,15 +416,15 @@ Arguments:
 				}
 
 				if agent.IsAgentMode() {
-					cmd.Println("status: ok")
-					cmd.Printf("playlist_id: %d\n", pl.ID)
-					cmd.Printf("track_id: %d\n", tr.ID)
+					fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+					fmt.Fprintf(cmd.OutOrStdout(), "playlist_id: %d\n", pl.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "track_id: %d\n", tr.ID)
 				} else {
 					title := tr.Title.String
 					if title == "" {
 						title = tr.Filename.String
 					}
-					cmd.Printf("[OK] Added track %q [id:%d] to playlist %q [id:%d]\n", title, tr.ID, pl.Title, pl.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "[OK] Added track %q [id:%d] to playlist %q [id:%d]\n", title, tr.ID, pl.Title, pl.ID)
 				}
 			}
 
@@ -454,9 +454,9 @@ Arguments:
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -475,15 +475,15 @@ Arguments:
 				}
 
 				if agent.IsAgentMode() {
-					cmd.Println("status: ok")
-					cmd.Printf("playlist_id: %d\n", pl.ID)
-					cmd.Printf("removed_track_id: %d\n", tr.ID)
+					fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+					fmt.Fprintf(cmd.OutOrStdout(), "playlist_id: %d\n", pl.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "removed_track_id: %d\n", tr.ID)
 				} else {
 					title := tr.Title.String
 					if title == "" {
 						title = tr.Filename.String
 					}
-					cmd.Printf("[OK] Removed track %q [id:%d] from playlist %q [id:%d]\n", title, tr.ID, pl.Title, pl.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "[OK] Removed track %q [id:%d] from playlist %q [id:%d]\n", title, tr.ID, pl.Title, pl.ID)
 				}
 			}
 
@@ -512,9 +512,9 @@ Arguments:
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -534,16 +534,16 @@ Arguments:
 				}
 
 				if agent.IsAgentMode() {
-					cmd.Println("status: ok")
-					cmd.Printf("src_playlist_id: %d\n", srcPL.ID)
-					cmd.Printf("dst_playlist_id: %d\n", dstPL.ID)
-					cmd.Printf("track_id: %d\n", tr.ID)
+					fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+					fmt.Fprintf(cmd.OutOrStdout(), "src_playlist_id: %d\n", srcPL.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "dst_playlist_id: %d\n", dstPL.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "track_id: %d\n", tr.ID)
 				} else {
 					title := tr.Title.String
 					if title == "" {
 						title = tr.Filename.String
 					}
-					cmd.Printf("[OK] Moved track %q [id:%d] from %q to %q\n", title, tr.ID, srcPL.Title, dstPL.Title)
+					fmt.Fprintf(cmd.OutOrStdout(), "[OK] Moved track %q [id:%d] from %q to %q\n", title, tr.ID, srcPL.Title, dstPL.Title)
 				}
 			}
 

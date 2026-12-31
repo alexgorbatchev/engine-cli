@@ -87,9 +87,9 @@ Automatically saves a safety backup of your library before making changes unless
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -118,22 +118,22 @@ Automatically saves a safety backup of your library before making changes unless
 				}
 
 				if agent.IsAgentMode() {
-					cmd.Println("status: ok")
-					cmd.Printf("track_id: %d\n", t.ID)
-					cmd.Printf("title: %s\n", title)
-					cmd.Printf("path: %s\n", t.PathString())
+					fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+					fmt.Fprintf(cmd.OutOrStdout(), "track_id: %d\n", t.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "title: %s\n", title)
+					fmt.Fprintf(cmd.OutOrStdout(), "path: %s\n", t.PathString())
 					if res.Playlist != nil {
-						cmd.Printf("playlist_id: %d\n", res.Playlist.ID)
-						cmd.Printf("playlist: %s\n", res.Playlist.Title)
+						fmt.Fprintf(cmd.OutOrStdout(), "playlist_id: %d\n", res.Playlist.ID)
+						fmt.Fprintf(cmd.OutOrStdout(), "playlist: %s\n", res.Playlist.Title)
 					}
-					cmd.Printf("moved_file: %t\n", res.Moved)
+					fmt.Fprintf(cmd.OutOrStdout(), "moved_file: %t\n", res.Moved)
 				} else {
-					cmd.Printf("[OK] Added track %q [id:%d]\n", title, t.ID)
+					fmt.Fprintf(cmd.OutOrStdout(), "[OK] Added track %q [id:%d]\n", title, t.ID)
 					if res.Playlist != nil {
-						cmd.Printf("     Assigned to playlist %q [id:%d]\n", res.Playlist.Title, res.Playlist.ID)
+						fmt.Fprintf(cmd.OutOrStdout(), "     Assigned to playlist %q [id:%d]\n", res.Playlist.Title, res.Playlist.ID)
 					}
 					if res.Moved {
-						cmd.Printf("     Moved file to %s\n", t.PathString())
+						fmt.Fprintf(cmd.OutOrStdout(), "     Moved file to %s\n", t.PathString())
 					}
 				}
 			}
@@ -186,9 +186,9 @@ Automatically saves a safety backup of your library before making changes unless
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -256,45 +256,45 @@ func knownMedia(ctx context.Context, statePath string) (files map[string][]strin
 
 func printRemoval(cmd *cobra.Command, removal *track.Removal) {
 	if agent.IsAgentMode() {
-		cmd.Println("status: ok")
-		cmd.Printf("deleted_track_id: %d\n", removal.TrackID)
-		cmd.Printf("title: %s\n", removal.Title)
-		cmd.Printf("deleted_file: %t\n", removal.File == track.FileDeleted)
+		fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+		fmt.Fprintf(cmd.OutOrStdout(), "deleted_track_id: %d\n", removal.TrackID)
+		fmt.Fprintf(cmd.OutOrStdout(), "title: %s\n", removal.Title)
+		fmt.Fprintf(cmd.OutOrStdout(), "deleted_file: %t\n", removal.File == track.FileDeleted)
 		if removal.File != "" {
-			cmd.Printf("file: %s\n", removal.File)
+			fmt.Fprintf(cmd.OutOrStdout(), "file: %s\n", removal.File)
 		}
 		for _, id := range removal.SharedTracks {
-			cmd.Printf("shared_track_id: %d\n", id)
+			fmt.Fprintf(cmd.OutOrStdout(), "shared_track_id: %d\n", id)
 		}
 		for _, library := range removal.SharedWith {
-			cmd.Printf("shared_with: %s\n", displayPath(library))
+			fmt.Fprintf(cmd.OutOrStdout(), "shared_with: %s\n", displayPath(library))
 		}
 		for _, library := range removal.Unavailable {
-			cmd.Printf("unavailable: %s\n", displayPath(library))
+			fmt.Fprintf(cmd.OutOrStdout(), "unavailable: %s\n", displayPath(library))
 		}
 		return
 	}
-	cmd.Printf("[OK] Removed track %q [id:%d] from collection\n", removal.Title, removal.TrackID)
+	fmt.Fprintf(cmd.OutOrStdout(), "[OK] Removed track %q [id:%d] from collection\n", removal.Title, removal.TrackID)
 	switch removal.File {
 	case track.FileDeleted:
-		cmd.Printf("     Deleted audio file from disk\n")
+		fmt.Fprintf(cmd.OutOrStdout(), "     Deleted audio file from disk\n")
 	case track.FileNotDeleted:
-		cmd.Printf("     Kept audio file: could not be deleted\n")
+		fmt.Fprintf(cmd.OutOrStdout(), "     Kept audio file: could not be deleted\n")
 	case track.FileMissing:
-		cmd.Printf("     Audio file was already missing\n")
+		fmt.Fprintf(cmd.OutOrStdout(), "     Audio file was already missing\n")
 	case track.FileShared:
-		cmd.Printf("     Kept audio file: still in use\n")
+		fmt.Fprintf(cmd.OutOrStdout(), "     Kept audio file: still in use\n")
 	case track.FileUnverified:
-		cmd.Printf("     Kept audio file: could not check everything that may use it\n")
+		fmt.Fprintf(cmd.OutOrStdout(), "     Kept audio file: could not check everything that may use it\n")
 	}
 	for _, id := range removal.SharedTracks {
-		cmd.Printf("       Used by track [id:%d]\n", id)
+		fmt.Fprintf(cmd.OutOrStdout(), "       Used by track [id:%d]\n", id)
 	}
 	for _, library := range removal.SharedWith {
-		cmd.Printf("       Used by library %s\n", displayPath(library))
+		fmt.Fprintf(cmd.OutOrStdout(), "       Used by library %s\n", displayPath(library))
 	}
 	for _, library := range removal.Unavailable {
-		cmd.Printf("       Could not read library %s\n", displayPath(library))
+		fmt.Fprintf(cmd.OutOrStdout(), "       Could not read library %s\n", displayPath(library))
 	}
 }
 
@@ -317,9 +317,9 @@ Arguments:
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -353,14 +353,14 @@ Arguments:
 			}
 
 			if agent.IsAgentMode() {
-				cmd.Println("status: ok")
-				cmd.Printf("track_id: %d\n", t.ID)
-				cmd.Printf("title: %s\n", title)
-				cmd.Printf("new_path: %s\n", t.PathString())
+				fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+				fmt.Fprintf(cmd.OutOrStdout(), "track_id: %d\n", t.ID)
+				fmt.Fprintf(cmd.OutOrStdout(), "title: %s\n", title)
+				fmt.Fprintf(cmd.OutOrStdout(), "new_path: %s\n", t.PathString())
 				return nil
 			}
 
-			cmd.Printf("[OK] Moved track %q [id:%d] to %s\n", title, t.ID, t.PathString())
+			fmt.Fprintf(cmd.OutOrStdout(), "[OK] Moved track %q [id:%d] to %s\n", title, t.ID, t.PathString())
 			return nil
 		},
 	}
@@ -401,9 +401,9 @@ Automatically saves a safety backup of your library before making changes unless
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -420,14 +420,14 @@ Automatically saves a safety backup of your library before making changes unless
 			}
 
 			if agent.IsAgentMode() {
-				cmd.Println("status: ok")
-				cmd.Printf("relocated_count: %d\n", count)
-				cmd.Printf("from_prefix: %s\n", fromFlag)
-				cmd.Printf("to_prefix: %s\n", toFlag)
+				fmt.Fprintln(cmd.OutOrStdout(), "status: ok")
+				fmt.Fprintf(cmd.OutOrStdout(), "relocated_count: %d\n", count)
+				fmt.Fprintf(cmd.OutOrStdout(), "from_prefix: %s\n", fromFlag)
+				fmt.Fprintf(cmd.OutOrStdout(), "to_prefix: %s\n", toFlag)
 				return nil
 			}
 
-			cmd.Printf("[OK] Relocated %d track(s) from %q to %q\n", count, fromFlag, toFlag)
+			fmt.Fprintf(cmd.OutOrStdout(), "[OK] Relocated %d track(s) from %q to %q\n", count, fromFlag, toFlag)
 			return nil
 		},
 	}
@@ -476,9 +476,9 @@ Automatically saves a safety backup of your library before applying changes unle
 			}
 			if bkInfo != nil {
 				if agent.IsAgentMode() {
-					cmd.Printf("backup_snapshot: %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "backup_snapshot: %s\n", bkInfo.Path)
 				} else {
-					cmd.Printf("Created automated backup snapshot at %s\n", bkInfo.Path)
+					fmt.Fprintf(cmd.OutOrStdout(), "Created automated backup snapshot at %s\n", bkInfo.Path)
 				}
 			}
 
@@ -492,7 +492,7 @@ Automatically saves a safety backup of your library before applying changes unle
 			artCacheDir := filepath.Join(libDirFlag, "Artwork")
 
 			if !agent.IsAgentMode() {
-				cmd.Println("Normalizing collection artwork to 1:1 square (1400x1400)...")
+				fmt.Fprintln(cmd.OutOrStdout(), "Normalizing collection artwork to 1:1 square (1400x1400)...")
 			}
 			report, err := artwork.NormalizeArtwork(cmd.Context(), database, libDirFlag, artCacheDir)
 			if err != nil {
@@ -500,22 +500,22 @@ Automatically saves a safety backup of your library before applying changes unle
 			}
 
 			if agent.IsAgentMode() {
-				cmd.Println("status: complete")
-				cmd.Printf("total_tracks: %d\n", report.TotalTracks)
-				cmd.Printf("normalized: %d\n", report.NormalizedCount)
-				cmd.Printf("already_square: %d\n", report.AlreadySquare)
-				cmd.Printf("no_art: %d\n", report.NoArtCount)
-				cmd.Printf("errors: %d\n", report.ErrorCount)
+				fmt.Fprintln(cmd.OutOrStdout(), "status: complete")
+				fmt.Fprintf(cmd.OutOrStdout(), "total_tracks: %d\n", report.TotalTracks)
+				fmt.Fprintf(cmd.OutOrStdout(), "normalized: %d\n", report.NormalizedCount)
+				fmt.Fprintf(cmd.OutOrStdout(), "already_square: %d\n", report.AlreadySquare)
+				fmt.Fprintf(cmd.OutOrStdout(), "no_art: %d\n", report.NoArtCount)
+				fmt.Fprintf(cmd.OutOrStdout(), "errors: %d\n", report.ErrorCount)
 				return nil
 			}
 
-			cmd.Println("Artwork Normalization Complete!")
-			cmd.Printf("  Total Tracks:     %d\n", report.TotalTracks)
-			cmd.Printf("  Normalized to 1:1:%d\n", report.NormalizedCount)
-			cmd.Printf("  Already Square:   %d\n", report.AlreadySquare)
-			cmd.Printf("  No Art / Audio:   %d\n", report.NoArtCount)
+			fmt.Fprintln(cmd.OutOrStdout(), "Artwork Normalization Complete!")
+			fmt.Fprintf(cmd.OutOrStdout(), "  Total Tracks:     %d\n", report.TotalTracks)
+			fmt.Fprintf(cmd.OutOrStdout(), "  Normalized to 1:1:%d\n", report.NormalizedCount)
+			fmt.Fprintf(cmd.OutOrStdout(), "  Already Square:   %d\n", report.AlreadySquare)
+			fmt.Fprintf(cmd.OutOrStdout(), "  No Art / Audio:   %d\n", report.NoArtCount)
 			if report.ErrorCount > 0 {
-				cmd.Printf("  Errors / Skipped: %d\n", report.ErrorCount)
+				fmt.Fprintf(cmd.OutOrStdout(), "  Errors / Skipped: %d\n", report.ErrorCount)
 			}
 
 			return nil

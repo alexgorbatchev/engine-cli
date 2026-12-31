@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -172,12 +173,13 @@ func acquisitionCommand(operation, use, short, positional string, flags []acquis
 			if positional == "identifiers" {
 				key = "identifiers"
 				for _, arg := range args {
-					if !collectionArgument(arg) {
+					if operation != "track.artwork.import" && !collectionArgument(arg) {
 						key = "paths"
 						break
 					}
 				}
-				if len(args) == 1 {
+				// Cover import reads only collection tracks, so it has no singular or path form.
+				if len(args) == 1 && operation != "track.artwork.import" {
 					if key == "paths" {
 						key = "path"
 					} else {
@@ -263,6 +265,10 @@ func runOperation(c *cobra.Command, operation string, values map[string]any, asJ
 		if _, err := fmt.Fprintf(historyOutput, "operation_id: %s\n", historyID); err != nil {
 			return err
 		}
+	}
+	// A failed operation can return a typed nil pointer, which is not nil as a result and has nothing to print.
+	if value := reflect.ValueOf(result); value.Kind() == reflect.Pointer && value.IsNil() {
+		result = nil
 	}
 	if result != nil {
 		if asJSON && strings.HasPrefix(operation, "intake.watch.") {
