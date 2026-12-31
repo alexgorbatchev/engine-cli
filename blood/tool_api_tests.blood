@@ -1,0 +1,24 @@
+namespace engine_cli
+
+test "FFmpeg's version is read from each way its builds print it" {
+    assert ffmpeg_version("ffmpeg version 7.1.1-tessus Copyright (c) 2000-2025") == "7.1.1"
+    assert ffmpeg_version("ffmpeg version n6.1.1-3\nbuilt with 12.2") == "6.1.1"
+    assert ffmpeg_version("ffmpeg version 6.1.1abc") == "6.1"
+    assert ffmpeg_version("ffmpeg version N-112233-gabc") == ""
+    assert ffmpeg_version("") == ""
+}
+
+test "the newest FFmpeg is the highest source archive a page links" {
+    let page = "<a href=\"ffmpeg-6.1.tar.xz\">x</a> ffmpeg-7.1.1.tar.xz ffmpeg-7.0.tar.xz ffmpeg-snapshot.tar.xz"
+    assert (newest_ffmpeg_release(page) ?? "") == "7.1.1"
+    assert newest_ffmpeg_release("nothing here").is_none()
+}
+
+test "dependency inspection refuses the tool that has none" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tools")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (failure, _) = test_run(std.sys.Fs.resolve(temp.path())?, "tool.dependencies.inspect", "{\"tool\":\"agent-ask-cli\"}")?
+        assert failure == "operation_failed"
+    }
+}

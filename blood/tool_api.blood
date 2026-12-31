@@ -1,0 +1,136 @@
+namespace engine_cli
+
+// The operations that report the helper programs Engine runs, what they need,
+// which have newer releases, and the AI providers a mix lookup can use.
+
+/// Refuses a managed tool that is missing or too old to speak to Engine.
+priv fn required_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let (tool, path) = inspect_tool_requirement(name, cli_command_kit.mode_from_env())
+    if !tool.satisfied { fail OperationError { message: "${tool.error_code}: ${tool.error}" } }
+    path ?? ""
+}
+
+priv fn known_tool(name: str) -> str fails { OperationError } {
+    if tool_minimum(name).is_empty() {
+        fail OperationError { message: "tool must be fetch-track, fetch-mix, tag-track, or agent-ask-cli" }
+    }
+    name.clone()
+}
+
+/// A failed job answers with what it has: nothing before the tool is chosen,
+/// and an empty report once it was to be asked.
+priv fn refused(result: str, reason: str) -> StoppedOperation { StoppedOperation { result: result.clone(), reason: reason.clone() } }
+
+priv fn provider_report(inspect: bool, provider: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { StoppedOperation } {
+    let empty = if inspect { std.json.encode(AiProvider {}) } else { std.json.encode(AiProviders {}) }
+    let (tool, _) = inspect_tool_requirement("fetch-mix", cli_command_kit.mode_from_env())
+    if !tool.satisfied { fail refused(empty, "${tool.error_code}: ${tool.error}") }
+    let (stdout, error) = fetch_mix_providers(inspect, provider)
+    if !error.is_empty() { fail refused(empty, "tool_failed: $error") }
+    let output = try {
+        if inspect { std.json.encode(std.json.decode<AiProvider>(stdout)?) }
+        else { std.json.encode(std.json.decode<AiProviders>(stdout)?) }
+    } catch {
+        std.json.Bad { .. } => fail refused(empty, "fetch-mix did not return its machine JSON result; install a version supporting --json"),
+    }
+    escape_go_json(output)
+}
+
+priv fn upstream_report(name: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { StoppedOperation } {
+    let empty = std.json.encode(ToolDependencies {})
+    let (tool, path) = inspect_tool_requirement(name, cli_command_kit.mode_from_env())
+    if !tool.satisfied { fail refused(empty, "${tool.error_code}: ${tool.error}") }
+    let (report, error) = inspect_upstream_dependencies(name, path ?? "")
+    let output = escape_go_json(std.json.encode(report))
+    if !error.is_empty() {
+        let code = if error.contains("machine JSON result") { "" } else { "tool_failed: " }
+        fail refused(output, "$code$error")
+    }
+    move output
+}
+
+/// The newest FFmpeg that its own download page publishes.
+priv fn latest_ffmpeg() -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("curl")
+    command.args = ["--fail", "--silent", "--max-time", "15", "--max-filesize", "1048576", "https://ffmpeg.org/download.html"]
+    command.timeout_ns = 20_000_000_000
+    let result = try { std.sys.run_bytes(command, 1_048_576)? } catch { std.sys.IoError { .. } => return .None }
+    if result.timed_out || result.truncated || !(result.status is .Code { code: 0 }) { return .None }
+    newest_ffmpeg_release(std.text.from_utf8_lossy(result.stdout.view_of()))
+}
+
+/// The highest version among the source archives a page links.
+priv fn newest_ffmpeg_release(page: str) -> Option<str> {
+    let newest = ""
+    let pieces = page.split("ffmpeg-")
+    for index in 1..pieces.len() {
+        let piece = pieces.get_cloned(index) ?? ""
+        let end = piece.find(".tar.xz") ?? continue
+        let version = piece[0..end]
+        let numbered = version.contains(".") && !version.starts_with(".") && !version.ends_with(".")
+        for byte in std.bytes.of_str(version) { numbered = numbered && (version_byte(byte) || byte == '.') }
+        if numbered && (newest.is_empty() || cli_deps.meets_minimum(version, newest)) { newest = version.clone() }
+    }
+    if newest.is_empty() { .None } else { .Some(move newest) }
+}
+
+priv fn latest_release(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if name == "ffmpeg" { return latest_ffmpeg() }
+    let (owner, repository) = if name == "yt-dlp" { ("yt-dlp", "yt-dlp") }
+        else if !tool_minimum(name).is_empty() { ("alexgorbatchev", tool_repository(name)) }
+        else { return .None }
+    let tag = try cli_deps.latest_tag(cli_deps.Channel { owner: owner.clone(), repository: repository.clone() })
+    tag.ok()
+}
+
+/// Adds the newest published release of each dependency. A failed lookup says
+/// nothing about the installed one.
+priv fn check_tool_updates(mut report: ToolsInspection) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let checked = Map<str, str>.new()
+    let dependencies = Vec<SharedDependency>.new()
+    for dependency in report.dependencies {
+        let item = dependency.clone()
+        let name = if item.name == "ffprobe" { "ffmpeg" } else { item.name.clone() }
+        if !checked.contains(name) { let _ = checked.insert(name.clone(), (latest_release(name) ?? "").trim().clone()) }
+        let version = checked.lookup(name) ?? ""
+        item.available_version = if version.starts_with("v") { version[1..].clone() } else { version.clone() }
+        item.update_error_code = if version.is_empty() { "tool_update_check_failed" } else { "" }
+        dependencies.push(move item)
+    }
+    report.dependencies = move dependencies
+    report.updates_checked = true
+}
+
+priv fn tool_operation(bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { StoppedOperation } {
+    let mode = cli_command_kit.mode_from_env()
+    let unknown = "tool must be fetch-track, fetch-mix, tag-track, or agent-ask-cli"
+    match bound.name {
+        "tools.inspect" => {
+            let report = inspect_tools(mode)
+            if flag_parameter(bound, "check_updates") { check_tool_updates(mut report) }
+            escape_go_json(std.json.encode(report))
+        },
+        "tool.inspect" => {
+            let name = text_parameter(bound, "tool")
+            if tool_minimum(name).is_empty() { fail refused("null", unknown) }
+            escape_go_json(std.json.encode(inspect_managed_tool(name, mode)))
+        },
+        "tool.dependencies.inspect" => {
+            let name = text_parameter(bound, "tool")
+            if tool_minimum(name).is_empty() { fail refused("null", unknown) }
+            if name == "agent-ask-cli" {
+                fail refused("null", "agent-ask does not expose dependency management; configure Claude Code or Codex directly")
+            }
+            if !text_parameters(bound, "dependencies").is_empty() {
+                fail refused("null", "dependency inspect does not accept names")
+            }
+            upstream_report(name)?
+        },
+        "ai.list" => provider_report(false, "")?,
+        "ai.inspect" => provider_report(true, text_parameter(bound, "provider"))?,
+        _ => fail refused("", "unknown operation"),
+    }
+}

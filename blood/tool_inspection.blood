@@ -306,6 +306,12 @@ priv struct DependencyObservation {
 
 @derive(std.Json)
 priv struct SharedDependency {
+    @std.Json(omit_empty)
+    website: str = ""
+    @std.Json(omit_empty)
+    available_version: str = ""
+    @std.Json(omit_empty)
+    update_error_code: str = ""
     name: str
     minimum_version: str = ""
     installed_versions: Vec<str> = []
@@ -320,6 +326,7 @@ priv struct SharedDependency {
 
 @derive(std.Json)
 priv struct ToolsInspection {
+    updates_checked: bool = false
     tools: Vec<ToolInspection>
     dependencies: Vec<SharedDependency>
     complete: bool
@@ -357,7 +364,7 @@ priv fn add_observation(mut by_name: Map<str, Vec<DependencyObservation>>, name:
 }
 
 priv fn shared_dependency(name: str, move contexts: Vec<DependencyObservation>, complete: bool) -> SharedDependency {
-    let dep = SharedDependency { name: name.clone(), verified: complete, contexts: move contexts }
+    let dep = SharedDependency { website: tool_website(name), name: name.clone(), verified: complete, contexts: move contexts }
     for observation in dep.contexts {
         let version = observation.detected_version
         if !version.is_empty() && !dep.installed_versions.contains(version) { dep.installed_versions.push(version.clone()) }
@@ -386,7 +393,79 @@ priv fn shared_dependency(name: str, move contexts: Vec<DependencyObservation>, 
     move dep
 }
 
-priv fn aggregate_tools(move tools: Vec<ToolInspection>) -> ToolsInspection {
+priv fn tool_website(name: str) -> str {
+    if !tool_minimum(name).is_empty() { return "https://github.com/alexgorbatchev/${tool_repository(name)}" }
+    match name {
+        "yt-dlp" => "https://github.com/yt-dlp/yt-dlp",
+        "ffmpeg" | "ffprobe" => "https://ffmpeg.org/",
+        _ => "",
+    }
+}
+
+priv const FFMPEG_MINIMUM: str = "4.0"
+
+priv fn version_byte(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn word_byte(byte: u8) -> bool {
+    version_byte(byte) || byte == '_' || byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z'
+}
+
+/// Where the digits that start at `from` stop.
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && version_byte(text.byte(at)) { at += 1 }
+    at
+}
+
+/// The first `major.minor[.patch]` that stands as its own word, also after the
+/// `n` that FFmpeg's release builds put before the number.
+priv fn ffmpeg_version(output: str) -> str {
+    let line = (output.trim().split("\n").get_cloned(0) ?? "").clone()
+    let lower = std.text.ascii_lower_str(line)
+    let start = try { Option<u64>.Some(lower.find("version")? + 7) } catch { std.NotFound {} => .None }
+    let text = if start is .Some(at) { line[at..line.len()].clone() } else { move line }
+    for from in 0..text.len() {
+        if !version_byte(text.byte(from)) { continue }
+        if from > 0 && word_byte(text.byte(from - 1)) &&
+            !(text.byte(from - 1) == 'n' && (from == 1 || !word_byte(text.byte(from - 2)))) { continue }
+        let major = digits_end(text, from)
+        if major >= text.len() || text.byte(major) != '.' { continue }
+        let minor = digits_end(text, major + 1)
+        if minor == major + 1 { continue }
+        let patch = if minor < text.len() && text.byte(minor) == '.' { digits_end(text, minor + 1) } else { minor }
+        if patch > minor + 1 && (patch == text.len() || !word_byte(text.byte(patch))) { return text[from..patch].clone() }
+        if minor == text.len() || !word_byte(text.byte(minor)) { return text[from..minor].clone() }
+    }
+    ""
+}
+
+/// Engine runs FFmpeg itself, so it is a requirement beside the managed tools.
+priv fn probe_ffmpeg() -> DependencyObservation needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let observed = DependencyObservation { tool: "engine-cli", installed: false, detected_version: "",
+        minimum_version: FFMPEG_MINIMUM.clone(), satisfied: false, error_code: "tool_unavailable" }
+    let .Some(path) = program_on_path("ffmpeg") else { return move observed }
+    let command = std.sys.command(path)
+    command.args = ["-version"]
+    command.timeout_ns = 10_000_000_000
+    let result = try { std.sys.run_bytes(command, 65_536)? } catch { std.sys.IoError { .. } => return move observed }
+    if result.timed_out || result.truncated || !(result.status is .Code { code: 0 }) { return move observed }
+    observed.installed = true
+    observed.detected_version = ffmpeg_version(std.text.from_utf8_lossy(result.stdout.view_of()))
+    observed.satisfied = !observed.detected_version.is_empty() &&
+        cli_deps.meets_minimum(observed.detected_version, observed.minimum_version)
+    observed.error_code = if observed.satisfied { "" } else { "tool_outdated" }
+    move observed
+}
+
+/// Every managed tool, read once, with what they and Engine require.
+priv fn inspect_tools(mode: cli_command_kit.Mode) -> ToolsInspection
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tools = Vec<ToolInspection>.new()
+    for name in MANAGED_TOOLS { tools.push(inspect_managed_tool(name, mode)) }
+    aggregate_tools(move tools, probe_ffmpeg())
+}
+
+priv fn aggregate_tools(move tools: Vec<ToolInspection>, move ffmpeg: DependencyObservation) -> ToolsInspection {
     let by_name = Map<str, Vec<DependencyObservation>>.new()
     let complete = tools.len() == MANAGED_TOOLS.len
     for tool in tools {
@@ -408,6 +487,7 @@ priv fn aggregate_tools(move tools: Vec<ToolInspection>) -> ToolsInspection {
             })
         }
     }
+    add_observation(mut by_name, "ffmpeg", move ffmpeg)
     let keys = Vec<str>.new()
     for name in by_name.keys_view() { keys.push(name.clone()) }
     keys.sort()
@@ -428,9 +508,7 @@ priv fn tool_command(matches: cli.Matches, domain: cli.CmdId, mode: cli_command_
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let command = cli.chosen(matches, domain)
     if matches.spec.command_name(domain) == "tools" {
-        let tools = Vec<ToolInspection>.new()
-        for name in MANAGED_TOOLS { tools.push(inspect_managed_tool(name, mode)) }
-        let report = aggregate_tools(move tools)
+        let report = inspect_tools(mode)
         let output = if enabled(matches, command, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) }
         return cli_command_kit.success("${escape_go_json(output)}\n")
     }
