@@ -3,6 +3,10 @@ namespace engine_cli
 // The operations that report the helper programs Engine runs, what they need,
 // which have newer releases, and the AI providers a mix lookup can use.
 
+/// A refused tool question still answers `"result": null`; a job otherwise
+/// leaves out a plain `null` result.
+priv const NO_REPORT: str = " null"
+
 /// Refuses a managed tool that is missing or too old to speak to Engine.
 priv fn required_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
     let (tool, path) = inspect_tool_requirement(name, cli_command_kit.mode_from_env())
@@ -115,17 +119,17 @@ priv fn tool_operation(bound: BoundOperation) -> str
         },
         "tool.inspect" => {
             let name = text_parameter(bound, "tool")
-            if tool_minimum(name).is_empty() { fail refused("null", unknown) }
+            if tool_minimum(name).is_empty() { fail refused(NO_REPORT, unknown) }
             escape_go_json(std.json.encode(inspect_managed_tool(name, mode)))
         },
         "tool.dependencies.inspect" => {
             let name = text_parameter(bound, "tool")
-            if tool_minimum(name).is_empty() { fail refused("null", unknown) }
+            if tool_minimum(name).is_empty() { fail refused(NO_REPORT, unknown) }
             if name == "agent-ask-cli" {
-                fail refused("null", "agent-ask does not expose dependency management; configure Claude Code or Codex directly")
+                fail refused(NO_REPORT, "agent-ask does not expose dependency management; configure Claude Code or Codex directly")
             }
             if !text_parameters(bound, "dependencies").is_empty() {
-                fail refused("null", "dependency inspect does not accept names")
+                fail refused(NO_REPORT, "dependency inspect does not accept names")
             }
             upstream_report(name)?
         },

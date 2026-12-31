@@ -125,6 +125,8 @@ Track colors live in the library's companion SQLite database. Ordinary reads and
 
 Over HTTP, `track.add` puts audio files into the collection one at a time, optionally moving them into the library's `Music` folder, adding them to a playlist and analyzing them. A file that cannot be added stops the batch and the files before it stay added. The command line has no `track add` yet.
 
+Over HTTP, `tool.upgrade` installs a helper program's latest GitHub release into `$XDG_DATA_HOME/engine-cli/bin` after checking it against the release's `checksums.txt`; it needs `curl` on `PATH`. Releases are kept in a versioned folder that the Go build does not read. `tool.dependencies.install`/`update` ask one helper to change the programs it depends on, and `tools.dependencies.install`/`update` do so everywhere a named dependency is needed. The command line has no `tool upgrade` or dependency changes yet.
+
 ## Staged track and mix downloads
 
 Run `track fetch QUERY --json` to download into the library's staging area. For a reviewed choice, run `track candidates QUERY --json` first, then repeat the query and search options with `--selection-token TOKEN --candidate-url URL`. The URL must appear in the saved candidate set. Fetch uses local FFprobe and extracts any attached image with FFmpeg.

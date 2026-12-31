@@ -222,19 +222,27 @@ priv fn tool_search_path(name: str, path: str, engine_bin: str) -> str
 
 priv fn inspect_upstream_dependencies(name: str, path: str) -> (ToolDependencies, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_upstream_dependencies(name, path, [], 30_000_000_000)
+}
+
+/// Runs a tool's `dependencies` command, to look or with a change to make.
+priv fn run_upstream_dependencies(name: str, path: str, verbs: Vec<str>, timeout: u64) -> (ToolDependencies, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let (bin, engine_bin) = try { (cli_deps.managed_bin_dir(name)?, cli_deps.managed_bin_dir("engine-cli")?) } catch {
         error => return (ToolDependencies {}, "Could not resolve the $name dependency directory: $error"),
     }
     let search_path = tool_search_path(name, path, engine_bin)
     let child = try {
         let command = std.sys.command(path)
-        command.args = ["--json", "dependencies"]
+        let arguments = ["--json", "dependencies"].to_vec()
+        for verb in verbs { arguments.push(verb.clone()) }
+        command.args = move arguments
         command.env = .Some(provider_environment(bin, .Some(search_path.clone())))
-        command.timeout_ns = 30_000_000_000
+        command.timeout_ns = timeout
         let first = std.sys.run_bytes(command, 1_048_576)?
         // These Blood companions require an explicit read-only verb. Released
         // tools accept the bare command, so fall back only on a parser refusal.
-        if name is "fetch-track" | "tag-track" && first.status is .Code { code: 2 } &&
+        if verbs.is_empty() && name is "fetch-track" | "tag-track" && first.status is .Code { code: 2 } &&
             !first.timed_out && !first.truncated && first.stdout.is_empty() &&
             std.text.from_utf8_lossy(first.stderr.view_of()).trim() == "ERR: a subcommand is required" {
             let check = std.sys.command(path)

@@ -1,0 +1,187 @@
+namespace engine_cli
+
+// The operations that install or update the helper programs: their releases,
+// and the dependencies each of them manages itself.
+
+priv const INSTALL_TIMEOUT_NS: u64 = 900_000_000_000
+
+@derive(std.Json)
+priv struct ToolUpgrade {
+    status: str
+    version: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+}
+
+@derive(std.Json)
+priv struct DependencyReceipt {
+    name: str
+    tool: str
+    action: str
+    status: str
+    @std.Json(omit_empty)
+    error_code: str = ""
+}
+
+@derive(std.Json)
+priv struct DependencyChanges {
+    status: str = "success"
+    receipts: Vec<DependencyReceipt> = Vec<DependencyReceipt>.new()
+    @std.Json(omit_empty)
+    error_code: str = ""
+}
+
+/// Installs a managed tool's latest release into Engine's tool folder, checked
+/// against the release's checksum list.
+priv fn upgraded_tool(name: str, mode: cli_command_kit.Mode) -> ToolUpgrade
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (before, _) = inspect_tool_requirement(name, mode)
+    let program = tool_executable(name)
+    let repository = tool_repository(name)
+    try {
+        let channel = cli_deps.Channel { owner: "alexgorbatchev", repository: repository.clone() }
+        let tag = cli_deps.latest_tag(channel)?
+        // Agent Ask names its archives after the repository, not the program.
+        let prefix = if name == "agent-ask-cli" { repository.clone() } else { program.clone() }
+        let release = cli_deps.standard_release(channel, tag, prefix, program, cli_deps.host_platform()?,
+            .Manifest("checksums.txt"))?
+        let report = cli_deps.update(cli_deps.Dependency { name: program.clone(), minimum: tool_minimum(name),
+            installer: .Release(release) }, cli_deps.managed_bin_dir("engine-cli")?, .AllowInstall)?
+        let version = (report.version ?? "").clone()
+        if version.starts_with("v") { version = version[1..].clone() }
+        let current = before.satisfied && before.version == version
+        ToolUpgrade { status: if current { "current" } else { "success" }, version: move version }
+    } catch {
+        cli_deps.Error.Missing { name: missing } => failed_upgrade(program, "$missing is not installed"),
+        cli_deps.Error.ReleaseFailed => failed_upgrade(program, "the release could not be downloaded"),
+        cli_deps.Error.ChecksumMismatch => failed_upgrade(program, "the download does not match the release checksum"),
+        cli_deps.Error.BadArchive => failed_upgrade(program, "the release archive could not be read"),
+        cli_deps.Error.Unsatisfied { .. } => failed_upgrade(program, "the installed release is older than required"),
+        cli_deps.Error.UnsupportedPlatform => failed_upgrade(program, "this computer has no published release"),
+        std.sys.IoError { path, kind } => failed_upgrade(program, "$path: ${kind.message()}"),
+        cli_deps.Error.InvalidInput { field } => failed_upgrade(program, "invalid $field"),
+        cli_deps.Error.CommandFailed { program: command } => failed_upgrade(program, "$command failed"),
+        cli_deps.Error.Cancelled => failed_upgrade(program, "context canceled"),
+        cli_deps.Error.InstallDenied => failed_upgrade(program, "installing was not allowed"),
+        cli_deps.Error.NoInstaller { .. } => failed_upgrade(program, "there is no installer"),
+    }
+}
+
+priv fn failed_upgrade(program: str, reason: str) -> ToolUpgrade {
+    ToolUpgrade { status: "error", error: "installing $program: $reason", error_code: "tool_failed" }
+}
+
+/// Asks one tool to install or update the dependencies it manages.
+priv fn changed_upstream(name: str, action: str, names: Vec<str>, mode: cli_command_kit.Mode) -> (ToolDependencies, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (tool, path) = inspect_tool_requirement(name, mode)
+    if !tool.satisfied { return (ToolDependencies {}, "${tool.error_code}: ${tool.error}") }
+    let verbs = [action.clone()].to_vec()
+    for dependency in names { verbs.push(dependency.clone()) }
+    let (report, error) = run_upstream_dependencies(name, path ?? "", verbs, INSTALL_TIMEOUT_NS)
+    if error.is_empty() { return (move report, "") }
+    let code = if error.contains("machine JSON result") { "" } else { "tool_failed: " }
+    (move report, "$code$error")
+}
+
+priv fn dependency_change_operation(bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, Progress } fails { StoppedOperation, PublicationWaitCancelled } {
+    let mode = cli_command_kit.mode_from_env()
+    let action = if bound.name.ends_with(".install") { "install" } else { "update" }
+    let names = text_parameters(bound, "dependencies")
+    if bound.name.starts_with("tools.") { return shared_dependency_changes(action, names, mode)? }
+    let name = text_parameter(bound, "tool")
+    if tool_minimum(name).is_empty() { fail refused(NO_REPORT, "tool must be fetch-track, fetch-mix, tag-track, or agent-ask-cli") }
+    if name == "agent-ask-cli" {
+        fail refused(NO_REPORT, "agent-ask does not expose dependency management; configure Claude Code or Codex directly")
+    }
+    let (report, error) = changed_upstream(name, action, names, mode)
+    let output = escape_go_json(std.json.encode(report))
+    if !error.is_empty() { fail refused(output, error) }
+    move output
+}
+
+/// Changes each named dependency everywhere something needs it.
+priv fn shared_dependency_changes(action: str, names: Vec<str>, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, Progress } fails { StoppedOperation, PublicationWaitCancelled } {
+    if names.is_empty() { fail refused(NO_REPORT, "at least one dependency is required") }
+    let inspection = inspect_tools(mode)
+    let selected = Vec<SharedDependency>.new()
+    let seen = Set<str>.new()
+    for name in names {
+        let found: Option<SharedDependency> = .None
+        for dependency in inspection.dependencies { if dependency.name == name { found = .Some(dependency.clone()) } }
+        let .Some(dependency) = move found else { fail refused(NO_REPORT, "unknown dependency ${std.json.encode(name)}") }
+        if seen.insert(name.clone()) { selected.push(move dependency) }
+    }
+    let result = DependencyChanges {}
+    let failures = Vec<str>.new()
+    if !inspection.complete {
+        result.error_code = CHECK_INCOMPLETE.clone()
+        failures.push("$CHECK_INCOMPLETE: dependency inspection could not establish every requiring tool context")
+    }
+    let total = 0u64
+    for dependency in selected { total += dependency.contexts.len() }
+    let done = 0u64
+    for dependency in selected {
+        for observation in dependency.contexts {
+            stop_when_cancelled()?
+            Progress.emit(ProgressStep { kind: "phase_start", phase: "tools.dependency.$action", percent: 0.0,
+                processed: .Some(done), total, result: "" })
+            let receipt = DependencyReceipt { name: dependency.name.clone(), tool: observation.tool.clone(),
+                action: if observation.installed { "update" } else { "install" }, status: "success" }
+            let failure = ""
+            if observation.tool == "engine-cli" {
+                if tool_minimum(receipt.name).is_empty() {
+                    let checked = probe_ffmpeg()
+                    if checked.satisfied { receipt.status = "current" } else {
+                        receipt.error_code = if checked.error_code.is_empty() { "tool_unavailable" } else { checked.error_code.clone() }
+                        failure = "${receipt.error_code}: ${receipt.name} requires ${checked.minimum_version} or newer on the Engine computer"
+                    }
+                } else {
+                    let upgraded = upgraded_tool(receipt.name, mode)
+                    if upgraded.status == "current" { receipt.status = "current" }
+                    if upgraded.status == "error" {
+                        receipt.error_code = upgraded.error_code.clone()
+                        failure = "${upgraded.error_code}: ${upgraded.error}"
+                    }
+                }
+            } else {
+                let (report, error) = changed_upstream(observation.tool, receipt.action, [dependency.name.clone()].to_vec(), mode)
+                // The tool checks all it needs afterwards, so another unmet
+                // dependency does not undo a change it confirms.
+                let confirmed = report.changed is .Some(changed) && changed.contains(dependency.name)
+                if !confirmed {
+                    failure = if error.is_empty() { "tool_failed: ${observation.tool} did not confirm changing ${dependency.name}" }
+                        else { error.clone() }
+                    receipt.error_code = "tool_failed"
+                }
+            }
+            if !failure.is_empty() {
+                receipt.status = "error"
+                failures.push(move failure)
+            }
+            result.receipts.push(move receipt)
+            done += 1
+        }
+    }
+    if !failures.is_empty() {
+        result.status = "error"
+        for receipt in result.receipts { if receipt.status != "error" { result.status = "partial" } }
+    }
+    let output = escape_go_json(std.json.encode(result))
+    if !failures.is_empty() { fail refused(output, std.text.join(failures, "\n")) }
+    move output
+}
+
+priv fn tool_upgrade_operation(bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { StoppedOperation } {
+    let name = text_parameter(bound, "tool")
+    if tool_minimum(name).is_empty() { fail refused(NO_REPORT, "tool must be fetch-track, fetch-mix, tag-track, or agent-ask-cli") }
+    let upgraded = upgraded_tool(name, cli_command_kit.mode_from_env())
+    let output = escape_go_json(std.json.encode(upgraded))
+    if upgraded.status == "error" { fail refused(output, "${upgraded.error_code}: ${upgraded.error}") }
+    move output
+}

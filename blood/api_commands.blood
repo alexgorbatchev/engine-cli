@@ -298,6 +298,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "ai.harness.inspect" => return harnesses_report(),
         "track.duplicate.inspect" => return inspect_copies(library, integer_parameters(bound, "ids"), text_parameters(bound, "refs"))?,
         "tools.inspect" | "tool.inspect" | "tool.dependencies.inspect" | "ai.list" | "ai.inspect" => return tool_operation(bound)?,
+        "tool.upgrade" => return tool_upgrade_operation(bound)?,
+        "tool.dependencies.install" | "tool.dependencies.update" | "tools.dependencies.install" | "tools.dependencies.update" => return dependency_change_operation(bound)?,
         "track.artwork.probe" => return probe_cover(bound)?,
         "track.artwork.write" => return review_cover_write(library, bound)?,
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,
