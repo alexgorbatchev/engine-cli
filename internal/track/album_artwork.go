@@ -18,7 +18,6 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/identity"
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 	"github.com/alexgorbatchev/engine-cli/internal/sync"
-	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 // AlbumArtworkPlan lists the tracks Engine can associate with the source's album.
@@ -133,6 +132,7 @@ func planAlbumArtwork(ctx context.Context, tx *sql.Tx, root string, sourceID int
 		Album:         album, AlbumArtist: artist,
 	}
 	evidence := []batchEvidence{}
+	added := 0
 	for i, candidate := range candidates {
 		match := embeddedAlbumArtist(ctx, runner, root, &candidate)
 		if err := ctx.Err(); err != nil {
@@ -155,12 +155,15 @@ func planAlbumArtwork(ctx context.Context, tx *sql.Tx, root string, sourceID int
 		if !cover.matches(ev.Artwork) {
 			row.Changes = append(row.Changes, FieldChange{Field: "artwork", Before: ev.Before[0], After: true})
 			plan.ChangedTracks++
+			if ev.Before[0] == nil {
+				added++
+			}
 		}
 		plan.Tracks = append(plan.Tracks, row)
 	}
 	plan.SelectedTracks, plan.ChangedFields = len(plan.Tracks), plan.ChangedTracks
 	plan.CanApply = plan.ChangedTracks > 0
-	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.ChangedTracks, undocoverage.UnitCover))
+	plan.UndoCoverage = coverUndoCoverage(plan.ChangedTracks-added, added)
 	var uuid string
 	if err := tx.QueryRowContext(ctx, "SELECT uuid FROM Information WHERE id=1").Scan(&uuid); err != nil {
 		return nil, albumCover{}, err

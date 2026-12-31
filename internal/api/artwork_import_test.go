@@ -62,7 +62,34 @@ func TestArtworkImportReviewsAsAReadAndAppliesOneUndoableChange(t *testing.T) {
 	if !plan.CanApply || plan.Changed != 1 || plan.Replaced != 0 {
 		t.Fatalf("plan %+v", plan)
 	}
-	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitCover)))
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitCover)))
+	setCover := func(id any) {
+		t.Helper()
+		if _, err := s.database(ctx, func(d *sql.DB) (any, error) {
+			return d.ExecContext(ctx, "UPDATE Track SET albumArtId=? WHERE id=1", id)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []struct {
+		id       any
+		replaced int
+		effect   undocoverage.Effect
+	}{
+		{id: 1, replaced: 1, effect: undocoverage.RestoresValues(1, undocoverage.UnitCover)},
+		{id: 0, replaced: 0, effect: undocoverage.RemovesAdded(1, undocoverage.UnitCover)},
+	} {
+		setCover(row.id)
+		result, _, err := s.RunOperation(ctx, "track.artwork.import", mustJSON(t, map[string]any{"identifiers": []string{"1"}, "dry_run": true}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := result.(*track.ArtworkImportPlan); got.Replaced != row.replaced {
+			t.Fatalf("cover %v: replaced %d, want %d", row.id, got.Replaced, row.replaced)
+		}
+		assertUndoCoverage(t, result, undocoverage.Of(row.effect))
+	}
+	setCover(nil)
 	var code *progress.Error
 	if _, _, err := s.RunOperation(ctx, "track.artwork.import", mustJSON(t, map[string]any{"identifiers": []string{"1"}, "plan_token": "stale"})); !errors.As(err, &code) || code.Code != "artwork_import_plan_stale" || guarded != 0 {
 		t.Fatalf("stale %v guard %d", err, guarded)

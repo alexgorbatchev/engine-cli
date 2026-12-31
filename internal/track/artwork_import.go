@@ -111,7 +111,7 @@ func PreviewArtworkImport(ctx context.Context, d *sql.DB, identifiers []string, 
 		progress.Item(ctx, "track.artwork.import", i+1, len(identifiers))
 	}
 	plan.CanApply = plan.Changed > 0
-	plan.UndoCoverage = undocoverage.Of(undocoverage.RestoresValues(plan.Changed, undocoverage.UnitCover))
+	plan.UndoCoverage = coverUndoCoverage(plan.Replaced, plan.Changed-plan.Replaced)
 	token, err := artworkImportToken(plan)
 	if err != nil {
 		return nil, err
@@ -153,7 +153,7 @@ func planArtworkImport(ctx context.Context, d *sql.DB, opts ArtworkImportOptions
 	}
 	item.prepared = prepared
 	item.Unchanged = t.AlbumArtSourceHash.Valid && t.AlbumArtSourceHash.String == prepared.Hash
-	item.Replaces = !item.Unchanged && t.AlbumArtID.Valid
+	item.Replaces = !item.Unchanged && t.AlbumArtID.Valid && t.AlbumArtID.Int64 > 0
 	current := ""
 	if t.AlbumArtSourceHash.Valid {
 		current = t.AlbumArtSourceHash.String

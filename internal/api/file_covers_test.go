@@ -107,7 +107,19 @@ func TestFileCoverWriteRequiresAReviewAndUndoesTheWholeSelection(t *testing.T) {
 		plan.Tracks[0].TrackID != 2 || plan.Tracks[1].Error == "" || plan.Tracks[2].TrackID != 1 {
 		t.Fatalf("review lost order or replacement details: %+v", plan)
 	}
-	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresFileContents(2), undocoverage.RestoresValues(2, undocoverage.UnitCover)))
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresFileContents(2), undocoverage.RemovesAdded(2, undocoverage.UnitCover)))
+	setCover := func(cover any) {
+		t.Helper()
+		if _, err := s.database(ctx, func(d *sql.DB) (any, error) {
+			return d.ExecContext(ctx, "UPDATE Track SET albumArtId=? WHERE id=2", cover)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCover(1)
+	assertUndoCoverage(t, review("2", "1"), undocoverage.Of(undocoverage.RestoresFileContents(2),
+		undocoverage.RestoresValues(1, undocoverage.UnitCover), undocoverage.RemovesAdded(1, undocoverage.UnitCover)))
+	setCover(nil)
 	if _, id, err := run(map[string]any{"plan_token": plan.PlanToken, "shape": "crop"}); err == nil || id != "" {
 		t.Fatalf("accepted unreviewed inputs: %v %q", err, id)
 	}

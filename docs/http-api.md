@@ -1400,8 +1400,8 @@ Each effect is derived from what the write's history entry records, and the coun
 | `track.move` | `both` | `moves_files_back` file; `restores_values` path |
 | `track.rm` (reviewed with `delete_file`) | `both` | `restores_removed` track; `restores_deleted_files` file |
 | `track.tags.edit` | any | `restores_file_contents` file; `restores_values` track for values taken into track info |
-| `track.artwork.write` | `files` or `both` | `restores_file_contents` file; `restores_values` cover for collection tracks |
-| `track.artwork.import`, `track.artwork.apply-album` | `collection` | `restores_values` cover |
+| `track.artwork.write` | `files` or `both` | `restores_file_contents` file; for collection tracks, `restores_values` cover where one is replaced and `removes_added` cover where there was none |
+| `track.artwork.import`, `track.artwork.apply-album` | `collection` | `restores_values` cover for replaced covers; `removes_added` cover for tracks that had none |
 | `track.artwork.normalize` | `collection`, `files` or `both` | `restores_values` cover for stored covers; `restores_file_contents` file for cached images |
 | `library.prune` | `collection`, `files` or `both` | `restores_removed` image; `restores_deleted_files` file for cached images |
 | `library.tag-copies.repair` | `both` | `restores_deleted_files` file (each copy and older copy); `restores_file_contents` file (an original the copy replaced); `deletes_created_files` file (a copy saved under a free original name); `restores_values` path |

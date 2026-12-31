@@ -169,11 +169,12 @@ func PreviewFileCoversForTargets(ctx context.Context, d *sql.DB, targets []Cover
 		progress.Item(ctx, FileCoverOperation, i+1, len(targets))
 	}
 	// History keeps every written file's original bytes; a collection track's
-	// library cover comes back from the collection snapshot.
-	plan.UndoCoverage = undocoverage.Of(
-		undocoverage.RestoresFileContents(plan.Writable),
-		undocoverage.RestoresValues(libraryCovers, undocoverage.UnitCover),
-	)
+	// library cover comes back, or goes away when there was none, from the collection
+	// snapshot.
+	plan.UndoCoverage = undocoverage.Of(append(
+		[]undocoverage.Effect{undocoverage.RestoresFileContents(plan.Writable)},
+		coverUndoEffects(plan.LibraryReplacements, libraryCovers-plan.LibraryReplacements)...,
+	)...)
 	plan.CanApply = plan.Writable > 0
 	return plan, ctx.Err()
 }

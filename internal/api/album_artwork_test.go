@@ -79,7 +79,16 @@ func TestApplyAlbumArtworkReviewsAlbumArtistAndPreservesFiles(t *testing.T) {
 		plan["unverified_tracks"] != float64(1) || plan["changed_tracks"] != float64(1) {
 		t.Fatalf("unexpected review: %+v", preview)
 	}
-	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitCover)))
+	// The matching track has no cover yet, so Undo removes the one this adds.
+	assertUndoCoverage(t, plan, undocoverage.Of(undocoverage.RemovesAdded(1, undocoverage.UnitCover)))
+	if _, err := d.Exec(`UPDATE Track SET albumArt='image://planck/9' WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
+	replacing := runAPIJob(t, s, op, `{"source_id":1,"dry_run":true}`)["result"].(map[string]any)
+	assertUndoCoverage(t, replacing, undocoverage.Of(undocoverage.RestoresValues(1, undocoverage.UnitCover)))
+	if _, err := d.Exec(`UPDATE Track SET albumArt=NULL WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
 	for _, row := range plan["tracks"].([]any) {
 		if row.(map[string]any)["track_id"] != float64(2) {
 			t.Fatalf("review included another track: %+v", row)
