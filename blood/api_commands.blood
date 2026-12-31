@@ -481,10 +481,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             error => fail error,
         },
         "track.cue.set" | "track.cue.clear" => {
-            let request = cue_request(bound)
-            if request.slot < 1 || request.slot > 8 || request.revision.is_empty() {
-                fail OperationError { message: "cue_invalid: select a slot A through H and inspect its current revision" }
-            }
+            let request = selected_cue_request(bound)?
             try { edit_cue(db, library, cue_track(db, library, bound)?, request, false, no_backup, true)? } catch {
                 djtools.Error.Invalid { message } => fail OperationError { message: "cue_invalid: $message" },
                 error => fail error,
@@ -591,7 +588,7 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
         else if tagging { run_file_tags(library, bound, origin, .Agent) }
         else if covering { run_cover_write(library, bound, origin) }
         // A write that repairs first may be refused only for what the repair fixes.
-        else if recorded && (is_checked(bound.name) || bound.name == "library.tag-copies.repair" || bound.name == "track.duplicate.merge" || bound.name == "migrate.import" || bound.name == "session.import") && checked_operation(library, config, bound) is .Err(reason)
+        else if recorded && (is_checked(bound.name) || bound.name == "library.tag-copies.repair" || bound.name == "track.duplicate.merge" || bound.name == "migrate.import" || bound.name == "session.import" || bound.name.starts_with("track.cue.")) && checked_operation(library, config, bound) is .Err(reason)
             && reason.code != "smartlist_repair_required" {
             RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
         }

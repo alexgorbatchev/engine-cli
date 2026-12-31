@@ -11,7 +11,7 @@ priv fn is_file_edit(operation: str) -> bool { operation is "track.rm" | "track.
 
 /// Refuses a write before anything is saved for it.
 priv fn check_operation(library: str, state: str, bound: BoundOperation)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, Progress, std.sys.ProcSys, std.sys.Clock }
+    needs { DesktopProbe, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, Progress, std.sys.ProcSys, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if is_tag_operation(bound.name) { return check_tag_operation(library, bound)? }
     let db = open_collection(library, false)?
@@ -43,6 +43,7 @@ priv fn check_operation(library: str, state: str, bound: BoundOperation)
             return
         },
         "track.artwork.apply-album" | "track.artwork.import" | "track.artwork.normalize" => return check_artwork_edit(db, library, bound)?,
+        "track.cue.set" | "track.cue.clear" => return preview_cue(db, library, cue_track(db, library, bound)?, selected_cue_request(bound)?)?,
         _ => (),
     }
     if is_text_edit(bound.name) { let _ = reviewed_text_plan(db, library, text_edit(bound)?, text_parameter(bound, "plan_token"))? }
@@ -217,4 +218,23 @@ priv fn file_edit_subcommands(mut tree: Commands, track: cli.CmdId) {
         option(mut tree, leaf, "plan-token", "", "Apply only the exact reviewed change")
         flag(mut tree, leaf, "json", "Print structured results")
     }
+}
+
+/// Prepares a cue edit without writing it, which refuses what the write would.
+priv fn preview_cue(db: Database, library: str, target: CueTarget, edit: CueEdit)
+    needs { Store, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    try { let _ = edit_cue(db, library, target, edit, true, true, true)? } catch {
+        djtools.Error.Invalid { message } => fail OperationError { message: "cue_invalid: $message" },
+        _ => ?,
+    }
+}
+
+/// A cue request that names a slot and the revision it was made against.
+priv fn selected_cue_request(bound: BoundOperation) -> CueEdit fails { OperationError } {
+    let request = cue_request(bound)
+    if request.slot < 1 || request.slot > 8 || request.revision.is_empty() {
+        fail OperationError { message: "cue_invalid: select a slot A through H and inspect its current revision" }
+    }
+    move request
 }

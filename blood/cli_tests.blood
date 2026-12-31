@@ -642,7 +642,7 @@ priv fn cue_test_track(db: Database) -> CueTarget
 }
 
 test "cue writes preserve native rows, preview revision and backups" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.ProcSys, std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-cue-edit")?
         defer std.r#test.TempDir.close(move temp)?
         let directory = temp.join("Database2")?
@@ -675,7 +675,7 @@ test "cue writes preserve native rows, preview revision and backups" {
 }
 
 test "cue guards reject stale changes, a concurrent writer and unexpected trigger effects" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.ProcSys, std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-cue-guard")?
         defer std.r#test.TempDir.close(move temp)?
         let directory = temp.join("Database2")?
@@ -691,7 +691,7 @@ test "cue guards reject stale changes, a concurrent writer and unexpected trigge
         assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
             catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
         let uuid = database_identity(db)?
-        assert try { guarded_cue_write(db, uuid, target, row, .Some("02"))?; false }
+        assert try { guarded_cue_write(db, uuid, target, row, CueStorage { origin: row.origin.clone(), origin_id: row.origin_id, path: row.path.clone(), filename: row.filename.clone(), has_row: row.has_row, beat: row.beat.clone(), cues: .Some("02"), loops: row.loops.clone(), track: row.track.clone(), other: row.other.clone(), table: row.table, media: row.media.clone() })?; false }
             catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
         assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
         transaction(db, "UPDATE PerformanceData SET trackData=NULL WHERE trackId=$id;")?
@@ -712,7 +712,7 @@ test "cue guards reject stale changes, a concurrent writer and unexpected trigge
 }
 
 test "cue preview works with Desktop running while writes and unsaved timing fail closed" {
-    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
+    provide { std.sys.ProcSys, std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-cue-refusal")?
         defer std.r#test.TempDir.close(move temp)?
         let directory = temp.join("Database2")?
@@ -738,10 +738,39 @@ test "cue preview works with Desktop running while writes and unsaved timing fai
             assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
                 catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
             let timeless = CueEdit { slot: 1, revision: cue_revision(id, cue_storage(db, id, true)?)?, cue: .None }
-            assert try { edit_cue(db, temp.path(), target, timeless, false, false, true)?; false }
-                catch { OperationError { message } => message.contains("saved_beat_data_required"), error => fail error }
+            // Clearing an empty slot needs no length, so nothing is written.
+            let cleared = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, timeless, false, false, true)?)?
+            assert !cleared.changed && cleared.revision == timeless.revision
         }
         assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
+    }
+}
+
+test "the first cue of a track without beat data takes its length from the audio" {
+    provide { std.sys.ProcSys, std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-first-cue")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = created(temp.join("Database2/m.db")?)?
+        let audio = temp.join("tone.wav")?
+        let tone = std.sys.command("ffmpeg")
+        tone.args = ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "sine=duration=2:sample_rate=44100", audio.clone()].to_vec()
+        let _ = std.sys.Process.run(tone)?
+        let id = engine_library.insert_track(native(db)?, "tone.wav", "tone.wav", .Some("Tone"))?
+        transaction(db, "DELETE FROM PerformanceData WHERE trackId=$id;")?
+        let target = CueTarget { id, guard: "1" }
+        let revision = cue_revision(id, cue_read_for_write(db, id)?)?
+        let marker = djtools.HotCue { position: 1, offset: 1.25, name: "In", color: "#ff0000" }
+        let late = djtools.HotCue { position: 1, offset: 2.5, name: "Late", color: "#ff0000" }
+        assert try { edit_cue(db, temp.path(), target, CueEdit { slot: 1, revision: revision.clone(), cue: .Some(late) }, false, true, true)?; false }
+            catch { OperationError { message } => message.contains("outside the track's native extent"), error => fail error }
+        let applied = std.json.decode<CueResult>(edit_cue(db, temp.path(), target,
+            CueEdit { slot: 1, revision: revision.clone(), cue: .Some(marker) }, false, true, true)?)?
+        let row = cue_read_for_write(db, id)?
+        let header = djtools.decode_beat_data(blob(row.beat)?.unwrap_or([])[..])?
+        assert applied.changed && header.sample_rate == 44100.0 && header.sample_limit == 88200.0
+        assert row.has_row == 1 && applied.revision == cue_revision(id, row)?
+        assert decode_cues(row)?.hot_cues[0].offset == 1.25
     }
 }
 

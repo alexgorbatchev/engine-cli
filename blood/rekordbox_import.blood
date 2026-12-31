@@ -167,36 +167,10 @@ priv fn archived_tracks(source: XmlSource, archive: ImportState, natives: Vec<Na
 /// Counts the decoded sample frames of a file at its own rate.
 priv fn native_extent(path: str) -> (f64, i64)
     needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { OperationError } {
-    let cancel = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move cancel)
-    try {
-        let rate = analysis_native_rate(path, cancel)?
-        if std.f64.trunc(rate) != rate { fail source_refused("the audio stream has no usable native sample rate") }
-        let command = std.sys.command("ffmpeg")
-        command.args = ["-v", "error", "-nostdin", "-i", "file:$path", "-map", "0:a:0", "-ac", "1",
-            "-ar", "${rate.to_i64()}", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"]
-        let options = std.sys.SpawnOptions.piped()
-        options.stdin = .Null
-        options.stderr = .Null
-        options.own_group = true
-        let child = std.sys.spawn_io(command, options)?
-        defer std.sys.IoChild.abort(move child)
-        let chunk = std.bytes.Bytes.new()
-        let bytes = 0u64
-        loop {
-            chunk.clear()
-            if child.read_stdout_within(mut chunk, 60_000_000_000)? == 0 { break }
-            bytes += chunk.len()
-        }
-        let status = child.wait_within(60_000_000_000)?
-        if !(status is .Some(.Code { code: 0 })) { fail source_refused("decoding import media extent: decoding audio failed") }
-        if bytes < 4 { fail source_refused("decoding import media extent: the audio stream has no decoded samples") }
-        (rate, (bytes / 4).to_i64())
-    } catch {
+    try { decoded_extent(path)? } catch {
         AnalysisAudioError { message } => fail source_refused("decoding import media extent: $message"),
         MediaCancelled {} => fail source_refused("decoding import media extent: cancelled"),
         std.sys.IoError { kind, .. } => fail source_refused("decoding import media extent: ${kind.message()}"),
-        OperationError { message } => fail OperationError { message },
     }
 }
 

@@ -102,14 +102,11 @@ priv fn cue_other_columns() -> str {
 }
 
 priv fn cue_read_for_write(db: Database, id: i64) -> CueStorage
-    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { std.sys.Fs, Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     if !has_performance_table(db)? || query_json(db, "SELECT 1 AS ok WHERE ${cue_schema()};")? == "[]" {
         fail OperationError { message: "saved_performance_storage_unavailable: A supported native PerformanceData table is required." }
     }
     let row = cue_storage(db, id, true, true)?
-    if row.has_row != 1 || (row.beat ?? "").is_empty() {
-        fail OperationError { message: "saved_beat_data_required: Use the released CLI for tracks without stored beat data. This build cannot initialize native cue timing." }
-    }
     move row
 }
 
@@ -124,8 +121,9 @@ priv fn performance_guard(uuid: str, target: CueTarget, row: CueStorage, cues: s
     let filename = engine_library.sql_text(row.filename)
     let other = engine_library.sql_text(row.other ?? "")
     "${cue_schema()} AND (SELECT uuid FROM Information WHERE id=1) IS $library
-     AND EXISTS(SELECT 1 FROM Track t JOIN PerformanceData p ON p.trackId=t.id
+     AND EXISTS(SELECT 1 FROM Track t LEFT JOIN PerformanceData p ON p.trackId=t.id
          WHERE t.id=${target.id} AND (${target.guard}) AND (${cue_column_types()})
+         AND (p.trackId IS NOT NULL) IS ${row.has_row}
          AND t.originDatabaseUuid IS $origin AND t.originTrackId IS ${row.origin_id ?? 0}
          AND COALESCE(t.path,'') IS $path AND COALESCE(t.filename,'') IS $filename
          AND p.beatData IS ${cue_blob_sql(row.beat)?} AND p.quickCues IS $cues
@@ -156,22 +154,33 @@ priv fn performance_timestamp_trigger() -> str {
 }
 
 priv fn guarded_cue_write(db: Database, uuid: str, target: CueTarget, row: CueStorage,
-        desired: Option<str>)
+        desired: CueStorage)
     needs { Store, std.sys.Process, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let before = performance_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
-    let next_cues = cue_blob_sql(desired)?
-    let after = performance_guard(uuid, target, row, next_cues)?
+    let next_cues = cue_blob_sql(desired.cues)?
+    let next_beat = cue_blob_sql(desired.beat)?
+    let after = performance_guard(uuid, target, desired, next_cues)?
+    // A track's first cue creates its row and its placeholder beat header; a
+    // new row fires no timestamp trigger.
+    let write = if row.has_row != 1 {
+        "INSERT INTO PerformanceData(trackId,quickCues,beatData) VALUES(${target.id},$next_cues,$next_beat)"
+    } else if desired.beat != row.beat {
+        "UPDATE PerformanceData SET quickCues=$next_cues,beatData=$next_beat WHERE trackId=${target.id}"
+    } else {
+        "UPDATE PerformanceData SET quickCues=$next_cues WHERE trackId=${target.id}"
+    }
+    let stamped = if row.has_row == 1 { performance_timestamp_trigger() } else { "0" }
     require_desktop_closed(DesktopProbe.status())?
     try {
         transaction(db, "
             CREATE TEMP TABLE blood_cue_check (ok INTEGER NOT NULL CHECK(ok = 1));
             INSERT INTO blood_cue_check VALUES (($before));
             CREATE TEMP TABLE blood_cue_changes AS SELECT total_changes() AS before_write;
-            UPDATE PerformanceData SET quickCues=$next_cues WHERE trackId=${target.id};
+            $write;
             -- The standard Engine trigger also updates the selected track's lastEditTime.
             INSERT INTO blood_cue_check SELECT ($after) AND changes()=1
-                AND total_changes()-(SELECT before_write FROM blood_cue_changes)=1+${performance_timestamp_trigger()};")?
+                AND total_changes()-(SELECT before_write FROM blood_cue_changes)=1+$stamped;")?
     } catch {
         error => {
             if !cue_matches(db, before)? { fail cue_conflict() }
@@ -194,7 +203,7 @@ priv fn cue_result(result: CueResult, json: bool) -> str {
 
 priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     // A stale revision is reported before anything about what the row holds.
     let seen = cue_storage(db, target.id, has_performance_table(db)?)?
@@ -204,8 +213,7 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
     if edit.revision != revision { fail cue_conflict() }
     let beat = blob(row.beat)?.unwrap_or([])
     let current = blob(row.cues)?.unwrap_or([])
-    let timing = djtools.decode_beat_data(beat[..])?
-    if current.is_empty() && (row.loops ?? "").is_empty() {
+    if !beat.is_empty() && current.is_empty() && (row.loops ?? "").is_empty() {
         // Saved-marker decoding skips the Qt header check when there are no markers.
         let _ = djtools.q_uncompress(beat[..])?
     }
@@ -213,20 +221,40 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         djtools.Error.Invalid { message } => fail OperationError { message: "invalid_saved_performance: $message" },
         error => fail error,
     }
+    let next_beat = beat.clone()
+    let rate = 0.0
     let encoded = if edit.cue is .Some(marker) {
-        if !marker.offset.is_finite() || marker.offset < 0.0 || !timing.sample_limit.is_finite()
-            || timing.sample_limit <= 0.0 || marker.offset > timing.sample_limit / timing.sample_rate {
-            fail OperationError { message: "cue_invalid: Position must be within the track's native extent." }
+        if !marker.offset.is_finite() || marker.offset < 0.0 {
+            fail OperationError { message: "cue_invalid: cue position must be finite and nonnegative" }
         }
-        djtools.set_saved_hot_cue(beat[..], current[..], marker)?
+        let limit = if beat.is_empty() {
+            let (found, samples) = cue_extent(library, row)?
+            next_beat = djtools.encode_unset_beat_data(found, samples)?
+            rate = found
+            samples
+        } else {
+            let timing = djtools.decode_beat_data(beat[..])?
+            rate = timing.sample_rate
+            timing.sample_limit
+        }
+        if !rate.is_finite() || rate <= 0.0 || !limit.is_finite() || limit <= 0.0 || marker.offset > limit / rate {
+            fail OperationError { message: "cue_invalid: cue position is outside the track's native extent" }
+        }
+        djtools.set_saved_hot_cue(next_beat[..], current[..], marker)?
     } else {
         djtools.clear_saved_hot_cue(current[..], edit.slot)?
     }
-    let changed = if current.is_empty() { !encoded.is_empty() } else {
+    let cues_changed = if current.is_empty() { !encoded.is_empty() } else {
         djtools.q_uncompress(current[..])? != djtools.q_uncompress(encoded[..])?
     }
+    let changed = cues_changed || next_beat != beat
     let desired = row.clone()
-    if changed { desired.cues = .Some(std.text.upper(std.enc.hex_str(encoded[..]))) }
+    if cues_changed { desired.cues = .Some(std.text.upper(std.enc.hex_str(encoded[..]))) }
+    if next_beat != beat {
+        desired.beat = .Some(std.text.upper(std.enc.hex_str(next_beat[..])))
+        desired.media = ""
+    }
+    if changed { desired.has_row = 1 }
     let resulting_revision = if changed { cue_revision(target.id, desired)? } else { revision.clone() }
     let operation = if edit.cue.is_some() { "track.cue.set" } else { "track.cue.clear" }
     let uuid = database_identity(db)?
@@ -240,7 +268,7 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         result.operation = .Some(operation.clone())
         if edit.cue is .Some(marker) {
             result.cue = .Some(Cue { slot: edit.slot, name: marker.name.clone(), color: std.text.upper(marker.color),
-                position: marker.offset * timing.sample_rate / timing.sample_rate })
+                position: marker.offset * rate / rate })
         }
         return cue_result(result, json)
     }
@@ -258,7 +286,8 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         before_revision: move revision, after_revision: move resulting_revision, before_cues: row.cues.clone() }
     require_desktop_closed(DesktopProbe.status())?
     write_history_file(std.path.join(history, "$token.cue.json"), std.json.encode(receipt))?
-    guarded_cue_write(open_collection(library, true)?, uuid, target, row, desired.cues)?
+    if !row.media.is_empty() && media_mark(library, row.path)? != row.media { fail cue_conflict() }
+    guarded_cue_write(open_collection(library, true)?, uuid, target, row, desired)?
     result.undo_id = .Some(token.clone())
     cue_result(result, json)
 }

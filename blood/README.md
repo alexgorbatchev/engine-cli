@@ -91,7 +91,7 @@ just build
 | `track custom-tags batch-inspect --tracks SELECTORS` | Reads per-value counts across up to 500 track selectors. Repeat `--tracks` or separate selectors with commas. Quote CSV fields containing commas. |
 | `track custom-tags update ID\|REF\|PATH --values VALUES` | Replaces all values on one track. Use `--values=` to clear them. |
 | `track custom-tags batch-update --tracks SELECTORS --add VALUES --remove VALUES` | Adds and removes values on up to 500 tracks, after a review. Use an explicit empty list for the action you want to omit. |
-| `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. The revision equals the Go build's when beat data is stored. |
+| `track cue inspect ID\|REF\|PATH` | Reads native hot cues and loops through DJTools. The revision equals the Go build's. |
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
 | `track grid update ID\|REF\|PATH` | Edits native saved beat timing and updates the track BPM. Use `--dry-run --json` to preview the edited grid. |
@@ -289,7 +289,7 @@ Differences from the target revision:
 - At most 16 jobs run at the same time. Others wait in the queue.
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
 - `quality` in track records is always null because this build has no quality cache.
-- The cues of a track without saved beat data cannot be edited. Its saved performance has a `revision` of this build's own.
+- The first cue of a track without beat data takes the track's length from its saved header, or decodes the audio with FFmpeg, and saves it as an unprepared beat grid.
 - Staged items name collection tracks with the same bytes or the same artist and title. They are not compared by acoustic fingerprint. Length, bitrate, genre and year that a manifest leaves out are read with FFprobe when it is on PATH.
 - `/v1/libraries/{key}` without a further path answers 404 without a redirect.
 - A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.
@@ -357,7 +357,7 @@ Both color commands read the Go CLI's library-local color database. They resolve
 
 Inspect a track by positive local ID, a unique stable reference, or its exact stored path. Supply the inspected `--revision` to confirm the saved state for either edit. Slots are case-insensitive A–H. Set accepts finite nonnegative seconds through the track's stored extent, a `#RRGGBB` color and an optional name of at most 255 UTF-8 bytes. Both edits accept `--dry-run` for read-only validation and return the predicted revision. A changed apply reports an undo ID. Repeating an edit that leaves the decoded cue payload identical creates no snapshot or receipt.
 
-Cue edits require an existing readable performance row and beat blob. Use the released CLI for tracks whose timing must be initialized from the track header or source media. The transaction updates only `quickCues`. Engine's standard trigger updates the track edit timestamp. The main cue, other slots, loops, beat data and other performance columns are preserved. The Go and Blood compressors can produce different bytes for the same markers. The revision reported by either CLI describes the bytes saved in the selected collection.
+The transaction updates `quickCues`, and `beatData` only for the first cue of a track without beat data. Engine's standard trigger updates the track edit timestamp. The main cue, other slots, loops, beat data and other performance columns are preserved. The Go and Blood compressors can produce different bytes for the same markers. The revision reported by either CLI describes the bytes saved in the selected collection.
 
 ## Batch track metadata
 

@@ -1,0 +1,93 @@
+namespace engine_cli
+
+/// The sample rate and length that Engine saved in a track's own header.
+priv fn header_extent(track: [u8]) -> Option<(f64, f64)> {
+    if track.len == 0 { return .None }
+    let data = try { Option<Vec<u8>>.Some(djtools.q_uncompress(track)?) } catch { djtools.Error.Invalid { .. } => .None }
+    let .Some(bytes) = data else { return .None }
+    if bytes.len() < 16 { return .None }
+    let rate = std.f64.from_bits(big_endian(bytes[0..8]))
+    let count = big_endian(bytes[8..16])
+    if !rate.is_finite() || rate <= 0.0 || count == 0 || count > 9007199254740992 { return .None }
+    .Some((rate, count.to_f64()))
+}
+
+priv fn big_endian(bytes: [u8]) -> u64 {
+    let value = 0u64
+    for byte in bytes { value = (value << 8) | byte.to_u64() }
+    value
+}
+
+priv fn track_media_path(library: str, stored: str) -> str {
+    let flavor = std.path.host_flavor()
+    if std.path.OsPath.from_str(stored).is_absolute_in(flavor) { return stored.clone() }
+    std.path.join_in(flavor, library, stored)
+}
+
+/// What identifies a track's audio file as it is now. A cue revision covers it
+/// when the length of the track has to come from the file itself.
+priv fn media_mark(library: str, stored: str) -> str needs { std.sys.Fs } fails { OperationError } {
+    try {
+        let path = std.sys.Fs.resolve(track_media_path(library, stored))?
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if info.kind != .File { return "not-regular" }
+        "${duplicate_quote(path, duplicate_nonprintable()?)}:${info.dev}:${info.inode}:${info.len}:${info.modified.ns}"
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => "absent",
+        std.sys.IoError { kind, .. } => fail OperationError { message: "cue_media_unavailable: ${kind.message()}" },
+        _ => ?,
+    }
+}
+
+/// The first audio stream's own rate and the frames ffmpeg decodes from it.
+/// Container durations do not say how many samples there are.
+priv fn decoded_extent(path: str) -> (f64, i64)
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+    fails { AnalysisAudioError, MediaCancelled, std.sys.IoError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let rate = analysis_native_rate(path, cancel)?
+    if std.f64.trunc(rate) != rate { fail AnalysisAudioError { message: "the audio stream has no usable native sample rate" } }
+    let command = std.sys.command("ffmpeg")
+    command.args = ["-v", "error", "-nostdin", "-i", "file:$path", "-map", "0:a:0", "-ac", "1",
+        "-ar", "${rate.to_i64()}", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+    let chunk = std.bytes.Bytes.new()
+    let bytes = 0u64
+    loop {
+        chunk.clear()
+        if child.read_stdout_within(mut chunk, 60_000_000_000)? == 0 { break }
+        bytes += chunk.len()
+    }
+    let status = child.wait_within(60_000_000_000)?
+    if !(status is .Some(.Code { code: 0 })) { fail AnalysisAudioError { message: "decoding audio failed" } }
+    if bytes < 4 { fail AnalysisAudioError { message: "the audio stream has no decoded samples" } }
+    (rate, (bytes / 4).to_i64())
+}
+
+/// The rate and length of a track that has no beat data yet. The audio must be
+/// the file the revision covered, before and after it is decoded.
+priv fn cue_extent(library: str, row: CueStorage) -> (f64, f64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+    fails { OperationError, std.Malformed } {
+    if header_extent(blob(row.track)?.unwrap_or([])[..]) is .Some(saved) { return saved }
+    if media_mark(library, row.path)? != row.media { fail cue_conflict() }
+    let path = track_media_path(library, row.path)
+    if row.media == "absent" {
+        fail OperationError { message: "cue_media_unavailable: lstat ${first_missing(path) ?? path}: no such file or directory" }
+    }
+    if row.media == "not-regular" { fail OperationError { message: "cue_media_unavailable: track audio is not a regular file" } }
+    let (rate, count) = try { decoded_extent(path)? } catch {
+        AnalysisAudioError { message } => fail OperationError { message: "cue_media_unavailable: $message" },
+        MediaCancelled {} => fail OperationError { message: "cue_media_unavailable: cancelled" },
+        std.sys.IoError { kind, .. } => fail OperationError {
+            message: "cue_media_unavailable: decoding audio; install FFmpeg and retry: ${kind.message()}" },
+    }
+    if media_mark(library, row.path)? != row.media { fail cue_conflict() }
+    (rate, count.to_f64())
+}

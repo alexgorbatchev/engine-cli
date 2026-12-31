@@ -76,7 +76,7 @@ priv fn grid_bpm_sql(text: str) -> str fails { OperationError, std.Malformed } {
 }
 
 priv fn read_grid_state(db: Database, id: i64) -> GridState
-    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    needs { std.sys.Fs, Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if !has_performance_table(db)? || query_json(db, "SELECT 1 AS ok WHERE ${cue_schema()};")? == "[]" {
         fail OperationError { message: "saved_performance_storage_unavailable: A supported native PerformanceData table is required." }
     }

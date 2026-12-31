@@ -238,7 +238,7 @@ priv fn read_api_grid(db: Database, id: i64) -> str
 }
 
 priv fn read_api_performance(db: Database, id: i64) -> str
-    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    needs { std.sys.Fs, Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     try { inspect_cues(db, id, true)? } catch {
         djtools.Error.Invalid { .. } => fail read_refusal("invalid_saved_performance", "Could not read saved cues and loops."),
         error => fail error,

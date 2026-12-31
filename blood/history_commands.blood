@@ -26,6 +26,12 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     let checked = is_checked(operation)
     let request: Option<BoundOperation> = if checked { .Some(command_request(matches)?) } else { .None }
     if request is .Some(bound) { provide { QuietProgress } { check_operation(library, value(matches, command, "state-db"), bound)? } }
+    // A refused cue edit takes no snapshot.
+    if operation is "track.cue.set" | "track.cue.clear" {
+        let db = open_collection(library, false)?
+        preview_cue(db, library, cue_target(db, library, value(matches, command, "track"))?,
+            cue_edit_request(matches, command, operation == "track.cue.clear")?)?
+    }
     let refusal = ""
     let write = record_write(library, WriteOrigin { operation: operation.clone(), no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }) {
         let message = try {

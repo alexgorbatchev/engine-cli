@@ -12,6 +12,10 @@ priv struct CueStorage {
     loops: Option<str>
     track: Option<str>
     other: Option<str>
+    /// Whether the library has a performance table, and the audio file's mark
+    /// when the track's length can only come from it.
+    table: i64 = 0
+    media: str = ""
 }
 
 @derive(std.Json)
@@ -46,7 +50,7 @@ priv fn has_performance_table(db: Database) -> bool
 }
 
 priv fn cue_storage(db: Database, id: i64, has_table: bool, write_check: bool = false) -> CueStorage
-    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let columns = if has_table {
         "(p.trackId IS NOT NULL) AS has_row,
         CASE WHEN p.beatData IS NOT NULL THEN hex(p.beatData) END AS beat,
@@ -66,6 +70,13 @@ priv fn cue_storage(db: Database, id: i64, has_table: bool, write_check: bool = 
     if (row.origin ?? "").is_empty() || (row.origin_id ?? 0) <= 0 {
         fail OperationError { message: "The track has no Engine origin identity" }
     }
+    row.table = if has_table { 1 } else { 0 }
+    let saved_length = try { header_extent(blob(row.track)?.unwrap_or([])[..]).is_some() } catch { std.Malformed { .. } => false }
+    if (row.beat ?? "").is_empty() && !saved_length {
+        let flavor = std.path.host_flavor()
+        let collection = std.path.parent_in(flavor, db.path) ?? ""
+        row.media = media_mark(std.path.parent_in(flavor, collection) ?? "", row.path)?
+    }
     move row
 }
 
@@ -83,8 +94,8 @@ priv fn cue_revision(id: i64, row: CueStorage) -> str fails { std.Malformed } {
     let data = std.bytes.Bytes.new()
     data.push_u64_be(id.to_u64())
     data.push_u64_be((row.origin_id ?? 0).to_u64())
+    data.push_byte(if row.table == 1 { 1 } else { 0 })
     data.push_byte(if row.has_row == 1 { 1 } else { 0 })
-    data.push_byte(1)
     for value in [row.origin.clone().unwrap_or(""), row.path.clone(), row.filename.clone()] {
         revision_field(mut data, std.bytes.of_str(value)[..], true)
     }
@@ -93,10 +104,7 @@ priv fn cue_revision(id: i64, row: CueStorage) -> str fails { std.Malformed } {
         // The released Go SQLite driver scans a zero-length BLOB into a nil slice.
         revision_field(mut data, bytes[..], !bytes.is_empty())
     }
-    // Without beat data the Go build also covers the audio file, which this
-    // build does not read here. The mark keeps the two revisions apart.
-    let media = if (row.beat ?? "").is_empty() { "no beat data" } else { "" }
-    revision_field(mut data, std.bytes.of_str(media)[..], true)
+    revision_field(mut data, std.bytes.of_str(row.media)[..], true)
     std.enc.hex_32(std.crypto.sha256(data.view_of()))
 }
 
@@ -115,7 +123,7 @@ priv fn marker_display_name(name: str) -> str {
 }
 
 priv fn inspect_cues(db: Database, id: i64, json: bool) -> str
-    needs { Store }
+    needs { std.sys.Fs, Store }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     let row = cue_storage(db, id, has_performance_table(db)?)?
     let revision = cue_revision(id, row)?
