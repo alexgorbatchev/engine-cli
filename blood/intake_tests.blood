@@ -95,7 +95,7 @@ priv fn reviewed_token(review: str) -> str fails { std.NotFound } {
 /// A reviewed import of `selection`, applied with the token its review gave.
 priv fn reviewed_import(root: str, selection: str) -> (str, str)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
-    fails { ApiFailure, std.NotFound, std.json.Bad } {
+    fails { ApiFailure, std.NotFound } {
     let (review, _) = test_run(root, "intake.import.review", "{$selection}")?
     let token = reviewed_token(review)?
     test_run(root, "intake.import", "{$selection,\"plan_token\":\"$token\"}")?
