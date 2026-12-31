@@ -49,3 +49,15 @@ test "duplicate merge, upgrade and export results print as the pinned commands p
         == "exported: 2 of 3\ncopied: 2\nexisting: 0\nfailed: 0\nunavailable: 0\nleft out: 1\nxml: /out/rekordbox.xml\n"
     }
 }
+
+test "the released install and update-check options parse" {
+    provide { std.sys.Host } {
+        let tree = commands()
+        let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
+        for line in ["tools inspect --check-updates", "track tags inspect a.wav --auto-install", "track artwork embed 1 --artwork a.png --auto-install"] {
+            let args = Vec<str>.new()
+            for word in line.split(" ") { args.push(word.clone()) }
+            assert cli_command_kit.parse(app, args, .Agent, cli_command_kit.HelpOptions {}) is .Domain { .. }
+        }
+    }
+}

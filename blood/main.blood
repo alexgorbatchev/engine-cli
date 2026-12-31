@@ -54,6 +54,7 @@ priv fn commands() -> Commands {
     for leaf in [inspect_tool, inspect_dependencies] {
         operands(mut tree, leaf, "tool", "tool", .One)
     }
+    flag(mut tree, inspect_tools, "check-updates", "Check latest upstream releases without installing")
     for leaf in [inspect_tool, inspect_dependencies, inspect_tools] {
         flag(mut tree, leaf, "json", "Print compact structured results")
     }

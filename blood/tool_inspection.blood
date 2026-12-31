@@ -517,6 +517,7 @@ priv fn tool_command(matches: cli.Matches, domain: cli.CmdId, mode: cli_command_
     let command = cli.chosen(matches, domain)
     if matches.spec.command_name(domain) == "tools" {
         let report = inspect_tools(mode)
+        if enabled(matches, command, "check-updates") { check_tool_updates(mut report) }
         let output = if enabled(matches, command, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) }
         return cli_command_kit.success("${escape_go_json(output)}\n")
     }
