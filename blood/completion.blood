@@ -66,226 +66,208 @@ priv fn register_completion(mut spec: cli.Spec) -> cli.CmdId {
 }
 
 priv fn shell_completion(app: cli_command_kit.App, matches: cli.Matches, command: cli.CmdId,
-    routes: Map<cli.CmdId, CompletionRoute>, mode: cli_command_kit.Mode, help: cli_command_kit.HelpOptions,
-) -> cli_command_kit.Response {
+    mode: cli_command_kit.Mode, help: cli_command_kit.HelpOptions) -> cli_command_kit.Response {
     let shell = value(matches, command, "shell")
     let describe = !enabled(matches, command, "no-descriptions")
-    let script = match shell {
-        "bash" => cli.complete(app.spec, .Bash),
-        "zsh" => described_completion(app.spec, .Zsh, describe),
-        "fish" => described_completion(app.spec, .Fish, describe),
-        "powershell" => powershell_completion(routes, describe),
-        _ => {
-            let usage = cli.invalid(matches, command, "shell", shell, "bash, zsh, fish, or powershell", "")
-            return cli_command_kit.usage_response(app, usage, mode, help)
-        },
+    let .Some(script) = completion_script(shell, describe) else {
+        let usage = cli.invalid(matches, command, "shell", shell, "bash, zsh, fish, or powershell", "")
+        return cli_command_kit.usage_response(app, usage, mode, help)
     }
     cli_command_kit.success(script)
 }
 
-priv fn completion_segment(line: str, from: u64, to: u64) -> str {
-    if std.text.get_view(line, from, to) is .Some(part) { return part.to_owned() }
-    ""
+// What `__complete` answers is read from each command's help, so the two never
+// disagree about commands, flags or their descriptions.
+
+priv struct OfferedCommand { name: str, description: str }
+
+priv struct OfferedFlag {
+    name: str,
+    short: str = "",
+    description: str,
+    takes_value: bool,
+    repeats: bool,
 }
 
-priv fn unescaped_completion_byte(line: str, from: u64, to: u64, delimiter: u8) -> u64 {
-    let at = from
-    while at < to {
-        let byte = line.byte(at)
-        if byte == delimiter { return at }
-        at += if byte == 92 { 2 } else { 1 }
+/// The lines of one titled block of a help page.
+priv fn help_block(help: str, title: str) -> Vec<str> {
+    let lines = Vec<str>.new()
+    let inside = false
+    for line in help.split("\n") {
+        if inside {
+            if line.is_empty() { break }
+            lines.push(line.clone())
+        } else if line == title { inside = true }
     }
-    to
+    move lines
 }
 
-priv fn fish_without_description(line: str) -> str {
-    if !line.starts_with("complete ") { return line.clone() }
-    // Fish uses single-quoted fields with escaped apostrophes and backslashes.
-    let at = 0u64
-    while at < line.len() {
-        if line.byte(at) != 39 {
-            at += 1
+priv fn offered_commands(path: str) -> Vec<OfferedCommand> {
+    let commands = Vec<OfferedCommand>.new()
+    for line in help_block(command_help(path, false) ?? "", "Available Commands:") {
+        let entry: str = std.text.strip_prefix(line, "├─ ") ?? std.text.strip_prefix(line, "╰─ ") ?? ""
+        let name_end = entry.find(" ") catch { std.NotFound {} => continue }
+        let gap = entry.find("  ") catch { std.NotFound {} => continue }
+        let name: str = entry[0..name_end].clone()
+        let description: str = entry[gap..entry.len()].trim().clone()
+        commands.push(OfferedCommand { name, description })
+    }
+    // Every program answers `help`, which no help page lists.
+    if path.is_empty() {
+        commands.push(OfferedCommand { name: "help", description: "Help about any command" })
+        commands.sort_by(|left, right| left.name.cmp(right.name))
+    }
+    move commands
+}
+
+/// A command's flags as they are offered: the global ones first.
+priv fn offered_flags(path: str) -> Vec<OfferedFlag> {
+    let help = command_help(path, false) ?? ""
+    let flags = Vec<OfferedFlag>.new()
+    for title in ["Global Flags:", "Flags:"] {
+        for line in help_block(help, title) {
+            let entry: str = line.trim().clone()
+            let short = ""
+            if entry.len() > 4 && entry.starts_with("-") && !entry.starts_with("--") {
+                short = entry[0..2].clone()
+                entry = entry[4..entry.len()].clone()
+            }
+            if !entry.starts_with("--") { continue }
+            let gap = entry.find("  ") catch { std.NotFound {} => continue }
+            let spelled: str = entry[0..gap].clone()
+            let description: str = entry[gap..entry.len()].trim().clone()
+            if description.ends_with(")") {
+                try {
+                    let at = description.find(" (default ")?
+                    description = description[0..at].clone()
+                } catch { std.NotFound {} => () }
+            }
+            let kind = ""
+            let name: str = spelled.clone()
+            try {
+                let at = spelled.find(" ")?
+                name = spelled[0..at].clone()
+                kind = spelled[at + 1..spelled.len()].clone()
+            } catch { std.NotFound {} => () }
+            try {
+                let at = name.find("[")?
+                name = name[0..at].clone()
+            } catch { std.NotFound {} => () }
+            flags.push(OfferedFlag { name, short, description, takes_value: !kind.is_empty(),
+                repeats: kind.ends_with("s") || kind.ends_with("Array") || kind.ends_with("Slice") })
+        }
+    }
+    move flags
+}
+
+/// The flags a command still has to be given: its required ones, one of a
+/// group that needs one, and the partner of a pair that goes together.
+priv fn wanted_flags(path: str, given: Set<str>) -> Vec<str> {
+    let wanted = Vec<str>.new()
+    for name in required_flags(path) { if !given.contains("--$name") { wanted.push("--$name") } }
+    let group: Vec<str> = match path {
+        "library sync" => ["--playlist-id", "--playlist-ref", "--root"].to_vec(),
+        "track duplicate merge" => ["--keep", "--keep-ref"].to_vec(),
+        _ => Vec<str>.new(),
+    }
+    let chosen = false
+    for name in group { if given.contains(name) { chosen = true } }
+    if !chosen { for name in group { wanted.push(name.clone()) } }
+    if path == "library sync" && given.contains("--from") != given.contains("--to") {
+        wanted.push(if given.contains("--from") { "--to" } else { "--from" })
+    }
+    move wanted
+}
+
+/// Whether a flag already given rules this one out.
+priv fn ruled_out(path: str, name: str, given: Set<str>) -> bool {
+    for group in exclusive_groups(path) {
+        let member = false
+        let taken = false
+        for other in group.split(" ") {
+            let spelled = "--$other"
+            if spelled == name { member = true }
+            else if given.contains(spelled) { taken = true }
+        }
+        if member && taken { return true }
+    }
+    false
+}
+
+priv fn candidate(mut lines: str, word: str, description: str, describe: bool) {
+    lines.push(word)
+    if describe {
+        lines.push("\t")
+        lines.push(description)
+    }
+    lines.push("\n")
+}
+
+priv struct Completions { output: str, directive: str }
+
+/// The candidates for the last of the words typed after the program's name.
+priv fn completions(args: Vec<str>, describe: bool) -> Completions {
+    let lines = ""
+    let typed: str = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+    let path = ""
+    let given = Set<str>.new()
+    let operands = 0u64
+    let value_next = false
+    let helping = false
+    for at in 0..args.len().saturating_sub(1) {
+        let word = args[at].clone()
+        if value_next {
+            value_next = false
             continue
         }
-        let end = unescaped_completion_byte(line, at + 1, line.len(), 39)
-        if at >= 4 && end < line.len() && completion_segment(line, at - 4, at) == " -d " {
-            return "${completion_segment(line, 0, at - 4)}${completion_segment(line, end + 1, line.len())}"
+        if word.len() > 1 && word.starts_with("-") {
+            for flag in offered_flags(path) {
+                let attached = word.starts_with("${flag.name}=")
+                if word != flag.name && word != flag.short && !attached { continue }
+                let _ = given.insert(flag.name.clone())
+                value_next = flag.takes_value && !attached
+            }
+            continue
         }
-        at = end + 1
+        let child = false
+        for command in offered_commands(path) { if command.name == word { child = true } }
+        if path.is_empty() && !helping && word == "help" { helping = true }
+        else if child && operands == 0 { path = if path.is_empty() { word.clone() } else { "$path $word" } }
+        else { operands += 1 }
     }
-    line.clone()
-}
-
-priv fn zsh_without_descriptions(line: str, commands: bool) -> str {
-    if !std.text.trim_start(line).starts_with("'") { return line.clone() }
-    let result = ""
-    let cursor = 0u64
-    let keep = 0u64
-    while cursor < line.len() {
-        let open = std.text.find_byte_in(line, cursor, line.len(), 39)
-        if open == line.len() { break }
-        let close = std.text.find_byte_in(line, open + 1, line.len(), 39)
-        // Zsh shell quoting encodes an apostrophe by closing and reopening the field.
-        while close + 4 <= line.len() && completion_segment(line, close, close + 4) == "'\\''" {
-            close = std.text.find_byte_in(line, close + 4, line.len(), 39)
+    let file_names = Completions { output: ":0\n", directive: "Default" }
+    if value_next || (typed.starts_with("-") && typed.contains("=")) { return move file_names }
+    if typed.starts_with("-") && !helping {
+        let wanted = wanted_flags(path, given)
+        let narrowed = false
+        for name in wanted { if name.starts_with(typed) { narrowed = true } }
+        for flag in offered_flags(path) {
+            // While something still has to be given, only that is offered.
+            if narrowed && !wanted.contains(flag.name) { continue }
+            if (given.contains(flag.name) && !flag.repeats) || ruled_out(path, flag.name, given) { continue }
+            if flag.name.starts_with(typed) { candidate(mut lines, flag.name, flag.description, describe) }
+            if !flag.short.is_empty() && flag.short.starts_with(typed) { candidate(mut lines, flag.short, flag.description, describe) }
         }
-        if close == line.len() { break }
-        cursor = close + 1
-        if commands {
-            let separator = unescaped_completion_byte(line, open + 1, close, 58)
-            return "${completion_segment(line, 0, separator)}${completion_segment(line, close, line.len())}"
-        }
-        let lead = line.byte(open + 1)
-        if lead != 45 && lead != 42 && lead != 40 && lead != 33 { continue }
-        let value = unescaped_completion_byte(line, open + 1, close, 58)
-        let start = unescaped_completion_byte(line, open + 1, value, 91)
-        let end = unescaped_completion_byte(line, start, close, 93)
-        if start < value && end < close {
-            result.push(completion_segment(line, keep, start))
-            keep = end + 1
-        }
+        lines.push(":4\n")
+        return Completions { output: move lines, directive: "NoFileComp" }
     }
-    result.push(completion_segment(line, keep, line.len()))
-    result
-}
-
-priv fn described_completion(spec: cli.Spec, shell: cli.Shell, describe: bool) -> str {
-    let script = cli.complete(spec, shell)
-    if describe { return script }
-    let commands = false
-    let lines: Vec<str> = []
-    for line in std.text.split(script, "\n") {
-        if shell == .Fish {
-            lines.push(fish_without_description(line))
-        } else {
-            let trimmed = std.text.trim(line)
-            if trimmed == "commands=(" { commands = true }
-            if trimmed == ")" { commands = false }
-            lines.push(zsh_without_descriptions(line, commands))
+    let commands = if operands == 0 { offered_commands(path) } else { Vec<OfferedCommand>.new() }
+    for command in commands {
+        if command.name.starts_with(typed) { candidate(mut lines, command.name, command.description, describe) }
+    }
+    if !helping {
+        let wanted = wanted_flags(path, given)
+        for flag in offered_flags(path) {
+            if !wanted.contains(flag.name) || !flag.name.starts_with(typed) { continue }
+            candidate(mut lines, flag.name, flag.description, describe)
+            if !flag.short.is_empty() { candidate(mut lines, flag.short, flag.description, describe) }
         }
     }
-    std.text.join(lines, "\n")
-}
-
-priv fn powershell_quote(value: str) -> str { "'${std.text.replace(value, "'", "''")}'" }
-
-priv fn powershell_route(mut script: str, route: CompletionRoute) {
-    script.push("        ${powershell_quote("engine-cli${route.path}")} = @(\n")
-    for item in route.items {
-        let word = powershell_quote(item.word)
-        let description = powershell_quote(item.description)
-        let kind = match item.kind {
-            .Command => "command",
-            .Flag => "flag",
-            .Option => "option",
-            .Value => "value",
-        }
-        script.push("            [pscustomobject]@{ Word = $word; Description = $description; Kind = '$kind' }\n")
+    // A command that takes no file never offers one.
+    if helping || !commands.is_empty() || path == "skill" || path == "completion" || path.starts_with("completion ") {
+        lines.push(":4\n")
+        return Completions { output: move lines, directive: "NoFileComp" }
     }
-    script.push("        )\n")
-}
-
-priv fn powershell_completion(routes: Map<cli.CmdId, CompletionRoute>, describe: bool) -> str {
-    let script = std.text.join([
-        "using namespace System.Management.Automation",
-        "using namespace System.Management.Automation.Language",
-        "",
-        "Register-ArgumentCompleter -Native -CommandName 'engine-cli', 'engine-cli.exe' -ScriptBlock {",
-        "    param($$wordToComplete, $$commandAst, $$cursorPosition)",
-        "",
-        "    $$routes = [hashtable]::new(@{",
-        "",
-    ], "\n")
-    let root = routes.get_cloned(cli.ROOT_CMD) ?? CompletionRoute { path: "" }
-    root.items.push(CompletionItem { word: "help", description: "Print help for a command", kind: .Command })
-    root.items.push(CompletionItem { word: "skill", description: "Show how to install the agent skill", kind: .Command })
-    root.items.push(CompletionItem { word: "completion", description: completion_description(), kind: .Command })
-    root.items.push(CompletionItem { word: "--version", description: "Print version", kind: .Flag })
-    powershell_route(mut script, root)
-    let shells = CompletionRoute { path: ";completion" }
-    shells.items.push(CompletionItem {
-        word: "--no-descriptions", description: no_descriptions_help(), kind: .Flag,
-    })
-    for shell in completion_shells() {
-        shells.items.push(CompletionItem { word: shell.clone(), description: "Generate a completion script for ${shell.clone()}", kind: .Value })
-    }
-    powershell_route(mut script, shells)
-    powershell_route(mut script, CompletionRoute { path: ";skill", items: [
-        CompletionItem { word: "install", description: "Install the agent skill in a target directory", kind: .Command },
-    ] })
-    powershell_route(mut script, CompletionRoute { path: ";skill;install" })
-    let descendants: Vec<CompletionRoute> = []
-    for (id, route) in routes.entries() {
-        if id != cli.ROOT_CMD {
-            descendants.push(route.clone())
-        }
-    }
-    descendants.sort_by(|a, b| a.path.cmp(b.path))
-    for route in descendants {
-        powershell_route(mut script, route)
-    }
-    script.push(std.text.join([
-        "    }, [StringComparer]::Ordinal)",
-        "    $$root = 'engine-cli'",
-        "    $$route = $$root",
-        "    $$helpOnly = $$false",
-        "    $$needsValue = $$false",
-        "    $$usedValue = $$false",
-        "    $$elements = $$commandAst.CommandElements",
-        "    for ($$i = 1; $$i -lt $$elements.Count; $$i++) {",
-        "        $$element = $$elements[$$i]",
-        "        if ($$element.Extent.EndOffset -ge $$cursorPosition) { break }",
-        "        $$word = if ($$element -is [StringConstantExpressionAst]) { $$element.Value } else { $$element.Extent.Text }",
-        "        if ($$needsValue) { $$needsValue = $$false; continue }",
-        "        if ($$word -ceq '--') { return }",
-        "        if ($$word.StartsWith('-')) {",
-        "            $$name, $$inline = $$word -csplit '=', 2",
-        "            foreach ($$item in ($$routes[$$route] + $$routes[$$root])) {",
-        "                if ($$name -ceq $$item.Word -and $$item.Kind -ceq 'option') {",
-        "                    $$needsValue = $$null -eq $$inline",
-        "                    break",
-        "                }",
-        "            }",
-        "            continue",
-        "        }",
-        "        if ($$route -ceq $$root -and $$word -ceq 'help') {",
-        "            $$helpOnly = $$true",
-        "        } elseif ($$routes.ContainsKey(\"$$route;$$word\")) {",
-        "            $$route += \";$$word\"",
-        "        } elseif ($$route -ceq 'engine-cli;completion') {",
-        "            $$usedValue = $$true",
-        "        }",
-        "    }",
-        "    if ($$needsValue) { return }",
-        "",
-        "    $$options = $$wordToComplete.StartsWith('-')",
-        "    $$items = if ($$options) {",
-        "        if (-not $$helpOnly) {",
-        "            if ($$route -cne $$root) { $$routes[$$root] }",
-        "            $$routes[$$route]",
-        "            [pscustomobject]@{ Word = '-h'; Description = 'Print help'; Kind = 'flag' }",
-        "            [pscustomobject]@{ Word = '--help'; Description = 'Print help'; Kind = 'flag' }",
-        "        }",
-        "    } else { $$routes[$$route] }",
-        "    $$results = foreach ($$item in $$items) {",
-        "        $$name = $$item.Word",
-        "        $$kind = $$item.Kind",
-        "        if (-not $$name.StartsWith($$wordToComplete, [StringComparison]::OrdinalIgnoreCase)) { continue }",
-        "        if ($$options) {",
-        "            if ($$kind -cne 'flag' -and $$kind -cne 'option') { continue }",
-        "            if ($$name -ceq '--version' -and $$route -cne $$root) { continue }",
-        "            $$type = [CompletionResultType]::ParameterName",
-        "        } else {",
-        "            if ($$kind -cne 'command' -and ($$kind -cne 'value' -or $$usedValue -or $$helpOnly)) { continue }",
-        "            if ($$helpOnly -and $$name -ceq 'help') { continue }",
-        "            $$type = [CompletionResultType]::ParameterValue",
-        "        }",
-        if describe { "        [CompletionResult]::new($$name, $$name, $$type, $$item.Description)" }
-        else { "        [CompletionResult]::new($$name, $$name, $$type, ' ')" },
-        "    }",
-        "    $$results | Sort-Object -Property ListItemText -Unique",
-        "}",
-        "",
-    ], "\n"))
-    script
+    lines.push(":0\n")
+    Completions { output: move lines, directive: "Default" }
 }

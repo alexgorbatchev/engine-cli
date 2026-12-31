@@ -691,7 +691,7 @@ priv fn domain_response(app: cli_command_kit.App, matches: cli.Matches, routes: 
     let domain = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, domain)
     if domain == completion {
-        shell_completion(app, matches, domain, routes, mode, help)
+        shell_completion(app, matches, domain, mode, help)
     } else if matches.spec.command_name(domain) == "ai" {
         provider_command(matches, command, mode)?
     } else if matches.spec.command_name(domain) == "api" {
@@ -749,12 +749,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             skill: .Some(cli_command_kit.SkillSource { repository: "alexgorbatchev/engine-cli", branch: "main" }),
         })?
         let completion = register_completion(mut app.spec)
-        let routed = match command_line_check(tree.routes, tree.operands, std.os.args()) {
-            .Refuse { message } => cli_command_kit.Action.Print { response: refused_line(message, std.os.args(), mode) },
-            .Help { path } => cli_command_kit.Action.Print {
-                response: cli_command_kit.success(command_help(path, mode == .Agent) ?? ""),
-            },
-            .Proceed => cli_command_kit.parse_env(app, mode, help),
+        let words = std.os.args()
+        // The completion scripts ask for candidates this way; the words are not
+        // a command line to check.
+        let routed = if !words.is_empty() && words[0] is "__complete" | "__completeNoDesc" {
+            let answer = completions(words[1..].to_vec(), words[0] == "__complete")
+            std.sys.Stdio.eprintln("Completion ended with directive: ShellCompDirective${answer.directive}")
+            cli_command_kit.Action.Print { response: cli_command_kit.success(answer.output) }
+        } else {
+            match command_line_check(tree.routes, tree.operands, words) {
+                .Refuse { message } => cli_command_kit.Action.Print { response: refused_line(message, std.os.args(), mode) },
+                .Help { path } => cli_command_kit.Action.Print {
+                    response: cli_command_kit.success(command_help(path, mode == .Agent) ?? ""),
+                },
+                .Proceed => cli_command_kit.parse_env(app, mode, help),
+            }
         }
         match move routed {
             .Print { response } => usage_exit(move response),

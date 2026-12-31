@@ -50,7 +50,7 @@ priv fn required_flags(path: str) -> Vec<str> {
         "track cue set" => ["color", "position", "revision", "slot"].to_vec(),
         "track cue clear" => ["revision", "slot"].to_vec(),
         "intake import" => ["plan-token"].to_vec(),
-        "intake watch add" | "intake watch enable" | "intake watch disable" | "intake watch remove" => ["revision"].to_vec(),
+        "intake watch activate" | "intake watch add" | "intake watch enable" | "intake watch disable" | "intake watch remove" => ["revision"].to_vec(),
         "tools dependencies install" | "tools dependencies update" => ["dependencies"].to_vec(),
         _ => Vec<str>.new(),
     }

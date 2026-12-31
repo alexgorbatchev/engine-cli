@@ -1,66 +1,32 @@
 namespace engine_cli
 
-test "completion parses PowerShell and offers only registered routes and options" {
-    let tree = commands()
-    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
-    let command = register_completion(mut app.spec)
-    let help = cli_command_kit.HelpOptions {}
-    let action = cli_command_kit.parse(app, ["completion", "powershell"].to_vec(), .Agent, help)
-    let .Domain { matches } = action else { assert false; return }
-    assert cli.chosen(matches, cli.ROOT_CMD) == command
-    let response = shell_completion(app, matches, command, tree.routes, .Agent, help)
-    assert response.code == 0
-    let script = response.text
-    assert script.contains("Register-ArgumentCompleter -Native")
-    assert script.contains("'engine-cli;track;cue;set' = @(")
-    assert script.contains("Word = '--position'; Description = 'Exact source position in seconds, independent of playback speed'; Kind = 'option'")
-    assert script.contains("Word = '--no-backup'; Description = 'Skip the automatic snapshot before an edit'; Kind = 'flag'")
-    assert script.contains("Word = '--lib-dir'; Description = 'Engine Library directory'; Kind = 'option'")
-    assert script.contains("Word = 'powershell';")
-    assert powershell_quote("Editor's cue") == "'Editor''s cue'"
-    let invalid = cli_command_kit.parse(app, ["completion", "invalid-shell"].to_vec(), .Agent, help)
-    let .Domain { matches } = invalid else { assert false; return }
-    let response = shell_completion(app, matches, command, tree.routes, .Agent, help)
-    assert response.code == 2 && response.text.contains("powershell")
+test "completion scripts ask the program for candidates, with or without descriptions" {
+    for (shell, mark) in [("bash", "__start_engine-cli"), ("zsh", "#compdef engine-cli"), ("fish", "# fish completion for engine-cli"),
+        ("powershell", "Register-ArgumentCompleter")] {
+        let described = completion_script(shell, true) ?? ""
+        let bare = completion_script(shell, false) ?? ""
+        assert described.contains(mark) && described.contains(" __complete ")
+        assert bare.contains(" __completeNoDesc ") && !bare.contains(" __complete ")
+    }
+    assert completion_script("tcsh", true).is_none()
 }
 
-test "completion can suppress descriptions without removing candidates or values" {
-    let tree = commands()
-    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
-    let command = register_completion(mut app.spec)
-    let help = cli_command_kit.HelpOptions {}
-    for shell in completion_shells() {
-        let plain = cli_command_kit.parse(app, ["completion", shell.clone()].to_vec(), .Agent, help)
-        let quiet = cli_command_kit.parse(app, ["completion", shell.clone(), "--no-descriptions"].to_vec(), .Agent, help)
-        let .Domain { matches: plain_matches } = plain else { assert false; return }
-        let .Domain { matches: quiet_matches } = quiet else { assert false; return }
-        let plain = shell_completion(app, plain_matches, command, tree.routes, .Agent, help)
-        let quiet = shell_completion(app, quiet_matches, command, tree.routes, .Agent, help)
-        assert plain.code == 0 && quiet.code == 0
-        match shell {
-            "bash" => assert quiet.text == plain.text,
-            "zsh" => {
-                assert plain.text.contains("'track:Inspect and edit collection tracks'")
-                assert quiet.text.contains("'track'") && !quiet.text.contains("Inspect and edit collection tracks")
-                assert quiet.text.contains("'*--lib-dir=:VALUE:_files'") && !quiet.text.contains("[Print help]")
-            },
-            "fish" => {
-                assert plain.text.contains("-d 'Inspect and edit collection tracks'")
-                assert quiet.text.contains("-a 'track' -f") && !quiet.text.contains(" -d '")
-                assert quiet.text.contains("-l 'lib-dir' -r -F")
-            },
-            "powershell" => {
-                assert plain.text.contains("$$type, $$item.Description)")
-                assert quiet.text.contains("$$type, ' ')") && quiet.text.contains("Word = '--no-descriptions';")
-            },
-            _ => { assert false },
-        }
-    }
-    assert fish_without_description("complete -a 'keep -d \\'text' -d 'DJ\\'s set' -F") ==
-        "complete -a 'keep -d \\'text' -F"
-    assert zsh_without_descriptions("    'cue:DJ'\\''s set'", true) == "    'cue'"
-    assert zsh_without_descriptions("    '-l+[DJ'\\''s \\] set]:VALUE:_files' '--help[Help]'", false) ==
-        "    '-l+:VALUE:_files' '--help'"
+priv fn offered(line: str) -> str {
+    let words = Vec<str>.new()
+    for word in line.split(" ") { words.push(word.clone()) }
+    completions(words, false).output
+}
+
+test "completion offers the commands, flags and required flags of the words typed so far" {
+    assert offered("") == "ai\napi\ncompletion\nhelp\nintake\nlibrary\nmigrate\nmix\nplaylist\nsession\nskill\nstaging\nsystem\ntag\ntool\ntools\ntrack\n:4\n"
+    assert offered("help library pr") == "preferences\nprune\n:4\n"
+    assert offered("library prune --") == "--lib-dir\n--no-backup\n--progress-json\n--help\n:4\n"
+    assert offered("-l /x library prune --no-backup -") == "--progress-json\n--help\n-h\n:4\n"
+    assert offered("playlist move ") == "--to\n:0\n"
+    assert offered("track add --to-playlist ") == ":0\n"
+    assert offered("completion bash ") == ":4\n"
+    assert offered("library nope ") == ":0\n"
+    assert completions(["li"].to_vec(), true).output == "library\tManage, audit, synchronize, and back up Engine DJ databases\n:4\n"
 }
 
 test "discovery checks header bytes without opening the collection and remembers the result" {
