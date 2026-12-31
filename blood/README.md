@@ -296,6 +296,7 @@ Differences from the target revision:
 - The first cue of a track without beat data takes the track's length from its saved header, or decodes the audio with FFmpeg, and saves it as an unprepared beat grid.
 - Staged items name collection tracks with the same bytes or the same artist and title, or that sound alike by acoustic fingerprint. Length, bitrate, genre and year that a manifest leaves out are read with FFprobe when it is on PATH.
 - `/v1/libraries/{key}` without a further path answers 404 without a redirect.
+- A broken percent escape anywhere in an address answers a plain `400 Bad Request` without the API's headers or error body. The HTTP library refuses it while it reads the request line.
 - A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.
 
 ## SQLite access
