@@ -73,6 +73,7 @@ priv const API_CATALOG: str = r#"[{"name":"ai.harness.inspect","mutates":false,"
 {"name":"smartlist.rm","mutates":true,"effect":"collection","parameters":{"uuid":"string"},"required":["uuid"],"history_parameters":["group_id","history_source"]},
 {"name":"smartlist.tracks","mutates":false,"effect":"read","parameters":{"time_zone":"string","uuid":"string"},"required":["uuid"]},
 {"name":"smartlist.update","mutates":true,"effect":"collection","parameters":{"match":"string","revision":"string","rules":"[]smartlist.Rule","time_zone":"string","title":"string","uuid":"string"},"required":["uuid","title","revision","match","rules"],"history_parameters":["group_id","history_source"]},
+{"name":"staging.duplicates","mutates":false,"effect":"read","parameters":{"id":"string"},"required":["id"]},
 {"name":"staging.import","mutates":true,"effect":"collection","parameters":{"analyze":"bool","bpm_range":"string","ids":"[]string","to_playlist":"string"},"required":["ids"],"history_parameters":["group_id","history_source"]},
 {"name":"staging.inspect","mutates":false,"effect":"read","parameters":{"id":"string"},"required":["id"]},
 {"name":"staging.list","mutates":false,"effect":"read","parameters":{},"required":null},

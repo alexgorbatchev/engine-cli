@@ -388,6 +388,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let _ = settle_intake(place)
             return move undone
         },
+        "staging.duplicates" => return staged_copies(library, text_parameter(bound, "id"))?,
         "staging.list" => return escape_go_json(read_staging(library)?),
         "staging.inspect" => return escape_go_json(read_staged_item_json(library, text_parameter(bound, "id"))?),
         "staging.rm" => {

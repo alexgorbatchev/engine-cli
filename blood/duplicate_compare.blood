@@ -211,3 +211,36 @@ priv fn audio_hash(path: str) -> str needs { std.sys.Fs, Progress } {
     let hash = try file_sha256(path)
     hash.ok().unwrap_or("")
 }
+
+/// `staging.duplicates`: the collection tracks that share a staged item's artist
+/// and title, which is evidence to look at rather than proof of a copy.
+priv fn staged_copies(library: str, id: str) -> str
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let .Some(root) = storage(library, "staging", false)? else {
+        fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging/$id"))
+    }
+    let item = inspect_staged_item(root, id)?
+    let artist = duplicate_normalized(item.artist)
+    let title = duplicate_normalized(item.title)
+    let found = Vec<DuplicateTrack>.new()
+    if !artist.is_empty() && !title.is_empty() {
+        let db = open_collection(library, false)?
+        for track in compared_tracks(db, library)? {
+            if duplicate_normalized(track.artist) == artist && duplicate_normalized(track.title) == title {
+                // A lookup reports the stored track, without what a comparison adds.
+                let stored = track.clone()
+                stored.color = ""
+                stored.folder = ""
+                stored.play_count = .None
+                stored.last_played = .None
+                found.push(move stored)
+            }
+        }
+        let ids = Vec<i64>.new()
+        for track in found { ids.push(track.id) }
+        let memberships = duplicate_memberships(db, ids)?
+        for track in mut found { track.playlists = memberships.get_cloned(track.id) ?? Vec<str>.new() }
+    }
+    escape_go_json(std.json.encode(found))
+}
