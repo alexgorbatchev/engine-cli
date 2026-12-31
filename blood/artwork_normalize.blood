@@ -67,15 +67,13 @@ priv fn plan_normalize(db: Database, library: str, exclude: Vec<str>) -> Normali
         plan.items.push(move cover)
     }
     let folder = std.path.join(library, "Artwork")
-    if stat_if_present(folder)? is .Some(found) && found.kind == .Dir {
-        for entry in std.sys.Fs.list(folder)? {
-            let lowered = std.text.ascii_lower_str(entry.name)
-            if !(lowered.ends_with(".jpg") || lowered.ends_with(".jpeg") || lowered.ends_with(".png")) { continue }
-            let data = try { std.sys.Fs.read(std.path.join(folder, entry.name))? } catch { std.sys.IoError { .. } => continue }
-            let .Size { width, height } = picture_header(data[..]) else { continue }
-            if width == 0 || height == 0 || width == height { continue }
-            plan.items.push(OblongCover { id: "cache:${entry.name}", label: entry.name.clone(), width, height, data: move data })
-        }
+    for entry in artwork_files(library)? {
+        let lowered = std.text.ascii_lower_str(entry.name)
+        if !(lowered.ends_with(".jpg") || lowered.ends_with(".jpeg") || lowered.ends_with(".png")) { continue }
+        let data = try { std.sys.Fs.read(std.path.join(folder, entry.name))? } catch { std.sys.IoError { .. } => continue }
+        let .Size { width, height } = picture_header(data[..]) else { continue }
+        if width == 0 || height == 0 || width == height { continue }
+        plan.items.push(OblongCover { id: "cache:${entry.name}", label: entry.name.clone(), width, height, data: move data })
     }
     plan.items.sort_by(|left, right| left.id.cmp(right.id))
     let keys = Vec<str>.new()

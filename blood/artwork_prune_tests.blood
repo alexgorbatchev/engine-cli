@@ -1,0 +1,45 @@
+namespace engine_cli
+
+test "unused covers are reviewed with a picture, removed except the excluded, and undo restores them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-prune")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = album_library(root)?
+        std.sys.Fs.make_dir_all(std.path.join(root, "Artwork"))?
+        let orphan = std.path.join(root, "Artwork/orphan.jpg")
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=blue:size=200x120", "-frames:v", "1", orphan.clone()].to_vec(), "making a cover", 1024)?
+        let picture = std.sys.Fs.read(orphan)?
+        let kept = std.path.join(root, "Artwork/kept.jpg")
+        std.sys.Fs.write(kept, picture)?
+        transaction(db, "INSERT INTO AlbumArt(id,hash,albumArt) VALUES(7,'unused',${engine_library.sql_blob(picture[..])});
+            UPDATE Track SET albumArtSourceHash='KEPT' WHERE id=1;")?
+        let rows = "SELECT id,hash,hex(albumArt) AS image FROM AlbumArt ORDER BY id;"
+        let stored = query_json(db, rows)?
+
+        let (review, none) = test_run(root, "library.prune", "{\"dry_run\":true,\"exclude\":[\"file:orphan.jpg\"]}")?
+        assert review.contains("\"total_count\":2,\"included_count\":1,\"excluded_count\":1") && none.is_empty()
+        assert review.contains("\"preview\":\"data:image/jpeg;base64,")
+        assert !review.contains("kept.jpg")
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+        assert test_run(root, "library.prune", "{\"plan_token\":\"$token\"}")?.0 == "prune_plan_stale"
+        let (made, entry) = test_run(root, "library.prune", "{\"exclude\":[\"file:orphan.jpg\"],\"plan_token\":\"$token\"}")?
+        assert made.starts_with("{\"deletedDbRows\":1,\"deletedDiskFiles\":0,\"deletedBytes\":")
+        assert std.sys.Fs.read(orphan)? == picture
+
+        let (swept, second) = test_run(root, "library.prune", "{}")?
+        assert swept == "{\"deletedDbRows\":0,\"deletedDiskFiles\":1}"
+        assert stat_if_present(orphan)?.is_none() && std.sys.Fs.read(kept)? == picture
+
+        let _ = test_run(root, "library.undo", "{\"id\":\"$second\"}")?
+        assert std.sys.Fs.read(orphan)? == picture
+        let _ = audio_tool("sqlite3", [db.path.clone(), "UPDATE Track SET albumArtId=999 WHERE id=2;"].to_vec(), "breaking a link", 1024)?
+        let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(root, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
+        let ended = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(root, config, test_bound("library.undo", "{\"id\":\"$entry\"}")?) }
+        let .Some(refused) = ended.failure else { assert false; return }
+        assert refused.message == "undo would break a reference in Track"
+        transaction(db, "UPDATE Track SET albumArtId=NULL WHERE id=2;")?
+        let _ = test_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+        assert query_json(db, rows)? == stored
+    }
+}

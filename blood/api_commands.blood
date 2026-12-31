@@ -284,6 +284,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
     match bound.name {
         "system.check" => return system_check(true),
+        "library.prune" => return run_prune(library, bound)?,
         "library.smartlist-repair.preview" => return preview_smart_repair(library)?,
         "library.smartlist-repair.apply" => return apply_smart_repair(library, token)?,
         "library.smartlist-repair.recover" => return recover_smart_repair(library)?,

@@ -1,0 +1,216 @@
+namespace engine_cli
+
+// Removing the covers nothing shows: stored rows no track points at, and files
+// in the artwork folder that match no cover in use.
+
+priv const PRUNE: str = "library.prune"
+
+/// One unused row, or one unused file.
+priv struct UnusedCover {
+    id: str
+    /// Zero for a file in the artwork folder.
+    art: i64 = 0
+    name: str = ""
+    label: str
+    hash: str = ""
+    size: u64 = 0
+    data: Vec<u8> = []
+    excluded: bool = false
+}
+
+@derive(std.Json)
+priv struct ShownCover { art: i64, source: str }
+
+@derive(std.Json)
+priv struct AlbumRow { id: i64, hash: str, size: u64, image: str }
+
+/// The files of the artwork folder, or none when it is not a folder. A link to
+/// a folder is followed.
+priv fn artwork_files(library: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = try { std.sys.Fs.resolve(std.path.join(library, "Artwork"))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        error => fail error,
+    }
+    if stat_if_present(folder)? is .Some(found) && found.kind == .Dir {
+        return std.sys.Fs.list(folder)?
+    }
+    []
+}
+
+/// The spellings under which a cover's file can be named.
+priv fn remember_hash(mut names: Set<str>, hash: str) {
+    if hash.is_empty() { return }
+    let lowered = std.text.ascii_lower_str(hash)
+    let _ = names.insert(lowered.clone())
+    let bytes = try { std.enc.hex_decode_vec(lowered)? } catch { std.Malformed { .. } => return }
+    let _ = names.insert(std.text.ascii_lower_str(std.enc.base64_str(bytes[..], .UrlNoPad)))
+}
+
+priv struct UnusedCovers {
+    rows: Vec<UnusedCover> = []
+    files: Vec<UnusedCover> = []
+}
+
+priv fn find_unused(db: Database, library: str) -> UnusedCovers
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let shown = Set<i64>.new()
+    let names = Set<str>.new()
+    for link in std.json.decode<Vec<ShownCover>>(query_json(db, "SELECT COALESCE(CAST(albumArtId AS INTEGER),0) AS art,
+        COALESCE(CAST(albumArtSourceHash AS TEXT),'') AS source FROM Track;")?)? {
+        if link.art > 0 { let _ = shown.insert(link.art) }
+        remember_hash(mut names, link.source)
+    }
+    let found = UnusedCovers {}
+    for row in std.json.decode<Vec<AlbumRow>>(query_json(db, "SELECT id,COALESCE(CAST(hash AS TEXT),'') AS hash,
+        COALESCE(length(CAST(albumArt AS BLOB)),0) AS size,hex(albumArt) AS image FROM AlbumArt ORDER BY id;")?)? {
+        if shown.contains(row.id) {
+            remember_hash(mut names, row.hash)
+            continue
+        }
+        let label = if row.hash.is_empty() { "Unused database cover" }
+            else { "Unused cover (${row.hash[0..row.hash.floor_char_boundary(std.num.min(8u64, row.hash.len()))]})" }
+        found.rows.push(UnusedCover { id: "art:${row.id}", art: row.id, label, hash: row.hash.clone(), size: row.size,
+            data: std.enc.hex_decode_vec(row.image)? })
+    }
+    for entry in artwork_files(library)? {
+        if entry.kind == .Dir { continue }
+        let end = entry.name.len()
+        for index in 0..entry.name.len() { if entry.name.byte(index) == '.' { end = index } }
+        let stem: str = entry.name[0..end].clone()
+        if names.contains(std.text.ascii_lower_str(stem)) { continue }
+        let path = std.path.join(std.path.join(library, "Artwork"), entry.name)
+        let size = if stat_if_present(path)? is .Some(stat) { stat.len } else { 0u64 }
+        found.files.push(UnusedCover { id: "file:${entry.name}", name: entry.name.clone(), label: entry.name.clone(), size })
+    }
+    move found
+}
+
+priv struct PrunePlan {
+    items: Vec<UnusedCover> = []
+    token: str = ""
+}
+
+priv fn plan_prune(db: Database, library: str, exclude: Vec<str>) -> PrunePlan
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let skipped = Set<str>.new()
+    for id in exclude { let _ = skipped.insert(id.trim().clone()) }
+    let found = find_unused(db, library)?
+    let plan = PrunePlan {}
+    for item in found.rows { plan.items.push(item.clone()) }
+    for item in found.files { plan.items.push(item.clone()) }
+    plan.items.sort_by(|left, right| left.id.cmp(right.id))
+    let keys = Vec<str>.new()
+    for index in 0..plan.items.len() {
+        plan.items[index].excluded = skipped.contains(plan.items[index].id)
+        let item = plan.items[index].clone()
+        keys.push("{\"id\":${api_string(item.id)},\"hash\":${api_string(item.hash)},\"size\":${item.size},\"excluded\":${item.excluded}}")
+    }
+    plan.token = sha256_hex("[${std.text.join(keys, ",")}]")
+    move plan
+}
+
+priv fn prune_plan_json(library: str, plan: PrunePlan) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let work = private_workspace("previews")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let input = std.path.join(work, "cover")
+    let items = Vec<str>.new()
+    let (included, rows, files) = (0u64, 0i64, 0i64)
+    let (total_bytes, included_bytes) = (0u64, 0u64)
+    for item in plan.items {
+        let data = if item.art > 0 { item.data.clone() }
+            else { try { std.sys.Fs.read(std.path.join(std.path.join(library, "Artwork"), item.name))? } catch { std.sys.IoError { .. } => [] } }
+        let preview = if picture_header(data[..]) is .Size { width, height } && width > 0 && height > 0 {
+            std.sys.Fs.write(input, data)?
+            cover_preview(input, preview_filter(width, height))
+        } else { "" }
+        let members = ["\"id\":${api_string(item.id)},\"kind\":\"${if item.art > 0 { "db_row" } else { "cache_file" }}\""].to_vec()
+        if item.art > 0 { members.push("\"art_id\":${item.art}") }
+        if !item.name.is_empty() { members.push("\"filename\":${api_string(item.name)}") }
+        members.push("\"label\":${api_string(item.label)}")
+        if !item.hash.is_empty() { members.push("\"hash\":${api_string(item.hash)}") }
+        members.push("\"size_bytes\":${item.size}")
+        if !preview.is_empty() { members.push("\"preview\":\"$preview\"") }
+        members.push("\"excluded\":${item.excluded}")
+        items.push("{${std.text.join(members, ",")}}")
+        total_bytes += item.size
+        if !item.excluded {
+            included += 1
+            included_bytes += item.size
+            if item.art > 0 { rows += 1 } else { files += 1 }
+        }
+    }
+    let count = plan.items.len()
+    let undo = undo_effects([("restores_removed", rows, "image"), ("restores_deleted_files", files, "file")])
+    "{\"total_count\":$count,\"included_count\":$included,\"excluded_count\":${count - included},\"total_bytes\":$total_bytes,\"included_bytes\":$included_bytes,\"items\":[${std.text.join(items, ",")}],\"plan_token\":\"${plan.token}\",\"undo_coverage\":$undo}"
+}
+
+/// Deletes files of the artwork folder, each saved in the open history entry
+/// first, and returns how many went.
+priv fn remove_covers(library: str, names: Vec<str>, phase: str, from: f64) -> u64
+    needs { Progress, std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    if names.is_empty() { return 0 }
+    let signals = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(library)?
+    let total = names.len()
+    let removed = 0u64
+    for index in 0..total {
+        stop_when_cancelled()?
+        progress_item(phase, index + 1, total, "", from)
+        let name = "Artwork/${names[index]}"
+        let _ = preserve_file(mut open, name, signals)?
+        // A file that went since the review is not one this call removed.
+        let path = std.path.join(open.library, name)
+        if stat_if_present(path)?.is_none() { continue }
+        std.sys.Fs.remove(path)?
+        removed += 1
+    }
+    removed
+}
+
+priv fn delete_rows(library: str, ids: Vec<i64>)
+    needs { Store, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error } {
+    if ids.is_empty() { return }
+    let stale = OperationError { message: "prune_plan_stale: unused artwork changed since prune was reviewed" }
+    checked_transaction(library, "1",
+        "DELETE FROM AlbumArt WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));", stale)?
+}
+
+priv fn apply_prune(db: Database, library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let token = text_parameter(bound, "plan_token")
+    let exclude = text_parameters(bound, "exclude")
+    let reviewed = !token.is_empty() || !exclude.is_empty()
+    if !reviewed { progress_stage("artwork.prune", 10.0) }
+    let plan = plan_prune(db, library, exclude)?
+    if !token.is_empty() && token != plan.token { fail OperationError { message: "prune_plan_stale: unused artwork changed since prune was reviewed" } }
+    require_desktop_closed(DesktopProbe.status())?
+    let ids = Vec<i64>.new()
+    let names = Vec<str>.new()
+    let bytes = 0u64
+    for item in plan.items {
+        if item.excluded { continue }
+        bytes += item.size
+        if item.art > 0 { ids.push(item.art) } else { names.push(item.name.clone()) }
+    }
+    let rows = ids.len()
+    delete_rows(library, ids)?
+    let files = if reviewed { remove_covers(library, names, "artwork.prune.apply", 10.0)? } else {
+        progress_stage("artwork.prune.cache", 75.0)
+        remove_covers(library, names, "artwork.prune.cache.items", 75.0)?
+    }
+    if !reviewed { return "{\"deletedDbRows\":$rows,\"deletedDiskFiles\":$files}" }
+    let unchanged = if rows == 0 && files == 0 { ",\"unchanged\":true" } else { "" }
+    "{\"deletedDbRows\":$rows,\"deletedDiskFiles\":$files,\"deletedBytes\":$bytes$unchanged}"
+}
+
+priv fn run_prune(library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    if !bound.preview { return apply_prune(db, library, bound)? }
+    prune_plan_json(library, plan_prune(db, library, text_parameters(bound, "exclude"))?)?
+}

@@ -204,15 +204,40 @@ priv fn restoration_sql(tables: Map<str, StoredTable>, plan: Vec<RowRestoration>
      ${std.text.join(write, "\n")}"
 }
 
-/// Stops the transaction when a row refers to one that is gone.
-priv const REFERENCE_CHECK: str = "CREATE TEMP TABLE undo_reference_check(ok INTEGER NOT NULL CONSTRAINT undo_would_break_reference CHECK(ok=1));
-    INSERT INTO undo_reference_check SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check);"
+priv const BROKEN_REFERENCE: str = "undo_would_break_reference:"
+
+@derive(std.Json)
+priv struct ReferringTable { name: str }
+
+/// Stops the transaction when a row refers to one that is gone. Each table
+/// that refers to another has its own check, so the refusal names it.
+priv fn reference_check(sqlite: str, database: str) -> str
+    needs { std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let found = database_undo_sql(sqlite, database, "SELECT name FROM sqlite_schema WHERE type='table' AND sql LIKE '%REFERENCES%' ORDER BY name;", false)?
+    let checks = Vec<str>.new()
+    for table in std.json.decode<Vec<ReferringTable>>(if found.trim().is_empty() { "[]" } else { found.trim().clone() })? {
+        let scratch = "undo_reference_check_${checks.len()}"
+        checks.push("CREATE TEMP TABLE $scratch(ok INTEGER NOT NULL CONSTRAINT ${fingerprint_identifier("$BROKEN_REFERENCE${table.name}")} CHECK(ok=1));
+            INSERT INTO temp.$scratch SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check(${engine_library.sql_text(table.name)}));")
+    }
+    std.text.join(checks, "\n")
+}
+
+/// The table a failed reference check names.
+priv fn broken_table(message: str) -> Option<str> {
+    let at = message.find(BROKEN_REFERENCE) catch { std.NotFound {} => return .None }
+    let start = at + BROKEN_REFERENCE.len()
+    let end = start
+    while end < message.len() && !(message.byte(end) is ' ' | '\n' | '\r') { end += 1 }
+    let name: str = message[start..end].clone()
+    .Some(move name)
+}
 
 /// Runs one undo transaction and names what stopped it.
 priv fn run_restoration(sqlite: str, database: str, script: str) needs { std.sys.Process } fails { OperationError, std.sys.IoError } {
     try { let _ = database_undo_sql(sqlite, database, script, true)? } catch {
         OperationError { message } => {
-            if message.contains("undo_would_break_reference") { fail OperationError { message: "undo would break a reference to a row it removes" } }
+            if broken_table(message) is .Some(table) { fail OperationError { message: "undo would break a reference in $table" } }
             if message.contains("library_changed") { fail OperationError { message: "undo_plan_stale: the library changed while this undo was prepared; review it again" } }
             if message.contains("constraint failed") { fail undo_conflict(": a later change holds a value this undo restores ($message); inspect history before using --force") }
             fail OperationError { message: message.clone() }
@@ -226,11 +251,12 @@ priv fn run_restoration(sqlite: str, database: str, script: str) needs { std.sys
 priv fn restore_rows(sqlite: str, image: str, original: str, tables: Map<str, StoredTable>, plan: Vec<RowRestoration>)
     needs { std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
     if plan.is_empty() { return }
+    let references = reference_check(sqlite, image)?
     run_restoration(sqlite, image, "${database_undo_attach(original, "original")}
         PRAGMA foreign_keys=OFF;
         BEGIN IMMEDIATE;
         ${restoration_sql(tables, plan)?}
-        $REFERENCE_CHECK
+        $references
         COMMIT;")?
 }
 
@@ -257,6 +283,7 @@ priv fn replace_rows(sqlite: str, path: str, images: DatabaseImages, changes: Da
     // SQLite refuses any link in the path, and the library may lie below one.
     let folder = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound {} => fail std.sys.io(.NotFound, path) }
     let target = std.path.join(std.sys.Fs.resolve(folder)?, discovery_name(path))
+    let references = reference_check(sqlite, target)?
     run_restoration(sqlite, target, "${database_undo_attach(images.restored, "original")}
         ${database_undo_attach(images.current, "recorded")}
         PRAGMA foreign_keys=OFF;
@@ -266,6 +293,6 @@ priv fn replace_rows(sqlite: str, path: str, images: DatabaseImages, changes: Da
         ${std.text.join(checks, "\n")}
         ${restoration_sql(changes.tables, plan)?}
         ${std.text.join(results, "\n")}
-        $REFERENCE_CHECK
+        $references
         COMMIT;")?
 }
