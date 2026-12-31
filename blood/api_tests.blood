@@ -557,6 +557,32 @@ test "discovered libraries name their drive and keep a chosen name" {
     }
 }
 
+test "a staged import analyzes what it added only when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-analyzed")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let _ = created(temp.join("Database2/m.db")?)?
+        let first = std.text.repeat("a", 32)
+        let second = std.text.repeat("b", 32)
+        for folder in [".engine-cli", ".engine-cli/staging"] { std.sys.Fs.create_dir_mode(temp.join(folder)?, 0o700)? }
+        for id in [first.clone(), second.clone()] {
+            std.sys.Fs.create_dir_mode(temp.join(".engine-cli/staging/$id")?, 0o700)?
+            let audio = temp.join(".engine-cli/staging/$id/$id.wav")?
+            let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", audio.clone()].to_vec(), "making test audio", 1024)?
+            std.sys.write_text(temp.join(".engine-cli/staging/$id/item.json")?,
+                std.json.encode(StagedMedia { id: id.clone(), kind: "track", status: "ready", title: id.clone(), audio_path: "$id/$id.wav" }))?
+        }
+        assert try { let _ = test_bound("staging.import", "{\"ids\":[\"$first\"],\"bpm_range\":\"88-175\"}")?; false }
+            catch { ApiFailure { message, .. } => message == "choose analyze to use a BPM range", error => fail error }
+        let (plain, _) = test_run(root, "staging.import", "{\"ids\":[\"$first\"]}")?
+        assert plain.contains("\"imported\":[{") && !plain.contains("\"analysis\"")
+        let (analyzed, _) = test_run(root, "staging.import", "{\"ids\":[\"$second\"],\"analyze\":true}")?
+        assert analyzed.contains("\"analysis\":{\"track_id\":2")
+    }
+}
+
 test "staged items the import cannot take keep their own codes" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-api-staged")?

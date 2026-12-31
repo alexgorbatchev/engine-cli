@@ -1,7 +1,12 @@
 namespace engine_cli
 
 @derive(std.Json)
-priv struct StagedImportSuccess { id: str, track_id: i64 }
+priv struct StagedImportSuccess {
+    id: str,
+    track_id: i64,
+    @std.Json(omit_empty)
+    analysis: Option<TrackAnalysisReport> = .None,
+}
 
 @derive(std.Json)
 priv struct StagedImportFailure { id: str, error: str, error_code: str }

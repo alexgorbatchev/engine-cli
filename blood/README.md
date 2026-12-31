@@ -249,7 +249,7 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
 - Some commands have no operation yet. `track.duplicate.inspect`, `track.tags.lookup` and the acquisition commands are not offered yet.
-- These parameters are refused as unknown fields: `report_id` for `track.batch.update`, because this build saves no suggestion reports; and `analyze` and `bpm_range` for `staging.import`.
+- `report_id` for `track.batch.update` is refused as an unknown field, because this build saves no suggestion reports.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.artwork.normalize` applies only a reviewed plan, or one with exclusions. It refuses the unreviewed request, which the target revision runs by reading every audio file again.
 - `track.tags.edit`, `track.tags.update` and `track.artwork.embed` refuse `auto_install: true` with `tool_install_failed`. They do not pass on the progress steps of `tag-track`.

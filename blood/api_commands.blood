@@ -93,6 +93,48 @@ priv fn analysis_request(bound: BoundOperation) -> TrackAnalysisRequest {
         plan_token: text_parameter(bound, "plan_token"), review_id: text_parameter(bound, "review_id"), compute: flag_parameter(bound, "compute") }
 }
 
+/// Analyzes the tracks a staged import added, when asked. The imports stay when
+/// the analysis stops early, so the job keeps their report.
+priv fn import_analysis(library: str, bound: BoundOperation, move report: StagedImportReport, history: str, no_backup: bool) -> str
+    needs { Store, std.sys.Env, AnalysisReviews, Progress, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { StoppedOperation, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    let undo = "\"undo_id\":\"$history\""
+    if !flag_parameter(bound, "analyze") || report.imported.is_empty() {
+        return extended_object(escape_go_json(std.json.encode(report)), undo)
+    }
+    let targets = Vec<CueTarget>.new()
+    let identifiers = Vec<str>.new()
+    for imported in report.imported {
+        targets.push(CueTarget { id: imported.track_id, guard: "1" })
+        identifiers.push("${imported.track_id}")
+    }
+    let request = TrackAnalysisRequest { identifiers: move identifiers,
+        selection: TrackAnalysisSelection { bpm: true, key: true, grid: true, missing_only: false,
+            minimum: analysis_minimum(text_parameter(bound, "bpm_range")) ?? 88.0 },
+        exclude: [], plan_token: "", review_id: "", compute: false }
+    let reports = Vec<TrackAnalysisReport>.new()
+    let stopped = try {
+        let db = open_collection(library, false)?
+        analyze_tracks(library, db, targets, request, mut reports, no_backup)?
+        ""
+    } catch {
+        OperationError { message } => message.clone(),
+        MediaCancelled {} => "context canceled",
+        std.sys.IoError { path, kind } => cli_command_kit.display_message("$path: ${kind.message()}"),
+        error => fail error,
+    }
+    let by_track = Map<i64, TrackAnalysisReport>.new()
+    for found in reports { by_track.insert(found.track_id, found.clone()) }
+    for index in 0..report.imported.len() {
+        let imported = report.imported[index].clone()
+        imported.analysis = by_track.get_cloned(imported.track_id)
+        report.imported[index] = move imported
+    }
+    let result = extended_object(escape_go_json(std.json.encode(report)), undo)
+    if !stopped.is_empty() { fail StoppedOperation { result: move result, reason: move stopped } }
+    move result
+}
+
 /// Reviews or applies an analysis. A job that stops halfway keeps the tracks it
 /// already reported.
 priv fn analysis_operation(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
@@ -153,7 +195,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer std.sys.Signals.close(move signals)?
             let (report, history) = stage_import(library, text_parameters(bound, "ids"), text_parameter(bound, "to_playlist"), no_backup, signals, origin)?
-            return extended_object(escape_go_json(std.json.encode(report)), "\"undo_id\":\"$history\"")
+            return import_analysis(library, bound, move report, history, no_backup)?
         },
         "library.history" => return history_listing(named_library(library, bound)?, true)?,
         "library.backup" => {
