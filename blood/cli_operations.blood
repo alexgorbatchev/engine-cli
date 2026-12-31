@@ -1,0 +1,185 @@
+namespace engine_cli
+
+// Command-line commands that submit one API operation. Each names its operation,
+// its operand and its flags; the values go to the operation under the same names.
+
+priv struct OperationCommand {
+    /// The command words, such as `intake watch add`.
+    words: str
+    operation: str
+    help: str
+    /// `name:kind` of the operand, or empty. Kinds are `text`, `number`, `many`
+    /// and `tracks`, the last naming collection tracks or audio files.
+    operand: str
+    /// `flag:kind` entries. Kinds are `text`, `bool`, `number` and `list`.
+    flags: Vec<str>
+}
+
+priv fn operation_commands() -> Vec<OperationCommand> {
+    let commands = Vec<OperationCommand>.new()
+    for (words, operation, operand, flags, help) in [
+        ("intake list", "intake.list", "", "", "List incoming items and the queue state"),
+        ("intake enqueue", "intake.enqueue", "paths:many", "", "Queue local files, preserving their sources"),
+        ("intake process", "intake.process", "", "", "Prepare queued files into staging"),
+        ("intake pause", "intake.pause", "", "", "Pause preparation and imports"),
+        ("intake resume", "intake.resume", "", "", "Reconcile receipts and resume the queue"),
+        ("intake cancel", "intake.cancel", "id:number", "", "Cancel one queued item"),
+        ("intake retry", "intake.retry", "id:number", "", "Retry one failed item"),
+        ("intake import-review", "intake.import.review", "id:number", "to-playlist:text", "Review one staged item before importing it"),
+        ("intake import", "intake.import", "id:number", "to-playlist:text plan-token:text", "Import one reviewed staged item"),
+        ("intake watch list", "intake.watch.list", "", "", "List watched folders"),
+        ("intake watch add", "intake.watch.add", "path:text", "recursive:bool revision:number", "Watch a folder"),
+        ("intake watch enable", "intake.watch.enable", "id:text", "revision:number", "Enable a watched folder"),
+        ("intake watch disable", "intake.watch.disable", "id:text", "revision:number", "Disable a watched folder"),
+        ("intake watch remove", "intake.watch.remove", "id:text", "revision:number", "Stop watching a folder"),
+        ("intake watch activate", "intake.watch.activate", "", "revision:number", "Activate the watch configuration"),
+        ("intake watch reconcile", "intake.watch.reconcile", "", "", "Reconcile watched folders"),
+        ("library create", "library.create", "path:text", "", "Create a new Engine library"),
+        ("library smartlist-repair preview", "library.smartlist-repair.preview", "", "", "Review damaged smart playlists"),
+        ("library smartlist-repair apply", "library.smartlist-repair.apply", "", "plan-token:text", "Apply a reviewed smart playlist repair"),
+        ("library smartlist-repair recover", "library.smartlist-repair.recover", "", "", "Roll back an interrupted repair"),
+        ("tool upgrade", "tool.upgrade", "tool:text", "", "Install a tool's latest release"),
+        ("tool dependencies install", "tool.dependencies.install", "tool:text", "dependencies:list", "Install a tool's dependencies"),
+        ("tool dependencies update", "tool.dependencies.update", "tool:text", "dependencies:list", "Update a tool's dependencies"),
+        ("tools dependencies install", "tools.dependencies.install", "", "dependencies:list", "Install dependencies wherever needed"),
+        ("tools dependencies update", "tools.dependencies.update", "", "dependencies:list", "Update dependencies wherever needed"),
+        ("track add", "track.add", "paths:many", "to-playlist:text move:bool analyze:bool bpm-range:text", "Import audio files into the collection"),
+        ("track artwork import", "track.artwork.import", "identifiers:tracks", "dry-run:bool plan-token:text", "Set library covers from embedded art"),
+        ("track artwork embed", "track.artwork.embed", "identifiers:tracks", "artwork:text path:text paths:list staging-id:text staging-ids:list", "Embed artwork in audio files"),
+        ("track artwork normalize", "track.artwork.normalize", "", "", "Crop album covers to square"),
+        ("track suggest", "track.suggest", "tracks:many", "auto-install:bool effort:text harness:text harness-config-file:text harness-config-mode:text harness-home-dir:text model:text playlists:list thinking:text timeout:text", "Suggest metadata fixes"),
+        ("library prune", "library.prune", "", "", "Clean up unused cover art"),
+        ("playlist tree", "playlist.tree", "", "", "Show playlists, folders and smart playlists together"),
+    ] {
+        let listed = Vec<str>.new()
+        for flag in flags.split(" ") { if !flag.is_empty() { listed.push(flag.clone()) } }
+        commands.push(OperationCommand { words: words.clone(), operation: operation.clone(), help: help.clone(),
+            operand: operand.clone(), flags: move listed })
+    }
+    move commands
+}
+
+priv fn flag_help(name: str) -> str {
+    let text = match name {
+        "to-playlist" => "Assign the imported track to this playlist",
+        "plan-token" => "Exact token returned by the review",
+        "recursive" => "Include nested folders (default true)",
+        "revision" => "Configuration revision returned by intake watch list",
+        "dependencies" => "Dependency names; repeat or use commas",
+        "move" => "Move audio files into the Engine Library folder",
+        "analyze" => "Analyze BPM, musical key and beat grid of the added tracks",
+        "bpm-range" => "Tempo range for --analyze (default 88-175)",
+        "dry-run" => "Review without changing anything",
+        "artwork" => "Artwork file path or URL",
+        "path" => "Select a local audio file",
+        "paths" => "Select local audio files; repeat or use commas",
+        "staging-id" => "Select a staged item",
+        "staging-ids" => "Select staged items; repeat or use commas",
+        "auto-install" => "Install or update the needed helper",
+        "effort" => "Reasoning effort",
+        "harness" => "Authenticated harness: claude or codex",
+        "harness-config-file" => "Harness configuration file",
+        "harness-config-mode" => "Harness configuration: inherit or clean",
+        "harness-home-dir" => "Alternate harness configuration directory",
+        "model" => "Harness model",
+        "playlists" => "Playlists whose tracks to check; repeat or use commas",
+        "thinking" => "Harness thinking: auto, on or off",
+        "timeout" => "Timeout per batch, such as 5m",
+        _ => "",
+    }
+    text.clone()
+}
+
+/// Adds the commands, creating any group they need. `groups` holds the groups
+/// that already exist, by their words.
+priv fn register_operation_commands(mut tree: Commands, mut groups: Map<str, cli.CmdId>) {
+    for command in operation_commands() {
+        let words = command.words.split(" ")
+        let parent = cli.ROOT_CMD
+        let path = ""
+        for at in 0..words.len() - 1 {
+            path = if at == 0 { words[at].clone() } else { "$path ${words[at]}" }
+            if groups.lookup(path) is .Some(existing) { parent = existing } else {
+                parent = subcommand(mut tree, parent, words[at], "Commands of $path")
+                groups.insert(path.clone(), parent)
+            }
+        }
+        let leaf = subcommand(mut tree, parent, words[words.len() - 1], command.help)
+        if !command.operand.is_empty() {
+            let parts = command.operand.split(":")
+            let count: cli.Kind = if parts[1] is "many" | "tracks" { .Many } else { .One }
+            operands(mut tree, leaf, parts[0], parts[0], count)
+        }
+        for entry in command.flags {
+            let parts = entry.split(":")
+            match parts[1] {
+                "bool" => flag(mut tree, leaf, parts[0], flag_help(parts[0])),
+                "list" => repeat_option(mut tree, leaf, parts[0], flag_help(parts[0])),
+                _ => option(mut tree, leaf, parts[0], "", flag_help(parts[0])),
+            }
+        }
+        if command.operation.starts_with("library.") {
+            option(mut tree, leaf, "state-db", "", "Library preferences database (default: XDG state directory)")
+        }
+        flag(mut tree, leaf, "json", "Print compact structured results")
+    }
+}
+
+priv fn operand_number(text: str) -> i64 fails { OperationError } {
+    let value = try { std.text.parse_i64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if value <= 0 { fail OperationError { message: "intake item ID must be a positive integer" } }
+    value
+}
+
+/// The parameters of an operation command. What was not given is left out.
+priv fn operation_command_parameters(matches: cli.Matches, leaf: cli.CmdId, command: OperationCommand) -> str
+    fails { OperationError } {
+    let members = Vec<str>.new()
+    if command.operation == "track.add" && !cli.texts(matches, leaf, "bpm-range").is_empty() && !enabled(matches, leaf, "analyze") {
+        fail OperationError { message: "choose --analyze to use a BPM range" }
+    }
+    if !command.operand.is_empty() {
+        let parts = command.operand.split(":")
+        let name = parts[0].clone()
+        let given = cli.texts(matches, leaf, name)
+        if !given.is_empty() {
+            match parts[1] {
+                "number" => members.push("\"$name\":${operand_number(given[0])?}"),
+                "many" => members.push("\"$name\":${std.json.encode(given)}"),
+                "tracks" => {
+                    // Anything that is not a track ID or reference is a file.
+                    let files = for item in given { if !names_track(item) { break true } } else { false }
+                    let key = if files { "path" } else { "identifier" }
+                    if given.len() == 1 { members.push("\"$key\":${std.json.encode(given[0])}") }
+                    else { members.push("\"${key}s\":${std.json.encode(given)}") }
+                },
+                _ => members.push("\"$name\":${std.json.encode(given[0])}"),
+            }
+        }
+    }
+    for entry in command.flags {
+        let parts = entry.split(":")
+        let flag_name = parts[0].clone()
+        let given = cli.texts(matches, leaf, flag_name)
+        if given.is_empty() { continue }
+        let name = std.text.replace(flag_name, "-", "_")
+        match parts[1] {
+            "bool" => members.push("\"$name\":${value(matches, leaf, flag_name) == "true"}"),
+            "number" => members.push("\"$name\":${operand_number(value(matches, leaf, flag_name))?}"),
+            "list" => {
+                let items = Vec<str>.new()
+                for list in given { for item in list.split(",") { items.push(item.clone()) } }
+                members.push("\"$name\":${std.json.encode(items)}")
+            },
+            _ => members.push("\"$name\":${std.json.encode(value(matches, leaf, flag_name))}"),
+        }
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+priv fn names_track(text: str) -> bool {
+    if text.starts_with("eng:") { return true }
+    if text.is_empty() { return false }
+    for ch in text.chars() { if ch < '0' || ch > '9' { return false } }
+    true
+}

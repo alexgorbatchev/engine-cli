@@ -1,0 +1,18 @@
+namespace engine_cli
+
+test "a command path names the operation it submits" {
+    assert command_operation_name("intake.watch.add") == "intake.watch.add"
+    assert command_operation_name("library.smartlist-repair.preview") == "library.smartlist-repair.preview"
+    assert command_operation_name("intake.import-review") == "intake.import.review"
+    assert command_operation_name("intake.watch") == ""
+}
+
+test "queue and playlist results print as the Go commands print them" {
+    let queued = operation_text("intake.enqueue",
+        "[{\"id\":2,\"source_path\":\"/in/a.wav\",\"status\":\"queued\",\"attempt\":0}]", true)?
+    assert (queued ?? "") == "id:2 status:queued attempt:0 source:\"/in/a.wav\" stage_id: history_id: error_code:\n"
+    let tree = operation_text("playlist.tree",
+        "{\"nodes\":[{\"kind\":\"playlist\",\"id\":1,\"title\":\"A\",\"trackCount\":3,\"children\":[{\"kind\":\"smartlist\",\"uuid\":\"u\",\"title\":\"B\",\"readOnly\":true}]}],\"issues\":[]}",
+        false)?
+    assert (tree ?? "") == "Collection\n└── A [id:1 tracks:3]\n    └── B [smartlist:u read-only]\n"
+}

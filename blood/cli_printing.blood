@@ -1,0 +1,278 @@
+namespace engine_cli
+
+// The text some commands print instead of JSON when --json was not asked for.
+// Each reads the operation's result, so both forms always report the same thing.
+
+priv fn printed_text(at: std.json.Cursor, key: str) -> str fails { std.json.Bad } { at.opt_str(key)? ?? "" }
+priv fn printed_number(at: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } { at.i64_or(key, 0)? }
+priv fn printed_flag(at: std.json.Cursor, key: str) -> bool fails { std.json.Bad } { at.bool_or(key, false)? }
+
+/// How many elements the array `key` holds; none when it is absent or null.
+priv fn printed_count(at: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let count: u64 = 0
+    if at.get_field(key)? is .Some(found) {
+        if found.kind()? != .Null {
+            let listed = found
+            while listed.next_elem()?.is_some() { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn queue_control_text(state: std.json.Cursor, agent: bool) -> str fails { std.json.Bad } {
+    let paused = printed_flag(state, "paused")?
+    let reason = printed_text(state, "reason")?
+    if agent { return "paused:$paused reason:$reason\n" }
+    if paused { return "Queue paused: $reason\nReview the library and use intake resume to enable processing.\n" }
+    "Queue active. Sources are preserved; collection imports require an exact review token.\n"
+}
+
+priv fn queue_item_text(item: std.json.Cursor, agent: bool) -> str fails { std.json.Bad } {
+    let id = printed_number(item, "id")?
+    let status = printed_text(item, "status")?
+    let attempt = printed_number(item, "attempt")?
+    let source = printed_text(item, "source_path")?
+    let staged = printed_text(item, "stage_id")?
+    let history = printed_text(item, "history_id")?
+    let code = printed_text(item, "error_code")?
+    if agent {
+        return "id:$id status:$status attempt:$attempt source:${std.json.encode(source)} stage_id:$staged history_id:$history error_code:$code\n"
+    }
+    let text = "Item $id: $status (attempt $attempt)\n  Source: $source\n"
+    if !staged.is_empty() { text.push("  Staged item: $staged\n") }
+    if !history.is_empty() { text.push("  History operation: $history\n") }
+    if !code.is_empty() { text.push("  Error code: $code\n") }
+    move text
+}
+
+priv fn queue_text(operation: str, result: std.json.Cursor, agent: bool) -> str fails { std.json.Bad } {
+    let text = ""
+    match operation {
+        "intake.import" => {
+            text = "item_id: ${printed_number(result, "item_id")?}\ntrack_id: ${printed_number(result, "track_id")?}\nhistory_id: ${printed_text(result, "history_id")?}\n"
+        },
+        "intake.import.review" => {
+            let ready = printed_number(result, "ready")?
+            let skipped = printed_number(result, "skipped")?
+            let playlist = std.json.encode(printed_text(result, "to_playlist")?)
+            let token = printed_text(result, "plan_token")?
+            text = if agent { "ready:$ready skipped:$skipped playlist:$playlist plan_token:$token\n" }
+                else { "Ready: $ready\nSkipped: $skipped\nPlaylist: ${printed_text(result, "to_playlist")?}\nPlan token: $token\n" }
+            for at in 0..printed_count(result, "items")? {
+                let item = result.field("items")?.index(at)?
+                text.push("${printed_text(item, "id")?}: ${std.json.encode(printed_text(item, "title")?)} [${printed_text(item, "status")?}] destination=${std.json.encode(printed_text(item, "destination")?)}\n")
+            }
+        },
+        // Listing and preparing answer the whole queue; pausing answers its
+        // state; the rest answer one item or several.
+        _ => if result.kind()? == .Array {
+            let listed = result
+            while listed.next_elem()? is .Some(item) { text.push(queue_item_text(item, agent)?) }
+        } else if result.get_field("control")? is .Some(control) {
+            text = queue_control_text(control, agent)?
+            for key in ["worker_error_code", "recovery_error_code"] {
+                let code = printed_text(result, key)?
+                if !code.is_empty() { text.push("$key: $code\n") }
+            }
+            for at in 0..printed_count(result, "items")? { text.push(queue_item_text(result.field("items")?.index(at)?, agent)?) }
+        } else if result.get_field("paused")? is .Some(_) {
+            text = queue_control_text(result, agent)?
+        } else {
+            text = queue_item_text(result, agent)?
+        },
+    }
+    move text
+}
+
+priv fn watch_text(result: std.json.Cursor, agent: bool) -> str fails { std.json.Bad } {
+    let text = ""
+    let state = result
+    if result.get_field("state")? is .Some(scanned) {
+        let done = printed_flag(result, "completed")?
+        let roots = printed_number(result, "roots")?
+        let observed = printed_number(result, "observed")?
+        let queued = printed_number(result, "queued")?
+        let associated = printed_number(result, "associated")?
+        let pending = printed_number(result, "pending")?
+        text = if agent { "completed:$done roots:$roots observed:$observed queued:$queued associated:$associated pending:$pending\n" }
+            else { "Scan complete: $done\nFolders: $roots\nObserved: $observed\nNew queue items: $queued\nAssociated queue items: $associated\nPending: $pending\n" }
+        state = scanned
+    }
+    let revision = printed_number(state, "revision")?
+    let suspended = printed_flag(state, "suspended")?
+    let reason = printed_text(state, "reason")?
+    let manager = printed_text(state, "manager")?
+    let code = printed_text(state, "error_code")?
+    if agent { text.push("revision:$revision suspended:$suspended reason:$reason manager:$manager error_code:$code\n") } else {
+        text.push("Configuration revision: $revision\nDiscovery: $manager\nSuspended: $suspended\n")
+        if !reason.is_empty() { text.push("Suspension reason: $reason\n") }
+        if !code.is_empty() { text.push("Error code: $code\n") }
+    }
+    for at in 0..printed_count(state, "roots")? {
+        let root = state.field("roots")?.index(at)?
+        let id = printed_text(root, "id")?
+        let path = std.json.encode(printed_text(root, "path")?)
+        let recursive = printed_flag(root, "recursive")?
+        let enabled = printed_flag(root, "enabled")?
+        let phase = printed_text(root, "phase")?
+        let observed = printed_number(root, "observed")?
+        let pending = printed_number(root, "pending")?
+        let linked = printed_number(root, "linked")?
+        let failed = printed_text(root, "error_code")?
+        if agent {
+            text.push("id:$id path:$path recursive:$recursive enabled:$enabled phase:$phase observed:$observed pending:$pending linked:$linked error_code:$failed\n")
+        } else {
+            text.push("Folder $id: $phase\n  Path: $path\n  Enabled: $enabled; nested folders: $recursive\n  Observed: $observed; pending: $pending; linked: $linked\n")
+            if !failed.is_empty() { text.push("  Error code: $failed\n") }
+        }
+        let scanned = printed_text(root, "last_scan_at")?
+        if !scanned.is_empty() { text.push(if agent { "last_scan_at:$scanned\n" } else { "  Last scan: $scanned\n" }) }
+    }
+    move text
+}
+
+priv fn repair_text(result: std.json.Cursor, agent: bool) -> str fails { std.json.Bad } {
+    if result.get_field("rolled_back")? is .Some(_) {
+        let rolled = printed_flag(result, "rolled_back")?
+        let restored = printed_number(result, "restored_targets")?
+        return if agent { "rolled_back: $rolled\nrestored_targets: $restored\n" }
+            else { "Rolled back interrupted repair: $rolled\nRestored files: $restored\n" }
+    }
+    let text = ""
+    if result.get_field("applied")? is .Some(_) {
+        let applied = printed_flag(result, "applied")?
+        text = if agent { "applied: $applied\n" } else { "Applied: $applied\n" }
+    }
+    let reconnected = printed_number(result, "reconnected")?
+    let removed = printed_number(result, "removed")?
+    let amended = printed_number(result, "amended_deletes")?
+    let token = printed_text(result, "plan_token")?
+    text.push(if agent { "reconnected: $reconnected\nremoved: $removed\namended_deletes: $amended\nplan_token: $token\n" }
+        else { "Reconnected smart playlists: $reconnected\nRemoved damaged smart playlists: $removed\nUpdated deletion operations: $amended\nPlan token: $token\n" })
+    for at in 0..printed_count(result, "rows")? {
+        let row = result.field("rows")?.index(at)?
+        let action = printed_text(row, "action")?
+        let name = std.json.encode(printed_text(row, "name")?)
+        let uuid = std.json.encode(printed_text(row, "uuid")?)
+        let entry = printed_text(row, "delete_entry_id")?
+        if agent { text.push("$action: $name uuid=$uuid delete_entry=$entry\n") } else {
+            text.push("$action: $name [uuid:$uuid]\n")
+            if !entry.is_empty() { text.push("  Original deletion operation: $entry\n") }
+        }
+    }
+    move text
+}
+
+priv fn tree_line(node: std.json.Cursor) -> str fails { std.json.Bad } {
+    let title = printed_text(node, "title")?
+    if printed_text(node, "kind")? == "smartlist" {
+        let state = if printed_flag(node, "readOnly")? { " read-only" } else { "" }
+        return "$title [smartlist:${printed_text(node, "uuid")?}$state]"
+    }
+    "$title [id:${printed_number(node, "id")?} tracks:${printed_number(node, "trackCount")?}]"
+}
+
+/// Writes the nodes under `key` of `parent`, indented by `prefix`.
+priv fn push_tree(mut text: str, parent: std.json.Cursor, key: str, prefix: str, agent: bool) fails { std.json.Bad } {
+    let count = printed_count(parent, key)?
+    for at in 0..count {
+        let node = parent.field(key)?.index(at)?
+        let last = at + 1 == count
+        let branch = if agent { "- " } else if last { "└── " } else { "├── " }
+        let inner = if agent { "  " } else if last { "    " } else { "│   " }
+        text.push("$prefix$branch${tree_line(node)?}\n")
+        push_tree(mut text, node, "children", "$prefix$inner", agent)?
+    }
+}
+
+priv fn tree_text(result: std.json.Cursor, agent: bool) -> str fails { std.json.Bad } {
+    let issues = printed_count(result, "issues")?
+    if printed_count(result, "nodes")? == 0 && issues == 0 {
+        return if agent { "status: empty\n" } else { "No playlists found in database.\n" }
+    }
+    let text = if agent { "- Collection\n" } else { "Collection\n" }
+    push_tree(mut text, result, "nodes", if agent { "  " } else { "" }, agent)?
+    for at in 0..issues {
+        let issue = result.field("issues")?.index(at)?
+        let code = printed_text(issue, "code")?
+        if agent { text.push("unplaced_smartlist: uuid=${printed_text(issue, "uuid")?} code=$code\n") } else {
+            text.push("Not shown: smart playlist ${std.json.encode(printed_text(issue, "title")?)} has damaged saved links [$code]. Run 'engine-cli library smartlist-repair preview' to review a repair.\n")
+        }
+    }
+    move text
+}
+
+/// The text form of an operation's result, or nothing when it prints as JSON.
+priv fn operation_text(operation: str, result: str, agent: bool) -> Option<str> fails { std.json.Bad } {
+    let at = std.json.Cursor.new(std.bytes.of_str(result).view_of())
+    if operation.starts_with("intake.watch.") { return .Some(watch_text(at, agent)?) }
+    if operation.starts_with("intake.") { return .Some(queue_text(operation, at, agent)?) }
+    if operation.starts_with("library.smartlist-repair.") { return .Some(repair_text(at, agent)?) }
+    match operation {
+        "playlist.tree" => .Some(tree_text(at, agent)?),
+        "library.prune" => {
+            let rows = printed_number(at, "deletedDbRows")?
+            let files = printed_number(at, "deletedDiskFiles")?
+            .Some(if agent { "status: complete\ndeleted_db_rows: $rows\ndeleted_disk_files: $files\n" }
+                else { "Library Prune Complete!\n  Deleted DB Rows:    $rows\n  Deleted Disk Files: $files\n" })
+        },
+        "track.artwork.normalize" => {
+            let total = printed_number(at, "totalTracks")?
+            let normalized = printed_number(at, "normalizedCount")?
+            let square = printed_number(at, "alreadySquare")?
+            let missing = printed_number(at, "noArtCount")?
+            let errors = printed_number(at, "errorCount")?
+            if agent {
+                return .Some("status: complete\ntotal_tracks: $total\nnormalized: $normalized\nalready_square: $square\nno_art: $missing\nerrors: $errors\n")
+            }
+            let text = "Artwork Normalization Complete!\n  Total Tracks:     $total\n  Normalized to 1:1:$normalized\n  Already Square:   $square\n  No Art / Audio:   $missing\n"
+            if errors > 0 { text.push("  Errors / Skipped: $errors\n") }
+            .Some(move text)
+        },
+        _ => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct AddedNames { title: str, playlist: str }
+
+/// What `track add` prints for the tracks it added, then any analysis of them.
+priv fn added_text(library: str, result: str, agent: bool) -> str
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let added = std.json.decode<Vec<AddedTrack>>(result)?
+    let db = open_collection(library, false)?
+    let text = ""
+    let analyses = ""
+    for track in added {
+        let playlist = track.playlist_id ?? 0
+        let names = std.json.decode<Vec<AddedNames>>(query_json(db,
+            "SELECT coalesce(nullif(title,''),filename,'') AS title,coalesce((SELECT title FROM Playlist WHERE id=$playlist),'') AS playlist FROM Track WHERE id=${track.track_id};")?)?
+        let found = names.get_cloned(0) ?? AddedNames { title: "", playlist: "" }
+        if agent {
+            text.push("status: ok\ntrack_id: ${track.track_id}\ntitle: ${found.title}\npath: ${track.path}\n")
+            if track.playlist_id is .Some(id) { text.push("playlist_id: $id\nplaylist: ${found.playlist}\n") }
+            text.push("moved_file: ${track.moved}\n")
+        } else {
+            text.push("[OK] Added track ${std.json.encode(found.title)} [id:${track.track_id}]\n")
+            if track.playlist_id is .Some(id) { text.push("     Assigned to playlist ${std.json.encode(found.playlist)} [id:$id]\n") }
+            if track.moved { text.push("     Moved file to ${track.path}\n") }
+        }
+        if track.analysis is .Some(report) { analyses.push(analysis_lines(report)) }
+    }
+    text.push(analyses)
+    move text
+}
+
+priv fn analysis_lines(report: TrackAnalysisReport) -> str {
+    let text = ""
+    for (name, listed) in [("bpm", report.bpm.clone()), ("key", report.key.clone()), ("grid", report.grid.clone())] {
+        let .Some(outcome) = listed.clone() else { continue }
+        text.push("track ${report.track_id} $name: ${outcome.status}")
+        if outcome.error is .Some(issue) { text.push(" (${issue.message})") }
+        else if outcome.key is .Some(key) { text.push(" $key") }
+        else if outcome.bpm is .Some(bpm) { if bpm > 0.0 { text.push(" ${std.text.fmt_f64_fixed_ties_even(bpm, 2)} BPM") } }
+        text.push("\n")
+    }
+    move text
+}

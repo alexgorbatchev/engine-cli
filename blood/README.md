@@ -123,9 +123,9 @@ A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_
 
 Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments.
 
-Over HTTP, `track.add` puts audio files into the collection one at a time, optionally moving them into the library's `Music` folder, adding them to a playlist and analyzing them. A file that cannot be added stops the batch and the files before it stay added. The command line has no `track add` yet.
+Over HTTP, `track.add` puts audio files into the collection one at a time, optionally moving them into the library's `Music` folder, adding them to a playlist and analyzing them. A file that cannot be added stops the batch and the files before it stay added. `track add` is the command for it and prints what it added; when a later file fails, the command prints only the error.
 
-Over HTTP, `tool.upgrade` installs a helper program's latest GitHub release into `$XDG_DATA_HOME/engine-cli/bin` after checking it against the release's `checksums.txt`; it needs `curl` on `PATH`. Releases are kept in a versioned folder that the Go build does not read. `tool.dependencies.install`/`update` ask one helper to change the programs it depends on, and `tools.dependencies.install`/`update` do so everywhere a named dependency is needed. The command line has no `tool upgrade` or dependency changes yet.
+Over HTTP, `tool.upgrade` installs a helper program's latest GitHub release into `$XDG_DATA_HOME/engine-cli/bin` after checking it against the release's `checksums.txt`; it needs `curl` on `PATH`. Releases are kept in a versioned folder that the Go build does not read. `tool.dependencies.install`/`update` ask one helper to change the programs it depends on, and `tools.dependencies.install`/`update` do so everywhere a named dependency is needed. `tool upgrade`, `tool dependencies install`/`update` and `tools dependencies install`/`update` are the commands.
 
 ## Staged track and mix downloads
 
@@ -433,3 +433,9 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |
 | `track` | `add`, `artwork embed`, `artwork normalize`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `suggest`, `upgrade` |
+
+## Commands that submit an API operation
+
+The queue commands (`intake ...`, `intake watch ...`), `library create`, `library prune`, `library smartlist-repair preview`/`apply`/`recover`, `playlist tree`, `track add`, `track suggest`, `track artwork embed`/`import`/`normalize` and the helper installation commands run the API operation of the same name in this process. `--json` prints the operation's result; without it the queue, watch, repair, cleanup, artwork cropping, playlist tree and `track add` commands print text, and the others print indented JSON.
+
+Differences from the Go commands: there is no `--progress-json`; `track artwork embed` has no `--auto-install`; `track suggest --json` prints one result instead of one record per batch; and the backup snapshot path is not printed.

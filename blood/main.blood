@@ -361,6 +361,12 @@ priv fn commands() -> Commands {
     for command in [inspect_playlist, create, relocate, remove, rename, reorder, inspect_track, update, verify, restore, changes, undo, check] {
         flag(mut tree, command, "json", "Print structured results")
     }
+    let groups = Map<str, cli.CmdId>.new()
+    for (words, group) in [("library", library), ("tool", tool), ("tool dependencies", dependencies),
+        ("tools", tools), ("track", track), ("playlist", playlist)] {
+        groups.insert(words.clone(), group)
+    }
+    register_operation_commands(mut tree, mut groups)
     tree
 }
 
@@ -776,14 +782,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "api" {
                     provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
-                } else if matches.spec.command_name(domain) is "tool" | "tools" {
-                    tool_command(matches, domain, mode)?
                 } else if !command_operation_name(selected_operation(matches).0).is_empty() {
                     let (operation, leaf) = selected_operation(matches)
                     let result = provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
-                        operation_command(library_path(matches)?, matches, leaf, command_operation_name(operation))?
+                        operation_command(library_path(matches)?, matches, leaf, command_operation_name(operation), mode == .Agent)?
                     }
-                    cli_command_kit.success("$result\n")
+                    cli_command_kit.success(result)
+                } else if matches.spec.command_name(domain) is "tool" | "tools" {
+                    tool_command(matches, domain, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
                     provide { std.tasks.PoolTasks, std.os.Libc, NativeProcesses } { track_analysis_live(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
