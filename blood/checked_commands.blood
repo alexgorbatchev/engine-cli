@@ -32,7 +32,7 @@ priv fn check_operation(library: str, state: str, bound: BoundOperation)
             let _ = reviewed_metadata_plan(db, library, bound)?
             return
         },
-        "track.artwork.apply-album" | "track.artwork.import" => return check_artwork_edit(db, library, bound)?,
+        "track.artwork.apply-album" | "track.artwork.import" | "track.artwork.normalize" => return check_artwork_edit(db, library, bound)?,
         _ => (),
     }
     if is_text_edit(bound.name) { let _ = reviewed_text_plan(db, library, text_edit(bound)?, text_parameter(bound, "plan_token"))? }

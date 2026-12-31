@@ -33,7 +33,7 @@ priv struct RecordedWrite {
 priv fn records_collection(operation: str) -> bool {
     edits_tags(operation) || is_text_edit(operation) || is_file_edit(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
         | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import"
-        | "track.update" | "track.batch.update" | "track.analyze" | "track.artwork.apply-album" | "track.artwork.import"
+        | "track.update" | "track.batch.update" | "track.analyze" | "track.artwork.apply-album" | "track.artwork.import" | "track.artwork.normalize"
         | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.batch-update" | "track.color.reconcile"
         | "tag.playlist.create" | "tag.playlist.delete" | "tag.playlist.reconcile"
 }

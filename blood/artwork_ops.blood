@@ -2,7 +2,7 @@ namespace engine_cli
 
 /// Operations that set library covers from pictures the library or its audio
 /// files already hold.
-priv fn is_artwork_edit(operation: str) -> bool { operation is "track.artwork.apply-album" | "track.artwork.import" }
+priv fn is_artwork_edit(operation: str) -> bool { operation is "track.artwork.apply-album" | "track.artwork.import" | "track.artwork.normalize" }
 
 priv const MAX_ALBUM_TRACKS: u64 = 500
 
@@ -408,6 +408,7 @@ priv fn check_artwork_edit(db: Database, library: str, bound: BoundOperation)
     needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if bound.name == "track.artwork.apply-album" { let _ = reviewed_album_plan(db, library, bound)? }
+    else if bound.name == "track.artwork.normalize" { let _ = reviewed_normalize_plan(db, library, bound)? }
     else { let _ = reviewed_file_covers(db, library, bound)? }
 }
 
@@ -418,6 +419,10 @@ priv fn run_artwork_edit(library: str, bound: BoundOperation) -> str
     if bound.name == "track.artwork.apply-album" {
         return if bound.preview { album_plan_json(plan_album_cover(db, library, integer_parameter(bound, "source_id"))?) }
             else { apply_album_cover(db, library, bound)? }
+    }
+    if bound.name == "track.artwork.normalize" {
+        return if bound.preview { normalize_plan_json(plan_normalize(db, library, text_parameters(bound, "exclude"))?)? }
+            else { apply_normalize(db, library, bound)? }
     }
     if bound.preview { return file_cover_plan_json(plan_file_covers(db, library, text_parameters(bound, "identifiers"))?) }
     apply_file_covers(db, library, bound)?

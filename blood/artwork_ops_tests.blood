@@ -113,3 +113,31 @@ test "a padded or kept picture makes a square library cover, and keep leaves the
         }
     }
 }
+
+test "squaring covers is reviewed, leaves excluded ones, and undo restores the originals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-square")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = album_library(root)?
+        std.sys.Fs.make_dir_all(std.path.join(root, "Artwork"))?
+        let wide = std.path.join(root, "Artwork/wide.jpg")
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=blue:size=40x21", "-frames:v", "1", wide.clone()].to_vec(), "making a cover", 1024)?
+        let original = std.sys.Fs.read(wide)?
+        transaction(db, "INSERT INTO AlbumArt(id,hash,albumArt) VALUES(7,'old',${engine_library.sql_blob(original[..])});")?
+        let stored = query_json(db, "SELECT hash,hex(albumArt) AS image FROM AlbumArt WHERE id=7;")?
+
+        let (review, _) = test_run(root, "track.artwork.normalize", "{\"dry_run\":true,\"exclude\":[\"cache:wide.jpg\"]}")?
+        assert review.contains("\"non_square_count\":2,\"included_count\":1,\"excluded_count\":1")
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+        assert test_run(root, "track.artwork.normalize", "{\"plan_token\":\"$token\"}")?.0 == "artwork_normalize_plan_stale"
+        let (made, undo) = test_run(root, "track.artwork.normalize", "{\"exclude\":[\"cache:wide.jpg\"],\"plan_token\":\"$token\"}")?
+        assert made.contains("\"normalizedCount\":1") && std.sys.Fs.read(wide)? == original
+        let rows = json_items(query_json(db, "SELECT hex(albumArt) AS image FROM AlbumArt WHERE id=7;")?) ?? []
+        let squared = std.enc.hex_decode_vec(json_text(json_member(rows.get_cloned(0) ?? "null", "image")) ?? "")?
+        assert picture_header(squared[..]) is .Size { width, height } && width == 21 && height == 21
+
+        let _ = test_run(root, "library.undo", "{\"id\":\"$undo\"}")?
+        assert query_json(db, "SELECT hash,hex(albumArt) AS image FROM AlbumArt WHERE id=7;")? == stored
+    }
+}

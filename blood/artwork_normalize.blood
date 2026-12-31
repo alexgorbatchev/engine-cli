@@ -1,0 +1,236 @@
+namespace engine_cli
+
+// Squaring the covers that are not square: the ones stored in the collection
+// and the image files in the artwork folder.
+
+priv const SQUARE_PREVIEW: u64 = 64
+
+/// One cover that is not square.
+priv struct OblongCover {
+    id: str
+    /// The row that holds it, or zero for a file in the artwork folder.
+    art: i64 = 0
+    track: i64 = 0
+    title: str = ""
+    artist: str = ""
+    label: str
+    width: u64
+    height: u64
+    data: Vec<u8>
+    excluded: bool = false
+}
+
+priv struct NormalizePlan {
+    tracks: i64 = 0
+    square: u64 = 0
+    items: Vec<OblongCover> = []
+    token: str = ""
+}
+
+@derive(std.Json)
+priv struct StoredCover { id: i64, image: str }
+
+@derive(std.Json)
+priv struct CoverOwner { id: i64, art: i64, title: str, artist: str }
+
+priv fn plan_normalize(db: Database, library: str, exclude: Vec<str>) -> NormalizePlan
+    needs { Store, Progress, std.sys.Fs } fails { std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let owners = Map<i64, CoverOwner>.new()
+    for owner in std.json.decode<Vec<CoverOwner>>(query_json(db, "SELECT id,CAST(albumArtId AS INTEGER) AS art,COALESCE(title,'') AS title,COALESCE(artist,'') AS artist
+        FROM Track WHERE albumArtId>0 ORDER BY id;")?)? {
+        if !owners.contains(owner.art) { owners.insert(owner.art, owner.clone()) }
+    }
+    let skipped = Set<str>.new()
+    for id in exclude { let _ = skipped.insert(id.trim().clone()) }
+    let plan = NormalizePlan {}
+    let counted = json_items(query_json(db, "SELECT COUNT(*) AS n FROM Track;")?) ?? []
+    plan.tracks = json_integer(json_member(counted.get_cloned(0) ?? "null", "n")) ?? 0
+    let rows = std.json.decode<Vec<StoredCover>>(query_json(db, "SELECT id,hex(albumArt) AS image FROM AlbumArt ORDER BY id;")?)?
+    let total = rows.len()
+    for index in 0..total {
+        progress_item("artwork.normalize.plan", index + 1, total)
+        let row = rows[index].clone()
+        let data = std.enc.hex_decode_vec(row.image)?
+        let .Size { width, height } = picture_header(data[..]) else { continue }
+        if width == 0 || height == 0 { continue }
+        if width == height {
+            plan.square += 1
+            continue
+        }
+        let cover = OblongCover { id: "art:${row.id}", art: row.id, label: "Cover ${row.id}", width, height, data: move data }
+        if owners.get_cloned(row.id) is .Some(owner) {
+            cover.track = owner.id
+            cover.title = owner.title.clone()
+            cover.artist = owner.artist.clone()
+            if !owner.title.is_empty() { cover.label = owner.title.clone() }
+        }
+        plan.items.push(move cover)
+    }
+    let folder = std.path.join(library, "Artwork")
+    if stat_if_present(folder)? is .Some(found) && found.kind == .Dir {
+        for entry in std.sys.Fs.list(folder)? {
+            let lowered = std.text.ascii_lower_str(entry.name)
+            if !(lowered.ends_with(".jpg") || lowered.ends_with(".jpeg") || lowered.ends_with(".png")) { continue }
+            let data = try { std.sys.Fs.read(std.path.join(folder, entry.name))? } catch { std.sys.IoError { .. } => continue }
+            let .Size { width, height } = picture_header(data[..]) else { continue }
+            if width == 0 || height == 0 || width == height { continue }
+            plan.items.push(OblongCover { id: "cache:${entry.name}", label: entry.name.clone(), width, height, data: move data })
+        }
+    }
+    plan.items.sort_by(|left, right| left.id.cmp(right.id))
+    let keys = Vec<str>.new()
+    for index in 0..plan.items.len() {
+        plan.items[index].excluded = skipped.contains(plan.items[index].id)
+        let item = plan.items[index].clone()
+        keys.push("{\"id\":${api_string(item.id)},\"width\":${item.width},\"height\":${item.height},\"size\":${item.data.len()},\"excluded\":${item.excluded}}")
+    }
+    plan.token = sha256_hex("[${std.text.join(keys, ",")}]")
+    move plan
+}
+
+/// A small picture of a cover, or nothing for one that cannot be decoded.
+priv fn cover_preview(input: str, filter: str) -> str needs { std.sys.Process } {
+    let made = try { cover_picture(input, filter)? } catch { OperationError { .. } => return "" }
+    "data:image/jpeg;base64,${std.enc.base64_str(made[..], .Standard)}"
+}
+
+/// The filter that fits a picture of this size into a preview.
+priv fn preview_filter(width: u64, height: u64) -> str {
+    let (across, down) = if width >= height && width > SQUARE_PREVIEW { (SQUARE_PREVIEW, std.num.max(1u64, height * SQUARE_PREVIEW / width)) }
+        else if height > width && height > SQUARE_PREVIEW { (std.num.max(1u64, width * SQUARE_PREVIEW / height), SQUARE_PREVIEW) }
+        else { (width, height) }
+    "scale=$across:$down:flags=neighbor"
+}
+
+priv const CENTRE_SQUARE: str = "crop=w='min(iw,ih)':h='min(iw,ih)':exact=1"
+
+priv fn normalize_plan_json(plan: NormalizePlan) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let work = private_workspace("previews")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let input = std.path.join(work, "cover")
+    let items = Vec<str>.new()
+    let (included, stored, cached) = (0u64, 0i64, 0i64)
+    for item in plan.items {
+        std.sys.Fs.write(input, item.data)?
+        let before = cover_preview(input, preview_filter(item.width, item.height))
+        let side = std.num.min(std.num.min(item.width, item.height), SQUARE_PREVIEW)
+        let after = cover_preview(input, "$CENTRE_SQUARE,scale=$side:$side:flags=neighbor")
+        let members = ["\"id\":${api_string(item.id)},\"kind\":\"${if item.art > 0 { "album_art" } else { "cache" }}\""].to_vec()
+        if item.art > 0 { members.push("\"art_id\":${item.art}") }
+        if item.track > 0 { members.push("\"track_id\":${item.track}") }
+        if !item.title.is_empty() { members.push("\"title\":${api_string(item.title)}") }
+        if !item.artist.is_empty() { members.push("\"artist\":${api_string(item.artist)}") }
+        members.push("\"label\":${api_string(item.label)},\"width\":${item.width},\"height\":${item.height},\"size_bytes\":${item.data.len()}")
+        if !before.is_empty() { members.push("\"before_preview\":\"$before\"") }
+        if !after.is_empty() { members.push("\"after_preview\":\"$after\"") }
+        members.push("\"excluded\":${item.excluded}")
+        items.push("{${std.text.join(members, ",")}}")
+        if !item.excluded {
+            included += 1
+            if item.art > 0 { stored += 1 } else { cached += 1 }
+        }
+    }
+    let count = plan.items.len()
+    let undo = undo_effects([("restores_values", stored, "cover"), ("restores_file_contents", cached, "file")])
+    "{\"total_tracks\":${plan.tracks},\"non_square_count\":$count,\"included_count\":$included,\"excluded_count\":${count - included},\"already_square\":${plan.square},\"items\":[${std.text.join(items, ",")}],\"plan_token\":\"${plan.token}\",\"undo_coverage\":$undo}"
+}
+
+/// The plan an apply carries out, which a token ties to its review.
+priv fn reviewed_normalize_plan(db: Database, library: str, bound: BoundOperation) -> NormalizePlan
+    needs { Store, Progress, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let token = text_parameter(bound, "plan_token")
+    let exclude = text_parameters(bound, "exclude")
+    if token.is_empty() && exclude.is_empty() {
+        fail OperationError { message: "review the covers with dry_run first, then apply with its plan_token; squaring without a review is not part of this build" }
+    }
+    let plan = plan_normalize(db, library, exclude)?
+    if !token.is_empty() && token != plan.token { fail OperationError { message: "artwork_normalize_plan_stale: artwork changed since normalization was reviewed" } }
+    move plan
+}
+
+priv struct SquaredFile { name: str, data: Vec<u8> }
+
+priv fn apply_normalize(db: Database, library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = reviewed_normalize_plan(db, library, bound)?
+    require_desktop_closed(DesktopProbe.status())?
+    let work = private_workspace("square")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let input = std.path.join(work, "cover")
+    let files = Vec<SquaredFile>.new()
+    let updates = std.text.Builder.new()
+    let guards = Vec<str>.new()
+    let (normalized, errors) = (0u64, 0u64)
+    let total = plan.items.len()
+    for index in 0..total {
+        progress_item("artwork.normalize.apply", index + 1, total)
+        stop_when_cancelled()?
+        let item = plan.items[index].clone()
+        if item.excluded { continue }
+        std.sys.Fs.write(input, item.data)?
+        let square = try { cover_picture(input, CENTRE_SQUARE)? } catch {
+            OperationError { .. } => {
+                errors += 1
+                continue
+            },
+        }
+        normalized += 1
+        if item.art == 0 {
+            files.push(SquaredFile { name: "Artwork/${item.label}", data: move square })
+            continue
+        }
+        let hash = std.enc.hex_str(std.crypto.sha1(square[..])[..])
+        guards.push("(SELECT lower(hex(albumArt)) FROM AlbumArt WHERE id=${item.art}) IS '${std.enc.hex_str(item.data[..])}'")
+        updates.push_str("UPDATE AlbumArt SET hash=${engine_library.sql_text(hash)},albumArt=${engine_library.sql_blob(square[..])} WHERE id=${item.art};
+            INSERT INTO temp.blood_edit_check VALUES (changes()=1);\n")
+        files.push(SquaredFile { name: cover_file(hash)?, data: square.clone() })
+        files.push(SquaredFile { name: "Artwork/$hash.jpg", data: move square })
+    }
+    if !files.is_empty() { write_squared(library, files, guards, updates.finish())? }
+    let unchanged = if normalized == 0 { ",\"unchanged\":true" } else { "" }
+    "{\"totalTracks\":${plan.tracks},\"normalizedCount\":$normalized,\"alreadySquare\":${plan.square},\"noArtCount\":0,\"errorCount\":$errors$unchanged}"
+}
+
+/// Puts the squared files into the artwork folder with the rows that show them.
+/// A refused write puts back what the folder held.
+priv fn write_squared(library: str, files: Vec<SquaredFile>, guards: Vec<str>, updates: str)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let signals = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(library)?
+    std.sys.Fs.make_dir_all(std.path.join(open.library, "Artwork"))?
+    let published = Vec<(str, SavedFile)>.new()
+    let held = Set<str>.new()
+    let stale = OperationError { message: "artwork_normalize_plan_stale: artwork changed since normalization was reviewed" }
+    try {
+        for file in files {
+            if held.insert(file.name.clone()) {
+                let before = preserve_file(mut open, file.name, signals)?
+                published.push((file.name.clone(), move before))
+            }
+            let target = std.path.join(open.library, file.name)
+            let mode = if stat_if_present(target)? is .Some(found) { found.mode.to_u32() & 0o777 } else { 0o644 }
+            let output = std.sys.AtomicFile.create(target, mode)?
+            try { std.sys.AtomicFile.write_all(output, file.data[..])? } catch {
+                error => {
+                    std.sys.AtomicFile.abort(move output)
+                    fail error
+                },
+            }
+            std.sys.AtomicFile.commit_durable(move output, .Stable)?
+        }
+        if !updates.is_empty() { checked_transaction(library, std.text.join(guards, " AND "), updates, stale)? }
+    } catch {
+        error => {
+            for (name, before) in published {
+                try { restore_file(open.library, open.history, name, before, true, open.entry.id, signals)? } catch {
+                    _ => fail OperationError { message: "$HALFWAY: the collection did not change but the artwork folder did; use library undo --force to recover" },
+                }
+            }
+            fail error
+        },
+    }
+}
