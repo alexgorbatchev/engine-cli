@@ -30,7 +30,7 @@ priv fn shared_tag_values(bound: BoundOperation) -> TagValues {
 /// Writes one set of values into each selected file, or shows what that would
 /// do. Files that fail leave the others written.
 priv fn update_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, std.sys.Net }
     fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
     let selected = requested_media(bound)?
     let values = shared_tag_values(bound)
@@ -75,7 +75,7 @@ priv fn tag_batch_json(status: str, succeeded: u64, failed: u64, results: Vec<st
 /// line alike. A write that reaches no collection file is recorded on its own,
 /// without a backup and while Engine DJ may run.
 priv fn run_file_tags(library: str, bound: BoundOperation, origin: WriteOrigin, mode: cli_command_kit.Mode) -> RecordedWrite
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, std.sys.Net } {
     if bound.preview { return RecordedWrite { outcome: attempt_file_tags(library, bound, mode, false), history_id: "" } }
     if bound.name == "track.tags.edit" && attempt_file_tags(library, bound, mode, true) is .Err(refused) {
         return RecordedWrite { outcome: .Err(refused.clone()), history_id: "" }
@@ -90,7 +90,7 @@ priv fn run_file_tags(library: str, bound: BoundOperation, origin: WriteOrigin, 
 
 /// Runs a request, or only the checks it makes before anything is saved.
 priv fn attempt_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode, checking: bool) -> Result<str, ApiFailure>
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, std.sys.Net } {
     try {
         install_if_missing("tag-track", flag_parameter(bound, "auto_install"), mode)?
         if bound.name is "track.tags.update" | "track.artwork.embed" { return .Ok(update_file_tags(library, bound, mode)?) }
@@ -132,7 +132,7 @@ priv fn file_tag_request(matches: cli.Matches, operation: str, command: cli.CmdI
 /// `track tags edit` and `track tags update`. The result is printed even when
 /// only some files could be written.
 priv fn file_tag_command(matches: cli.Matches, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, std.sys.Stdio, DesktopProbe, Progress }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, std.sys.Stdio, DesktopProbe, Progress, std.sys.Net }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let (operation, command) = selected_operation(matches)
     install_if_missing("tag-track", enabled(matches, command, "auto-install"), mode)?

@@ -35,11 +35,24 @@ priv fn inspect_tags(path: str, mode: cli_command_kit.Mode) -> TagToolRun needs 
 /// would write.
 priv fn copy_with_tags(path: str, work: str, values: TagValues, dry: bool, mode: cli_command_kit.Mode) -> TagToolRun
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_tag_tool(tag_copy_args(path, work, values, dry), TAG_WRITE_NS, mode)
+}
+
+/// `copy_with_tags` for a write a job follows: an update passes on the steps
+/// `tag-track` reports while it works.
+priv fn write_with_tags(path: str, work: str, values: TagValues, dry: bool, mode: cli_command_kit.Mode) -> TagToolRun
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Net, Progress } {
+    let args = tag_copy_args(path, work, values, dry)
+    if values.cover_only { return run_tag_tool(args, TAG_WRITE_NS, mode) }
+    report_tag_update(args, mode)
+}
+
+priv fn tag_copy_args(path: str, work: str, values: TagValues, dry: bool) -> Vec<str> {
     if values.cover_only {
         let args = ["--json", "artwork", "embed"].to_vec()
         if values.prepared { args.push("--prepared-artwork") }
         for arg in ["--out-dir", work.clone(), "--artwork", values.artwork.clone(), "--", path.clone()] { args.push(arg.clone()) }
-        return run_tag_tool(args, TAG_WRITE_NS, mode)
+        return move args
     }
     let args = ["--json", "track", "update"].to_vec()
     for (name, text) in [("out-dir", work.clone()), ("artwork", values.artwork.clone())] {
@@ -60,7 +73,7 @@ priv fn copy_with_tags(path: str, work: str, values: TagValues, dry: bool, mode:
     }
     args.push("--")
     args.push(path.clone())
-    run_tag_tool(args, TAG_WRITE_NS, mode)
+    move args
 }
 
 priv fn failed_tag_run(message: str, code: str) -> TagToolRun {
@@ -69,21 +82,56 @@ priv fn failed_tag_run(message: str, code: str) -> TagToolRun {
 
 priv fn run_tag_tool(args: Vec<str>, limit_ns: u64, mode: cli_command_kit.Mode) -> TagToolRun
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let (tool, found) = inspect_tool_requirement("tag-track", mode)
-    if !tool.satisfied { return failed_tag_run(tool.error, tool.error_code) }
-    let .Some(executable) = found else { return failed_tag_run("Could not resolve tag-track", "tool_unavailable") }
+    let command = match tag_command(args, limit_ns, mode) {
+        .Ok(command) => move command,
+        .Err(refused) => return move refused,
+    }
+    let child = try { std.sys.run_bytes(command, 1_048_576)? } catch {
+        std.sys.IoError { kind, .. } => return failed_tag_run("Could not run tag-track: ${kind.message()}", "tool_failed"),
+    }
+    decoded_tag_run(child)
+}
+
+/// Runs a write of tags, passing on what `tag-track` reports while it works.
+priv fn report_tag_update(args: Vec<str>, mode: cli_command_kit.Mode) -> TagToolRun
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Net, Progress } {
+    if !Progress.watching() { return run_tag_tool(args, TAG_WRITE_NS, mode) }
+    let command = match tag_command(args, TAG_WRITE_NS, mode) {
+        .Ok(command) => move command,
+        .Err(refused) => return move refused,
+    }
     let child = try {
+        // A started write is never cut short, so no signal stops the child.
+        let signals = std.sys.Signals.open([])?
+        defer std.sys.Signals.close(move signals)?
+        capture_companion("tag-track", command.program.clone(), args.clone(), TAG_WRITE_NS, signals, .Acquire)?
+    } catch {
+        std.sys.IoError { kind, .. } => return failed_tag_run("Could not run tag-track: ${kind.message()}", "tool_failed"),
+        MediaCancelled {} => return failed_tag_run("tag-track stopped before it answered", "tool_failed"),
+        error => return failed_tag_run("Could not resolve managed tag-track directories: $error", "tool_failed"),
+    }
+    decoded_tag_run(child)
+}
+
+priv fn tag_command(args: Vec<str>, limit_ns: u64, mode: cli_command_kit.Mode) -> Result<std.sys.Command, TagToolRun>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (tool, found) = inspect_tool_requirement("tag-track", mode)
+    if !tool.satisfied { return .Err(failed_tag_run(tool.error, tool.error_code)) }
+    let .Some(executable) = found else { return .Err(failed_tag_run("Could not resolve tag-track", "tool_unavailable")) }
+    try {
         let bin = cli_deps.managed_bin_dir("tag-track")?
         let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
         let command = std.sys.command(executable)
         command.args = args.clone()
         command.env = .Some(provider_environment(bin, .Some(tool_search_path("tag-track", executable, engine_bin))))
         command.timeout_ns = limit_ns
-        std.sys.run_bytes(command, 1_048_576)?
+        .Ok(move command)
     } catch {
-        std.sys.IoError { kind, .. } => return failed_tag_run("Could not run tag-track: ${kind.message()}", "tool_failed"),
-        error => return failed_tag_run("Could not resolve managed tag-track directories: $error", "tool_failed"),
+        error => .Err(failed_tag_run("Could not resolve managed tag-track directories: $error", "tool_failed")),
     }
+}
+
+priv fn decoded_tag_run(child: std.sys.BytesOutput) -> TagToolRun {
     if child.timed_out { return failed_tag_run("tag-track timed out", "timed_out") }
     if child.truncated { return failed_tag_run("tag-track output exceeded 1 MiB", "tool_failed") }
     let failure = if child.status is .Code { code: 0 } { "" }

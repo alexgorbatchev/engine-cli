@@ -401,7 +401,7 @@ priv fn inspected_files(library: str, bound: BoundOperation, lookup: Option<TagV
 }
 
 priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, Progress } fails { std.sys.IoError } {
     let selected = try { media_selection(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
     let compact = enabled(matches, cmd, "json")
     let entries = try { install_if_missing("tag-track", enabled(matches, cmd, "auto-install"), mode)?; provide { QuietProgress } { inspect_media(given_library_path(matches)?, selected, mode)? } } catch {

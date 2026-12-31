@@ -31,7 +31,7 @@ priv fn open_tag_run(library: str, dry: bool, mode: cli_command_kit.Mode) -> Tag
 
 /// Writes the tags of one selected file, or shows what a write would do.
 priv fn tag_media(mut run: TagRun, source: MediaSource, item: str, values: TagValues, dry: bool) -> Result<str, ApiFailure>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, Progress, std.sys.Net } {
     let report = TagReport {}
     let failure = try {
         match source {
@@ -106,7 +106,7 @@ priv fn track_audio(library: str, track: TaggedTrack, missing: str = "resource_n
 
 /// Tags a collection track's file in place and brings its row up to date.
 priv fn tag_track(mut run: TagRun, selector: str, values: TagValues, dry: bool, mut report: TagReport)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe, std.sys.Clock, Progress, std.sys.ProcSys, std.sys.Net }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let db = open_collection(run.library, false)?
     let .Some(track) = tagged_track(db, run.library, selector)? else { fail OperationError { message: "track not found" } }
@@ -159,7 +159,7 @@ priv fn tag_track(mut run: TagRun, selector: str, values: TagValues, dry: bool, 
 
 /// Tags a file outside the collection and staging in place.
 priv fn tag_loose(mut run: TagRun, original: str, values: TagValues, dry: bool, mut report: TagReport)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress, std.sys.ProcSys, std.sys.Net }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     if !(discovery_stat(original)?.kind == .File) { fail OperationError { message: "audio must be a regular file" } }
     let work = private_workspace("tags")?
@@ -186,7 +186,7 @@ priv struct TaggedCopy { path: str, name: str, seen: AudioSeen, before: SavedFil
 
 /// Saves the original and makes a tagged copy of it. A preview makes none.
 priv fn tagged_copy(mut run: TagRun, original: str, work: str, values: TagValues, dry: bool, members: str, mut report: TagReport) -> Option<TaggedCopy>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, Progress, std.sys.ProcSys, std.sys.Net }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     let .Some(seen) = observed_audio(original) else { fail OperationError { message: "audio must be a regular file" } }
     let name = ""
@@ -199,7 +199,7 @@ priv fn tagged_copy(mut run: TagRun, original: str, work: str, values: TagValues
         run.open = .Some(move open)
     }
     report.members = members.clone()
-    let answer = copy_with_tags(original, work, values, dry, run.mode)
+    let answer = write_with_tags(original, work, values, dry, run.mode)
     report.tool = .Some(answer.result.clone())
     if !answer.message.is_empty() { fail OperationError { message: coded_message(answer.code, answer.message) } }
     if dry { return .None }
@@ -363,7 +363,7 @@ priv fn embedded_cover(path: str, probe: TaggedProbe) -> Option<PreparedCover>
 /// Tags a staged item. The item then plays the tagged copy, which stays beside
 /// the original in the item's folder.
 priv fn tag_staged(mut run: TagRun, id: str, values: TagValues, dry: bool, mut report: TagReport)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress, std.sys.Net }
     fails { OperationError, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
     let .Some(root) = storage(run.library, "staging", false)? else { fail std.sys.io(.NotFound, std.path.join(run.library, ".engine-cli/staging")) }

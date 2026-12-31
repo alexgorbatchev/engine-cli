@@ -75,10 +75,12 @@ priv fn failed_upgrade(program: str, reason: str) -> ToolUpgrade {
 
 /// Installs a helper a command asked for, unless the one found already serves.
 priv fn install_if_missing(name: str, chosen: bool, mode: cli_command_kit.Mode)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, Progress } fails { OperationError } {
     if !chosen { return }
     let (tool, _) = inspect_tool_requirement(name, mode)
     if tool.satisfied { return }
+    Progress.emit(ProgressStep { kind: "phase_start", phase: "tools.install", subphase: name.clone(), percent: 0.0,
+        processed: .None, total: 0, result: "" })
     let outcome = upgraded_tool(name, mode)
     if !outcome.error.is_empty() { fail OperationError { message: "tool_install_failed: ${outcome.error}" } }
 }

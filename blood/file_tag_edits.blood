@@ -261,7 +261,7 @@ priv fn file_tags_result(plans: Vec<FileTagPlan>, written: FileTagsWritten, stat
 /// their files. A file that fails leaves the others to be written. A stop lets
 /// the current file finish.
 priv fn write_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, std.sys.Net }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let plans = reviewed_file_tags(library, bound, mode)?
     let (changed, tracks) = changed_file_tags(plans)

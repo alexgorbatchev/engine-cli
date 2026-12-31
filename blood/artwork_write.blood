@@ -292,7 +292,7 @@ priv fn check_cover_write(library: str, review: CoverReview) -> Result<(), ApiFa
 /// Writes the reviewed picture into each file, and as the library cover of
 /// every collection track among them.
 priv fn write_reviewed_covers(library: str, review: CoverReview) -> str
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, std.sys.Net }
     fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
     let work = private_workspace("cover-write")?
     defer { std.sys.Fs.remove_tree(work) ?? () }
@@ -343,7 +343,7 @@ priv fn cover_write_json(status: str, ids: Vec<i64>, files: Vec<str>, succeeded:
 /// Applies a review. A write that reaches no collection file is recorded on its
 /// own, without a backup and while Engine DJ may run.
 priv fn run_cover_write(library: str, bound: BoundOperation, origin: WriteOrigin) -> RecordedWrite
-    needs { Store, CoverReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    needs { Store, CoverReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, std.sys.Net } {
     let token = text_parameter(bound, "plan_token")
     let .Some(review) = CoverReviews.lookup(token) else { return RecordedWrite { outcome: .Err(cover_review_stale()), history_id: "" } }
     if check_cover_write(library, review) is .Err(refused) { return RecordedWrite { outcome: .Err(refused.clone()), history_id: "" } }
@@ -359,7 +359,7 @@ priv fn run_cover_write(library: str, bound: BoundOperation, origin: WriteOrigin
 }
 
 priv fn attempt_cover_write(library: str, review: CoverReview) -> Result<str, ApiFailure>
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, std.sys.Net } {
     try { .Ok(write_reviewed_covers(library, review)?) } catch {
         OperationError { message } => .Err(command_failure(message)),
         StoppedOperation { result, reason } => .Err(stopped_failure(result, reason)),
