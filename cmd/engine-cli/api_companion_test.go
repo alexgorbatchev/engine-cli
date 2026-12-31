@@ -122,6 +122,20 @@ func TestCompanionCommandUsesLocalControlAndClosesWithItsParent(t *testing.T) {
 	if len(active.Sessions) != 1 || active.Sessions[0].LibraryKey != ready.Libraries[0].Key || active.Sessions[0].Browser != "Firefox" {
 		t.Fatal("unexpected session listing", active)
 	}
+	// The fetch permission must survive the control protocol, or the browser silently gets ratings only.
+	ctl(companionControlRequest{Action: "approve", LibraryKey: ready.Libraries[0].Key, AllowEdits: true, AllowFetch: true}, &code)
+	call("/v1/companion/pair", http.MethodPost, `{"code":"`+code["code"]+`"}`, "", http.StatusOK, &paired)
+	var listed struct{ Sessions []companionControlSession }
+	ctl(companionControlRequest{Action: "sessions"}, &listed)
+	fetching := 0
+	for _, session := range listed.Sessions {
+		if session.AllowFetch {
+			fetching++
+		}
+	}
+	if len(listed.Sessions) != 2 || fetching != 1 {
+		t.Fatal("the fetch approval did not reach its session", listed)
+	}
 	var revoked map[string]bool
 	ctl(companionControlRequest{Action: "revoke", SessionID: active.Sessions[0].ID}, &revoked)
 	if !revoked["revoked"] {

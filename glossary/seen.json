@@ -1,13 +1,13 @@
 {
   "B01": {
-    "desktop/src/main.rs#fn browsers_section(": "f76041aed12d"
+    "desktop/src/main.rs#fn browsers_section(": "a520bc8a018e"
   },
   "B02": {
-    "desktop/src/main.rs#for (index, browser) in self.browsers.iter()": "16b83cfd6a11"
+    "desktop/src/main.rs#for (index, browser) in self.browsers.iter()": "bac03414a496"
   },
   "B03": {
-    "desktop/src/main.rs#if choosing {": "6466e9802226",
-    "desktop/src/main.rs#fn access_label(": "a6befe46fa27"
+    "desktop/src/main.rs#if choosing {": "3a6cf416977b",
+    "desktop/src/main.rs#fn access_label(": "188a75a26e49"
   },
   "B04": {
     "desktop/src/main.rs#.when(choosing, |actions| {": "1c35c76897e3"
@@ -52,22 +52,22 @@
     "desktop/src/main.rs#&& origin.as_deref() == Some(check.origin.as_str())": "09b37633b3e9"
   },
   "P01": {
-    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
+    "desktop/src/main.rs#fn pairing_dialog(": "7e3595d4de97"
   },
   "P02": {
-    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
+    "desktop/src/main.rs#fn pairing_dialog(": "7e3595d4de97"
   },
   "P03": {
     "desktop/src/main.rs#let copy_button = |id": "0d8d41f96337"
   },
   "P04": {
-    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
+    "desktop/src/main.rs#fn pairing_dialog(": "7e3595d4de97"
   },
   "P05": {
     "desktop/src/main.rs#fn show_code_button(": "e82e7ce1cf92"
   },
   "P06": {
-    "desktop/src/main.rs#fn pairing_dialog(": "8a35455a138b"
+    "desktop/src/main.rs#fn pairing_dialog(": "7e3595d4de97"
   },
   "R01": {
     "desktop/src/remote.rs#fn remote_section(": "b793e5bdce6d"

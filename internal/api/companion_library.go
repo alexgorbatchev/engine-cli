@@ -102,7 +102,7 @@ func (s *Server) companionLibraryRequest(w http.ResponseWriter, r *http.Request,
 			})(w, r)
 			return
 		case "/v1/operations":
-			lib.server.companionCatalog(w, session.Access.AllowEdits)
+			lib.server.companionCatalog(w, session.Access)
 			return
 		}
 	}
@@ -157,10 +157,10 @@ func (s *Server) companionDesktopStatus(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, &filtered)
 }
 
-func (s *Server) companionCatalog(w http.ResponseWriter, allowEdits bool) {
+func (s *Server) companionCatalog(w http.ResponseWriter, access browsergrant.Access) {
 	ops := make([]operation, 0)
 	for _, op := range s.operations {
-		if allowed, fields := companionOperation(op.Name, allowEdits); allowed {
+		if allowed, fields := companionOperation(op.Name, access); allowed {
 			if fields != nil {
 				params := make(map[string]string, len(fields))
 				for _, field := range fields {
@@ -176,30 +176,60 @@ func (s *Server) companionCatalog(w http.ResponseWriter, allowEdits bool) {
 	writeJSON(w, http.StatusOK, ops)
 }
 
-func companionOperation(name string, allowEdits bool) (bool, []string) {
+func companionOperation(name string, access browsergrant.Access) (bool, []string) {
 	switch name {
 	case "track.list", "playlist.list", "playlist.tree":
 		return true, nil
+	case "playlist.inspect":
+		return true, []string{"ids"}
+	case "smartlist.get":
+		return true, []string{"uuid", "time_zone"}
+	case "smartlist.tracks":
+		return true, []string{"uuid"}
 	case "track.update":
-		return allowEdits, []string{"identifier", "rating_stars", "expected_revision"}
+		return access.AllowEdits, []string{"identifier", "rating_stars", "expected_revision"}
 	case "library.undo":
-		return allowEdits, []string{"id", "plan_token", "dry_run"}
+		return access.AllowEdits, []string{"id", "plan_token", "dry_run"}
+	case "playlist.create":
+		return access.AllowFetch, []string{"name", "parent"}
+	case "mix.candidates":
+		return access.AllowFetch, companionMixLookup
+	case "mix.inspect":
+		return access.AllowFetch, slices.Concat(companionMixLookup, []string{"with_plan", "selection_token", "candidate_url"})
+	case "mix.fetch":
+		return access.AllowFetch, slices.Concat(companionMixLookup, []string{
+			"selection_token", "candidate_url", "plan_token", "tracks", "owned", "import", "to_playlist", "analyze", "bpm_range",
+		})
 	default:
 		return false, nil
 	}
 }
+
+var companionMixLookup = []string{"query", "extractor", "llm_provider", "llm_model", "sources", "no_cache", "skip_verify", "skip_metadata"}
 
 func (s *Server) validateCompanionOperation(name string, fields []string, raw json.RawMessage, sessionID string) (int, string) {
 	var params map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &params); err != nil || params == nil {
 		return http.StatusBadRequest, "provide a JSON object"
 	}
-	for field := range params {
+	for field, value := range params {
+		// The web app states that it installs nothing; no other value is in scope.
+		if field == "auto_install" && strings.HasPrefix(name, "mix.") && string(value) == "false" {
+			continue
+		}
 		if !slices.Contains(fields, field) {
 			return http.StatusBadRequest, "parameter is unavailable to this grant: " + field
 		}
 	}
-	if name == "track.update" {
+	switch name {
+	case "playlist.inspect", "smartlist.get", "smartlist.tracks", "mix.candidates", "mix.inspect", "mix.fetch":
+		return 0, ""
+	case "playlist.create":
+		if parent, ok := params["parent"]; ok && string(parent) != `""` {
+			return http.StatusBadRequest, "create the playlist at the top level"
+		}
+		return 0, ""
+	case "track.update":
 		var identifier string
 		if err := json.Unmarshal(params["identifier"], &identifier); err != nil {
 			return http.StatusBadRequest, "provide a numeric track identifier"
@@ -217,10 +247,22 @@ func (s *Server) validateCompanionOperation(name string, fields []string, raw js
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, job := range s.jobs {
-		if job.companionSession == sessionID && job.view.Operation == "track.update" &&
-			job.view.State == "succeeded" && job.view.HistoryID == undo.ID {
+		if job.companionSession == sessionID && job.view.HistoryID == undo.ID && companionUndoable(job.view) {
 			return 0, ""
 		}
 	}
 	return http.StatusNotFound, "change is unavailable to this grant"
+}
+
+// companionUndoable reports whether a session may undo its own finished job. A
+// fetch that stopped part way still recorded what it changed. Undoing its own undo
+// is Redo, and every such undo was already held to the session's own changes.
+func companionUndoable(job Job) bool {
+	switch job.Operation {
+	case "track.update", "library.undo":
+		return job.State == "succeeded"
+	case "mix.fetch", "playlist.create":
+		return terminal(job.State)
+	}
+	return false
 }

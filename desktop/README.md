@@ -1,6 +1,6 @@
 # Engine Companion
 
-Engine Companion runs Engine CLI on your computer and lets browsers you approve use a selected local Engine library through the hosted web app. You choose whether each browser can only browse and play, or can also rate tracks.
+Engine Companion runs Engine CLI on your computer and lets browsers you approve use a selected local Engine library through the hosted web app. You choose whether each browser can only browse and play, or can also rate tracks and fetch mixes.
 
 ## Download
 
@@ -18,7 +18,7 @@ When **Download companion** is available in the hosted web app's Settings, downl
 
 ![Engine Companion showing a successful web app address check](../glossary/site/screens/web-app-address-checked.webp)
 
-On macOS, choose what the next browser can do under **Browsers**, then select **Pair a browser**. New browsers can only browse and play unless you choose **Browse, play and rate tracks**. Select **Open web app**, then **Connect** in the browser tab. If the browser asks to access other apps and services on this device, choose **Allow**. If Chrome isn't your default browser, select **Copy link** and paste the link into Chrome. Each code works for one browser and expires after five minutes.
+On macOS, choose what the next browser can do under **Browsers**, then select **Pair a browser**. New browsers can only browse and play unless you choose **Play, rate and fetch mixes**. A browser with that access can download the tracks of a mix on this computer and add them to the library. The download tools must already be set up in Engine on this computer. Select **Open web app**, then **Connect** in the browser tab. If the browser asks to access other apps and services on this device, choose **Allow**. If Chrome isn't your default browser, select **Copy link** and paste the link into Chrome. Each code works for one browser and expires after five minutes.
 
 Use Chrome, the only supported browser. Safari blocks web pages from connecting to apps on the same device, so it can't pair with Engine Companion.
 

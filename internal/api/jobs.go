@@ -82,7 +82,7 @@ func (s *Server) bindSubmission(w http.ResponseWriter, r *http.Request) (operati
 	name := r.PathValue("operation")
 	session := companionSession(r.Context())
 	op, ok := s.operations[name]
-	allowed, fields := companionOperation(name, session.Access.AllowEdits)
+	allowed, fields := companionOperation(name, session.Access)
 	if !ok || (session.ID != "" && !allowed) {
 		writeError(w, http.StatusNotFound, "unknown_operation", "operation not found")
 		return operation{}, nil

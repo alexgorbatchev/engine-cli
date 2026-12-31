@@ -66,11 +66,11 @@ enum Copied {
 
 type SharedService = Arc<Mutex<service::Service>>;
 
-fn access_label(allow_edits: bool) -> &'static str {
-    if allow_edits {
-        "Browse, play and rate tracks"
-    } else {
-        "Browse and play only"
+fn access_label(allow_edits: bool, allow_fetch: bool) -> &'static str {
+    match (allow_edits, allow_fetch) {
+        (true, true) => "Play, rate and fetch mixes",
+        (true, false) => "Browse, play and rate tracks",
+        _ => "Browse and play only",
     }
 }
 
@@ -587,7 +587,7 @@ impl Desktop {
             let (id, name) = (browser.id.clone(), browser.name().to_owned());
             let detail = format!(
                 "{} · {}",
-                access_label(browser.allow_edits),
+                access_label(browser.allow_edits, browser.allow_fetch),
                 browser.time_left(chrono::Utc::now())
             );
             section = section.child(
@@ -630,8 +630,8 @@ impl Desktop {
                         RadioGroup::new(
                             "access",
                             [
-                                Choice::new("read", access_label(false)),
-                                Choice::new("edit", access_label(true)),
+                                Choice::new("read", access_label(false, false)),
+                                Choice::new("edit", access_label(true, true)),
                             ],
                         )
                         .selected(if self.allow_edits { "edit" } else { "read" })
@@ -765,7 +765,7 @@ impl Desktop {
                 "If another browser opens, select Copy link and paste it into Chrome. \
                  The browser you pair can {}. The code works once and expires in five minutes.",
                 if prompt.allow_edits {
-                    "browse, play and rate tracks"
+                    "browse, play, rate tracks and fetch mixes into the library"
                 } else {
                     "browse and play only"
                 }

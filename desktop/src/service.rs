@@ -129,6 +129,8 @@ pub struct Browser {
     #[serde(default, rename = "browser")]
     name: String,
     pub allow_edits: bool,
+    #[serde(default)]
+    pub allow_fetch: bool,
     expires_at: DateTime<Utc>,
 }
 
@@ -188,7 +190,9 @@ impl Service {
 
     pub fn invite(&mut self, allow_edits: bool) -> Result<Invitation, String> {
         let line = self.request(serde_json::json!({
-            "action": "approve", "library_key": self.library_key, "allow_edits": allow_edits
+            "action": "approve", "library_key": self.library_key, "allow_edits": allow_edits,
+            // The edit choice names mix fetching, so it approves both.
+            "allow_fetch": allow_edits
         }))?;
         let approval: Approval = serde_json::from_str(&line)
             .map_err(|_| "Could not create a pairing code. Disconnect browsers you no longer use, then try again.")?;
@@ -360,8 +364,8 @@ mod tests {
                     *) echo '{"error":"approval_unavailable"}'; exit ;;
                 esac
                 case "$request" in
-                    *'"allow_edits":true'*) echo '{"code":"EDIT 0002"}' ;;
-                    *'"allow_edits":false'*) echo '{"code":"READ 0001"}' ;;
+                    *'"allow_edits":true,"allow_fetch":true'*) echo '{"code":"EDIT 0002"}' ;;
+                    *'"allow_edits":false,"allow_fetch":false'*) echo '{"code":"READ 0001"}' ;;
                 esac"#,
             );
             let invitation = service.invite(allow_edits).unwrap();
@@ -416,6 +420,7 @@ mod tests {
             id: "one".into(),
             name: "Safari".into(),
             allow_edits: false,
+            allow_fetch: false,
             expires_at,
         };
         for (seconds, want) in [

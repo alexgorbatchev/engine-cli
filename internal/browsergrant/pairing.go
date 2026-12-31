@@ -32,6 +32,10 @@ type Access struct {
 	LibraryKey  string
 	AllowEdits  bool
 	AllowBrowse bool
+	// AllowFetch lets the browser download tracks and add them to the
+	// collection. It is approved apart from AllowEdits, so a controller that
+	// only knows about edits never grants it.
+	AllowFetch bool
 }
 
 // Session contains safe metadata for the local application. The credential is
@@ -80,7 +84,7 @@ func NewPairing(origin string) (*Pairing, error) {
 // Approve is called by the local application after the owner chooses a
 // registered library. The resulting code is usable once at the paired origin.
 func (p *Pairing) Approve(access Access) (string, error) {
-	if access.LibraryKey == "" {
+	if access.LibraryKey == "" || (access.AllowFetch && !access.AllowEdits) {
 		return "", ErrPairingDenied
 	}
 	p.mu.Lock()

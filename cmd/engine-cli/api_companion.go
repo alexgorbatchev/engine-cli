@@ -91,6 +91,7 @@ type companionControlRequest struct {
 	LibraryKey  string               `json:"library_key"`
 	AllowEdits  bool                 `json:"allow_edits"`
 	AllowBrowse bool                 `json:"allow_browse"`
+	AllowFetch  bool                 `json:"allow_fetch"`
 	SessionID   string               `json:"session_id"`
 }
 
@@ -100,6 +101,7 @@ type companionControlSession struct {
 	LibraryKey  string    `json:"library_key"`
 	AllowEdits  bool      `json:"allow_edits"`
 	AllowBrowse bool      `json:"allow_browse,omitempty"`
+	AllowFetch  bool      `json:"allow_fetch,omitempty"`
 	ExpiresAt   time.Time `json:"expires_at"`
 }
 
@@ -165,7 +167,7 @@ func runCompanionControl(in io.Reader, out *json.Encoder, access *api.CompanionA
 					result = map[string]bool{"resumed": true}
 				}
 			case "approve":
-				code, err := access.Approve(browsergrant.Access{LibraryKey: request.LibraryKey, AllowEdits: request.AllowEdits, AllowBrowse: request.AllowBrowse})
+				code, err := access.Approve(browsergrant.Access{LibraryKey: request.LibraryKey, AllowEdits: request.AllowEdits, AllowBrowse: request.AllowBrowse, AllowFetch: request.AllowFetch})
 				if err != nil {
 					result = map[string]string{"error": "approval_unavailable"}
 				} else {
@@ -175,7 +177,7 @@ func runCompanionControl(in io.Reader, out *json.Encoder, access *api.CompanionA
 				active := access.Sessions()
 				sessions := make([]companionControlSession, 0, len(active))
 				for _, session := range active {
-					sessions = append(sessions, companionControlSession{session.ID, session.Browser, session.Access.LibraryKey, session.Access.AllowEdits, session.Access.AllowBrowse, session.ExpiresAt})
+					sessions = append(sessions, companionControlSession{session.ID, session.Browser, session.Access.LibraryKey, session.Access.AllowEdits, session.Access.AllowBrowse, session.Access.AllowFetch, session.ExpiresAt})
 				}
 				result = map[string]any{"sessions": sessions}
 			case "revoke":

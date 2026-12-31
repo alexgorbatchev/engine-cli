@@ -196,7 +196,7 @@ export const entries = [
     code: "B03",
     name: "Access choice",
     description:
-      "Decides whether the next browser can only browse and play, or can also rate tracks. A divider separates it from the browser list.",
+      "Decides whether the next browser can only browse and play, or can also rate tracks and fetch mixes. A divider separates it from the browser list.",
     adjustments: [
       ["Default", "Browse and play only; it could remember the last choice."],
       ["Placement", "Always in the panel; it could move into the pairing dialog."],

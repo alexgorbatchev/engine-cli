@@ -19,8 +19,8 @@ Send one JSON object per stdin line and read one JSON object per stdout line. Ke
 
 | Request | Response |
 | --- | --- |
-| `{"action":"approve","library_key":"…","allow_edits":false}` | `{"code":"…"}` for an open library |
-| `{"action":"sessions"}` | `{"sessions":[…]}` with each active session's `id`, `library_key`, `allow_edits`, and `expires_at`, plus `browser` when its name is recognized |
+| `{"action":"approve","library_key":"…","allow_edits":false,"allow_fetch":false}` | `{"code":"…"}` for an open library |
+| `{"action":"sessions"}` | `{"sessions":[…]}` with each active session's `id`, `library_key`, `allow_edits`, and `expires_at`, plus `allow_fetch` when granted and `browser` when its name is recognized |
 | `{"action":"revoke","session_id":"…"}` | `{"revoked":true}` when the session was active |
 
 Approve after the user selects the library and scope. Display the resulting code in the controller. Codes work once and expire after five minutes. Pairing refusal returns an `error` field.
@@ -43,7 +43,11 @@ Chrome is the only supported browser. It asks the person before a public site ca
 
 A browse-enabled grant can call `GET /v1/libraries/{key}/system/browse` for the paired library. It can see only the [approved locations](http-api.md#approved-import-and-export-locations) and their eligible entries. Import and export execution permissions are separate.
 
-For a grant approved with editing, `track.update` accepts a numeric track ID in `identifier` and `rating_stars`. Engine Desktop protection, snapshots, and history are applied by the existing operation. Review `library.undo` with `{"id":"…","dry_run":true}` using the resulting job's `history_id`. Apply with the same `id` and the returned `plan_token`. Undo is limited to the session's own successful edits while the corresponding jobs are retained. Both preview and apply reject a library override or `force`. Tool installation, arbitrary filesystem operations, and library switching require the local API or controller as appropriate.
+Every grant can open the library's playlists with `playlist.inspect`, and its smart playlists with `smartlist.get` and `smartlist.tracks`.
+
+For a grant approved with editing, `track.update` accepts a numeric track ID in `identifier` and `rating_stars`. Engine Desktop protection, snapshots, and history are applied by the existing operation. Review `library.undo` with `{"id":"…","dry_run":true}` using the resulting job's `history_id`. Apply with the same `id` and the returned `plan_token`. For rating edits, Undo is limited to the session's own successful edits while the corresponding jobs are retained; its own undo can be undone the same way, which is Redo. Both preview and apply reject a library override or `force`. Tool installation, arbitrary filesystem operations, and library switching require the local API or controller as appropriate.
+
+A grant approved with `"allow_fetch":true`, which requires `allow_edits`, can also fetch the tracks of a mix. Ask the user for it in words that say the browser downloads audio and adds it to the collection. It permits `mix.candidates`, `mix.inspect`, and `mix.fetch`, without `candidates` retry sources and without installing tools: `auto_install` is accepted only as `false`, so the download tools must already be set up on the computer. It also permits `playlist.create` at the top level for the destination playlist. `library.undo` then covers the session's own mix fetches and playlists as well as its ratings. The session can also redo what it undid, by reviewing and applying `library.undo` with the undo job's `history_id`. Downloads that stay in Staging are managed on the computer, not from the paired browser. Remote access never grants fetching.
 
 An edit-enabled grant can read `GET /v1/libraries/{key}/system/check?checks=engine_desktop` to observe the current write barrier. The response omits process identifiers. Engine CLI still checks Desktop again on each write.
 
