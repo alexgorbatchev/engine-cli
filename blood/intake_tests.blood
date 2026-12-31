@@ -1,7 +1,7 @@
 namespace engine_cli
 
 priv fn queue_rows(root: str) -> Vec<IntakeViewItem>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound, std.json.Bad } {
     let (view, _) = test_run(root, "intake.list", "{}")?
     std.json.decode<QueueView>(view)?.items
@@ -94,7 +94,7 @@ priv fn reviewed_token(review: str) -> str fails { std.NotFound } {
 
 /// A reviewed import of `selection`, applied with the token its review gave.
 priv fn reviewed_import(root: str, selection: str) -> (str, str)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let (review, _) = test_run(root, "intake.import.review", "{$selection}")?
     let token = reviewed_token(review)?
@@ -108,7 +108,7 @@ priv fn installed_files(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys
 }
 
 priv fn queue_states(root: str) -> Vec<str>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound, std.json.Bad } {
     let states = Vec<str>.new()
     for item in queue_rows(root)? { states.push(item.status.clone()) }

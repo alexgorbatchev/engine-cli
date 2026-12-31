@@ -93,7 +93,7 @@ priv fn stage_mix_track(library: str, parent: str, track: MixInspectionTrack, op
 
 priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
         mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> (MixFetchReport, str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     let query = request.query
     let options = request.options
@@ -132,7 +132,7 @@ priv fn stage_mix_fetch(library: str, request: MixFetchRequest,
 priv fn attempt_staged_mix(library: str, history: str, move item: StagedMedia, request: MixFetchRequest,
         mut entry: HistoryEntry, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
         retry: bool = false) -> (MixFetchReport, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     let (_, work_relative, manifest_path, receipt) =
         prepare_acquisition(library, history, item, mut entry, retry, signals)?
@@ -244,7 +244,7 @@ priv fn attempt_staged_mix(library: str, history: str, move item: StagedMedia, r
 }
 
 priv fn mix_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let query = value(matches, cmd, "query")
     let options = mix_lookup_options(matches, cmd)

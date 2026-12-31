@@ -203,16 +203,45 @@ priv fn capture_media_process(command: std.sys.Command,
 }
 
 priv fn capture_companion(name: str, executable: str, move args: Vec<str>, timeout_ns: u64,
-        signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+        signals: std.sys.SignalWatcher, kind: RelayKind = .Off) -> std.sys.BytesOutput
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Net, Progress }
     fails { cli_deps.Error, std.sys.IoError, MediaCancelled } {
     let bin = cli_deps.managed_bin_dir(name)?
     let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
     let command = std.sys.command(executable)
-    command.args = move args
+    command.args = args.clone()
     command.env = .Some(provider_environment(bin, .Some(tool_search_path(name, executable, engine_bin))))
     command.timeout_ns = timeout_ns
-    capture_media_with_signals(command, signals)?
+    if kind == .Off || !Progress.watching() { return capture_media_with_signals(command, signals)? }
+    let relay = open_relay(name, kind)?
+    command.args = ["--progress-target", relay.target.clone()].to_vec()
+    for arg in args { command.args.push(arg.clone()) }
+    let captured: Result<std.sys.BytesOutput, MediaCaptureInterrupt> = try {
+        .Ok(capture_media_process(command, || -> Result<(), MediaCaptureInterrupt> {
+            pump_relay(mut relay)
+            try { analysis_signal(signals)?; .Ok(()) } catch {
+                MediaCancelled {} => .Err(.Cancelled),
+                error => .Err(.SignalError { error }),
+            }
+        })?)
+    } catch {
+        MediaCancelled {} => .Err(.Cancelled),
+        error => .Err(.SignalError { error }),
+    }
+    // The sockets are closed before a failed or cancelled run is passed on.
+    let failure = finish_relay(move relay)
+    let result = match move captured {
+        .Ok(output) => move output,
+        .Err(interrupt) => {
+            media_capture_check(.Err(move interrupt))?
+            fail MediaCancelled {}
+        },
+    }
+    // A companion that failed says why itself.
+    if !failure.is_empty() && result.status is .Code { code: 0 } {
+        return std.sys.BytesOutput { status: .Unknown, stdout: [], stderr: std.bytes.of_str(failure) }
+    }
+    move result
 }
 
 priv fn capture_media_with_signals(command: std.sys.Command, signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
@@ -228,7 +257,7 @@ priv fn capture_media_with_signals(command: std.sys.Command, signals: std.sys.Si
 
 priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode: cli_command_kit.Mode,
     signals: std.sys.SignalWatcher) -> (Option<VerifiedMedia>, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { MediaCancelled } {
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { MediaCancelled } {
     let (tool, found) = inspect_tool_requirement("fetch-track", mode)
     if !tool.satisfied {
         if auto_install { return (.None, "Install a Blood fetch-track build before verifying audio") }
@@ -272,7 +301,7 @@ priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode
 }
 
 priv fn verify_media_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode)
-    -> cli_command_kit.Response needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
+    -> cli_command_kit.Response needs { std.sys.Net, Progress, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
     let (source, item, minimum) = try { verification_selection(matches, cmd)? } catch {
         OperationError { message } => return tool_failure(mode, message),

@@ -16,7 +16,7 @@ priv fn smart_library(root: str) -> Database
 priv fn genre_rules(value: str) -> str { "\"match\":\"all\",\"rules\":[{\"filter\":\"genre\",\"condition\":\"contains\",\"value\":\"$value\"}]" }
 
 priv fn made_smartlist(root: str, title: str, value: str) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     json_text(json_member(test_run(root, "smartlist.create", "{\"title\":\"$title\",${genre_rules(value)}}")?.0, "uuid")) ?? ""
 }

@@ -125,7 +125,7 @@ priv fn decode_mix_inspection(text: str) -> MixInspection fails { std.json.Bad }
 
 priv fn run_mix_inspection(move args: Vec<str>, auto_install: bool, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> (MixInspection, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { MediaCancelled } {
     let (tool, found) = inspect_tool_requirement("fetch-mix", mode)
     if !tool.satisfied {
@@ -135,7 +135,7 @@ priv fn run_mix_inspection(move args: Vec<str>, auto_install: bool, mode: cli_co
     }
     let .Some(executable) = found else { return (MixInspection {}, "Could not resolve fetch-mix") }
     let child = try {
-        capture_companion("fetch-mix", executable, move args, 0, signals)?
+        capture_companion("fetch-mix", executable, move args, 0, signals, .Acquire)?
     } catch {
         MediaCancelled {} => fail MediaCancelled {},
         std.sys.IoError { kind, .. } => return (MixInspection {}, "Could not run fetch-mix: ${kind.message()}"),
@@ -160,7 +160,7 @@ priv fn run_mix_inspection(move args: Vec<str>, auto_install: bool, mode: cli_co
 
 priv fn inspect_mix_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode)
     -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
     let options = mix_lookup_options(matches, cmd)
     let args = try { mix_inspection_args(value(matches, cmd, "query"), options)? } catch {

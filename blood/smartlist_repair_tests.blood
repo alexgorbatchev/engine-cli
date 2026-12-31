@@ -1,13 +1,13 @@
 namespace engine_cli
 
 priv fn reviewed(root: str) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     test_run(root, "library.smartlist-repair.preview", "{}")?.0
 }
 
 priv fn repaired(root: str) -> (str, str)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let token = json_member(reviewed(root)?, "plan_token")
     test_run(root, "library.smartlist-repair.apply", "{\"plan_token\":$token}")?

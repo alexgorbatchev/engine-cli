@@ -64,7 +64,7 @@ priv struct VerifyOutcome { result: str = "null", code: str = "", message: str =
 
 priv fn verify_item(library: str, source: MediaSource, item: str, minimum: str, auto_install: bool,
         mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> VerifyOutcome
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { MediaCancelled } {
+    needs { std.sys.Net, Progress, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { MediaCancelled } {
     let (entry, found) = resolve_media_item(library, source, item)
     let .Some(path) = found else { return VerifyOutcome { code: entry.error_code.clone(), message: entry.error.clone() } }
     let lower = std.text.ascii_lower_str(path.trim())
@@ -113,7 +113,7 @@ priv fn local_audio_problem(path: str) -> Option<AudioProblem> needs { std.sys.F
 
 /// The verification an API request asks for.
 priv fn verify_tracks(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, StoppedOperation, std.sys.IoError } {
     let selected = verification_selected(bound)?
     let minimum = verification_minimum(bound)?

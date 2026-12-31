@@ -1,0 +1,54 @@
+namespace engine_cli
+
+priv layer RecordedSteps(path: str): Progress needs { std.sys.Fs } {
+    fn emit(step: ProgressStep) {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        text.push("${step.kind} ${step.phase} ${step.subphase} ${step.percent}${step.relayed}\n")
+        let _written = try std.sys.write_text(path, text)
+    }
+    fn cancelled() -> bool { false }
+    fn watching() -> bool { true }
+}
+
+test "a companion's progress line fills its share of the operation" {
+    let line = "{\"job_id\":\"j\",\"sequence\":2,\"type\":\"progress\",\"phase\":\"download\",\"percent\":50,\"message\":\"half\"}"
+    let .Ok(acquired) = relayed_step("fetch-track", .Acquire, line) else { assert false; return }
+    assert acquired.phase == "acquire" && acquired.subphase == "download" && acquired.percent == 50.0
+    assert acquired.relayed.contains("\"message\":\"half\",\"source\":{\"name\":\"fetch-track\",\"job_id\":\"j\",\"sequence\":2,")
+    assert acquired.relayed.contains("\"percent\":50")
+    let .Ok(upgraded) = relayed_step("fetch-track", .Upgrade, line) else { assert false; return }
+    assert upgraded.percent == 42.5
+    let .Err(missing) = relayed_step("fetch-track", .Upgrade, "{\"type\":\"progress\"}") else { assert false; return }
+    assert missing == "fetch progress requires percent between 0 and 100"
+    let .Err(broken) = relayed_step("fetch-mix", .Acquire, "nonsense") else { assert false; return }
+    assert broken == "invalid fetch-mix progress"
+}
+
+test "what a companion reports while it runs reaches the operation, and a bad line fails it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-relay")?
+        defer std.r#test.TempDir.close(move temp)?
+        let folder = std.sys.Fs.resolve(temp.path())?
+        let program = std.path.join(folder, "fetch-mix")
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 0o700)?
+        std.sys.Fs.close_quiet(move file)
+        std.sys.write_text(program, r#"#!/bin/bash
+[ "$1" = --progress-target ] || exit 3
+exec 3<>"/dev/tcp/127.0.0.1/${2##*:}"
+printf '%s\n' "$3" >&3
+exec 3>&-
+echo done
+"#)?
+        let log = std.path.join(folder, "steps")
+        let signals = std.sys.Signals.open([])?
+        defer std.sys.Signals.close(move signals)?
+        provide { std.sys.Env.Fixed(std.sys.Env.snapshot().set("HOME", folder)?), RecordedSteps(log) } {
+            let line = "{\"type\":\"progress\",\"phase\":\"search\",\"percent\":100}"
+            let ran = capture_companion("fetch-mix", program, [line].to_vec(), 0, signals, .Acquire)?
+            assert ran.status is .Code { code: 0 } && std.bytes.of_str("done\n") == ran.stdout
+            assert std.sys.Fs.read_text(log)?.starts_with("progress acquire search 95")
+            let refused = capture_companion("fetch-mix", program, ["nonsense"].to_vec(), 0, signals, .Acquire)?
+            assert refused.status is .Unknown && refused.stderr == std.bytes.of_str("invalid fetch-mix progress")
+        }
+    }
+}

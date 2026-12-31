@@ -136,7 +136,7 @@ priv fn mix_plan_downloads(library: str, bound: BoundOperation) -> (MixInspectio
 /// what each download said it was, the record's ID and why nothing arrived.
 priv fn download_mix_selection(library: str, mix: MixInspection, downloads: Vec<MixDownload>, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> (ReviewedMixReport, Map<str, DownloadedTrack>, str, str)
-    needs { Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     create_state_directory(library)?
     let .Some(history) = storage(library, "history", true)? else {
@@ -291,7 +291,7 @@ priv fn mix_report_text(report: ReviewedMixReport, receipt: str) -> str {
 }
 
 priv fn fetched_mix_plan(library: str, bound: BoundOperation, no_backup: bool, origin: WriteOrigin) -> str
-    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    needs { std.sys.Net, Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     let (mix, downloads) = mix_plan_downloads(library, bound)?
     let importing = flag_parameter(bound, "import")

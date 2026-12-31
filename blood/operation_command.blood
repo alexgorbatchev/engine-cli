@@ -58,7 +58,7 @@ priv fn command_parameters(matches: cli.Matches, leaf: cli.CmdId, operation: str
 }
 
 priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, operation: str, agent: bool) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, std.sys.Stdio, DesktopProbe, NativeDiscovery, std.tasks.Tasks, Progress }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, std.sys.Stdio, DesktopProbe, NativeDiscovery, std.tasks.Tasks, Progress }
     fails { OperationError, std.sys.IoError, engine_library.Error } {
     // The pinned suggestion command keeps no report; only the server does.
     let state = if operation == "track.suggest" { "" } else { local_state_path(value(matches, leaf, "state-db"))? }

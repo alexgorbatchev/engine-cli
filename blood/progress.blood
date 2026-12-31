@@ -5,6 +5,10 @@ priv struct ProgressStep {
     kind: str
     phase: str
     percent: f64
+    /// The stage inside the phase, when a companion names one.
+    subphase: str = ""
+    /// Further members a companion supplied, already encoded and led by a comma.
+    relayed: str = ""
     /// Finished items of `total`, for phases that count them.
     processed: Option<u64>
     total: u64
@@ -23,10 +27,13 @@ priv struct ProgressStep {
 priv shareable service Progress {
     fn emit(step: ProgressStep)
     fn cancelled() -> bool
+    /// Whether anyone sees the steps.
+    fn watching() -> bool
 }
 
 priv layer QuietProgress: Progress {
     fn emit(_step: ProgressStep) {}
+    fn watching() -> bool { false }
     fn cancelled() -> bool { false }
 }
 
@@ -34,6 +41,7 @@ priv layer QuietProgress: Progress {
 priv layer JobProgress(job: str): Progress needs { ApiState, std.sys.Clock } {
     fn emit(step: ProgressStep) { ApiState.progress(job, api_now(), step) }
     fn cancelled() -> bool { ApiState.cancelled(job) }
+    fn watching() -> bool { true }
 }
 
 priv fn progress_stage(phase: str, percent: f64) needs { Progress } {

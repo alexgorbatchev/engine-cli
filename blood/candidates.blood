@@ -187,7 +187,7 @@ priv fn normalize_track_candidate(candidate: TrackLookupCandidate) -> TrackLooku
 
 priv fn run_track_lookup(move args: Vec<str>, auto_install: bool, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> TrackLookup
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { MediaCancelled, OperationError } {
     let (tool, found) = inspect_tool_requirement("fetch-track", mode)
     if !tool.satisfied {
@@ -196,7 +196,7 @@ priv fn run_track_lookup(move args: Vec<str>, auto_install: bool, mode: cli_comm
         fail OperationError { message: move message }
     }
     let .Some(executable) = found else { fail OperationError { message: "Could not resolve fetch-track" } }
-    let child = try { capture_companion("fetch-track", executable, move args, 0, signals)? } catch {
+    let child = try { capture_companion("fetch-track", executable, move args, 0, signals, .Acquire)? } catch {
         MediaCancelled {} => fail MediaCancelled {},
         std.sys.IoError { kind, .. } => fail OperationError { message: "Could not run fetch-track: ${kind.message()}" },
         error => fail OperationError { message: "Could not resolve managed fetch-track directories: $error" },
@@ -225,7 +225,7 @@ priv fn acquisition_request_json(kind: str, query: str, encoded_options: str, ca
 
 priv fn candidates_command(matches: cli.Matches, cmd: cli.CmdId, kind: str, mode: cli_command_kit.Mode)
     -> cli_command_kit.Response
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Net, Progress, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let library = library_path(matches)?
     let signals = std.sys.Signals.open([.Int, .Term])?

@@ -111,7 +111,7 @@ priv fn saved_mix_acquisition(item: StagedMedia, auto_install: Option<bool>) -> 
 priv fn retry_mix_children(library: str, history: str, root: str, move item: StagedMedia,
         mut entry: HistoryEntry, auto_install: Option<bool>, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> (StagedMedia, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     let path = preserve_acquisition_item(library, history, item.id, mut entry, signals)?
     write_history_file(std.path.join(history, "${entry.id}.json"), "${std.json.encode(entry)}\n")?
@@ -155,7 +155,7 @@ priv fn retry_mix_children(library: str, history: str, root: str, move item: Sta
 
 priv fn stage_retry(library: str, id: str, compact: bool, auto_install: Option<bool>, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> (str, str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
     let .Some(root) = storage(library, "staging", false)? else {
@@ -201,7 +201,7 @@ priv fn stage_retry(library: str, id: str, compact: bool, auto_install: Option<b
 }
 
 priv fn staging_retry_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { OperationError, std.sys.IoError } {
     let library = library_path(matches)?
     let id = value(matches, cmd, "id")

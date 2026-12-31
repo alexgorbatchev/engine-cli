@@ -229,7 +229,7 @@ priv fn upgrade_stage(phase: str, percent: f64, scale: f64) needs { Progress } {
 priv fn stale_upgrade() -> OperationError { OperationError { message: "upgrade_plan_stale: the track changed after upgrade preparation" } }
 
 priv fn track_upgrade_operation(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { Store, AnalysisReviews, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    needs { std.sys.Net, Store, AnalysisReviews, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error, djtools.Error } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -245,7 +245,7 @@ priv fn track_upgrade_operation(library: str, state: str, bound: BoundOperation,
 }
 
 priv fn upgrade_from_source(library: str, state: str, bound: BoundOperation, no_backup: bool, signals: std.sys.SignalWatcher) -> str
-    needs { Store, AnalysisReviews, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    needs { std.sys.Net, Store, AnalysisReviews, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error, djtools.Error } {
     let options = request_track_options(bound)?
     let selection = AcquisitionSelection { token: text_parameter(bound, "selection_token"), url: text_parameter(bound, "candidate_url") }
@@ -334,9 +334,9 @@ priv fn require_timing_choice(library: str, id: i64, keep: bool, clear: bool)
 
 /// Runs one of the audio programs and answers what it printed.
 priv fn upgrade_tool(name: str, move args: Vec<str>, signals: std.sys.SignalWatcher) -> Vec<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, AcquisitionError, MediaCancelled } {
-    let result = if name == "fetch-track" { capture_acquisition_download(name, "tracks", false, move args, cli_command_kit.Mode.Agent, signals)? }
+    let result = if name == "fetch-track" { capture_acquisition_download(name, "tracks", false, move args, cli_command_kit.Mode.Agent, signals, .Upgrade)? }
         else {
             let command = std.sys.command(name)
             command.args = move args
@@ -353,7 +353,7 @@ priv fn upgrade_tool(name: str, move args: Vec<str>, signals: std.sys.SignalWatc
 }
 
 priv fn upgrade_probe(path: str, context: str, signals: std.sys.SignalWatcher) -> TaggedProbe
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, AcquisitionError, MediaCancelled } {
     let data = try { upgrade_tool("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", path.clone()].to_vec(), signals)? } catch {
         OperationError { message } => fail OperationError { message: "$context: $message" },
@@ -409,7 +409,7 @@ priv fn replacement_audio(verdict: UpgradeVerdict, minimum_hz: i64) -> UpgradeAu
 
 /// Downloads a replacement into the workspace.
 priv fn download_upgrade(job: UpgradeJob, work: str, signals: std.sys.SignalWatcher) -> (str, UpgradeAudio)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, AcquisitionError, MediaCancelled, std.sys.IoError } {
     let args = track_lookup_args(job.query, job.options, work, job.candidate_url)
     let output = try { upgrade_tool("fetch-track", move args, signals)? } catch {
@@ -441,7 +441,7 @@ priv fn download_upgrade(job: UpgradeJob, work: str, signals: std.sys.SignalWatc
 
 /// Copies a staged item's audio into the workspace and verifies the copy.
 priv fn staged_upgrade(job: UpgradeJob, work: str, id: str, signals: std.sys.SignalWatcher) -> (str, UpgradeAudio)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, AcquisitionError, MediaCancelled, std.sys.IoError, std.json.Bad } {
     if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
     let .Some(root) = storage(job.library, "staging", false)? else { fail std.sys.io(.NotFound, std.path.join(job.library, ".engine-cli/staging")) }
@@ -502,7 +502,7 @@ priv fn decide_upgrade(comparison: UpgradeComparison) fails { StoppedOperation }
 
 /// Gets a replacement, compares it with the original and tags a copy of it.
 priv fn prepare_upgrade(job: UpgradeJob, work: str, staging_id: str, signals: std.sys.SignalWatcher) -> PreparedUpgrade
-    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, StoppedOperation, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     upgrade_stage("acquire", 15.0, job.scale)
     let (candidate, replacement) = if staging_id.is_empty() { download_upgrade(job, work, signals)? }
@@ -606,7 +606,7 @@ priv fn vorbis_cover(work: str, cover: str) -> str needs { std.sys.Fs } fails { 
 /// Copies the replacement's audio, never re-encoded, with the tags and cover.
 priv fn tag_upgrade_copy(job: UpgradeJob, work: str, candidate: str, original_probe: TaggedProbe,
         candidate_probe: TaggedProbe, signals: std.sys.SignalWatcher) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, AcquisitionError, MediaCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     let extension = std.text.ascii_lower_str(dotted_extension(candidate))
     if extension.is_empty() { fail OperationError { message: "downloaded audio has no file extension" } }
@@ -815,7 +815,7 @@ priv struct PlannedUpgrade { token: str, coverage: str }
 
 /// Prepares a replacement without editing the library and keeps it for apply.
 priv fn review_upgrade(move job: UpgradeJob, state: str, staging_id: str, signals: std.sys.SignalWatcher) -> str
-    needs { Store, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Store, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, StoppedOperation, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     let .Some(seen) = observed_audio(job.original) else {
         fail OperationError { message: "upgrade_source_unsupported: reviewed upgrades require a regular original audio file" }

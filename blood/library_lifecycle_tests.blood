@@ -1,7 +1,7 @@
 namespace engine_cli
 
 priv fn lifecycle_run(library: str, config: ApiConfig, operation: str, body: str) -> (str, str)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let ended = provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } { run_operation(library, config, test_bound(operation, body)?) }
     if ended.failure is .Some(reason) { return (reason.code.clone(), "") }

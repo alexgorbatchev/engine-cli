@@ -220,7 +220,7 @@ priv fn lookup_failure(message: str) -> str {
 
 priv fn mix_report(library: str, query: str, options: MixLookupOptions, candidates: bool, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> MixInspection
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { MediaCancelled, OperationError, StoppedOperation } {
     let args = mix_inspection_args(query, options, candidates)?
     let (report, diagnostic) = run_mix_inspection(move args, options.auto_install, mode, signals)?
@@ -231,7 +231,7 @@ priv fn mix_report(library: str, query: str, options: MixLookupOptions, candidat
 /// `track.candidates` and `mix.candidates`: a search whose answers can then be
 /// picked by the returned token.
 priv fn found_candidates(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { StoppedOperation, std.sys.IoError } {
     let query = text_parameter(bound, "query")
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -253,7 +253,7 @@ priv enum CandidateQuery { Track { options: TrackLookupOptions }, Mix { options:
 /// but the saved selection, so it records no undo history.
 priv fn candidate_search(library: str, query: str, wanted: CandidateQuery, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { MediaCancelled, OperationError, StoppedOperation, std.sys.IoError } {
     let urls = Vec<str>.new()
     let matches = ""
@@ -364,7 +364,7 @@ priv fn planned_track_json(track: MixInspectionTrack, collection: CollectionFile
 /// `mix.inspect`, and with `with_plan` the numbered tracklist kept for a later
 /// download.
 priv fn inspected_mix(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, StoppedOperation, std.sys.IoError, std.json.Bad } {
     let query = text_parameter(bound, "query")
     let options = request_mix_options(bound)?
@@ -441,7 +441,7 @@ priv fn forget_fetch_entry(library: str, receipt: str) needs { std.sys.Fs } fail
 }
 
 priv fn fetched_track(library: str, bound: BoundOperation, no_backup: bool, origin: WriteOrigin) -> str
-    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    needs { std.sys.Net, Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     let request = TrackFetchRequest { query: text_parameter(bound, "query"), options: request_track_options(bound)?,
         selection: AcquisitionSelection { token: text_parameter(bound, "selection_token"), url: text_parameter(bound, "candidate_url") } }
@@ -476,7 +476,7 @@ priv fn fetched_track(library: str, bound: BoundOperation, no_backup: bool, orig
 /// `mix.fetch`: downloads a tracklist into staging and, when asked, imports
 /// the tracks that arrived as part of the same change.
 priv fn fetched_mix(library: str, bound: BoundOperation, no_backup: bool, origin: WriteOrigin) -> str
-    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    needs { std.sys.Net, Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     let request = MixFetchRequest { query: text_parameter(bound, "query"), options: request_mix_options(bound)?,
         selection: AcquisitionSelection { token: text_parameter(bound, "selection_token"), url: text_parameter(bound, "candidate_url") } }

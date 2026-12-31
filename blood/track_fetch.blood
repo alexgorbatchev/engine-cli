@@ -58,8 +58,8 @@ priv fn validate_acquisition_selection(library: str, selection: AcquisitionSelec
 }
 
 priv fn capture_acquisition_download(name: str, subject: str, auto_install: bool, move args: Vec<str>,
-        mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> std.sys.BytesOutput
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+        mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher, kind: RelayKind = .Acquire) -> std.sys.BytesOutput
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { AcquisitionError, MediaCancelled } {
     let (tool, found) = inspect_tool_requirement(name, mode)
     if !tool.satisfied {
@@ -69,9 +69,9 @@ priv fn capture_acquisition_download(name: str, subject: str, auto_install: bool
     let .Some(executable) = found else {
         fail AcquisitionError { message: "Could not resolve $name", code: "tool_unavailable" }
     }
-    try { capture_companion(name, executable, move args, 0, signals)? } catch {
+    try { capture_companion(name, executable, move args, 0, signals, kind)? } catch {
         MediaCancelled {} => fail MediaCancelled {},
-        std.sys.IoError { kind, .. } => fail AcquisitionError { message: "Could not run $name: ${kind.message()}", code: "tool_failed" },
+        std.sys.IoError { kind: cause, .. } => fail AcquisitionError { message: "Could not run $name: ${cause.message()}", code: "tool_failed" },
         error => fail AcquisitionError { message: "Could not resolve managed $name directories: $error" },
     }
 }
@@ -175,7 +175,7 @@ priv fn prepare_track_media(library: str, work_relative: str, child: std.sys.Byt
 
 priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
         mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> (TrackFetchReport, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     let query = request.query
     let encoded_options = std.json.encode(request.options)
@@ -213,7 +213,7 @@ priv fn stage_track_fetch(library: str, request: TrackFetchRequest,
 priv fn attempt_staged_track(library: str, history: str, move item: StagedMedia, request: TrackFetchRequest,
         mut entry: HistoryEntry, mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher,
         retry: bool = false) -> TrackFetchReport
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
     let (base, work_relative, manifest_path, receipt) =
         prepare_acquisition(library, history, item, mut entry, retry, signals)?
@@ -272,7 +272,7 @@ priv fn attempt_staged_track(library: str, history: str, move item: StagedMedia,
 }
 
 priv fn track_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Net, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let query = value(matches, cmd, "query")
     if query.trim().is_empty() { return tool_failure(mode, "query must not be empty") }

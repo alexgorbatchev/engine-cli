@@ -29,7 +29,7 @@ priv fn tag_library(root: str, version: i64) -> Database
 }
 
 priv fn tag_state_now(root: str) -> (str, str)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let taxonomy = test_run(root, "tag.category.list", "{}")?.0
     let revision = json_text(json_member(taxonomy, "revision")) ?? ""

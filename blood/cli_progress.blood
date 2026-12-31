@@ -70,6 +70,7 @@ priv layer CliProgress(format: ProgressFormat, job: str, records: BatchRecords):
         std.sys.Stdio.write_err_bytes_no_sigpipe(line) ?? ()
     }
     fn cancelled() -> bool { false }
+    fn watching() -> bool { !(format is .Silent) }
 }
 
 /// A number as the pinned build writes it: whole values have no fraction.
@@ -87,9 +88,12 @@ priv fn shown_percent(percent: f64) -> str {
 
 /// One progress event as a JSON line.
 priv fn progress_line(job: str, sequence: u64, now: str, step: ProgressStep, percent: f64) -> str {
-    let line = "{\"job_id\":${api_string(job)},\"sequence\":$sequence,\"timestamp\":${api_string(now)},\"type\":\"${step.kind}\",\"phase\":${api_string(step.phase)},\"percent\":${event_number(percent)}"
+    let line = "{\"job_id\":${api_string(job)},\"sequence\":$sequence,\"timestamp\":${api_string(now)},\"type\":\"${step.kind}\",\"phase\":${api_string(step.phase)}"
+    if !step.subphase.is_empty() { line.push(",\"subphase\":${api_string(step.subphase)}") }
+    line.push(",\"percent\":${event_number(percent)}")
     if step.processed is .Some(processed) { line.push(",\"processed\":$processed,\"total\":${step.total}") }
     if step.files_written is .Some(written) { line.push(",\"files_written\":$written") }
+    line.push(step.relayed)
     if !step.metadata.is_empty() { line.push(",\"metadata\":${step.metadata}") }
     if !step.result.is_empty() { line.push(",\"result\":${step.result}") }
     if !step.error.is_empty() { line.push(",\"error\":${api_string(step.error)},\"error_code\":${api_string(step.error_code)}") }

@@ -39,6 +39,7 @@ priv fn folder_refusal(fixture: ListFixture, request: FolderExportRequest) -> st
 priv layer StopAt(path: str): Progress needs { std.sys.Fs } {
     fn emit(_step: ProgressStep) {}
     fn cancelled() -> bool { std.sys.Fs.exists(path) ?? false }
+    fn watching() -> bool { false }
 }
 
 test "folder export names each file safely, keeps existing files and explains relative paths" {

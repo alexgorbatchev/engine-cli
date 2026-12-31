@@ -1,0 +1,192 @@
+namespace engine_cli
+
+/// How a companion's own progress becomes part of an operation's.
+@derive(Copy, std.Eq)
+priv enum RelayKind {
+    Off,
+    /// A search or download: its figures, when it has any, fill 5 to 95.
+    Acquire,
+    /// The replacement download of an upgrade: every event counts towards 15 to 70.
+    Upgrade,
+}
+
+/// One event as a companion writes it.
+@derive(std.Json)
+priv struct ChildEvent {
+    job_id: str = "",
+    sequence: u64 = 0,
+    timestamp: str = "0001-01-01T00:00:00Z",
+    r#type: str = "",
+    phase: str = "",
+    subphase: str = "",
+    step: i64 = 0,
+    total_steps: i64 = 0,
+    percent: Option<f64> = .None,
+    processed: Option<i64> = .None,
+    total: Option<i64> = .None,
+    track_index: i64 = 0,
+    files_written: Option<i64> = .None,
+    message: str = "",
+    candidate: Option<std.json.Value> = .None,
+    metadata: Option<std.json.Value> = .None,
+    result: Option<std.json.Value> = .None,
+    error: str = "",
+    error_code: str = "",
+}
+
+priv const RELAY_MAX_LINE: u64 = 1_048_576
+
+/// The child's event kept whole under `source`, in the pinned field order.
+priv fn relay_source(tool: str, event: ChildEvent, percent: f64) -> str {
+    let text = "{\"name\":${std.json.encode(tool)},\"job_id\":${std.json.encode(event.job_id)},\"sequence\":${event.sequence},\"timestamp\":${std.json.encode(event.timestamp)},\"type\":${std.json.encode(event.r#type)}"
+    if !event.phase.is_empty() { text.push(",\"phase\":${std.json.encode(event.phase)}") }
+    if !event.subphase.is_empty() { text.push(",\"subphase\":${std.json.encode(event.subphase)}") }
+    if event.step != 0 { text.push(",\"step\":${event.step}") }
+    if event.total_steps != 0 { text.push(",\"total_steps\":${event.total_steps}") }
+    text.push(",\"percent\":${event_number(percent)}")
+    if event.processed is .Some(value) { text.push(",\"processed\":$value") }
+    if event.total is .Some(value) { text.push(",\"total\":$value") }
+    if event.track_index != 0 { text.push(",\"track_index\":${event.track_index}") }
+    if event.files_written is .Some(value) { text.push(",\"files_written\":$value") }
+    if !event.message.is_empty() { text.push(",\"message\":${std.json.encode(event.message)}") }
+    if event.candidate is .Some(value) { text.push(",\"candidate\":${std.json.encode(value)}") }
+    if event.metadata is .Some(value) { text.push(",\"metadata\":${std.json.encode(value)}") }
+    if event.result is .Some(value) { text.push(",\"result\":${std.json.encode(value)}") }
+    if !event.error.is_empty() {
+        let code: str = if event.error_code.is_empty() || event.error_code == "" { "tool_failed" } else { event.error_code.clone() }
+        text.push(",\"error\":${std.json.encode(event.error)},\"error_code\":${std.json.encode(code)}")
+    } else if !event.error_code.is_empty() {
+        text.push(",\"error_code\":${std.json.encode(event.error_code)}")
+    }
+    text.push("}")
+    move text
+}
+
+/// The operation's step for one line of a companion's progress, or why the
+/// line is not one.
+priv fn relayed_step(tool: str, kind: RelayKind, line: str) -> Result<ProgressStep, str> {
+    let decoded: Result<ChildEvent, std.json.Bad> = try std.json.decode<ChildEvent>(line)
+    let event = match move decoded {
+        .Ok(event) => move event,
+        .Err(_) => return .Err(if kind == .Upgrade { "invalid progress event" } else { "invalid $tool progress" }),
+    }
+    let given = event.percent ?? 0.0
+    let in_range = given >= 0.0 && given <= 100.0
+    if kind == .Upgrade && (event.percent.is_none() || !in_range) { return .Err("fetch progress requires percent between 0 and 100") }
+    if !in_range { return .Err("invalid $tool progress percentage") }
+    let percent = if kind == .Upgrade { 15.0 + 0.55 * given } else if event.percent.is_some() { 5.0 + 0.9 * given } else { 0.0 }
+    let terminal = event.r#type is "complete" | "error" | "cancelled"
+    let shown: str = if kind == .Acquire || terminal || event.r#type.is_empty() { "progress" } else { event.r#type.clone() }
+    let extra = ""
+    if !event.message.is_empty() { extra.push(",\"message\":${std.json.encode(event.message)}") }
+    extra.push(",\"source\":${relay_source(tool, event, given)}")
+    if event.candidate is .Some(value) { extra.push(",\"candidate\":${std.json.encode(value)}") }
+    let metadata: str = if event.metadata is .Some(value) { std.json.encode(value) } else { "" }
+    .Ok(ProgressStep { kind: move shown, phase: "acquire", subphase: event.phase.clone(), percent, processed: .None, total: 0,
+        result: "", relayed: move extra, metadata: move metadata })
+}
+
+/// Where a companion connects to report, and what it has sent so far.
+priv struct Relay {
+    tool: str,
+    kind: RelayKind,
+    listener: std.os.Fd,
+    /// The address the companion is told to report to.
+    target: str,
+    connected: Option<std.os.Fd> = .None,
+    /// The companion closed its side.
+    ended: bool = false,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The first line that was not a progress event.
+    failure: str = "",
+}
+
+priv fn open_relay(tool: str, kind: RelayKind) -> Relay needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let target = "tcp://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    Relay { tool: tool.clone(), kind, listener, target }
+}
+
+/// Publishes every whole line the companion has sent, without waiting.
+priv fn pump_relay(mut relay: Relay) needs { std.sys.Net, Progress } {
+    if relay.ended { return }
+    if relay.connected.is_none() {
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(relay.listener)
+        match move accepted {
+            .Ok(fd) => {
+                let empty = std.mem.replace(mut relay.connected, .Some(fd))
+                match move empty {
+                    .Some(previous) => std.sys.Net.close_quiet(move previous),
+                    .None => {},
+                }
+            },
+            .Err(_) => return,
+        }
+    }
+    let .Some(fd) = relay.connected else { return }
+    loop {
+        let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut relay.pending, 65536)
+        let count = match move read {
+            .Ok(count) => count,
+            .Err(error) => {
+                if !(error.kind is .WouldBlock) { relay.ended = true }
+                break
+            },
+        }
+        publish_lines(mut relay, count == 0)
+        if count == 0 {
+            relay.ended = true
+            break
+        }
+    }
+}
+
+/// `last` also takes a final line that has no line break.
+priv fn publish_lines(mut relay: Relay, last: bool) needs { Progress } {
+    let taken: u64 = 0
+    let size = relay.pending.len()
+    loop (at: u64 = 0) {
+        if at > size { break }
+        let whole = at < size && relay.pending.view_of()[at] == '\n'
+        if !whole && !(last && at == size && at > taken) { continue(at + 1) }
+        let line = std.text.from_utf8_lossy(relay.pending.view_of()[taken..at])
+        taken = std.num.min(at + 1, size)
+        if relay.failure.is_empty() && !line.trim().is_empty() {
+            match relayed_step(relay.tool, relay.kind, line) {
+                .Ok(step) => Progress.emit(step),
+                .Err(reason) => relay.failure = reason.clone(),
+            }
+        }
+        continue(at + 1)
+    }
+    if taken > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(relay.pending.view_of()[taken..size])
+        relay.pending = move rest
+    }
+    if relay.pending.len() > RELAY_MAX_LINE && relay.failure.is_empty() { relay.failure = "invalid ${relay.tool} progress: line too long" }
+}
+
+/// Reads what is left once the companion exited, and says why its report is
+/// not complete, or nothing.
+priv fn finish_relay(move relay: Relay) -> str needs { std.sys.Net, std.sys.Clock, Progress } {
+    loop (tries: u64 = 0) {
+        pump_relay(mut relay)
+        // A connection made before the exit is already queued here.
+        if relay.ended || relay.connected.is_none() || tries == 200 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+        continue(tries + 1)
+    }
+    let failure: str = if !relay.failure.is_empty() { relay.failure.clone() }
+        else if !relay.ended { "${relay.tool} progress stream did not close" }
+        else { "" }
+    let Relay { listener, connected, .. } = move relay
+    match move connected {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {},
+    }
+    std.sys.Net.close_quiet(move listener)
+    move failure
+}

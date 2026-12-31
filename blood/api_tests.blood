@@ -336,7 +336,7 @@ test "a result's history record moves to its job and failures keep pinned codes"
 
 /// Runs one operation as a job does and returns its result and history ID, or its failure code.
 priv fn test_run(library: str, operation: str, body: str) -> (str, str)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let config = ApiConfig { library: library.clone(), origins: [], state_path: std.path.join(library, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
     let ended = provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } { run_operation(library, config, test_bound(operation, body)?) }
@@ -467,7 +467,7 @@ priv layer DesktopProbe.Intruding(move library: str, move change: str): DesktopP
 
 /// Runs an operation while another writer applies `change`, and returns its error code.
 priv fn refused_while_saving(root: str, change: str, operation: str, body: str) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.tasks.Tasks } fails { ApiFailure, std.NotFound } {
+    needs { std.sys.Net, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.tasks.Tasks } fails { ApiFailure, std.NotFound } {
     provide { DesktopProbe.Intruding(move root.clone(), move change.clone()) } { test_run(root, operation, body)?.0 }
 }
 
