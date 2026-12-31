@@ -145,13 +145,12 @@ priv fn restore_track(table: StoredTable, change: RowChange, owned: ColumnOwners
     for index in changed_columns(table, change.before, change.after, true) {
         let name = table.columns[index].clone()
         if excluded.contains(name) { continue }
-        if !owned.others.contains(name) {
+        let .Some(owner) = owned.others.get_cloned(name) else {
             plan.columns.push(move name)
             continue
         }
         // Bookkeeping follows whichever change came last.
         if bookkeeping_column(change.table, name) { continue }
-        let owner = owned.others.get_cloned(name) ?? ""
         conflict.owner = if conflict.columns.is_empty() || conflict.owner == owner { move owner } else { "" }
         conflict.columns.push(name.clone())
         if later == .Overwrite { plan.columns.push(move name) }

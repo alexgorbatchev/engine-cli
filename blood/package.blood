@@ -1,7 +1,7 @@
 Package {
     name: "engine_cli"
     version: "0.1.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     entry: "engine_cli.main"
     caps: [.Fs, .Process, .Random, .Env, .Clock, .Stdio, .Tty, .Scheduler, .Net]
     ffi: Ffi {
@@ -11,32 +11,35 @@ Package {
         windows: Link { libs: ["shell32", "ole32"] }
     }
     deps: [
-        Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "fa99155eb2f1df484bcca81f4faa8295c7d8b451" } }
+        Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "7a144e22ca913e7a6fb1d06fb2f4bf7fffd5889f" } }
         Dep { name: "engine_library", source: .Git {
             url: "https://github.com/alexgorbatchev/engine-library-blood.git",
-            rev: "6b24436f5f8e564babbf42a37f40be626beaf914",
+            rev: "e191bb0713d1a47014fdab38a6ac97d15b1a5b26",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "djtools", source: .Git {
             url: "https://github.com/alexgorbatchev/djtools-blood.git",
-            rev: "44806056236c2aa054d91957c71b456230a65fca",
+            rev: "ef7c368c02121f07450970b2071f00003f5bdf45",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "cli_command_kit", source: .Git {
             url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git",
-            rev: "a72e5650d0bec42c43b2b09f677a3fad62390b9b",
+            rev: "9bbf324d5a441079a7ea0456b1485f69caab82af",
         }, caps: [.Env, .Fs, .Process, .Stdio] },
         Dep { name: "cli_deps", source: .Git {
             url: "https://github.com/alexgorbatchev/cli-deps-blood.git",
-            rev: "6270b8e7bbba5d5b724229c36829f9bff1c90d17",
-        }, caps: [.Env, .Fs, .Process] },
-        Dep { name: "time", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "5e39bf1df33b6f948a10ad29dc8060682bf0233d", path: "pkg/time" }, caps: [.Fs] },
+            rev: "92bccec0703c0c70e51d9f19a92a3fce6ff4346d",
+        }, caps: [.Env, .Fs, .Process], allow_ffi: true },
+        Dep { name: "time", source: .Blood, caps: [.Fs] },
         Dep { name: "regex", source: .Blood },
+        Dep { name: "crypto", source: .Blood },
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] },
-        Grant { via: ["http", "tls"], caps: [.Fs] },
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
-        Grant { via: ["engine_library", "audio_metadata"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
-        Grant { via: ["engine_library", "audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+        Grant { via: ["engine_library", "audio_metadata"], source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Grant { via: ["engine_library", "audio_metadata", "shazam"], source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
     ]
 }

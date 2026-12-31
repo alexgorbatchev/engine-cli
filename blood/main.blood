@@ -811,7 +811,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 provide { CliProgress(format, new_job_id() ?? "", records, mode == .Agent) } {
                     if !phase.is_empty() { progress_mark("phase_start", phase) }
                     let answered = try {
-                        provide { std.tasks.PoolTasks, NativeDiscovery, NativeBrowse, NativeProcesses } { domain_response(app, matches, tree.routes, completion, mode, help)? }
+                        provide { std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, NativeDiscovery, NativeBrowse, NativeProcesses } { domain_response(app, matches, tree.routes, completion, mode, help)? }
                         } catch {
                             PublicationWaitCancelled {} => cli_command_kit.Response {
                                 text: if mode == .Agent { "ERR: context canceled\n" } else { "[ERROR] context canceled\n" },
