@@ -64,7 +64,7 @@ func PlanMove(ctx context.Context, d *sql.DB, lib, identifier, destination strin
 	}
 	target := moveTarget(lib, source, destination)
 	stored := target
-	if rel, err := filepath.Rel(lib, target); err == nil && filepath.IsLocal(rel) {
+	if rel, ok := libraryRelative(lib, target); ok {
 		stored = filepath.ToSlash(rel)
 	}
 	plan := &MovePlan{TrackID: t.ID, Title: t.Title.String, From: t.PathString(), To: stored, Source: source, Target: target, Conflicts: []string{}, SharedWith: []string{}, Unavailable: []string{}}

@@ -379,7 +379,7 @@ func planSearchRelocate(ctx context.Context, libDir, searchRoot string, tracks [
 
 func storedCandidatePath(absLib, candidatePath string) string {
 	if absLib != "" {
-		if rel, err := filepath.Rel(absLib, candidatePath); err == nil && filepath.IsLocal(rel) {
+		if rel, ok := libraryRelative(absLib, candidatePath); ok {
 			return filepath.ToSlash(rel)
 		}
 	}

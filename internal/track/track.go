@@ -160,14 +160,21 @@ func addTrack(
 		return nil, err
 	}
 
-	actualPath := filePath
+	// A relative argument is relative to the caller, while a relative stored path is relative to the library.
+	actualPath, err := filepath.Abs(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %q: %w", filePath, err)
+	}
 	if moveFile {
 		targetDir := filepath.Join(libDir, "Music")
 		if err := os.MkdirAll(targetDir, 0o755); err != nil {
 			return nil, fmt.Errorf("creating Music folder in library: %w", err)
 		}
 		dest := filepath.Join(targetDir, filepath.Base(filePath))
-		if filepath.Clean(filePath) != filepath.Clean(dest) {
+		// The same file under another spelling is already in place; renaming onto it could destroy it.
+		if existing, err := os.Stat(dest); err == nil && os.SameFile(info, existing) {
+			actualPath = dest
+		} else {
 			if err := history.MoveFile(ctx, filePath, dest); err != nil {
 				return nil, fmt.Errorf("moving file to %q: %w", dest, err)
 			}
@@ -177,7 +184,7 @@ func addTrack(
 
 	// Calculate stored path relative to libDir if within libDir
 	storedPath := actualPath
-	if rel, err := filepath.Rel(libDir, actualPath); err == nil && !strings.HasPrefix(rel, "..") {
+	if rel, ok := libraryRelative(libDir, actualPath); ok {
 		storedPath = rel
 	}
 	filename := filepath.Base(actualPath)
@@ -358,7 +365,7 @@ func MoveTrackFile(ctx context.Context, database *sql.DB, libDir string, identif
 	}
 
 	storedPath := targetPath
-	if rel, err := filepath.Rel(libDir, targetPath); err == nil && !strings.HasPrefix(rel, "..") {
+	if rel, ok := libraryRelative(libDir, targetPath); ok {
 		storedPath = rel
 	}
 
