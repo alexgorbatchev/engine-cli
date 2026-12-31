@@ -147,7 +147,7 @@ An interrupted import blocks further edits until you recover it with `library un
 
 Use `--path` to select a file whose name looks like a track ID. Repeat `--paths` or `--staging-ids`, or give them comma-separated values with CSV quoting for paths that contain commas. Library-backed selectors read the saved collection without writing to it. Staged media must be regular files within staging. A batch returns successful inspections and individual errors in request order, and exits with failure if any inspection failed. Use `--json` for compact output.
 
-Reading and writing tags needs `tag-track` 1.6.0 or later, `ffmpeg` and `ffprobe`. This build does not install `tag-track` and refuses `--auto-install`.
+Reading and writing tags needs `tag-track` 1.6.0 or later, `ffmpeg` and `ffprobe`. `--auto-install` installs `tag-track` when it is missing or outdated, as `tool upgrade tag-track` does.
 
 `track tags edit` takes a JSON list with up to 200 files:
 
@@ -265,7 +265,7 @@ Differences from the target revision:
 - `track.batch.update` reads `report_id` from the cleanup reports another build saved; this build saves none.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.artwork.normalize` applies only a reviewed plan, or one with exclusions. It refuses the unreviewed request, which the target revision runs by reading every audio file again.
-- `track.tags.edit`, `track.tags.update` and `track.artwork.embed` refuse `auto_install: true` with `tool_install_failed`. They do not pass on the progress steps of `tag-track`.
+- `track.tags.edit`, `track.tags.update` and `track.artwork.embed` accept `auto_install: true`, which installs `tag-track` first when it is missing or outdated. They do not pass on the progress steps of `tag-track`.
 - `track.tags.update` also tags a track whose path is a link, by writing the file the link names. The target revision refuses it.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - A history summary names changed fields in the order of the changed rows' IDs. The target revision uses the order in which SQLite's change log lists the rows.
@@ -440,4 +440,4 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 
 The queue commands (`intake ...`, `intake watch ...`), `library create`, `library prune`, `library smartlist-repair preview`/`apply`/`recover`, `playlist tree`, `track add`, `track suggest`, `track artwork embed`/`import`/`normalize` and the helper installation commands run the API operation of the same name in this process. `--json` prints the operation's result; without it the queue, watch, repair, cleanup, artwork cropping, playlist tree and `track add` commands print text, and the others print indented JSON.
 
-Differences from the Go commands: `track artwork embed` has no `--auto-install`; `track suggest --json` prints one result instead of one record per batch; and the backup snapshot path is not printed.
+Differences from the Go commands: `track suggest --json` prints one result instead of one record per batch; and the backup snapshot path is not printed.

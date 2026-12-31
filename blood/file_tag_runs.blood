@@ -92,6 +92,7 @@ priv fn run_file_tags(library: str, bound: BoundOperation, origin: WriteOrigin, 
 priv fn attempt_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode, checking: bool) -> Result<str, ApiFailure>
     needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
     try {
+        install_if_missing("tag-track", flag_parameter(bound, "auto_install"), mode)?
         if bound.name is "track.tags.update" | "track.artwork.embed" { return .Ok(update_file_tags(library, bound, mode)?) }
         if checking {
             let _ = reviewed_file_tags(library, bound, mode)?
@@ -134,7 +135,7 @@ priv fn file_tag_command(matches: cli.Matches, mode: cli_command_kit.Mode) -> cl
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, std.sys.Stdio, DesktopProbe, Progress }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let (operation, command) = selected_operation(matches)
-    if enabled(matches, command, "auto-install") { fail OperationError { message: NO_TAG_INSTALL } }
+    install_if_missing("tag-track", enabled(matches, command, "auto-install"), mode)?
     let bound = file_tag_request(matches, operation, command)?
     let given = given_library_path(matches)?
     let library = if stat_if_present(given)?.is_some() { std.sys.Fs.resolve(given)? } else { move given }
@@ -155,9 +156,6 @@ priv fn file_tag_command(matches: cli.Matches, mode: cli_command_kit.Mode) -> cl
     if failure.is_empty() { cli_command_kit.success("") } else { tool_failure(mode, failure) }
 }
 
-/// This build runs tag-track but does not install it.
-priv const NO_TAG_INSTALL: str = "tool_install_failed: this build does not install tag-track; run engine-cli tool upgrade tag-track with the released Engine CLI"
-
 /// The commands that write the tags inside audio files.
 priv fn file_tag_subcommands(mut tree: Commands, tags: cli.CmdId) {
     let edit = subcommand(mut tree, tags, "edit", "Review and write per-file embedded tag values in place, bound to a reviewed plan")
@@ -177,7 +175,7 @@ priv fn file_tag_subcommands(mut tree: Commands, tags: cli.CmdId) {
     flag(mut tree, update, "no-cache", "Neither read nor save online matches")
     for leaf in [edit, update] {
         flag(mut tree, leaf, "dry-run", "Review without writing")
-        flag(mut tree, leaf, "auto-install", "Refused: this build does not install tag-track")
+        flag(mut tree, leaf, "auto-install", "Install tag-track when it is missing or outdated")
         flag(mut tree, leaf, "json", "Print compact structured results")
     }
 }

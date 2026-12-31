@@ -84,11 +84,11 @@ priv fn refusal(operation: str, body: str) -> str {
     }
 }
 
-test "embedding a cover needs a picture and one selection, and never installs tools" {
+test "embedding a cover needs a picture and one selection, and accepts an install choice" {
     assert refusal("track.artwork.embed", "{\"artwork\":\"cover.png\",\"identifier\":\"1\"}") == ""
     assert refusal("track.artwork.embed", "{\"identifier\":\"1\"}") == "invalid_parameters"
     assert refusal("track.artwork.embed", "{\"artwork\":\"cover.png\"}") == "invalid_parameters"
-    assert refusal("track.artwork.embed", "{\"artwork\":\"cover.png\",\"identifier\":\"1\",\"auto_install\":true}") == "tool_install_failed"
+    assert refusal("track.artwork.embed", "{\"artwork\":\"cover.png\",\"identifier\":\"1\",\"auto_install\":true}") == ""
 }
 
 test "a cover write is reviewed with a picture, a shape and one kind of target, and applied by token alone" {

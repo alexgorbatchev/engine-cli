@@ -256,9 +256,8 @@ priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8
         withheld.push(name.clone())
     }
     // Clients name this choice even when they do not ask for an installation.
-    if spec.name.starts_with("track.tags.") || spec.name == "track.artwork.embed" {
-        if values.get_view("auto_install") == .Some("true") && coded_failure(NO_TAG_INSTALL) is .Some(refused) { fail move refused }
-        if values.get_view("auto_install") == .Some("false") { let _ = values.remove("auto_install") }
+    if values.get_view("auto_install") == .Some("false") && (spec.name.starts_with("track.tags.") || spec.name == "track.artwork.embed") {
+        let _ = values.remove("auto_install")
     }
     for key in values.keys_view() {
         let .Some(kind) = spec.parameters.get_view(key) else {

@@ -73,6 +73,16 @@ priv fn failed_upgrade(program: str, reason: str) -> ToolUpgrade {
     ToolUpgrade { status: "error", error: "installing $program: $reason", error_code: "tool_failed" }
 }
 
+/// Installs a helper a command asked for, unless the one found already serves.
+priv fn install_if_missing(name: str, chosen: bool, mode: cli_command_kit.Mode)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    if !chosen { return }
+    let (tool, _) = inspect_tool_requirement(name, mode)
+    if tool.satisfied { return }
+    let outcome = upgraded_tool(name, mode)
+    if !outcome.error.is_empty() { fail OperationError { message: "tool_install_failed: ${outcome.error}" } }
+}
+
 /// Asks one tool to install or update the dependencies it manages.
 priv fn changed_upstream(name: str, action: str, names: Vec<str>, mode: cli_command_kit.Mode) -> (ToolDependencies, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } {

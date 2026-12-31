@@ -387,6 +387,7 @@ priv fn inspected_files(library: str, bound: BoundOperation, lookup: Option<TagV
     needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled } {
     let selected = requested_media(bound)?
+    install_if_missing("tag-track", flag_parameter(bound, "auto_install"), .Agent)?
     let entries = inspect_media(library, selected, .Agent, lookup)?
     if !selected.batch {
         let result = if entries[0].result is .Some(found) { escape_go_json(std.json.encode(found)) } else { "" }
@@ -403,7 +404,7 @@ priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_c
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
     let selected = try { media_selection(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
     let compact = enabled(matches, cmd, "json")
-    let entries = try { provide { QuietProgress } { inspect_media(given_library_path(matches)?, selected, mode)? } } catch {
+    let entries = try { install_if_missing("tag-track", enabled(matches, cmd, "auto-install"), mode)?; provide { QuietProgress } { inspect_media(given_library_path(matches)?, selected, mode)? } } catch {
         OperationError { message } => return tool_failure(mode, message),
         PublicationWaitCancelled {} => return tool_failure(mode, "context canceled"),
     }

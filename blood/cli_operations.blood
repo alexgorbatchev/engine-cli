@@ -46,7 +46,7 @@ priv fn operation_commands() -> Vec<OperationCommand> {
         ("tools dependencies update", "tools.dependencies.update", "", "dependencies:list", "Update dependencies wherever needed"),
         ("track add", "track.add", "paths:many", "to-playlist:text move:bool analyze:bool bpm-range:text", "Import audio files into the collection"),
         ("track artwork import", "track.artwork.import", "identifiers:tracks", "dry-run:bool plan-token:text", "Set library covers from embedded art"),
-        ("track artwork embed", "track.artwork.embed", "identifiers:tracks", "artwork:text path:text paths:list staging-id:text staging-ids:list", "Embed artwork in audio files"),
+        ("track artwork embed", "track.artwork.embed", "identifiers:tracks", "artwork:text path:text paths:list staging-id:text staging-ids:list auto-install:bool", "Embed artwork in audio files"),
         ("track artwork normalize", "track.artwork.normalize", "", "", "Crop album covers to square"),
         ("track suggest", "track.suggest", "tracks:many", "auto-install:bool effort:text harness:text harness-config-file:text harness-config-mode:text harness-home-dir:text model:text playlists:list thinking:text timeout:text", "Suggest metadata fixes"),
         ("library prune", "library.prune", "", "", "Clean up unused cover art"),

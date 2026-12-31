@@ -73,6 +73,6 @@ test "lookups and picks are refused before a job starts" {
     assert refusal("track.metadata.lookup-apply", std.text.replace(pick, ",\"dry_run\":true", "")) == "invalid_parameters"
     assert refusal("track.metadata.lookup-apply", std.text.replace(pick, "\"x\"", "\" \"")) == "invalid_parameters"
     assert refusal("track.metadata.lookup-apply", std.text.replace(pick, "album", "title")) == "invalid_parameters"
-    assert refusal("track.tags.lookup", "{\"identifier\":\"1\",\"auto_install\":true}") == "tool_install_failed"
+    assert refusal("track.tags.lookup", "{\"identifier\":\"1\",\"auto_install\":true}") == ""
     assert refusal("track.tags.lookup", "{}") == "invalid_parameters"
 }
