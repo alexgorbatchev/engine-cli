@@ -551,6 +551,33 @@ test "playlist removal previews and removes the subtree, ordered native members 
     }
 }
 
+test "playlist removal and its undo keep extra columns and values of an unexpected type" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-removal-columns")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = removal_fixture(temp.join("Database2/m.db")?)?
+        transaction(db, "ALTER TABLE Playlist ADD COLUMN extra TEXT; ALTER TABLE PlaylistEntity ADD COLUMN note INT;
+            UPDATE Playlist SET extra='keep'||id; UPDATE PlaylistEntity SET note=id*10;
+            UPDATE Playlist SET isPersisted='yes', isExplicitlyExported=1.5 WHERE id=2;")?
+        let rows = "SELECT (SELECT json_group_array(json_array(id,extra,isPersisted,isExplicitlyExported)) FROM
+            (SELECT * FROM Playlist ORDER BY id)) AS playlists, (SELECT json_group_array(json_array(id,listId,note)) FROM
+            (SELECT * FROM PlaylistEntity ORDER BY id)) AS members;"
+        let original = query_json(db, rows)?
+        provide { QuietProgress } {
+            let write = record_write(root, WriteOrigin { operation: "playlist.rm" }) {
+                try { let _ = remove_playlist(db, root, "2", true, false, false, true, .Agent)?; .Ok("") }
+                    catch { OperationError { message } => .Err(command_failure(message)), _ => .Err(command_failure("removal failed")) }
+            }
+            assert write.outcome is .Ok(_)
+        }
+        assert query_json(db, rows)? != original
+        let _ = undo_all(root, UndoRequest {})?
+        assert query_json(db, rows)? == original
+    }
+}
+
 test "playlist removal rolls back unrecorded effects" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-removal-rollback")?

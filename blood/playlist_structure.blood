@@ -65,8 +65,9 @@ priv fn structure_sql(has_smartlists: bool, id: i64, member_filter: str = "") ->
             'content',''||json_array(title,typeof(rules),hex(rules),lastEditTime)) AS item FROM Smartlist ORDER BY listUuid))"
     } else { "'[]'" }
     "json_object('playlists',json((SELECT json_group_array(json(item)) FROM (
-        SELECT json_object('id',id,'title',title,'parent',parentListId,'next',nextListId,
-            'persisted',isPersisted,'edited',''||json_quote(lastEditTime),'exported',isExplicitlyExported) AS item
+        SELECT json_object('id',id,'title',coalesce(CAST(title AS TEXT),''),'parent',parentListId,'next',nextListId,
+            'persisted',CASE typeof(isPersisted) WHEN 'integer' THEN isPersisted END,'edited',''||json_quote(lastEditTime),
+            'exported',CASE typeof(isExplicitlyExported) WHEN 'integer' THEN isExplicitlyExported END) AS item
         FROM Playlist ORDER BY id))), 'smartlists',json($saved), 'members',$membership)"
 }
 
@@ -314,8 +315,7 @@ priv fn structure_revision(receipt: StructureReceipt, expected: StructureState) 
     let ids = if deleting { removed_playlist_ids(receipt.before, receipt.after) } else { "" }
     let member_filter = if deleting { "listId IN ($ids)" } else { "" }
     let reversible_schema = if deleting {
-        " AND ${removal_schema(receipt.has_smartlists)} AND NOT ${external_membership_link(ids)}
-          AND ${removal_members_reusable(receipt, ids)} AND NOT ${unsupported_removal_values(ids, receipt.has_smartlists)}"
+        " AND NOT ${external_membership_link(ids)} AND ${removal_members_reusable(receipt, ids)}"
     } else { "" }
     let import_links = if fills_playlist(receipt) {
         " AND NOT ${external_membership_link("${receipt.id}")}"

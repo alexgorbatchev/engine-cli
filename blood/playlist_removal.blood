@@ -5,7 +5,6 @@ priv struct RemovalRead {
     uuid: str
     state: str
     cross_membership_link: i64
-    unsupported_values: i64
     removed_members: i64
 }
 
@@ -18,17 +17,6 @@ priv struct RemovalPlan {
     removed_members: i64
 }
 
-priv fn removal_schema(has_smartlists: bool) -> str {
-    let playlist = "id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported"
-    let membership = "id,listId,trackId,databaseUuid,nextEntityId,membershipReference"
-    let saved = "listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules,lastEditTime"
-    let smart = if has_smartlists {
-        " AND (SELECT group_concat(name,',' ORDER BY cid) FROM pragma_table_xinfo('Smartlist'))='$saved'"
-    } else { "" }
-    "(SELECT group_concat(name,',' ORDER BY cid) FROM pragma_table_xinfo('Playlist'))='$playlist'
-     AND (SELECT group_concat(name,',' ORDER BY cid) FROM pragma_table_xinfo('PlaylistEntity'))='$membership'$smart"
-}
-
 priv fn external_membership_link(ids: str) -> str {
     "EXISTS(SELECT 1 FROM PlaylistEntity r JOIN PlaylistEntity p ON p.nextEntityId=r.id
         WHERE (r.listId IN ($ids) OR p.listId IN ($ids)) AND p.listId IS NOT r.listId)"
@@ -39,19 +27,6 @@ priv fn removal_members_reusable(receipt: StructureReceipt, ids: str) -> str {
     "NOT EXISTS(SELECT 1 FROM json_each($members) saved JOIN PlaylistEntity live
         ON live.id=saved.value->>0 OR live.nextEntityId=saved.value->>0
         WHERE live.listId IS NULL OR live.listId NOT IN ($ids))"
-}
-
-priv fn unsupported_removal_values(ids: str, has_smartlists: bool) -> str {
-    let saved = if has_smartlists {
-        " OR EXISTS(SELECT 1 FROM Smartlist WHERE typeof(rules) NOT IN ('null','text','blob')
-            OR typeof(lastEditTime) NOT IN ('null','text','integer'))"
-    } else { "" }
-    "(EXISTS(SELECT 1 FROM Playlist WHERE id IN ($ids) AND (
-        typeof(title)!='text' OR typeof(lastEditTime) NOT IN ('null','text','integer') OR
-        typeof(isPersisted) NOT IN ('null','integer') OR typeof(isExplicitlyExported) NOT IN ('null','integer')))
-    OR EXISTS(SELECT 1 FROM PlaylistEntity WHERE listId IN ($ids) AND (
-        typeof(trackId) NOT IN ('null','integer') OR typeof(databaseUuid) NOT IN ('null','text') OR
-        typeof(nextEntityId) NOT IN ('null','integer') OR typeof(membershipReference) NOT IN ('null','integer')))$saved)"
 }
 
 priv fn require_repair_clear(library: str) needs { std.sys.Fs } fails { std.sys.IoError, OperationError } {
@@ -194,18 +169,14 @@ priv fn plan_removals(db: Database, ids: Vec<i64>) -> RemovalPlan
     needs { Store }
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let has_smartlists = smartlist_schema(db)?
-    if query_json(db, "SELECT 1 AS supported WHERE ${removal_schema(has_smartlists)};")? == "[]" {
-        fail structure_error("Playlist removal cannot restore every column in this database schema. Use the released CLI.")
-    }
     let removed = "SELECT id FROM removed"
     let state = structure_sql(has_smartlists, ids[0], "listId IN ($removed)")
     let invalid_links = external_membership_link(removed)
-    let invalid_values = unsupported_removal_values(removed, has_smartlists)
     let chosen = std.json.encode(ids.clone())
     let read = query_json(db, "WITH RECURSIVE removed(id) AS (
         SELECT value FROM json_each('$chosen') UNION SELECT p.id FROM Playlist p JOIN removed r ON p.parentListId=r.id
     )
-    SELECT uuid,$state AS state,$invalid_links AS cross_membership_link,$invalid_values AS unsupported_values,
+    SELECT uuid,$state AS state,$invalid_links AS cross_membership_link,
         (SELECT count(*) FROM PlaylistEntity WHERE listId IN ($removed)) AS removed_members
     FROM Information WHERE id=1;")?
     let .Some(row) = std.json.decode<Vec<RemovalRead>>(read)?.get_cloned(0) else {
@@ -214,9 +185,6 @@ priv fn plan_removals(db: Database, ids: Vec<i64>) -> RemovalPlan
     if row.uuid.is_empty() { fail structure_error("The collection has no Engine database UUID") }
     if row.cross_membership_link != 0 {
         fail structure_error("A membership link crosses the selected hierarchy or its playlists. Repair its links before removing it.")
-    }
-    if row.unsupported_values != 0 {
-        fail structure_error("Removal cannot restore the stored value types in this library. Use the released CLI.")
     }
     let before = std.json.decode<StructureState>(row.state)?
     let target = require_node(node_index(before.playlists), ids[0])?
