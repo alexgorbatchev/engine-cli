@@ -69,7 +69,7 @@ priv fn prepare_smart_repair(folder: str, history: str, repair: SmartRepair, sig
     if database_fingerprint(original, sqlite, signals)? != repair.hash {
         fail OperationError { message: "Smartlist source changed during preparation" }
     }
-    let staged = stage_smart_rows(original, std.path.join(active, "repaired.db"), repair.hash, repair.links.patches, false, signals)?
+    let staged = stage_smart_rows(original, std.path.join(active, "repaired.db"), repair.hash, repair.links.patches, .Repaired, signals)?
     prepared.journal.images.push(RepairImage { target: COLLECTION_DATABASE.clone(), database: true, original: "original.db",
         original_hash: repair.hash.clone(), staged: "repaired.db", staged_hash: move staged })
 
@@ -132,13 +132,13 @@ priv fn stage_smart_entries(library: str, places: RepairPlaces, repair: SmartRep
         if !amendment.before.is_empty() {
             let name = "${entry.id}-before.db"
             let hash = stage_smart_rows(std.path.join(library, amendment.before_image.snapshot), std.path.join(images, name),
-                amendment.before_image.hash, amendment.before, true, signals)?
+                amendment.before_image.hash, amendment.before, .Historical, signals)?
             entry.before.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/$name", hash: move hash })
         }
         if !amendment.after.is_empty() {
             let name = "${entry.id}-after.db"
             let hash = stage_smart_rows(std.path.join(library, amendment.after_image.snapshot), std.path.join(images, name),
-                amendment.after_image.hash, amendment.after, true, signals)?
+                amendment.after_image.hash, amendment.after, .Historical, signals)?
             let after = entry.after.clone() ?? HistorySnapshot {}
             after.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/$name", hash: move hash })
             entry.after = .Some(move after)
@@ -146,30 +146,39 @@ priv fn stage_smart_entries(library: str, places: RepairPlaces, repair: SmartRep
         stage_smart_entry(library, history, entry, false, mut prepared)?
         reference_images(entry, mut prepared.journal)?
     }
-    if repair.reconnected == 0 { return }
+    // The repair's own entry covers every reconnected row and every removed row
+    // that no earlier deletion owns. An owned row comes back with that
+    // deletion's Undo, and restoring it here too would leave it in conflict.
+    let owned = Set<str>.new()
+    for amendment in repair.amendments { for patch in amendment.after { let _ = owned.insert(patch.before.uuid.clone()) } }
+    let excluded = Vec<SmartPatch>.new()
+    for patch in repair.links.patches {
+        if patch.after.is_none() && owned.contains(patch.before.uuid) {
+            excluded.push(SmartPatch { before: patch.before.clone(), after: .None })
+        }
+    }
+    if excluded.len() == repair.links.patches.len() { return }
 
     let collection = std.path.join(library, COLLECTION_DATABASE)
-    let baseline = std.path.join(images, "deletion-baseline.db")
-    let removals = Vec<SmartPatch>.new()
-    for patch in repair.links.patches {
-        if patch.after.is_none() { removals.push(SmartPatch { before: patch.before.clone(), after: .None }) }
-    }
+    let baseline = std.path.join(images, "before-repair.db")
     let baseline_hash = repair.hash.clone()
-    if removals.is_empty() {
+    if excluded.is_empty() {
         snapshot_database(collection, baseline)?
         if database_fingerprint(baseline, sqlite_program(), signals)? != repair.hash {
-            fail OperationError { message: "reconnect baseline changed" }
+            fail OperationError { message: "repair baseline changed" }
         }
     } else {
-        baseline_hash = stage_smart_rows(collection, baseline, repair.hash, removals, true, signals)?
+        // This image is only the base Undo compares against and is never
+        // published, so rows still damaged in it are expected.
+        baseline_hash = stage_smart_rows(collection, baseline, repair.hash, excluded, .Base, signals)?
     }
-    let reconnected = stage_smart_rows(collection, std.path.join(images, "reconnected.db"), repair.hash, repair.links.patches, false, signals)?
+    let repaired = stage_smart_rows(collection, std.path.join(images, "repaired.db"), repair.hash, repair.links.patches, .Repaired, signals)?
 
     let library_id = if previous.get_cloned(0) is .Some(latest) && !latest.library_id.is_empty() { latest.library_id.clone() } else { id.clone() }
     let before = HistorySnapshot {}
-    before.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/deletion-baseline.db", hash: move baseline_hash })
+    before.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/before-repair.db", hash: move baseline_hash })
     let after = HistorySnapshot {}
-    after.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/reconnected.db", hash: move reconnected })
+    after.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/repaired.db", hash: move repaired })
     let entry = HistoryEntry { id: id.clone(), operation: REPAIR_APPLY.clone(), scope: "collection",
         created: std.time.format_rfc3339(std.sys.Clock.wall()), library: ".", library_id: move library_id, state: "complete",
         before: move before, after: .Some(move after) }
@@ -207,10 +216,14 @@ priv fn stage_smart_entry(library: str, history: str, entry: HistoryEntry, creat
     prepared.journal.images.push(move image)
 }
 
+/// What a staged image must satisfy beyond its row-scoped change. A live repair
+/// leaves no damage, a historical one may keep unrelated old damage but adds
+/// none, and an Undo base is never published.
+@derive(Copy)
+priv enum StageCheck { Repaired, Historical, Base }
+
 /// Copies a database and changes only the planned Smartlist rows in the copy.
-/// A live repair must leave no damage; a historical one may keep unrelated old
-/// damage but must add none.
-priv fn stage_smart_rows(source: str, destination: str, expected: str, patches: Vec<SmartPatch>, historical: bool,
+priv fn stage_smart_rows(source: str, destination: str, expected: str, patches: Vec<SmartPatch>, check: StageCheck,
         signals: std.sys.SignalWatcher) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
@@ -272,8 +285,13 @@ priv fn stage_smart_rows(source: str, destination: str, expected: str, patches: 
     }
     if changed != patches.len() { fail OperationError { message: "Smartlist stage changed unplanned native row contents" } }
     let after = read_repair_inventory(open_database(destination, false)?)?
-    if historical { check_historical_stage(before, after, planned)? }
-    else if !after.causes.is_empty() { fail OperationError { message: "staged Smartlist image still contains damaged links" } }
+    match check {
+        .Historical => check_historical_stage(before, after, planned)?,
+        .Repaired => {
+            if !after.causes.is_empty() { fail OperationError { message: "staged Smartlist image still contains damaged links" } }
+        },
+        .Base => {},
+    }
     if database_fingerprint(source, sqlite, signals)? != expected {
         fail ambiguous_repair("Smartlist source changed while applying staged patches")
     }

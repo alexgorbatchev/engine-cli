@@ -35,7 +35,7 @@ priv fn verified_database_image(library: str, id: str, after: bool, image: Saved
     move path
 }
 
-/// An image a Smartlist repair made: the reconnections it recorded, or the
+/// An image a Smartlist repair made: the repair it recorded, or the
 /// amended side of a playlist removal.
 priv fn verified_repair_image(library: str, id: str, after: bool, image: SavedDatabase, sqlite: str,
         signals: std.sys.SignalWatcher) -> str
@@ -43,9 +43,10 @@ priv fn verified_repair_image(library: str, id: str, after: bool, image: SavedDa
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
     let parts = image.snapshot.split("/")
     let side = if after { "after" } else { "before" }
-    let recorded = if after { "reconnected.db" } else { "deletion-baseline.db" }
+    // Repairs recorded before removals had an Undo keep the earlier names.
+    let recorded = if after { ["repaired.db", "reconnected.db"] } else { ["before-repair.db", "deletion-baseline.db"] }
     if !valid_staging_hex(image.hash, 64) || parts.len() != 4 || !parts[2].ends_with("-images")
-            || !valid_staged_id(parts[2][..parts[2].len() - 7].clone()) || !(parts[3] == recorded || parts[3] == "$id-$side.db") {
+            || !valid_staged_id(parts[2][..parts[2].len() - 7].clone()) || !(parts[3] == recorded[0] || parts[3] == recorded[1] || parts[3] == "$id-$side.db") {
         fail OperationError { message: "Invalid saved database reference for operation $id." }
     }
     let walked = library.clone()

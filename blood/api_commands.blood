@@ -590,7 +590,8 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
             processed: .None, total: 0, result: write.repaired.clone() })
     }
     match move write.outcome {
-        .Err(reason) => ApiExecution { result: reason.result.clone(), history_id: write.history_id.clone(), failure: .Some(move reason) },
+        .Err(reason) => ApiExecution { result: reason.result.clone(), history_id: write.history_id.clone(), failure: .Some(move reason),
+            backup: write.backup.clone() },
         .Ok(result) => {
             if bound.name == "library.undo" && !bound.preview {
                 // The undo is itself an entry, and its result.
@@ -603,7 +604,8 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
                 return ApiExecution { result: move result, history_id: move history, failure: .None }
             }
             let (text, own) = published_result(result)
-            ApiExecution { result: move text, history_id: if recorded || creating || managing { write.history_id.clone() } else { move own }, failure: .None }
+            ApiExecution { result: move text, history_id: if recorded || creating || managing { write.history_id.clone() } else { move own },
+                failure: .None, backup: write.backup.clone() }
         },
     }
 }

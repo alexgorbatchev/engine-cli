@@ -74,8 +74,16 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
         std.json.Bad { .. } => fail OperationError { message: "the review could not be read" },
         _ => ?,
     }
-    if !ended.history_id.is_empty() { std.sys.Stdio.eprintln("operation_id: ${ended.history_id}") }
+    // These commands end their printed result with the history ID, as their Go forms do.
+    let listed_last = operation is "track.add" | "library.prune" | "track.artwork.normalize" && !enabled(matches, leaf, "json")
+    let history = if ended.history_id.is_empty() { "" } else { "operation_id: ${ended.history_id}\n" }
+    if !history.is_empty() && !listed_last { std.sys.Stdio.eprintln("operation_id: ${ended.history_id}") }
+    let saved = if !names_backup(operation) || ended.backup.is_empty() || enabled(matches, leaf, "json") { "" }
+        else { "${backup_line(ended.backup, if agent { cli_command_kit.Mode.Agent } else { cli_command_kit.Mode.Human })}\n" }
+    // The snapshot stays when the write fails, so its path still shows.
+    if !saved.is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(saved)[..])? }
     if ended.failure is .Some(reason) {
+        if listed_last { std.sys.Stdio.write_out(std.bytes.of_str(history)[..])? }
         fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } }
     }
     if enabled(matches, leaf, "json") { return "${ended.result}\n" }
@@ -83,7 +91,7 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
         if operation == "track.add" { Option<str>.Some(added_text(library, ended.result, agent)?) }
         else { operation_text(operation, ended.result, agent)? }
     } catch { std.json.Bad { .. } => Option<str>.None, _ => ? }
-    if printed is .Some(text) { return text.clone() }
+    if printed is .Some(text) { return if listed_last { "$text$history" } else { text.clone() } }
     let shown = try { std.json.format_pretty(ended.result)? } catch { std.json.Bad { .. } => ended.result.clone() }
     "$shown\n"
 }

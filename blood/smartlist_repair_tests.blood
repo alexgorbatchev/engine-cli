@@ -74,16 +74,19 @@ test "broken links without evidence are removed, and an interrupted repair block
             UPDATE Smartlist SET nextPlaylistPath='',nextListUuid='missing' WHERE listUuid='$second';")?
         assert reviewed(root)?.contains("\"reconnected\":0,\"removed\":2")
         let (applied, entry) = repaired(root)?
-        // Nothing was reconnected, so there is nothing of its own to undo.
-        assert applied.contains("\"applied\":true") && entry.is_empty()
+        // No earlier deletion owns either row, so the repair's own Undo returns both.
+        assert applied.contains("\"applied\":true") && !entry.is_empty()
         assert !smart_links(db)?.contains("A:")
+        let _ = test_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+        assert smart_links(db)?.contains("A:Gone;>")
+        let _ = repaired(root)?
 
         // The same journal before its last step is a repair that stopped.
         let active = std.path.join(root, ".engine-cli/smartlist-repair")
         std.sys.Fs.rename(std.path.join(active, "committed.json"), std.path.join(active, "pending.json"))?
         assert test_run(root, "library.smartlist-repair.preview", "{}")?.0 == "smartlist_repair_pending"
         assert test_run(root, "playlist.create", "{\"name\":\"Held\"}")?.0 == "smartlist_repair_pending"
-        assert test_run(root, "library.smartlist-repair.recover", "{}")?.0 == "{\"rolled_back\":true,\"restored_targets\":1}"
+        assert test_run(root, "library.smartlist-repair.recover", "{}")?.0 == "{\"rolled_back\":true,\"restored_targets\":2}"
         assert smart_links(db)?.contains("A:Gone;>")
         assert test_run(root, "library.smartlist-repair.recover", "{}")?.0 == "{\"rolled_back\":false,\"restored_targets\":0}"
         assert reviewed(root)?.contains("\"removed\":2")
@@ -106,7 +109,10 @@ test "a removal that left a Smartlist behind is amended so that undoing it bring
         let review = reviewed(root)?
         assert review.contains("\"removed\":1,\"amended_deletes\":1")
         assert review.contains("\"delete_entry_id\":\"$removal\"")
-        let _ = repaired(root)?
+        // The deletion's Undo owns the row, so the repair records none of its own.
+        assert !review.contains("restores_removed")
+        let (_, own) = repaired(root)?
+        assert own.is_empty()
         assert !smart_links(db)?.contains("A:")
         let _ = test_run(root, "library.undo", "{\"id\":\"$removal\"}")?
         assert smart_links(db)?.contains("A:Sets;>")

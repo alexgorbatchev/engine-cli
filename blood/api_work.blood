@@ -204,6 +204,19 @@ priv fn api_port(text: str) -> u16 fails { OperationError } {
     port.to_u16()
 }
 
+priv fn physical_library(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let parent = std.path.parent(path) ?? ""
+            if !parent.is_empty() && std.sys.Fs.exists(parent)? {
+                let prefix = if parent.ends_with("/") { parent.len() } else { parent.len() + 1 }
+                std.path.join(std.sys.Fs.resolve(parent)?, path[prefix..path.len()].clone())
+            } else { path.clone() }
+        },
+        error => fail error,
+    }
+}
+
 /// `api serve`: runs until interrupted, printing only the server's address.
 priv fn api_serve_command(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, NativeDiscovery, std.os.Libc, NativeProcesses }
@@ -232,6 +245,10 @@ priv fn api_serve_command(matches: cli.Matches, command: cli.CmdId) -> cli_comma
         error => fail error,
     }
     if kind is .Some(found) { if found != .Dir { fail OperationError { message: "library path must be a directory" } } }
+    // Every record of this library uses its physical path, as opening it by
+    // name does. A link spelling would list it a second time once an Undo saved
+    // it again. A directory that does not exist yet resolves through its parent.
+    let library = physical_library(library)?
     let config = ApiConfig {
         library: move library, origins: move origins, no_backup: enabled(matches, cli.ROOT_CMD, "no-backup"),
         state_path: local_state_path(value(matches, command, "state-db"))?, environment: std.sys.Env.snapshot(),

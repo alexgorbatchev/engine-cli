@@ -72,7 +72,7 @@ priv fn staging_import_playlist(db: Database, library: str, selector: str) -> Op
         OperationError { message } => {
             if message == "staging_import: No playlist with ID $id" {
                 let label = if selector.starts_with("eng:") { "$id" } else { selector.clone() }
-                fail AcquisitionError { message: "playlist ID $label not found", code: "operation_failed" }
+                fail AcquisitionError { message: "playlist ID $label not found", code: "playlist_not_found" }
             }
             fail OperationError { message: move message }
         },

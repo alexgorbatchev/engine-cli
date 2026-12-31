@@ -11,6 +11,8 @@ priv struct SmartRepair {
     token: str
     reconnected: i64
     removed: i64
+    /// Removed rows that no earlier deletion's Undo can return.
+    orphaned: i64
     /// The reviewed rows as JSON.
     rows: str
 }
@@ -109,10 +111,13 @@ priv fn plan_smart_repair(library: str, signals: std.sys.SignalWatcher) -> Smart
     let reviewed = Vec<(str, str)>.new()
     let reconnected: i64 = 0
     let removed: i64 = 0
+    // Removed rows no earlier deletion owns; the repair's own Undo restores them.
+    let orphaned: i64 = 0
     for patch in links.patches {
         let action = if patch.after.is_some() { "reconnect" } else { "remove" }
         if patch.after.is_some() { reconnected += 1 } else { removed += 1 }
         let owner = owners.get_cloned(patch.before.uuid) ?? ""
+        if patch.after.is_none() && owner.is_empty() { orphaned += 1 }
         let deleted = if owner.is_empty() { "" } else { ",\"delete_entry_id\":${api_string(owner)}" }
         reviewed.push((patch.before.uuid.clone(),
             "{\"uuid\":${api_string(patch.before.uuid)},\"name\":${api_string(patch.before.name)},\"action\":\"$action\"$deleted}"))
@@ -121,7 +126,7 @@ priv fn plan_smart_repair(library: str, signals: std.sys.SignalWatcher) -> Smart
     let shown = Vec<str>.new()
     for row in reviewed { shown.push(row.1.clone()) }
     let repair = SmartRepair { hash: move hash, engine_uuid: move engine_uuid, links: move links, amendments: move amendments, token: "",
-        reconnected, removed, rows: "[${std.text.join(shown, ",")}]" }
+        reconnected, removed, orphaned, rows: "[${std.text.join(shown, ",")}]" }
     repair.token = smart_plan_token(library, history, repair)?
     move repair
 }
@@ -131,7 +136,7 @@ priv fn smart_review_counts(repair: SmartRepair, token: str) -> str {
 }
 
 priv fn smart_review(repair: SmartRepair) -> str {
-    let coverage = undo_effects([("restores_values", repair.reconnected, "playlist"), ("restores_removed", repair.removed, "playlist")])
+    let coverage = undo_effects([("restores_values", repair.reconnected, "playlist"), ("restores_removed", repair.orphaned, "playlist")])
     "${smart_review_counts(repair, repair.token)},\"undo_coverage\":$coverage}"
 }
 

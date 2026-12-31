@@ -260,6 +260,31 @@ test "the state database opens below a linked folder but not through a linked fi
     }
 }
 
+test "a served library is named by its physical path, linked or not yet created" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-physical-library")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "real"), 0o700)?
+        std.sys.Fs.symlink(std.path.join(root, "real"), std.path.join(root, "linked"))?
+        assert physical_library(std.path.join(root, "linked"))? == std.path.join(root, "real")
+        assert physical_library(std.path.join(root, "linked/new"))? == std.path.join(root, "real/new")
+        assert physical_library(std.path.join(root, "gone/new"))? == std.path.join(root, "gone/new")
+    }
+}
+
+test "adding a track to a missing playlist names the missing playlist" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-missing-playlist")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = smart_library(root)?
+        std.sys.write_text(std.path.join(root, "tone.mp3"), "audio")?
+        let body = "{\"paths\":[${std.json.encode(std.path.join(root, "tone.mp3"))}],\"to_playlist\":\"99\"}"
+        assert test_run(root, "track.add", body)?.0 == "playlist_not_found"
+    }
+}
+
 priv fn test_bound(operation: str, body: str) -> BoundOperation fails { ApiFailure, std.NotFound } {
     bind_operation(operation_specs().get(operation)?, body)?
 }

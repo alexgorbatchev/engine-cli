@@ -146,6 +146,8 @@ priv fn operation_command_parameters(matches: cli.Matches, leaf: cli.CmdId, comm
             match parts[1] {
                 "number" => members.push("\"$name\":${operand_number(given[0])?}"),
                 "many" => members.push("\"$name\":${std.json.encode(given)}"),
+                // Cover import reads only collection tracks, so it has no singular or file form.
+                "tracks" if command.operation == "track.artwork.import" => members.push("\"identifiers\":${std.json.encode(given)}"),
                 "tracks" => {
                     // Anything that is not a track ID or reference is a file.
                     let files = for item in given { if !names_track(item) { break true } } else { false }

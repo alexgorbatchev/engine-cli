@@ -44,20 +44,42 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
         refusal = message.clone()
         .Err(command_failure(message))
     }
+    let json = enabled(matches, command, "json")
+    let saved = if write.backup.is_empty() || json { "" } else { backup_line(write.backup, mode) }
+    if operation is "library.refresh" | "library.prune" && !saved.is_empty() { std.sys.Stdio.eprintln(saved) }
+    let named = if names_backup(operation) && !saved.is_empty() { "$saved\n" } else { "" }
     match write.outcome {
         // The entry replaces the receipt its writer named.
         .Ok(output) => {
-            if checked { return undoable_result(output, write.history_id, enabled(matches, command, "json")) }
+            if checked { return "$named${undoable_result(output, write.history_id, json)}" }
             let shown = if write.receipt.is_empty() { output.clone() } else { std.text.replace(output, write.receipt, write.history_id) }
-            let named = mode == .Agent && !write.backup.is_empty() && operation is "playlist.create" | "playlist.rm" | "playlist.move"
-            if named && !enabled(matches, command, "json") { "backup_snapshot: ${cli_command_kit.display_message(write.backup)}\n$shown" } else { move shown }
+            // Its report names no history entry, so the ID follows it as in Go.
+            if operation != "library.refresh" || write.history_id.is_empty() { return "$named$shown" }
+            if json {
+                std.sys.Stdio.eprintln("operation_id: ${write.history_id}")
+                return move shown
+            }
+            "$named$shown${if shown.ends_with("\n") { "" } else { "\n" }}operation_id: ${write.history_id}"
         },
         .Err(reason) => {
+            // The snapshot stays when the write fails, so its path still shows.
+            if !named.is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(named)[..])? }
             if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
             fail OperationError { message: if !refusal.is_empty() { move refusal } else if reason.code == "operation_failed" { reason.message.clone() }
                 else { "${reason.code}: ${reason.message}" } }
         },
     }
+}
+
+/// Whether a command reports its automatic backup ahead of its result.
+priv fn names_backup(operation: str) -> bool {
+    operation is "playlist.create" | "playlist.rm" | "playlist.move" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move"
+        | "track.add" | "track.rm" | "track.move" | "track.relocate" | "track.artwork.normalize"
+}
+
+priv fn backup_line(path: str, mode: cli_command_kit.Mode) -> str needs { std.sys.Env } {
+    let shown = cli_command_kit.display_message(path)
+    if mode == .Agent { "backup_snapshot: $shown" } else { "Created automated backup snapshot at $shown" }
 }
 
 /// `library undo`: reviews an undo with `--dry-run`, or applies one.
