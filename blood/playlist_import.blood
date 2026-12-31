@@ -263,7 +263,7 @@ priv fn commit_reviewed_import(writer: Database, history: str, id: str,
     let receipt = StructureReceipt { version: 1, history_id: id.clone(), library_uuid: revision.uuid.clone(), created_at,
         operation: "playlist.import", id: playlist, has_smartlists: destination.has_smartlists, before: move before, after: move after }
     let reviewed = engine_library.sql_text(std.json.encode(tracks))
-    let sql = "${structure_edit_sql(receipt, false)?}
+    let sql = "${structure_edit_sql(receipt)?}
         INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM json_each($reviewed) r
             WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.id=json_extract(r.value,'$.id') AND t.path IS json_extract(r.value,'$.path')
                 AND t.originTrackId IS json_extract(r.value,'$.origin_track_id')

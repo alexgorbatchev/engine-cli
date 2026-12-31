@@ -174,7 +174,7 @@ priv layer DesktopProbe.Unavailable: DesktopProbe {
     fn status() -> DesktopStatus { unknown_desktop() }
 }
 
-test "library registration preserves copied playlist lineage and restores exact identity bytes on undo" {
+test "library registration preserves copied playlist lineage" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-register")?
         defer std.r#test.TempDir.close(move temp)?
@@ -190,8 +190,7 @@ test "library registration preserves copied playlist lineage and restores exact 
         assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
         let sync = storage(root, "sync", true)?.unwrap_or("")
         std.sys.write_text(std.path.join(sync, "state.json"), "{\"Playlists\":{\"$playlist\":\"playlist:copied-lineage\"}}")?
-        let first = register_library(db, root, false, true, false)?
-        let first_token = first.split("\nUndo ID: ")[1].clone()
+        let _ = register_library(db, root, false, true, false)?
         let path = identity_path(root)
         let original = std.sys.Fs.read_text(path)?
         let saved = std.json.decode<RegisteredLibrary>(original)?
@@ -209,16 +208,6 @@ test "library registration preserves copied playlist lineage and restores exact 
         let decoded = std.json.decode<RegisteredLibrary>(forked)?
         assert decoded.id != saved.id && decoded.playlists == saved.playlists
         assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$fork_token/Database2/m.db")?)?
-        assert undo(db, root, fork_token, true, true, true)?.contains("\"can_undo\":true")
-        std.sys.write_text(path, "$forked\n")?
-        assert undo(db, root, fork_token, true, true, true)?.contains("\"can_undo\":false")
-        std.sys.write_text(path, forked)?
-        assert undo(db, root, fork_token, false, true, true)?.contains("\"undone\":true")
-        assert std.sys.Fs.read_text(path)? == preimage
-        std.sys.write_text(path, original)?
-        assert undo(db, root, first_token, false, true, true)?.contains("\"undone\":true")
-        assert !std.sys.Fs.exists(path)?
-        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
     }
 }
 
@@ -256,7 +245,7 @@ test "desktop guard refuses both running and unknown status before creating muta
     }
 }
 
-test "edit snapshots root and Database2 databases before writing and supports read-only undo preview" {
+test "edit snapshots root and Database2 databases before writing" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-edit")?
         defer std.r#test.TempDir.close(move temp)?
@@ -276,42 +265,7 @@ test "edit snapshots root and Database2 databases before writing and supports re
         assert engine_library.track_json(native(archived)?, id)?.contains("Original")
         assert std.sys.Fs.exists(std.path.join(backup, "Database2/p.db"))?
         assert std.sys.Fs.exists(std.path.join(backup, "hm.db"))?
-        let receipt = temp.join(".engine-cli/blood-history/$token.undo")?
-        let preview = undo(db, root, token, true, false, true)?
-        assert preview.contains("\"can_undo\":true")
-        assert !std.sys.Fs.exists(receipt)?
         assert std.sys.Fs.list(temp.join(".engine-cli/backups")?)?.len() == 1
-        assert undo(db, root, token, false, true, true)?.contains("\"undone\":true")
-        assert engine_library.track_json(native(db)?, id)?.contains("Original")
-        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
-        assert undo(db, root, token, true, false, true)?.contains("\"can_undo\":false")
-    }
-}
-
-test "undo refuses newer metadata and receipts beside populated Smartlists" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let temp = std.r#test.TempDir.with_prefix("engine-cli-conflict")?
-        defer std.r#test.TempDir.close(move temp)?
-        let root = temp.path()
-        let directory = temp.join("Database2")?
-        std.sys.Fs.create_dir_mode(directory, 0o700)?
-        let db = created(std.path.join(directory, "m.db"))?
-        let id = engine_library.insert_track(native(db)?, "../Audio/test.mp3", "test.mp3", .Some("Original"))?
-        let playlist = engine_library.create_playlist(native(db)?, "Playlist", 0)?
-        let requested = [Field { name: "title", encoded: std.json.encode("Changed") }].to_vec()
-        let token = apply_edit(db, root, false, id, requested, true)?
-        assert !std.sys.Fs.exists(temp.join(".engine-cli/backups")?)?
-        transaction(db, "UPDATE Track SET title='Newer' WHERE id=$id;")?
-        assert undo(db, root, token, true, true, true)?.contains("\"can_undo\":false")
-        assert try { undo(db, root, token, false, true, true)?; false }
-            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
-        assert engine_library.track_json(native(db)?, id)?.contains("Newer")
-        let renamed = [Field { name: "title", encoded: std.json.encode("Renamed") }].to_vec()
-        let rename_token = apply_edit(db, root, true, playlist, renamed, true)?
-        transaction(db, "CREATE TABLE IF NOT EXISTS Smartlist (listUuid TEXT); INSERT INTO Smartlist(listUuid) VALUES ('fixture');")?
-        assert try { undo(db, root, rename_token, true, true, true)?; false }
-            catch { OperationError { message } => message.contains("Smartlists"), error => fail error }
-        assert playlist_title(db, playlist)?.get()?.title == .Some("Renamed")
     }
 }
 
@@ -384,11 +338,6 @@ test "reorder preview binds the view, database and hidden native links" {
         assert saved[1].local_track_id == .Some(second) && saved[2].local_track_id == .Some(first)
         let snapshot = open_engine_database(temp.join(".engine-cli/backups/blood-$token/Database2/m.db")?, false)?
         assert playlist_memberships(snapshot, playlist)?[0].local_track_id == .Some(first)
-        assert history_list(db, root, true)?.contains("\"status\":\"applied\"")
-        assert undo(db, root, token, true, true, true)?.contains("\"can_undo\":true")
-        let _ = undo(db, root, token, false, true, true)?
-        assert playlist_memberships(db, playlist)?[0].local_track_id == .Some(first)
-        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
     }
 }
 
@@ -405,7 +354,7 @@ test "filtered reorder preserves hidden runs and supports multi-range reverse vi
 @derive(std.Json)
 priv struct MembershipWriteResult { undo_id: str }
 
-test "playlist membership writes are atomic across tracks and undo keeps imported origins" {
+test "playlist membership writes are atomic across tracks and keep imported origins" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-members")?
         defer std.r#test.TempDir.close(move temp)?
@@ -433,34 +382,23 @@ test "playlist membership writes are atomic across tracks and undo keeps importe
             catch { engine_library.Error.Sqlite { message } => message.contains("fixture write conflict"), error => fail error }
         assert local_ids(db, source)? == [a, b].to_vec()
         assert local_ids(db, destination)? == [a].to_vec()
-        assert history_list(db, root, true)?.contains("\"status\":\"unchanged\"")
         transaction(db, "DROP TRIGGER refuse_destination;")?
-        let result = edit_playlist_tracks(db, root, "move", source, destination,
+        let _ = edit_playlist_tracks(db, root, "move", source, destination,
             ["../B.wav", "$a"].to_vec(), true, true, .Agent)?
-        let token = std.json.decode<MembershipWriteResult>(result)?.undo_id
         assert local_ids(db, source)?.is_empty()
         assert local_ids(db, destination)? == [a, b].to_vec()
         let moved = playlist_memberships(db, destination)?[1]
         assert moved.origin_track_id == .Some(80) && moved.origin_database_uuid == .Some("foreign")
-        let later = edit_playlist_tracks(db, root, "add", destination, destination,
+        let _ = edit_playlist_tracks(db, root, "add", destination, destination,
             ["$c", "$c"].to_vec(), true, true, .Agent)?
-        let later_token = std.json.decode<MembershipWriteResult>(later)?.undo_id
         assert local_ids(db, destination)? == [a, b, c].to_vec()
-        assert undo(db, root, token, true, true, true)?.contains("\"can_undo\":false")
-        let _ = undo(db, root, later_token, false, true, true)?
-        let _ = undo(db, root, token, false, true, true)?
-        assert local_ids(db, source)? == [a, b].to_vec()
-        assert local_ids(db, destination)? == [a].to_vec()
-        let removed = edit_playlist_tracks(db, root, "rm", source, source, ["$b"].to_vec(), true, true, .Agent)?
-        let removed_token = std.json.decode<MembershipWriteResult>(removed)?.undo_id
-        assert local_ids(db, source)? == [a].to_vec()
+        let _ = edit_playlist_tracks(db, root, "rm", destination, destination, ["$b"].to_vec(), true, true, .Agent)?
+        assert local_ids(db, destination)? == [a, c].to_vec()
         assert engine_library.track_json(native(db)?, b)?.contains("B.wav")
-        transaction(db, "UPDATE Track SET originTrackId=81 WHERE id=$b;")?
-        assert undo(db, root, removed_token, true, true, true)?.contains("\"can_undo\":false")
     }
 }
 
-test "local membership fallback participates in checked reorder and undo without capturing foreign rows" {
+test "local membership fallback participates in checked reorder without capturing foreign rows" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-local-origin")?
         defer std.r#test.TempDir.close(move temp)?
@@ -484,14 +422,6 @@ test "local membership fallback participates in checked reorder and undo without
         let plan = plan_reorder(db, playlist, intent)?
         let _ = reorder_playlist(db, temp.path(), playlist, intent, false, plan.preview.plan_token, true, true, .Agent)?
         assert playlist_memberships(db, playlist)?[0].local_track_id == .Some(9)
-        let history = temp.join(".engine-cli/blood-history")?
-        let token = ""
-        for file in std.sys.Fs.list(history)? {
-            if file.name.ends_with(".memberships.json") { token = file.name[0..36].clone() }
-        }
-        let _ = undo(db, temp.path(), token, false, true, true)?
-        assert playlist_memberships(db, playlist)?[0].local_track_id == .Some(10)
-        assert playlist_memberships(db, playlist)?[2].local_track_id == .None
     }
 }
 
@@ -503,7 +433,7 @@ priv fn test_move_playlist(id: str, parent: str, before: str) -> StructureReques
     StructureRequest { creating: false, subject: id.clone(), parent: parent.clone(), before: before.clone(), folder: false }
 }
 
-test "playlist structure preserves native links, Smartlist paths and undo revisions" {
+test "playlist structure preserves native links, Smartlist paths and revisions" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-structure")?
         defer std.r#test.TempDir.close(move temp)?
@@ -514,8 +444,6 @@ test "playlist structure preserves native links, Smartlist paths and undo revisi
         let folder = edit_structure(db, root, test_create_playlist("Sets", "", true), false, true, .Agent)?
         let receipt = std.json.decode<StructureOutput>(folder)?
         assert receipt.id == 1
-        assert structure_receipt_state(db, temp.join(".engine-cli/blood-history")?,
-            read_structure_receipt(temp.join(".engine-cli/blood-history/${receipt.undo_id}.structure.json")?, receipt.undo_id)?)? == "applied"
         let archive = open_engine_database(temp.join(".engine-cli/backups/blood-${receipt.undo_id}/Database2/m.db")?, false)?
         assert child_playlists(archive, 0)?.is_empty()
         let _ = edit_structure(db, root, test_create_playlist("First", "1", false), true, true, .Agent)?
@@ -529,7 +457,7 @@ test "playlist structure preserves native links, Smartlist paths and undo revisi
                    ('inside','Inside','Sets;First;','','','{}'),
                    ('new','New','Destination;','Destination;Anchor;','','{}');")?
         let memberships = playlist_memberships(db, 2)?
-        let relocated = std.json.decode<StructureOutput>(edit_structure(db, root, test_move_playlist("2", "4", "5"), true, true, .Agent)?)?
+        let _ = edit_structure(db, root, test_move_playlist("2", "4", "5"), true, true, .Agent)?
         assert child_playlists(db, 1)?[0].id == 3
         assert child_playlists(db, 4)?[0].id == 2
         assert child_playlists(db, 4)?[1].id == 5
@@ -537,30 +465,21 @@ test "playlist structure preserves native links, Smartlist paths and undo revisi
         let links = query_json(db, "SELECT parentPlaylistPath,nextPlaylistPath FROM Smartlist ORDER BY listUuid;")?
         assert links.contains("Destination;First;")
         assert links.contains("Sets;Second;")
-        assert undo(db, root, relocated.undo_id, true, false, true)?.contains("\"can_undo\":true")
-        assert undo(db, root, relocated.undo_id, false, true, true)?.contains("\"undone\":true")
-        assert child_playlists(db, 1)?[0].id == 2
-        assert query_json(db, "SELECT parentPlaylistPath FROM Smartlist WHERE listUuid='inside';")?.contains("Sets;First;")
-        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
-        assert undo(db, root, receipt.undo_id, true, false, true)?.contains("\"can_undo\":false")
-        assert try { edit_structure(db, root, test_move_playlist("1", "2", ""), true, true, .Agent)?; false }
+        assert try { edit_structure(db, root, test_move_playlist("4", "2", ""), true, true, .Agent)?; false }
             catch { OperationError { message } => message.contains("circular hierarchy"), error => fail error }
-        assert try { edit_structure(db, root, test_create_playlist("First", "1", false), true, true, .Agent)?; false }
+        assert try { edit_structure(db, root, test_create_playlist("First", "4", false), true, true, .Agent)?; false }
             catch { OperationError { message } => message.contains("already exists"), error => fail error }
         transaction(db, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules)
             VALUES ('nullable','Nullable',NULL,NULL,NULL,'{}');")?
         let nullable = query_json(db, "SELECT * FROM Smartlist WHERE listUuid='nullable';")?
-        let added = std.json.decode<StructureOutput>(edit_structure(db, root, test_create_playlist("Extra", "4", false), true, true, .Agent)?)?
+        let _ = edit_structure(db, root, test_create_playlist("Extra", "4", false), true, true, .Agent)?
         let unchanged = std.json.decode<StructureOutput>(edit_structure(db, root, test_move_playlist("3", "1", ""), true, true, .Agent)?)?
         assert unchanged.undo_id.is_empty()
-        assert try { edit_structure(db, root, test_move_playlist("2", "4", ""), true, true, .Agent)?; false }
+        assert try { edit_structure(db, root, test_move_playlist("2", "1", ""), true, true, .Agent)?; false }
             catch { OperationError { message } => message.contains("missing parent path"), error => fail error }
-        assert undo(db, root, added.undo_id, false, true, true)?.contains("\"undone\":true")
         let filling = StructureRequest { creating: true, subject: "Filled", parent: "", before: "", folder: false, tracks: ["$track"].to_vec() }
         let filled = std.json.decode<StructureOutput>(edit_structure(db, root, filling, true, true, .Agent)?)?
         assert playlist_memberships(db, filled.id)?.len() == 1
-        assert undo(db, root, filled.undo_id, false, true, true)?.contains("\"undone\":true")
-        assert playlist_memberships(db, filled.id)?.is_empty()
         assert query_json(db, "SELECT * FROM Smartlist WHERE listUuid='nullable';")? == nullable
     }
 }
@@ -586,16 +505,10 @@ test "playlist structure rolls back an interrupted relink and guards against a n
         assert try { edit_structure(db, root, move_request, true, true, .Agent)?; false }
             catch { engine_library.Error.Sqlite { message } => message.contains("fixture refused link"), error => fail error }
         assert query_json(db, "SELECT * FROM Playlist ORDER BY id;")? == original
-        assert history_list(db, root, true)?.contains("\"status\":\"unchanged\"")
         transaction(db, "DROP TRIGGER reject_link;")?
         let created = std.json.decode<StructureOutput>(edit_structure(db, root,
             StructureRequest { creating: true, subject: "New", parent: "", before: "", folder: false }, true, true, .Agent)?)?
-        assert undo(db, root, created.undo_id, true, false, true)?.contains("\"can_undo\":true")
-        let track = engine_library.insert_track(native(db)?, "../Audio/Synthetic.mp3", "Synthetic.mp3", .Some("Synthetic"))?
-        engine_library.add_membership(native(db)?, created.id, track)?
-        assert undo(db, root, created.undo_id, true, false, true)?.contains("\"can_undo\":false")
-        assert try { undo(db, root, created.undo_id, false, true, true)?; false }
-            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
+        assert created.id > 0
         provide { DesktopProbe.Running } {
             assert try { edit_structure(db, root, move_request, true, true, .Agent)?; false }
                 catch { OperationError { message } => message.contains("engine_desktop_running"), error => fail error }
@@ -632,7 +545,7 @@ priv fn removal_rows(db: Database) -> str
     query_json(db, "SELECT ${structure_sql(true, 2, "listId IN (2,4)")} AS state;")?
 }
 
-test "playlist removal previews and restores the subtree, ordered native members and saved Smartlists" {
+test "playlist removal previews and removes the subtree, ordered native members and saved Smartlists" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-playlist-removal")?
         defer std.r#test.TempDir.close(move temp)?
@@ -669,23 +582,10 @@ test "playlist removal previews and restores the subtree, ordered native members
             == "[{\"nextPlaylistPath\":\"\",\"nextListUuid\":\"after\"}]"
         let snapshot = open_engine_database(temp.join(".engine-cli/backups/blood-${removed.undo_id}/Database2/m.db")?, false)?
         assert removal_rows(snapshot)? == preimage
-        assert history_list(db, root, true)?.contains("\"operation\":\"playlist.rm\"")
-        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":true")
-        transaction(db, "UPDATE Smartlist SET title='Changed' WHERE listUuid='after';")?
-        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":false")
-        assert try { undo(db, root, removed.undo_id, false, false, true)?; false }
-            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
-        transaction(db, "UPDATE Smartlist SET title='After' WHERE listUuid='after';
-            INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference) VALUES (1,49,'survivor',0,49);")?
-        assert undo(db, root, removed.undo_id, false, true, true)?.contains("\"undone\":true")
-        assert removal_rows(db)? == preimage
-        assert std.json.encode(playlist_memberships(db, 4)?) == ordered
-        assert playlist_memberships(db, 1)?.len() == 1
-        assert history_list(db, root, true)?.contains("\"status\":\"undone\"")
     }
 }
 
-test "playlist removal rolls back unrecorded effects and retries only an unchanged interrupted undo" {
+test "playlist removal rolls back unrecorded effects" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-removal-rollback")?
         defer std.r#test.TempDir.close(move temp)?
@@ -700,24 +600,7 @@ test "playlist removal rolls back unrecorded effects and retries only an unchang
             catch { engine_library.Error.Sqlite { message } => message.contains("unexpected_trigger_or_cascade"), error => fail error }
         assert removal_rows(db)? == preimage
         assert query_json(db, "SELECT id,title FROM Track ORDER BY id;")? == tracks
-        assert !history_list(db, root, true)?.contains("playlist.rm")
         transaction(db, "DROP TRIGGER fixture_unexpected_effect;")?
-        let removed = std.json.decode<RemovalOutput>(remove_playlist(db, root, "2", true, false, true, true, .Agent)?)?
-        let applied = removal_rows(db)?
-        transaction(db, "CREATE TRIGGER fixture_fail_undo BEFORE INSERT ON PlaylistEntity WHEN NEW.listId=4
-            BEGIN SELECT RAISE(ABORT,'fixture interrupted undo'); END;")?
-        assert try { undo(db, root, removed.undo_id, false, true, true)?; false }
-            catch { engine_library.Error.Sqlite { message } => message.contains("fixture interrupted undo"), error => fail error }
-        assert removal_rows(db)? == applied
-        assert history_list(db, root, true)?.contains("\"status\":\"undo_pending\"")
-        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":true")
-        transaction(db, "DROP TRIGGER fixture_fail_undo; UPDATE Playlist SET title='Edited' WHERE id=3;")?
-        assert undo(db, root, removed.undo_id, true, false, true)?.contains("\"can_undo\":false")
-        assert try { undo(db, root, removed.undo_id, false, true, true)?; false }
-            catch { OperationError { message } => message.contains("Undo conflict"), error => fail error }
-        transaction(db, "UPDATE Playlist SET title='Closing' WHERE id=3;")?
-        assert undo(db, root, removed.undo_id, false, true, true)?.contains("\"undone\":true")
-        assert removal_rows(db)? == preimage
     }
 }
 
@@ -758,7 +641,7 @@ priv fn cue_test_track(db: Database) -> CueTarget
     CueTarget { id, guard: "1" }
 }
 
-test "cue writes preserve native rows, preview revision, backups and exact undo bytes" {
+test "cue writes preserve native rows, preview revision and backups" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-cue-edit")?
         defer std.r#test.TempDir.close(move temp)?
@@ -788,11 +671,6 @@ test "cue writes preserve native rows, preview revision, backups and exact undo 
         let repeat = CueEdit { slot: 8, revision: applied.revision.clone(), cue: edit.cue.clone() }
         let unchanged = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, repeat, false, false, true)?)?
         assert !unchanged.changed && unchanged.undo_id.is_none() && unchanged.revision == applied.revision
-        assert undo(db, temp.path(), token, true, false, true)?.contains("\"can_undo\":true")
-        let _ = undo(db, temp.path(), token, false, true, true)?
-        let restored = cue_read_for_write(db, id)?
-        assert restored.cues == .Some("") && cue_revision(id, restored)? == revision
-        assert history_list(db, temp.path(), true)?.contains("\"status\":\"undone\"")
     }
 }
 
@@ -813,7 +691,7 @@ test "cue guards reject stale changes, a concurrent writer and unexpected trigge
         assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
             catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
         let uuid = database_identity(db)?
-        assert try { guarded_cue_write(db, uuid, target, row, .Some("02"), false)?; false }
+        assert try { guarded_cue_write(db, uuid, target, row, .Some("02"))?; false }
             catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
         assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
         transaction(db, "UPDATE PerformanceData SET trackData=NULL WHERE trackId=$id;")?
@@ -829,20 +707,7 @@ test "cue guards reject stale changes, a concurrent writer and unexpected trigge
         assert try { edit_cue(db, temp.path(), target, edit, false, true, true)?; false }
             catch { engine_library.Error.Sqlite { message } => message.contains("CHECK constraint failed"), error => fail error }
         assert cue_read_for_write(db, id)?.cues.is_none() && engine_library.track_json(native(db)?, other)?.contains("Unrelated")
-        assert history_list(db, temp.path(), true)?.contains("\"status\":\"unchanged\"")
         transaction(db, "DROP TRIGGER fixture_cue_effect;")?
-        let applied = std.json.decode<CueResult>(edit_cue(db, temp.path(), target, edit, false, true, true)?)?
-        let token = applied.undo_id.unwrap_or("")
-        transaction(db, "CREATE TRIGGER fixture_undo_failure BEFORE UPDATE OF quickCues ON PerformanceData
-            WHEN NEW.trackId=$id BEGIN SELECT RAISE(ABORT,'fixture undo failed'); END;")?
-        assert try { undo(db, temp.path(), token, false, true, true)?; false }
-            catch { engine_library.Error.Sqlite { message } => message.contains("fixture undo failed"), error => fail error }
-        assert undo(db, temp.path(), token, true, false, true)?.contains("\"can_undo\":true")
-        transaction(db, "DROP TRIGGER fixture_undo_failure; UPDATE PerformanceData SET trackData=X'01' WHERE trackId=$id;")?
-        assert undo(db, temp.path(), token, true, false, true)?.contains("\"can_undo\":false")
-        transaction(db, "UPDATE PerformanceData SET trackData=NULL WHERE trackId=$id;")?
-        let _ = undo(db, temp.path(), token, false, true, true)?
-        assert cue_read_for_write(db, id)?.cues.is_none()
     }
 }
 
@@ -898,7 +763,7 @@ priv fn grid_test_track(db: Database) -> CueTarget
     CueTarget { id, guard: "1" }
 }
 
-test "track analysis rejects off-target writes and restores a newly created performance row" {
+test "track analysis rejects off-target writes and creates a missing performance row" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-analysis-guard")?
         defer std.r#test.TempDir.close(move temp)?
@@ -921,8 +786,7 @@ test "track analysis rejects off-target writes and restores a newly created perf
         after.performance_row = true
         let change = TrackAnalysisChange { id, before: saved.values.clone(), after: after.clone(),
             identity: saved.identity.clone(), locked: saved.locked, other_performance: saved.other_performance.clone() }
-        let apply_sql = analysis_track_sql(uuid, target, change, true, false)?
-        let undo_sql = analysis_track_sql(uuid, target, change, true, true)?
+        let apply_sql = analysis_track_sql(uuid, target, change, true)?
         transaction(db, "CREATE TRIGGER fixture_off_target AFTER INSERT ON PerformanceData
             WHEN NEW.trackId=$id BEGIN UPDATE Track SET title='Unexpected' WHERE id=${sample.id}; END;")?
         assert try { analysis_write_transaction(db, apply_sql, true)?; false }
@@ -932,17 +796,10 @@ test "track analysis rejects off-target writes and restores a newly created perf
         transaction(db, "DROP TRIGGER fixture_off_target;")?
         analysis_write_transaction(db, apply_sql, true)?
         assert std.json.encode(read_analysis_track(db, id, true)?.values) == std.json.encode(after)
-        transaction(db, "UPDATE Track SET bpm=123 WHERE id=$id;")?
-        assert try { analysis_write_transaction(db, undo_sql, true)?; false }
-            catch { engine_library.Error.Sqlite { message } => message.contains("CHECK constraint failed"), error => fail error }
-        assert read_analysis_track(db, id, true)?.values.bpm == "i123"
-        transaction(db, "UPDATE Track SET bpm=124 WHERE id=$id;")?
-        analysis_write_transaction(db, undo_sql, true)?
-        assert std.json.encode(read_analysis_track(db, id, true)?.values) == original
     }
 }
 
-test "grid preview uses saved timing and apply supports exact checked undo" {
+test "grid preview uses saved timing and apply saves it" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-grid-edit")?
         defer std.r#test.TempDir.close(move temp)?
@@ -969,15 +826,10 @@ test "grid preview uses saved timing and apply supports exact checked undo" {
         assert after.saved.bpm.bpm == "i120" && after.saved.bpm.analyzed == grid_real_value(120.0)
         let snapshot = open_engine_database(temp.join(".engine-cli/backups/blood-$token/Database2/m.db")?, false)?
         assert grid_revision(read_grid_state(snapshot, target.id)?.saved) == original_revision
-        assert history_list(db, temp.path(), true)?.contains("\"operation\":\"track.grid.update\"")
-        assert undo(db, temp.path(), token, true, false, true)?.contains("\"can_undo\":true")
-        let _ = undo(db, temp.path(), token, false, true, true)?
-        assert grid_revision(read_grid_state(db, target.id)?.saved) == original_revision
-        assert history_list(db, temp.path(), true)?.contains("\"status\":\"undone\"")
     }
 }
 
-test "grid apply and undo roll back together and reject stale or competing changes" {
+test "grid apply rolls back together and rejects stale or competing changes" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-grid-guard")?
         defer std.r#test.TempDir.close(move temp)?
@@ -990,7 +842,7 @@ test "grid apply and undo roll back together and reject stale or competing chang
         let original_revision = grid_revision(before.saved)
         let uuid = database_identity(db)?
         transaction(db, "UPDATE Track SET bpm=121 WHERE id=$id;")?
-        assert try { grid_guarded_write(db, uuid, target, before, before.saved, false)?; false }
+        assert try { grid_guarded_write(db, uuid, target, before, before.saved)?; false }
             catch { OperationError { message } => message.contains("beatgrid_conflict"), error => fail error }
         assert read_grid_state(db, id)?.saved.bpm.bpm == "i121"
         transaction(db, "UPDATE Track SET bpm=NULL WHERE id=$id;")?
@@ -1006,7 +858,6 @@ test "grid apply and undo roll back together and reject stale or competing chang
         assert try { edit_grid(db, temp.path(), target, .Shift(0.1), false, true, true)?; false }
             catch { engine_library.Error.Sqlite { message } => message.contains("fixture BPM failure"), error => fail error }
         assert grid_revision(read_grid_state(db, id)?.saved) == original_revision
-        assert history_list(db, temp.path(), true)?.contains("\"status\":\"unchanged\"")
         transaction(db, "DROP TRIGGER fixture_grid_abort;
             DROP TRIGGER trigger_after_update_only_Track_timestamp;
             CREATE TRIGGER trigger_after_update_only_Track_timestamp AFTER UPDATE OF bpm ON Track
@@ -1016,22 +867,6 @@ test "grid apply and undo roll back together and reject stale or competing chang
         assert grid_revision(read_grid_state(db, id)?.saved) == original_revision
         assert engine_library.track_json(native(db)?, other)?.contains("Other")
         transaction(db, "DROP TRIGGER trigger_after_update_only_Track_timestamp;")?
-        let applied = std.json.decode<GridResult>(edit_grid(db, temp.path(), target, .Shift(0.1), false, true, true)?)?
-        let token = applied.undo_id.unwrap_or("")
-        let after_revision = grid_revision(read_grid_state(db, id)?.saved)
-        transaction(db, "CREATE TRIGGER fixture_grid_undo BEFORE UPDATE OF bpm ON Track
-            WHEN NEW.id=$id BEGIN SELECT RAISE(ABORT,'fixture undo failure'); END;")?
-        assert try { undo(db, temp.path(), token, false, true, true)?; false }
-            catch { engine_library.Error.Sqlite { message } => message.contains("fixture undo failure"), error => fail error }
-        assert grid_revision(read_grid_state(db, id)?.saved) == after_revision
-        assert history_list(db, temp.path(), true)?.contains("\"status\":\"undo_pending\"")
-        transaction(db, "DROP TRIGGER fixture_grid_undo; UPDATE Track SET bpm=119 WHERE id=$id;")?
-        assert undo(db, temp.path(), token, true, true, true)?.contains("\"can_undo\":false")
-        assert try { undo(db, temp.path(), token, false, true, true)?; false }
-            catch { OperationError { message } => message.contains("undo_conflict"), error => fail error }
-        transaction(db, "UPDATE Track SET bpm=120 WHERE id=$id;")?
-        let _ = undo(db, temp.path(), token, false, true, true)?
-        assert grid_revision(read_grid_state(db, id)?.saved) == original_revision
     }
 }
 
@@ -1126,7 +961,7 @@ test "playlist export exclusively creates the reviewed file and refuses a replac
     }
 }
 
-test "reviewed playlist import binds source changes, preserves native order, and supports guarded undo" {
+test "reviewed playlist import binds source changes, and preserves native order" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-playlist-import")?
         defer std.r#test.TempDir.close(move temp)?
@@ -1162,12 +997,9 @@ test "reviewed playlist import binds source changes, preserves native order, and
         assert members[0].next_id == .Some(members[1].id)
         assert members[1].local_track_id == .Some(1)
         assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-${applied.undo_id}/Database2/m.db")?)?
-        assert undo(db, root, applied.undo_id, true, true, true)?.contains("\"can_undo\":true")
-        let _ = undo(db, root, applied.undo_id, false, true, true)?
-        assert child_playlists(db, 0)?.len() == 1
-        assert playlist_memberships(db, 2)?.is_empty()
         std.sys.Fs.create_dir_mode(temp.join(".engine-cli/smartlist-repair")?, 0o700)?
         std.sys.Fs.write_atomic(temp.join(".engine-cli/smartlist-repair/pending.json")?, std.bytes.of_str("{}")[..])?
+        request.name = "Later"
         assert try { review_import(db, root, request)?; false }
             catch { OperationError { message } => message.contains("smartlist_repair_pending"), error => fail error }
     }
@@ -1269,7 +1101,7 @@ test "track colors preserve origin assignments and the Go revision without enrol
     }
 }
 
-test "track color edits publish checked assignments, review orphan cleanup and restore the preimage" {
+test "track color edits publish checked assignments and review orphan cleanup" {
     provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-color-write")?
         defer std.r#test.TempDir.close(move temp)?
@@ -1287,14 +1119,8 @@ test "track color edits publish checked assignments, review orphan cleanup and r
             catch { OperationError { message } => message.starts_with("color_revision_stale"), _ => ? }
         assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
 
-        let reply = edit_colors(db, root, intent, initial, "", true, false)?
-        let id = reply.split("\nUndo ID: ")[1].clone()
+        let _ = edit_colors(db, root, intent, initial, "", true, false)?
         assert read_color_store(root)?.assignments[0].color == "#AB1234"
-        assert undo(db, root, id, true, true, true)?.contains("\"can_undo\":true")
-        let _ = undo(db, root, id, false, true, true)?
-        assert !std.sys.Fs.exists(path)?
-
-        let _ = edit_colors(db, root, intent, initial, "", true, true)?
         let store = open_database(path, true)?
         transaction(store, "INSERT INTO TrackColor VALUES('retired',4,'#448822');")?
         let original = read_color_store(root)?
@@ -1310,8 +1136,6 @@ test "track color edits publish checked assignments, review orphan cleanup and r
         let clean_id = cleaned.split("\nUndo ID: ")[1].clone()
         assert read_color_store(root)?.assignments.len() == 1
         assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$clean_id/.engine-cli/colors.db")?)?
-        let _ = undo(db, root, clean_id, false, true, true)?
-        assert color_state_matches(read_color_store(root)?, original)
         assert std.sys.Fs.read(main)? == before
     }
 }
@@ -1451,9 +1275,6 @@ test "reviewed session import preserves first plays and refuses stale history be
         assert members[0].next_id == .Some(members[1].id)
         assert members[1].local_track_id == .Some(first)
         assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-${result.undo_id}/Database2/m.db")?)?
-        let _ = undo(db, root, result.undo_id, false, true, true)?
-        assert child_playlists(db, 0)?.len() == 2
-        assert playlist_memberships(db, result.playlist_id)?.is_empty()
         assert std.sys.Fs.read(path)? == history_before
     }
 }

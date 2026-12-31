@@ -133,9 +133,8 @@ priv fn performance_guard(uuid: str, target: CueTarget, row: CueStorage, cues: s
          AND ${cue_other_columns()} IS $other)"
 }
 
-priv fn cue_conflict(reverse: bool) -> OperationError {
-    OperationError { message: if reverse { "undo_conflict: The track or saved performance changed." }
-        else { "cue_revision_stale: The track or saved performance changed. Run track cue inspect and retry." } }
+priv fn cue_conflict() -> OperationError {
+    OperationError { message: "cue_revision_stale: The track or saved performance changed. Run track cue inspect and retry." }
 }
 
 priv fn cue_matches(db: Database, guard: str) -> bool
@@ -157,7 +156,7 @@ priv fn performance_timestamp_trigger() -> str {
 }
 
 priv fn guarded_cue_write(db: Database, uuid: str, target: CueTarget, row: CueStorage,
-        desired: Option<str>, reverse: bool)
+        desired: Option<str>)
     needs { Store, std.sys.Process, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let before = performance_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
@@ -175,7 +174,7 @@ priv fn guarded_cue_write(db: Database, uuid: str, target: CueTarget, row: CueSt
                 AND total_changes()-(SELECT before_write FROM blood_cue_changes)=1+${performance_timestamp_trigger()};")?
     } catch {
         error => {
-            if !cue_matches(db, before)? { fail cue_conflict(reverse) }
+            if !cue_matches(db, before)? { fail cue_conflict() }
             fail error
         },
     }
@@ -199,7 +198,7 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     let row = cue_read_for_write(db, target.id)?
     let revision = cue_revision(target.id, row)?
-    if edit.revision != revision { fail cue_conflict(false) }
+    if edit.revision != revision { fail cue_conflict() }
     let beat = blob(row.beat)?.unwrap_or([])
     let current = blob(row.cues)?.unwrap_or([])
     let timing = djtools.decode_beat_data(beat[..])?
@@ -226,7 +225,7 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
     let operation = if edit.cue.is_some() { "track.cue.set" } else { "track.cue.clear" }
     let uuid = database_identity(db)?
     let guard = performance_guard(uuid, target, row, cue_blob_sql(row.cues)?)?
-    if !cue_matches(db, guard)? { fail cue_conflict(false) }
+    if !cue_matches(db, guard)? { fail cue_conflict() }
     let result = CueResult { track_id: target.id, slot: edit.slot, revision: resulting_revision.clone(), changed,
         undo_id: .None, dry_run: .None, previous_revision: .None, operation: .None, cue: .None }
     if dry_run {
@@ -244,7 +243,7 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
-    if !cue_matches(db, guard)? { fail cue_conflict(false) }
+    if !cue_matches(db, guard)? { fail cue_conflict() }
     let token = edit_id()?
     require_desktop_closed(DesktopProbe.status())?
     if !no_backup { snapshot_edit(db, library, token)? }
@@ -253,66 +252,7 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         before_revision: move revision, after_revision: move resulting_revision, before_cues: row.cues.clone() }
     require_desktop_closed(DesktopProbe.status())?
     write_history_file(std.path.join(history, "$token.cue.json"), std.json.encode(receipt))?
-    guarded_cue_write(open_collection(library, true)?, uuid, target, row, desired.cues, false)?
+    guarded_cue_write(open_collection(library, true)?, uuid, target, row, desired.cues)?
     result.undo_id = .Some(token.clone())
     cue_result(result, json)
-}
-
-priv fn read_cue_receipt(path: str, token: str) -> CueReceipt
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
-    validate_history_id(token)?
-    if std.sys.Fs.lstat(path)?.kind != .File { fail OperationError { message: "Expected a regular history receipt" } }
-    let receipt = std.json.decode<CueReceipt>(std.sys.Fs.read_text(path)?)?
-    if receipt.version != 1 || receipt.history_id != token || receipt.library_uuid.is_empty()
-        || receipt.track_id <= 0 || !["track.cue.set", "track.cue.clear"].to_vec().contains(receipt.operation)
-        || receipt.before_revision.len != 64 || receipt.after_revision.len != 64
-        || receipt.before_revision == receipt.after_revision {
-        fail OperationError { message: "Invalid cue history receipt" }
-    }
-    move receipt
-}
-
-priv fn cue_receipt_state(db: Database, history: str, edit: CueReceipt) -> str
-    needs { Store, std.sys.Fs }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    if database_identity(db)? != edit.library_uuid { return "conflict" }
-    let row = try { cue_read_for_write(db, edit.track_id)? } catch { OperationError { .. } => return "conflict", error => fail error }
-    let revision = cue_revision(edit.track_id, row)?
-    let reversing = std.sys.Fs.exists(undo_marker(history, edit.history_id))?
-    if revision == edit.after_revision {
-        let original = row.clone()
-        original.cues = edit.before_cues.clone()
-        if cue_revision(edit.track_id, original)? != edit.before_revision { return "conflict" }
-        return if reversing { "undo_pending" } else { "applied" }
-    }
-    if revision == edit.before_revision { return if reversing { "undone" } else { "unchanged" } }
-    "conflict"
-}
-
-priv fn undo_cue(db: Database, library: str, history: str, edit: CueReceipt,
-        dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
-    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let token = edit.history_id
-    if dry_run {
-        let state = cue_receipt_state(db, history, edit)?
-        return undo_preview(token, state, json, state == "undo_pending")
-    }
-    require_desktop_closed(DesktopProbe.status())?
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
-    let state = cue_receipt_state(db, history, edit)?
-    if state != "applied" && state != "undo_pending" { fail cue_conflict(true) }
-    let target = CueTarget { id: edit.track_id, guard: "1" }
-    let row = cue_read_for_write(db, edit.track_id)?
-    let original = row.clone()
-    original.cues = edit.before_cues.clone()
-    if cue_revision(edit.track_id, row)? != edit.after_revision
-        || cue_revision(edit.track_id, original)? != edit.before_revision { fail cue_conflict(true) }
-    require_desktop_closed(DesktopProbe.status())?
-    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
-    require_desktop_closed(DesktopProbe.status())?
-    if state == "applied" { write_history_file(undo_marker(history, token), "undo started\n")? }
-    guarded_cue_write(open_collection(library, true)?, edit.library_uuid, target, row, edit.before_cues, true)?
-    undo_success(token, json)
 }

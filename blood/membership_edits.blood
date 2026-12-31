@@ -120,10 +120,10 @@ priv fn membership_stale(operation: str) -> OperationError {
     OperationError { message: "$code: The saved playlist changed. Review its current order and try again." }
 }
 
-priv fn guarded_memberships(db: Database, receipt: MembershipReceipt, reverse: bool, extra_guard: str)
+priv fn guarded_memberships(db: Database, receipt: MembershipReceipt, extra_guard: str)
     needs { Store, std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let expected = if reverse { receipt.after } else { receipt.before }
-    let desired = if reverse { receipt.before } else { receipt.after }
+    let expected = receipt.before
+    let desired = receipt.after
     let before_guard = membership_condition(receipt.library_uuid, expected)
     let after_guard = membership_condition(receipt.library_uuid, desired)
     let statements = [
@@ -157,7 +157,6 @@ priv fn guarded_memberships(db: Database, receipt: MembershipReceipt, reverse: b
     try { transaction(db, std.text.join(statements, "\n"))? } catch {
         failure => {
             if !membership_matches(db, receipt.library_uuid, expected, extra_guard)? {
-                if reverse { fail OperationError { message: "undo_conflict: The saved playlist changed." } }
                 fail membership_stale(receipt.operation)
             }
             fail failure
@@ -182,78 +181,6 @@ priv fn apply_membership_change(db: Database, library: str, operation: str, uuid
     require_desktop_closed(DesktopProbe.status())?
     write_history_file(std.path.join(history, "$token.memberships.json"), std.json.encode(receipt))?
     let writer = open_collection(library, true)?
-    guarded_memberships(writer, receipt, false, extra_guard)?
+    guarded_memberships(writer, receipt, extra_guard)?
     token
-}
-
-priv fn read_membership_receipt(path: str, token: str) -> MembershipReceipt
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
-    if std.sys.Fs.lstat(path)?.kind != .File { fail OperationError { message: "Expected a regular history receipt" } }
-    let edit = std.json.decode<MembershipReceipt>(std.sys.Fs.read_text(path)?)?
-    if edit.history_id != token || edit.version != 1 || edit.before.is_empty() || edit.before.len() != edit.after.len()
-        || !["playlist.reorder", "playlist.track.add", "playlist.track.rm", "playlist.track.move"].to_vec().contains(edit.operation) {
-        fail OperationError { message: "Invalid membership history receipt" }
-    }
-    let ids = Set<i64>.new()
-    for i in 0..edit.before.len() {
-        let before = edit.before[i]
-        let after = edit.after[i]
-        if before.id <= 0 || before.id != after.id || before.title != after.title || before.parent != after.parent
-            || before.persisted != after.persisted || ids.contains(before.id) {
-            fail OperationError { message: "Invalid membership history playlist" }
-        }
-        ids.insert(before.id)
-        let _ = membership_order(before)?
-        let _ = membership_order(after)?
-    }
-    move edit
-}
-
-priv fn membership_undo_guard(edit: MembershipReceipt) -> str {
-    let members = Vec<engine_library.Membership>.new()
-    for state in edit.before {
-        for member in state.members { members.push(member.clone()) }
-    }
-    let rows = engine_library.sql_text(std.json.encode(members))
-    let origin = "t.originTrackId=json_extract(m.value,'$.origin_track_id')
-            AND t.originDatabaseUuid=json_extract(m.value,'$.origin_database_uuid')"
-    let local = "t.id=json_extract(m.value,'$.origin_track_id')
-            AND json_extract(m.value,'$.origin_database_uuid')=(SELECT NULLIF(uuid,'') FROM Information ORDER BY id LIMIT 1)"
-    let resolved = "SELECT t.id FROM Track t WHERE $origin
-        UNION ALL SELECT t.id FROM Track t WHERE $local AND NOT EXISTS(SELECT 1 FROM Track t WHERE $origin)"
-    "NOT EXISTS(SELECT 1 FROM json_each($rows) m WHERE
-        EXISTS(SELECT 1 FROM PlaylistEntity e WHERE e.id=json_extract(m.value,'$.id')
-            AND e.listId IS NOT json_extract(m.value,'$.playlist_id'))
-        OR (SELECT COUNT(*) FROM ($resolved)) <> (json_extract(m.value,'$.local_track_id') IS NOT NULL)
-        OR ($resolved) IS NOT json_extract(m.value,'$.local_track_id'))"
-}
-
-priv fn membership_receipt_state(db: Database, history: str, edit: MembershipReceipt) -> str
-    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let reversing = std.sys.Fs.exists(undo_marker(history, edit.history_id))?
-    if membership_matches(db, edit.library_uuid, edit.after, membership_undo_guard(edit))? {
-        return if reversing { "undo_pending" } else { "applied" }
-    }
-    if membership_matches(db, edit.library_uuid, edit.before, "1")? { return if reversing { "undone" } else { "unchanged" } }
-    "conflict"
-}
-
-priv fn undo_memberships(db: Database, library: str, history: str, edit: MembershipReceipt,
-        dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
-    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let token = edit.history_id
-    if dry_run { return undo_preview(token, membership_receipt_state(db, history, edit)?, json) }
-    require_desktop_closed(DesktopProbe.status())?
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
-    if membership_receipt_state(db, history, edit)? != "applied" {
-        fail OperationError { message: "Undo conflict: the playlist memberships changed or this edit was already reverted" }
-    }
-    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
-    let writer = open_collection(library, true)?
-    require_desktop_closed(DesktopProbe.status())?
-    write_history_file(undo_marker(history, token), "undo started\n")?
-    guarded_memberships(writer, edit, true, membership_undo_guard(edit))?
-    undo_success(token, json)
 }

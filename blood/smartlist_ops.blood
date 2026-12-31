@@ -495,7 +495,7 @@ priv fn convert_smartlist(db: Database, library: str, id: str, title: str, paren
     after.members = created_members(playlist, selected, highest)?
     let receipt = StructureReceipt { version: 1, history_id: edit_id()?, library_uuid: plan.inventory.uuid.clone(), created_at: created,
         operation: "playlist.create", id: playlist, has_smartlists: plan.inventory.present, before: move before, after: move after }
-    let sql = structure_edit_sql(receipt, false)?
+    let sql = structure_edit_sql(receipt)?
     if !no_backup { snapshot_edit(db, library, receipt.history_id)? }
     let writer = open_collection(library, true)?
     require_desktop_closed(DesktopProbe.status())?

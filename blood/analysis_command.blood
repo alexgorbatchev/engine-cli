@@ -27,7 +27,7 @@ priv fn apply_analysis_change(db: Database, writer: Database, history: str,
         mut receipt: TrackAnalysisReceipt, target: CueTarget, change: TrackAnalysisChange)
     needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let sql = analysis_track_sql(receipt.library_uuid, target, change, receipt.performance_table, false)?
+    let sql = analysis_track_sql(receipt.library_uuid, target, change, receipt.performance_table)?
     require_desktop_closed(DesktopProbe.status())?
     let precondition = analysis_track_guard(receipt.library_uuid, target, change, change.before, receipt.performance_table)?
     let fence = analysis_fence_path(history)

@@ -333,10 +333,10 @@ priv fn structure_timestamp(encoded: str) -> str {
     "json_extract(${engine_library.sql_text(encoded)},'$')"
 }
 
-priv fn structure_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fails { OperationError } {
-    if receipt.operation == "playlist.rm" { return removal_edit_sql(receipt, reverse)? }
-    let before = if reverse { receipt.after } else { receipt.before }
-    let after = if reverse { receipt.before } else { receipt.after }
+priv fn structure_edit_sql(receipt: StructureReceipt) -> str fails { OperationError } {
+    if receipt.operation == "playlist.rm" { return removal_edit_sql(receipt)? }
+    let before = receipt.before
+    let after = receipt.after
     let old_nodes = node_index(before.playlists)
     let new_nodes = node_index(after.playlists)
     let id = receipt.id
@@ -352,29 +352,20 @@ priv fn structure_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fail
         }
     }
     if receipt.operation == "playlist.create" || receipt.operation == "playlist.import" {
-        if reverse {
-            if fills_playlist(receipt) {
-                statements.push("DELETE FROM PlaylistEntity WHERE listId=$id;")
-            }
-            statements.push("INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=$id)
-                AND NOT EXISTS(SELECT 1 FROM PlaylistEntity WHERE listId=$id);")
-            statements.push("DELETE FROM Playlist WHERE id=$id;")
-        } else {
-            let created = require_node(new_nodes, id)?
-            statements.push("INSERT INTO blood_structure_check SELECT $id > COALESCE(
-                (SELECT seq FROM sqlite_sequence WHERE name='Playlist'),0);")
-            statements.push("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
-                VALUES($id,${engine_library.sql_text(created.title)},${structure_value(created.parent)},1,NULL,
-                ${structure_timestamp(created.edited)},1);")
-            if fills_playlist(receipt) {
-                let members = engine_library.sql_text(after.members)
-                statements.push("INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM json_each($members) m
-                    WHERE json_extract(m.value,'$[0]') <= $LAST_MEMBER OR NOT EXISTS(SELECT 1 FROM Track t
-                        WHERE t.originTrackId=json_extract(m.value,'$[2]') AND t.originDatabaseUuid=json_extract(m.value,'$[3]')));
-                    INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
-                    SELECT json_extract(value,'$[0]'),$id,json_extract(value,'$[2]'),json_extract(value,'$[3]'),
-                        json_extract(value,'$[4]'),json_extract(value,'$[5]') FROM json_each($members);")
-            }
+        let created = require_node(new_nodes, id)?
+        statements.push("INSERT INTO blood_structure_check SELECT $id > COALESCE(
+            (SELECT seq FROM sqlite_sequence WHERE name='Playlist'),0);")
+        statements.push("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+            VALUES($id,${engine_library.sql_text(created.title)},${structure_value(created.parent)},1,NULL,
+            ${structure_timestamp(created.edited)},1);")
+        if fills_playlist(receipt) {
+            let members = engine_library.sql_text(after.members)
+            statements.push("INSERT INTO blood_structure_check SELECT NOT EXISTS(SELECT 1 FROM json_each($members) m
+                WHERE json_extract(m.value,'$[0]') <= $LAST_MEMBER OR NOT EXISTS(SELECT 1 FROM Track t
+                    WHERE t.originTrackId=json_extract(m.value,'$[2]') AND t.originDatabaseUuid=json_extract(m.value,'$[3]')));
+                INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                SELECT json_extract(value,'$[0]'),$id,json_extract(value,'$[2]'),json_extract(value,'$[3]'),
+                    json_extract(value,'$[4]'),json_extract(value,'$[5]') FROM json_each($members);")
         }
     } else {
         let target = require_node(new_nodes, id)?
@@ -410,19 +401,6 @@ priv fn structure_edit_sql(receipt: StructureReceipt, reverse: bool) -> str fail
 
 priv fn structure_receipt_path(history: str, token: str) -> str { std.path.join(history, "$token.structure.json") }
 
-priv fn read_structure_receipt(path: str, token: str) -> StructureReceipt
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
-    validate_history_id(token)?
-    if std.sys.Fs.lstat(path)?.kind != .File { fail structure_error("Expected a regular history receipt") }
-    let receipt = std.json.decode<StructureReceipt>(std.sys.Fs.read_text(path)?)?
-    if receipt.version != 1 || receipt.history_id != token || receipt.id <= 0
-        || !["playlist.create", "playlist.move", "playlist.rm", "playlist.import"].to_vec().contains(receipt.operation)
-        || (receipt.operation != "playlist.rm" && receipt.before.smartlists.len() != receipt.after.smartlists.len()) {
-        fail structure_error("Invalid playlist structure receipt")
-    }
-    move receipt
-}
-
 priv fn structure_receipt_state(db: Database, history: str, receipt: StructureReceipt) -> str
     needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     if receipt.has_smartlists != smartlist_schema(db)? { return "conflict" }
@@ -442,35 +420,6 @@ priv fn structure_receipt_state(db: Database, history: str, receipt: StructureRe
         return if reversing { "undone" } else { "unchanged" }
     }
     "conflict"
-}
-
-priv fn undo_structure(db: Database, library: str, history: str, receipt: StructureReceipt, dry_run: bool, no_backup: bool, json: bool)
-    -> str needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, DesktopProbe }
-    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let token = receipt.history_id
-    let removing = receipt.operation == "playlist.rm"
-    let retryable = removing || receipt.operation == "playlist.import"
-    if retryable { require_repair_clear(library)? }
-    if dry_run {
-        let state = structure_receipt_state(db, history, receipt)?
-        return undo_preview(token, state, json, retryable && state == "undo_pending")
-    }
-    require_desktop_closed(DesktopProbe.status())?
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
-    if retryable { require_repair_clear(library)? }
-    let state = structure_receipt_state(db, history, receipt)?
-    let retry = retryable && state == "undo_pending"
-    if state != "applied" && !retry {
-        fail structure_error("Undo conflict: the playlist structure or memberships have changed, or the edit was already reverted")
-    }
-    let sql = structure_edit_sql(receipt, true)?
-    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
-    let writer = open_collection(library, true)?
-    require_desktop_closed(DesktopProbe.status())?
-    if !retry { write_history_file(undo_marker(history, token), "undo started\n")? }
-    transaction(writer, sql)?
-    undo_success(token, json)
 }
 
 priv struct StructureRequest {
@@ -532,7 +481,7 @@ priv fn edit_structure(db: Database, library: str, request: StructureRequest,
         token = edit_id()?
         let receipt = StructureReceipt { version: 1, history_id: token.clone(), library_uuid: read.uuid.clone(),
             created_at, operation, id, has_smartlists, before: move current, after: move next }
-        let sql = structure_edit_sql(receipt, false)?
+        let sql = structure_edit_sql(receipt)?
         if !no_backup { snapshot_edit(db, library, token)? }
         let writer = open_collection(library, true)?
         require_desktop_closed(DesktopProbe.status())?

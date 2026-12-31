@@ -206,25 +206,14 @@ priv fn require_color_clear(history: str) needs { std.sys.Fs } fails { Operation
     }
 }
 
-priv fn read_color_receipt(path: str, id: str) -> ColorReceipt
-    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.Malformed, std.json.Bad } {
-    validate_history_id(id)?
-    if std.sys.Fs.lstat(path)?.kind != .File { fail color_recovery(id) }
-    let receipt = std.json.decode<ColorReceipt>(std.sys.Fs.read_text(path)?)?
-    if receipt.history_id != id || receipt.library_uuid.is_empty() || receipt.track_id < 0
-        || !receipt.after.present || (!receipt.before.present && !receipt.before.assignments.is_empty()) { fail color_recovery(id) }
-    receipt
-}
-
-priv fn record_color_write(library: str, history: str, edit: ColorReceipt, reversing: bool)
+priv fn record_color_write(library: str, history: str, edit: ColorReceipt)
     needs { Store, std.sys.Fs, std.sys.Process }
     fails { OperationError, std.sys.IoError, engine_library.Error } {
     let id = edit.history_id
-    let before = if reversing { edit.after.clone() } else { edit.before.clone() }
-    let after = if reversing { edit.before.clone() } else { edit.after.clone() }
-    let mark = std.path.join(history, if reversing { "$id.colors-undo" } else { "$id.colors-done" })
-    if reversing { write_edit_status(mark, "pending\n")? }
-    else { write_history_file(color_receipt_path(history, id), std.json.encode(edit))? }
+    let before = edit.before.clone()
+    let after = edit.after.clone()
+    let mark = std.path.join(history, "$id.colors-done")
+    write_history_file(color_receipt_path(history, id), std.json.encode(edit))?
     try { replace_colors(library, before, after, id)? } catch {
         engine_library.Error.Sqlite { message } => {
             if color_state_matches(read_color_store(library)?, before) {
@@ -239,7 +228,7 @@ priv fn record_color_write(library: str, history: str, edit: ColorReceipt, rever
         },
         _ => fail color_recovery(id),
     }
-    try { write_edit_status(mark, if reversing { "undone\n" } else { "applied\n" })? } catch {
+    try { write_edit_status(mark, "applied\n")? } catch {
         _ => fail color_recovery(id),
     }
 }
@@ -271,7 +260,7 @@ priv fn edit_colors(db: Database, library: str, intent: ColorIntent, revision: s
     check_publication_signal(signals)?
     let edit = ColorReceipt { history_id: id.clone(), library_uuid: uuid, track_id: review.track_id,
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()), before: review.before.clone(), after: review.after.clone() }
-    record_color_write(library, history, edit, false)?
+    record_color_write(library, history, edit)?
     let updated = color_revision(edit.after.assignments)
     match intent {
         .Update { color, .. } => render_track_color(TrackColorInspection { track_id: edit.track_id, changed: true,
@@ -283,40 +272,6 @@ priv fn edit_colors(db: Database, library: str, intent: ColorIntent, revision: s
             render_cleanup(cleanup, json, id)
         },
     }
-}
-
-priv fn color_receipt_state(db: Database, library: str, history: str, edit: ColorReceipt) -> str
-    needs { Store, std.sys.Fs }
-    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
-    if database_identity(db)? != edit.library_uuid { return "conflict" }
-    let apply = color_apply_status(history, edit.history_id)?
-    if apply == "rolled back\n" { return "unchanged" }
-    if apply != "applied\n" { return "apply_pending" }
-    let undo = color_undo_status(history, edit.history_id)?
-    if undo == "undone\n" { return "undone" }
-    if undo != "" && undo != "rolled back\n" { return "undo_pending" }
-    if color_state_matches(read_color_store(library)?, edit.after) { "applied" } else { "conflict" }
-}
-
-priv fn undo_colors(db: Database, library: str, history: str, edit: ColorReceipt,
-        dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
-    let id = edit.history_id
-    if dry_run { return undo_preview(id, color_receipt_state(db, library, history, edit)?, json) }
-    require_desktop_closed(DesktopProbe.status())?
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer std.sys.Signals.close(move signals)?
-    require_repair_clear(library)?
-    if color_receipt_state(db, library, history, edit)? != "applied" { fail color_stale() }
-    if !no_backup { snapshot_edit(db, library, edit_id()?, true)? }
-    require_desktop_closed(DesktopProbe.status())?
-    if color_receipt_state(db, library, history, edit)? != "applied" { fail color_stale() }
-    check_publication_signal(signals)?
-    record_color_write(library, history, edit, true)?
-    undo_success(id, json)
 }
 
 priv fn read_color_status(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {

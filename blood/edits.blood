@@ -235,10 +235,10 @@ priv fn condition(edit: Edit, fields: Vec<Field>) -> str {
     std.text.join(parts, " AND ")
 }
 
-priv fn guarded_edit(db: Database, edit: Edit, reverse: bool, unchanged: str = "1", paths: Option<PathRewrite> = .None)
+priv fn guarded_edit(db: Database, edit: Edit, unchanged: str = "1", paths: Option<PathRewrite> = .None)
     needs { Store, std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    let expected = if reverse { edit.after } else { edit.before }
-    let desired = if reverse { edit.before } else { edit.after }
+    let expected = edit.before
+    let desired = edit.after
     let where_clause = condition(edit, expected)
     let set = Vec<str>.new()
     let timestamp = ""
@@ -334,7 +334,7 @@ priv fn apply_edit(db: Database, library: str, playlist: bool, id: i64, requeste
     let receipt = std.path.join(history, "$token.json")
     write_history_file(receipt, std.json.encode(edit))?
     let writer = open_collection(library, true)?
-    try { guarded_edit(writer, edit, false, unchanged, paths)? } catch {
+    try { guarded_edit(writer, edit, unchanged, paths)? } catch {
         engine_library.Error.Sqlite { message } => {
             // A track that changed since its revision was checked is refused
             // like one that changed earlier.
@@ -363,213 +363,6 @@ priv fn rename_playlist(db: Database, library: str, id: i64, raw_title: str, no_
 
 priv fn undo_hint(token: str) -> str {
     if token.is_empty() { "" } else { "\nUndo ID: $token" }
-}
-
-priv fn validate_history_id(token: str) fails { OperationError } {
-    let parsed = try { std.Uuid.parse(token)? } catch {
-        _ => fail OperationError { message: "Provide a history ID from library history" },
-    }
-    if parsed.text() != token {
-        fail OperationError { message: "Provide a history ID from library history" }
-    }
-}
-
-priv fn read_receipt(history: str, token: str) -> Edit
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
-    validate_history_id(token)?
-    let file = std.path.join(history, "$token.json")
-    if std.sys.Fs.lstat(file)?.kind != .File {
-        fail OperationError { message: "Expected a regular history receipt" }
-    }
-    let edit = std.json.decode<Edit>(std.sys.Fs.read_text(file)?)?
-    if edit.history_id != token || edit.version != 1 || edit.before.is_empty() || edit.before.len() != edit.after.len() {
-        fail OperationError { message: "Invalid history receipt" }
-    }
-    let allowed = if edit.playlist { ["title"].to_vec() } else { track_fields() }
-    let seen = Set<str>.new()
-    for index in 0..edit.before.len() {
-        let name = edit.before[index].name
-        if name != edit.after[index].name || (name != "lastEditTime" && !allowed.contains(name)) || seen.contains(name) {
-            fail OperationError { message: "Invalid history field" }
-        }
-        seen.insert(name.clone())
-    }
-    move edit
-}
-
-priv fn receipt_state(db: Database, history: str, edit: Edit) -> str
-    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
-    if edit.library_uuid != database_identity(db)? { return "conflict" }
-    let table = table_name(edit.playlist)
-    let after = condition(edit, edit.after)
-    let before = condition(edit, edit.before)
-    let reversing = std.sys.Fs.exists(undo_marker(history, edit.history_id))?
-    if query_json(db, "SELECT 1 AS present FROM $table WHERE $after;")? != "[]" {
-        return if reversing { "undo_pending" } else { "applied" }
-    }
-    if query_json(db, "SELECT 1 AS present FROM $table WHERE $before;")? != "[]" {
-        return if reversing { "undone" } else { "unchanged" }
-    }
-    "conflict"
-}
-
-priv fn history_list(db: Database, library: str, json: bool) -> str
-    needs { Store, std.sys.Fs }
-    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
-    let rows = Vec<str>.new()
-    let lines = Vec<str>.new()
-    if storage(library, "blood-history", false)? is .Some(history) {
-        let files = Vec<str>.new()
-        for file in std.sys.Fs.list(history)? {
-            if file.kind == .File && file.name.ends_with(".json") { files.push(file.name.clone()) }
-        }
-        files.sort()
-        for file in files {
-            if file.ends_with(".registration.json") {
-                let token = file[0..file.len - 18].clone()
-                let receipt = read_registration_receipt(std.path.join(history, file), token)?
-                let state = registration_receipt_state(db, library, history, receipt)?
-                rows.push("{\"id\":\"$token\",\"operation\":\"library.register\",\"status\":\"$state\",\"created_at\":${std.json.encode(receipt.created_at)}}")
-                lines.push("$token library.register $state")
-                continue
-            }
-            if file.ends_with(".cue.json") {
-                let name = file[0..file.len - 9].clone()
-                let edit = read_cue_receipt(std.path.join(history, file), name)?
-                let state = cue_receipt_state(db, history, edit)?
-                rows.push("{\"id\":\"$name\",\"operation\":\"${edit.operation}\",\"entity_id\":${edit.track_id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$name ${edit.operation} ${edit.track_id} $state")
-                continue
-            }
-            if file.ends_with(".analysis.json") {
-                let name = file[0..file.len - 14].clone()
-                let edit = read_analysis_receipt(std.path.join(history, file), name)?
-                if edit.tracks.is_empty() { continue }
-                let state = analysis_receipt_state(db, history, edit)?
-                let ids = Vec<i64>.new()
-                for track in edit.tracks { ids.push(track.id) }
-                let tracks = std.json.encode(ids)
-                rows.push("{\"id\":\"$name\",\"operation\":\"track.analyze\",\"track_ids\":$tracks,\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$name track.analyze $tracks $state")
-                continue
-            }
-            if file.ends_with(".grid.json") {
-                let name = file[0..file.len - 10].clone()
-                let edit = read_grid_receipt(std.path.join(history, file), name)?
-                let state = grid_receipt_state(db, history, edit)?
-                rows.push("{\"id\":\"$name\",\"operation\":\"track.grid.update\",\"entity_id\":${edit.track_id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$name track.grid.update ${edit.track_id} $state")
-                continue
-            }
-            if file.ends_with(".structure.json") {
-                let name = file[0..file.len - 15].clone()
-                let edit = read_structure_receipt(std.path.join(history, file), name)?
-                let state = structure_receipt_state(db, history, edit)?
-                rows.push("{\"id\":\"$name\",\"operation\":\"${edit.operation}\",\"entity_id\":${edit.id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$name ${edit.operation} ${edit.id} $state")
-                continue
-            }
-            if file.ends_with(".memberships.json") {
-                let name = file[0..file.len - 17].clone()
-                validate_history_id(name)?
-                let edit = read_membership_receipt(std.path.join(history, file), name)?
-                let state = membership_receipt_state(db, history, edit)?
-                let id = edit.before[0].id
-                let op = edit.operation
-                rows.push("{\"id\":\"$name\",\"operation\":\"$op\",\"entity_id\":$id,\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$name $op $id $state")
-                continue
-            }
-            if file.ends_with(".colors.json") {
-                let id = file[0..file.len - 12].clone()
-                if color_apply_status(history, id)? == "rolled back\n" { continue }
-                let edit = read_color_receipt(std.path.join(history, file), id)?
-                let operation = if edit.track_id == 0 { "track.color.reconcile" } else { "track.color.update" }
-                let state = color_receipt_state(db, library, history, edit)?
-                rows.push("{\"id\":\"$id\",\"operation\":\"$operation\",\"entity_id\":${edit.track_id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-                lines.push("$id $operation ${edit.track_id} $state")
-                continue
-            }
-            let name = file[0..file.len - 5].clone()
-            let edit = read_receipt(history, name)?
-            let state = receipt_state(db, history, edit)?
-            let op = if edit.playlist { "playlist.rename" } else { "track.update" }
-            rows.push("{\"id\":\"$name\",\"operation\":\"$op\",\"entity_id\":${edit.id},\"status\":\"$state\",\"created_at\":${std.json.encode(edit.created_at)}}")
-            lines.push("$name $op ${edit.id} $state")
-        }
-    }
-    if json { "[${std.text.join(rows, ",")}]" } else if lines.is_empty() { "No recorded Blood edits." } else { std.text.join(lines, "\n") }
-}
-
-priv fn undo(db: Database, library: str, token: str, dry_run: bool, no_backup: bool, json: bool) -> str
-    needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Signals, DesktopProbe }
-    fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError, PublicationWaitCancelled } {
-    let .Some(history) = storage(library, "blood-history", false)? else {
-        fail OperationError { message: "No recorded Blood edits for this library" }
-    }
-    validate_history_id(token)?
-    let registration = registration_receipt_path(history, token)
-    if stat_if_present(registration)? is .Some(_) {
-        let receipt = read_registration_receipt(registration, token)?
-        return undo_registration(db, library, history, receipt, dry_run, no_backup, json)?
-    }
-    let cue_path = std.path.join(history, "$token.cue.json")
-    if std.sys.Fs.exists(cue_path)? {
-        return undo_cue(db, library, history, read_cue_receipt(cue_path, token)?, dry_run, no_backup, json)?
-    }
-    let analysis_path = analysis_receipt_path(history, token)
-    if std.sys.Fs.exists(analysis_path)? {
-        let receipt = read_analysis_receipt(analysis_path, token)?
-        return undo_track_analysis(db, library, history, receipt, dry_run, no_backup, json)?
-    }
-    let grid_path = std.path.join(history, "$token.grid.json")
-    if std.sys.Fs.exists(grid_path)? {
-        return undo_grid(db, library, history, read_grid_receipt(grid_path, token)?, dry_run, no_backup, json)?
-    }
-    let structure_path = structure_receipt_path(history, token)
-    if std.sys.Fs.exists(structure_path)? {
-        return undo_structure(db, library, history, read_structure_receipt(structure_path, token)?, dry_run, no_backup, json)?
-    }
-    let membership_path = std.path.join(history, "$token.memberships.json")
-    if std.sys.Fs.exists(membership_path)? {
-        return undo_memberships(db, library, history, read_membership_receipt(membership_path, token)?, dry_run, no_backup, json)?
-    }
-    let colors = color_receipt_path(history, token)
-    if stat_if_present(colors)?.is_some() {
-        return undo_colors(db, library, history, read_color_receipt(colors, token)?, dry_run, no_backup, json)?
-    }
-    let edit = read_receipt(history, token)?
-    if dry_run {
-        let state = receipt_state(db, history, edit)?
-        if state == "applied" {
-            // Check the same domain constraint as an apply before advertising an undo.
-            let _ = smartlist_guard(db, edit.playlist)?
-        }
-        return undo_preview(token, state, json)
-    }
-    require_desktop_closed(DesktopProbe.status())?
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
-    if receipt_state(db, history, edit)? != "applied" {
-        fail OperationError { message: "Undo conflict: the edited values have changed or the edit was already reverted" }
-    }
-    let _ = smartlist_guard(db, edit.playlist)?
-    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
-    let writer = open_collection(library, true)?
-    require_desktop_closed(DesktopProbe.status())?
-    write_history_file(undo_marker(history, token), "undo started\n")?
-    guarded_edit(writer, edit, true)?
-    undo_success(token, json)
-}
-
-priv fn undo_preview(token: str, state: str, json: bool, retry: bool = false) -> str {
-    if json { return "{\"id\":\"$token\",\"dry_run\":true,\"can_undo\":${state == "applied" || retry},\"status\":\"$state\"}" }
-    if retry { return "Undo $token: $state (safe to retry at the current revision)" }
-    "Undo $token: $state"
-}
-
-priv fn undo_success(token: str, json: bool) -> str {
-    if json { "{\"id\":\"$token\",\"undone\":true}" } else { "Reverted $token." }
 }
 
 priv fn undo_marker(history: str, token: str) -> str {
