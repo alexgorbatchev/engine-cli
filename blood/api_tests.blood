@@ -609,3 +609,24 @@ test "staged items the import cannot take keep their own codes" {
         assert query_json(db, "SELECT id FROM Track;")? == "[]"
     }
 }
+
+test "the staging list reads facts from the audio and names the tracks it already matches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-api-matches")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = created(temp.join("Database2/m.db")?)?
+        let _ = engine_library.insert_track(native(db)?, "other.wav", "other.wav", .Some("Night (Radio Edit)"))?
+        transaction(db, "UPDATE Track SET artist='Band',length=1 WHERE id=1;")?
+        let id = std.text.repeat("a", 32)
+        for folder in [".engine-cli", ".engine-cli/staging", ".engine-cli/staging/$id"] { std.sys.Fs.create_dir_mode(temp.join(folder)?, 0o700)? }
+        let audio = temp.join(".engine-cli/staging/$id/a.wav")?
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", audio.clone()].to_vec(), "making test audio", 1024)?
+        std.sys.write_text(temp.join(".engine-cli/staging/$id/item.json")?,
+            std.json.encode(StagedMedia { id: id.clone(), kind: "track", status: "ready", title: "band - night", audio_path: "$id/a.wav" }))?
+        let (listed, _) = test_run(root, "staging.list", "{}")?
+        assert listed.contains("\"duration\":1") && listed.contains("\"bitrate\":705")
+        assert listed.contains("\"matches\":[{\"track_id\":1,") && listed.contains("\"same_length\":true,\"kind\":\"metadata\"")
+    }
+}

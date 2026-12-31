@@ -1,0 +1,189 @@
+namespace engine_cli
+
+/// The largest difference in seconds that still counts as the same length.
+/// Engine stores lengths in whole seconds.
+priv const SAME_LENGTH_TOLERANCE: f64 = 2.0
+
+/// A collection track that a staged file already matches.
+@derive(std.Json)
+priv struct StagedMatch {
+    track_id: i64
+    title: str
+    artist: str
+    @std.Json(omit_empty)
+    album: str = ""
+    @std.Json(omit_empty)
+    format: str = ""
+    @std.Json(omit_empty)
+    bitrate: Option<i64> = .None
+    duration: f64
+    same_length: bool
+    kind: str = ""
+}
+
+@derive(std.Json)
+priv struct CollectionFile {
+    id: i64
+    title: str
+    artist: str
+    album: str
+    length: i64
+    bitrate: i64
+    file_type: str
+    path: str
+    file_bytes: i64
+}
+
+/// One read of the collection, against which every staged item is compared.
+priv struct CollectionFiles { library: str, rows: Vec<CollectionFile> }
+
+priv fn collection_files(library: str) -> CollectionFiles
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let rows = query_json(open_collection(library, false)?, "SELECT id,COALESCE(title,'') AS title,
+        COALESCE(artist,'') AS artist,COALESCE(album,'') AS album,COALESCE(length,0) AS length,
+        COALESCE(bitrate,0) AS bitrate,COALESCE(fileType,'') AS file_type,COALESCE(path,'') AS path,
+        COALESCE(fileBytes,0) AS file_bytes FROM Track ORDER BY id;")?
+    CollectionFiles { library: library.clone(), rows: std.json.decode<Vec<CollectionFile>>(rows)? }
+}
+
+/// Case and runs of whitespace do not tell two names apart.
+priv fn match_key(text: str) -> str {
+    std.text.join(std.text.split_whitespace(std.text.lower(text)), " ")
+}
+
+/// A title's key without trailing versions such as "(Radio Edit)" or "[Live]".
+priv fn base_title(title: str) -> str {
+    let key = match_key(title)
+    loop {
+        let trimmed = key.trim()
+        let opening = if trimmed.ends_with(")") { "(" } else if trimmed.ends_with("]") { "[" } else { return trimmed.clone() }
+        let start = std.text.rfind(trimmed, opening) catch { std.NotFound {} => return trimmed.clone() }
+        if start == 0 { return trimmed.clone() }
+        key = trimmed[0..start].clone()
+    }
+}
+
+/// "Artist - Title" split at its first spaced dash, when both sides have text.
+priv fn split_artist_title(text: str) -> Option<(str, str)> {
+    for separator in [" - ", " – ", " — "] {
+        let at = text.find(separator) catch { std.NotFound {} => continue }
+        let artist = text[0..at].trim()
+        let title = text[at + separator.len()..].trim()
+        if !artist.is_empty() && !title.is_empty() { return .Some((artist.clone(), title.clone())) }
+    }
+    .None
+}
+
+priv fn staged_match(row: CollectionFile, duration: f64, kind: str) -> StagedMatch {
+    let length = row.length.to_f64()
+    let apart = if duration > length { duration - length } else { length - duration }
+    StagedMatch { track_id: row.id, title: row.title.clone(), artist: row.artist.clone(), album: row.album.clone(),
+        format: row.file_type.clone(), bitrate: if row.bitrate == 0 { .None } else { .Some(row.bitrate) },
+        duration: length, same_length: duration > 0.0 && row.length > 0 && apart <= SAME_LENGTH_TOLERANCE,
+        kind: kind.clone() }
+}
+
+/// The hash of a file, or `None` for one that cannot be read.
+priv fn readable_sha256(path: str) -> Option<str> needs { std.sys.Fs } {
+    provide { QuietProgress } { try { .Some(file_sha256(path)?) } catch { std.sys.IoError { .. } => .None } }
+}
+
+/// The collection tracks a staged file matches, in track order: the same bytes
+/// count before the same artist and title.
+priv fn staged_matches(collection: CollectionFiles, audio: str, item: StagedMedia,
+        file_size: i64, duration: f64) -> Vec<StagedMatch> needs { std.sys.Fs } {
+    let hash = std.text.ascii_lower_str(item.content_hash.trim())
+    if hash.is_empty() { hash = readable_sha256(audio) ?? "" }
+    let artist = item.artist.trim().clone()
+    let title = item.title.trim().clone()
+    if artist.is_empty() && !title.is_empty() {
+        let extension = std.path.extension(title) ?? ""
+        let name = if extension.is_empty() { title.clone() } else { title[0..title.len() - extension.len() - 1].clone() }
+        if split_artist_title(name) is .Some(parts) {
+            artist = parts.0.clone()
+            title = parts.1.clone()
+        }
+    }
+    let artist_key = match_key(artist)
+    let title_key = base_title(title)
+    let found = Vec<StagedMatch>.new()
+    for row in collection.rows {
+        // Only a file of the same size can hold the same bytes, so only those are read.
+        let same_bytes = !hash.is_empty() && file_size > 0 && row.file_bytes == file_size && !row.path.is_empty()
+            && readable_sha256(std.path.join(collection.library, row.path)) == .Some(hash.clone())
+        if same_bytes {
+            found.push(staged_match(row, duration, "exact"))
+        } else if !artist_key.is_empty() && !title_key.is_empty()
+            && match_key(row.artist) == artist_key && base_title(row.title) == title_key {
+            found.push(staged_match(row, duration, "metadata"))
+        }
+    }
+    move found
+}
+
+@derive(std.Json, Copy)
+priv struct StagedProbeDisposition { attached_pic: i64 = 0 }
+
+@derive(std.Json)
+priv struct StagedProbeStream {
+    codec_type: str = ""
+    codec_name: str = ""
+    bit_rate: str = ""
+    tags: Map<str, str> = Map<str, str>.new()
+    disposition: StagedProbeDisposition = StagedProbeDisposition {}
+}
+
+@derive(std.Json)
+priv struct StagedProbe {
+    streams: Vec<StagedProbeStream> = Vec<StagedProbeStream>.new()
+    format: ImportFormat = ImportFormat {}
+}
+
+/// What FFprobe reads from a staged file. Without FFprobe, or with a file it
+/// cannot read, the facts stay as the manifest has them.
+priv fn probe_staged_media(path: str) -> Option<StagedProbe> needs { std.sys.Process } {
+    let command = std.sys.command("ffprobe")
+    command.args = ["-v", "error", "-protocol_whitelist", "file", "-show_format", "-show_streams", "-of", "json",
+        path.clone()].to_vec()
+    command.timeout_ns = 30_000_000_000
+    let output = try { std.sys.run_bytes(command, 4_194_304)? } catch { std.sys.IoError { .. } => return .None }
+    if output.truncated || output.timed_out || !(output.status is .Code { code: 0 }) { return .None }
+    try { .Some(std.json.decode_bytes<StagedProbe>(output.stdout.view_of())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn staged_tag(tags: Map<str, str>, name: str) -> str { (tags.lookup(name) ?? "").trim().clone() }
+
+/// Fills what the manifest leaves out from the file itself. The item keeps its
+/// own title.
+priv fn apply_staged_probe(mut item: StagedMedia, mut facts: StagedMediaFacts, probe: StagedProbe) -> bool {
+    let tags = Map<str, str>.new()
+    let artwork = false
+    let rate = probe.format.bit_rate.clone()
+    let audio_rate = ""
+    let codec = ""
+    for stream in probe.streams {
+        if stream.codec_type == "audio" {
+            for (key, value) in stream.tags.entries() {
+                if !value.is_empty() { tags.insert(std.text.ascii_lower_str(key), value.clone()) }
+            }
+            if codec.is_empty() { codec = std.text.ascii_lower_str(stream.codec_name) }
+            if audio_rate.is_empty() { audio_rate = stream.bit_rate.clone() }
+        }
+        if stream.codec_type == "video" && stream.disposition.attached_pic == 1 { artwork = true }
+    }
+    for (key, value) in probe.format.tags.entries() {
+        if !value.is_empty() { tags.insert(std.text.ascii_lower_str(key), value.clone()) }
+    }
+    if item.artist.is_empty() { item.artist = staged_tag(tags, "artist") }
+    if item.album.is_empty() { item.album = staged_tag(tags, "album") }
+    if facts.genre.is_empty() { facts.genre = staged_tag(tags, "genre") }
+    let date = tags.lookup("date") ?? tags.lookup("year") ?? ""
+    if facts.year == 0 && date.len() >= 4 && date.is_char_boundary(4) {
+        if import_positive_int(date[0..4]) is .Some(year) { facts.year = year }
+    }
+    if facts.duration == 0.0 && import_positive_real(probe.format.duration) is .Some(seconds) { facts.duration = seconds }
+    if facts.format.is_empty() { facts.format = codec }
+    if !audio_rate.is_empty() { rate = audio_rate }
+    if facts.bitrate == 0 && import_positive_int(rate) is .Some(bits) { facts.bitrate = bits / 1000 }
+    artwork
+}

@@ -545,17 +545,26 @@ priv struct StagedMediaFacts {
     file_size: i64 = 0
 }
 
-/// One staged item with the media facts its files and manifest give, and the
-/// same for the items of a mix.
-priv fn staged_media_json(root: str, item: StagedMedia) -> str
-    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+/// One staged item with the media facts its files and manifest give, the
+/// collection tracks it matches, and the same for the items of a mix.
+priv fn staged_media_json(root: str, move item: StagedMedia, collection: Option<CollectionFiles>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
     let manifest = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(root, item.id), "item.json"), 4_194_304)?
     let facts = std.json.decode<StagedMediaFacts>(std.text.from_utf8_lossy(manifest.view_of()))?
     let ready = item.kind != "mix" && item.status == "ready" && !item.audio_path.is_empty()
+    let artwork = ready && !item.artwork_path.is_empty()
+    let matches = Vec<StagedMatch>.new()
     if ready {
         let audio = std.path.join(root, item.audio_path)
-        if facts.format.is_empty() { facts.format = std.text.ascii_lower_str(std.path.extension(item.audio_path) ?? "") }
-        if facts.file_size == 0 { facts.file_size = (std.sys.Fs.lstat(audio)?).len.to_i64() }
+        // An item whose audio is gone or has moved is still listed, without facts.
+        if stat_if_present(audio)? is .Some(info) && info.kind == .File {
+            if facts.format.is_empty() { facts.format = std.text.ascii_lower_str(std.path.extension(item.audio_path) ?? "") }
+            if facts.file_size == 0 { facts.file_size = info.len.to_i64() }
+            if facts.duration == 0.0 || facts.format.is_empty() || facts.bitrate == 0 {
+                if probe_staged_media(audio) is .Some(probe) && apply_staged_probe(mut item, mut facts, probe) { artwork = true }
+            }
+            if collection is .Some(files) { matches = staged_matches(files, audio, item, facts.file_size, facts.duration) }
+        }
     }
     let single = item.clone()
     let children = std.mem.replace(mut single.items, Vec<StagedMedia>.new())
@@ -567,36 +576,46 @@ priv fn staged_media_json(root: str, item: StagedMedia) -> str
     if !facts.format.is_empty() { fields.push(",\"format\":${std.json.encode(facts.format)}") }
     if facts.bitrate != 0 { fields.push(",\"bitrate\":${facts.bitrate}") }
     if facts.file_size != 0 { fields.push(",\"file_size\":${facts.file_size}") }
-    if ready && !item.artwork_path.is_empty() { fields.push(",\"has_artwork\":true") }
+    if artwork { fields.push(",\"has_artwork\":true") }
+    if !matches.is_empty() { fields.push(",\"matches\":${std.json.encode(matches)}") }
     if !children.is_empty() {
         let nested = Vec<str>.new()
-        for child in children { nested.push(staged_media_json(root, child)?) }
+        for child in move children { nested.push(staged_media_json(root, move child, collection)?) }
         fields.push(",\"items\":[${std.text.join(nested, ",")}]")
     }
     "${text[0..text.len() - 1]}${std.text.join(fields, "")}}"
 }
 
+/// The collection to compare staged files with. The list itself does not need
+/// it, so a library whose database cannot be read is listed without matches.
+priv fn staged_collection(library: str) -> Option<CollectionFiles> needs { Store, std.sys.Fs } {
+    (try collection_files(library)).ok()
+}
+
 /// Acquired items; the incoming queue keeps its own.
 priv fn read_staging(library: str) -> str
-    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
     let .Some(root) = storage(library, "staging", false)? else { return "[]" }
     let items = Vec<str>.new()
-    for item in list_staged_items(root)? {
-        if item.owner != "intake" { items.push(staged_media_json(root, item)?) }
+    let listed = list_staged_items(root)?
+    let collection: Option<CollectionFiles> = if listed.is_empty() { .None } else { staged_collection(library) }
+    for item in move listed {
+        if item.owner != "intake" { items.push(staged_media_json(root, move item, collection)?) }
     }
     "[${std.text.join(items, ",")}]"
 }
 
 priv fn read_staged_item_json(library: str, id: str) -> str
-    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
     if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
     let .Some(root) = storage(library, "staging", false)? else {
         fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging"))
     }
-    staged_media_json(root, inspect_staged_item(root, id)?)?
+    let item = inspect_staged_item(root, id)?
+    staged_media_json(root, move item, staged_collection(library))?
 }
 
-priv fn staging_response(library: str) -> http.Response needs { std.sys.Fs } {
+priv fn staging_response(library: str) -> http.Response needs { Store, std.sys.Fs, std.sys.Process } {
     try { api_json(200, escape_go_json(read_staging(library)?)) } catch {
         OperationError { message } => api_error(503, "staging_unavailable", message),
         std.sys.IoError { kind, path } => api_error(503, "staging_unavailable", "$path: ${kind.message()}"),

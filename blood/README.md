@@ -274,7 +274,7 @@ Differences from the target revision:
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
 - `quality` in track records is always null because this build has no quality cache.
 - The cues of a track without saved beat data cannot be edited. Its saved performance has a `revision` of this build's own.
-- Staged items have no `matches`. They show `duration`, `bitrate`, `genre` and `year` only when their manifest holds them, because the server does not probe staged audio.
+- Staged items name collection tracks with the same bytes or the same artist and title. They are not compared by acoustic fingerprint. Length, bitrate, genre and year that a manifest leaves out are read with FFprobe when it is on PATH.
 - `/v1/libraries/{key}` without a further path answers 404 without a redirect.
 - A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.
 
