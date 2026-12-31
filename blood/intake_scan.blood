@@ -1,0 +1,248 @@
+namespace engine_cli
+
+// A scan lists the audio below each enabled watched folder, remembers what it
+// saw and queues every file that has stayed the same for the quiet interval.
+// Nothing is read from the files themselves here.
+
+priv const WATCH_AUDIO: [str; 12] = [".wav", ".wave", ".aif", ".aiff", ".flac", ".alac", ".mp3", ".m4a", ".aac", ".mp4", ".ogg", ".opus"]
+
+priv fn watched_audio(name: str) -> bool {
+    let folded = std.text.ascii_lower_str(name)
+    for extension in WATCH_AUDIO { if folded.ends_with(extension) { return true } }
+    false
+}
+
+/// The audio files of one watched folder. Links, devices and excluded folders
+/// are passed over; a folder that cannot be read fails the whole scan.
+priv fn scan_watch_root(library: str, path: str, recursive: bool) -> Vec<LocalSource>
+    needs { std.sys.Fs, Progress } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let found = Vec<LocalSource>.new()
+    let folders = [path.clone()].to_vec()
+    let next: u64 = 0
+    while next < folders.len() {
+        stop_when_cancelled()?
+        let folder = folders[next].clone()
+        next += 1
+        let entries = try { folder_entries(folder)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } if folder != path => continue,
+            error => fail error,
+        }
+        for entry in entries {
+            let child = std.path.join(folder, entry.name)
+            let info = try { std.sys.Fs.lstat(child)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                error => fail error,
+            }
+            if info.kind == .Dir {
+                if !recursive { continue }
+                let allowed = try { require_watchable(library, child)?; true } catch {
+                    OperationError { .. } => false,
+                    std.sys.IoError { kind: .NotFound, .. } => false,
+                    error => fail error,
+                }
+                if allowed { folders.push(move child) }
+            } else if info.kind == .File && watched_audio(entry.name) {
+                found.push(local_source(child, info))
+            }
+        }
+    }
+    move found
+}
+
+/// Replaces what one folder was last seen to hold. A version that no folder had
+/// starts its quiet interval again. The caller holds the queue's state.
+priv fn record_watch_scan(db: Database, id: str, sources: Vec<LocalSource>, now: i64)
+    needs { Store, std.sys.Process } fails { std.sys.IoError, engine_library.Error } {
+    let root = engine_library.sql_text(id)
+    let statements = [
+        "CREATE TEMP TABLE blood_watch_seen AS SELECT DISTINCT version_id FROM WatchAlias;",
+        "DELETE FROM WatchAlias WHERE root_id=$root;",
+    ].to_vec()
+    for source in sources {
+        let identity = engine_library.sql_text(source.identity)
+        let version = "identity=$identity AND size=${source.size} AND modified=${source.modified}"
+        statements.push("INSERT INTO WatchVersion(identity,size,modified,stable_since) VALUES($identity,${source.size},${source.modified},$now)
+            ON CONFLICT(identity,size,modified) DO NOTHING;
+            UPDATE WatchVersion SET stable_since=$now WHERE $version AND id NOT IN (SELECT version_id FROM blood_watch_seen)
+                AND id NOT IN (SELECT version_id FROM WatchAlias);
+            INSERT INTO WatchAlias(version_id,root_id,path,seen_at) SELECT id,$root,${engine_library.sql_text(source.path)},$now FROM WatchVersion WHERE $version;")
+    }
+    statements.push("UPDATE WatchRoot SET phase='idle',last_scan_at=$now,error_code='',observed=${sources.len()} WHERE id=$root;")
+    transaction(db, std.text.join(statements, "\n"))?
+}
+
+@derive(std.Json)
+priv struct WatchCandidate {
+    version_id: i64
+    path: str
+    identity: str
+    size: i64
+    modified: i64
+}
+
+@derive(std.Json)
+priv struct WatchHandoffRow {
+    source_path: str
+    source_identity: str
+    source_size: i64
+    source_modified: i64
+    item_id: Option<i64> = .None
+    provenance: str
+}
+
+/// Hands one quiet version to the queue. The receipt is written first, so that
+/// an interrupted handoff resolves to the same item. Answers how the item came
+/// to be linked, or `.None` while the version has to wait. The caller holds the
+/// queue's state.
+priv fn publish_watch_handoff(watch: Database, queue: Database, candidate: WatchCandidate) -> Option<str>
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let source = LocalSource { path: candidate.path.clone(), identity: candidate.identity.clone(), size: candidate.size, modified: candidate.modified }
+    if observe_source(source.path)? != source { fail intake_refusal("intake_source_changed", "watched source changed after its retained observation") }
+    let rows = std.json.decode<Vec<WatchHandoffRow>>(query_json(watch, "SELECT source_path,source_identity,source_size,source_modified,item_id,provenance
+        FROM WatchHandoff WHERE version_id=${candidate.version_id};")?)?
+    let recovering = false
+    let held = source.clone()
+    if rows.get_cloned(0) is .Some(receipt) {
+        recovering = receipt.item_id.is_none()
+        held = LocalSource { path: receipt.source_path.clone(), identity: receipt.source_identity.clone(), size: receipt.source_size, modified: receipt.source_modified }
+    } else {
+        transaction(watch, "INSERT INTO WatchHandoff(version_id,source_path,source_identity,source_size,source_modified,provenance)
+            VALUES(${candidate.version_id},${engine_library.sql_text(source.path)},${engine_library.sql_text(source.identity)},${source.size},${source.modified},'pending');")?
+    }
+    if held.identity != source.identity || held.size != source.size || held.modified != source.modified {
+        fail intake_refusal("watch_recovery_required", "watch handoff differs from its captured native version")
+    }
+    // An interrupted handoff or a person may have queued this version under
+    // another name. That item stays as it is.
+    let known = intake_rows(queue, "id=(SELECT id FROM Item WHERE source_identity=${engine_library.sql_text(source.identity)}
+        AND source_size=${source.size} AND source_modified=${source.modified} ORDER BY id LIMIT 1)")?
+    let provenance = if recovering { "unknown" } else { "associated" }
+    let item = match known.get_cloned(0) {
+        .Some(row) => row,
+        .None => {
+            let (row, created) = intake_enqueue_version(queue, held)?
+            if created { provenance = "created" }
+            move row
+        },
+    }
+    transaction(watch, "UPDATE WatchHandoff SET source_path=${engine_library.sql_text(item.source_path)},
+        source_identity=${engine_library.sql_text(item.source_identity)},source_size=${item.source_size},
+        source_modified=${item.source_modified},item_id=${item.id},provenance='$provenance'
+        WHERE version_id=${candidate.version_id} AND item_id IS NULL;")?
+    .Some(move provenance)
+}
+
+priv fn watch_failure_code(message: str) -> str {
+    coded_failure(message).map({ move reason => reason.code.clone() }) ?? "operation_failed"
+}
+
+/// Scans every enabled folder once. The first failure is reported after the
+/// remaining folders have been scanned.
+priv fn reconcile_watch(library: str, signals: std.sys.SignalWatcher) -> (WatchScan, str)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let state = watch_list(library, signals)?
+    let scan = WatchScan { state: state.clone() }
+    if state.suspended { return (move scan, "watch_suspended: restored watch configuration requires activation") }
+    if !state.roots.any({ root => root.enabled }) {
+        scan.completed = true
+        return (move scan, "")
+    }
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let owner = lock_watch_owner(library, signals)?
+    defer std.sys.IoChild.abort(move owner)
+    let failure = ""
+    for root in state.roots {
+        if !root.enabled { continue }
+        stop_when_cancelled()?
+        scan.roots += 1
+        let problem = ""
+        let sources = Vec<LocalSource>.new()
+        try {
+            let identity = configured_root(watch_rows(watch_database(library)?)?, root.id)?.identity
+            require_pinned_root(library, root.path, identity)?
+            sources = scan_watch_root(library, root.path, root.recursive)?
+        } catch {
+            OperationError { message } => problem = message.clone(),
+            std.sys.IoError { kind, path: at } => problem = "$at: ${kind.message()}",
+            error => fail error,
+        }
+        let held = lock_intake_state(library, signals)?
+        defer std.sys.IoChild.abort(move held)
+        // A change made during the walk withdraws what this walk was allowed.
+        let current = watch_state_held(library)?
+        if current.revision != state.revision || current.suspended || !current.roots.any({ known => known.id == root.id && known.enabled }) {
+            fail intake_refusal("watch_revision_changed", "watch configuration changed during traversal")
+        }
+        let watch = enroll_watch(library)?
+        if !problem.is_empty() {
+            transaction(watch, "UPDATE WatchRoot SET phase='degraded',error_code=${engine_library.sql_text(watch_failure_code(problem))}
+                WHERE id=${engine_library.sql_text(root.id)};")?
+            if failure.is_empty() { failure = problem.clone() }
+            release_publication_lock(mut held)?
+            continue
+        }
+        scan.observed += sources.len().to_i64()
+        let now = std.sys.Clock.wall().ns
+        record_watch_scan(watch, root.id, sources, now)?
+        // Files already linked to an item need nothing more.
+        let waiting = std.json.decode<Vec<WatchCandidate>>(query_json(watch, "SELECT a.version_id,a.path,v.identity,v.size,v.modified
+            FROM WatchAlias a JOIN WatchVersion v ON v.id=a.version_id LEFT JOIN WatchHandoff h ON h.version_id=v.id
+            WHERE a.root_id=${engine_library.sql_text(root.id)} AND h.item_id IS NULL ORDER BY a.path;")?)?
+        let cutoff = std.json.decode<Vec<WatchCandidate>>(query_json(watch, "SELECT v.id AS version_id,'' AS path,v.identity,v.size,v.modified
+            FROM WatchVersion v WHERE v.stable_since<=${now - INTAKE_QUIET_MILLIS * 1_000_000};")?)?
+        let quiet = Set<i64>.new()
+        for version in cutoff { let _ = quiet.insert(version.version_id) }
+        let queue = enroll_intake(library)?
+        let paused = intake_control(queue)?.paused
+        let linked = Set<i64>.new()
+        for candidate in waiting {
+            if linked.contains(candidate.version_id) { continue }
+            if paused || !quiet.contains(candidate.version_id) {
+                scan.pending += 1
+                continue
+            }
+            try {
+                if publish_watch_handoff(watch, queue, candidate)? is .Some(provenance) {
+                    let _ = linked.insert(candidate.version_id)
+                    if provenance == "created" { scan.queued += 1 } else { scan.associated += 1 }
+                }
+            } catch {
+                OperationError { message } => { if failure.is_empty() { failure = message.clone() } },
+                std.sys.IoError { kind, path: at } => { if failure.is_empty() { failure = "$at: ${kind.message()}" } },
+                error => fail error,
+            }
+        }
+        release_publication_lock(mut held)?
+    }
+    scan.state = watch_list(library, signals)?
+    scan.completed = failure.is_empty()
+    (move scan, move failure)
+}
+
+/// What a round of the server's polling saw, kept between rounds.
+priv struct WatchMemory {
+    signature: str = ""
+    written_ns: i64 = 0
+    pending: i64 = 0
+}
+
+/// Everything that would make a scan record something new, without writing.
+priv fn watch_signature(library: str, state: WatchState) -> str
+    needs { std.sys.Fs, Progress } fails { PublicationWaitCancelled } {
+    let parts = ["${state.revision}"].to_vec()
+    for root in state.roots {
+        if !root.enabled { continue }
+        try {
+            for source in scan_watch_root(library, root.path, root.recursive)? {
+                parts.push("${source.path}\0${source.identity}\0${source.size}\0${source.modified}")
+            }
+        } catch {
+            OperationError { message } => parts.push(message.clone()),
+            std.sys.IoError { kind, path: at } => parts.push("$at: ${kind.message()}"),
+            error => fail error,
+        }
+    }
+    std.text.join(parts, "\n")
+}

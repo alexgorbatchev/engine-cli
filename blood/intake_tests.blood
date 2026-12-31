@@ -165,3 +165,59 @@ test "a reviewed import adds exactly its plan and one undo takes it back" {
         assert installed_files(added)? == 2
     }
 }
+
+test "a watched folder queues quiet audio and follows it under a new name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-intake-watch")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let root = std.path.join(base, "library")
+        let folder = std.path.join(base, "watched")
+        for made in [root.clone(), std.path.join(root, "Database2"), folder.clone(), std.path.join(folder, "deep")] {
+            std.sys.Fs.create_dir_mode(made, 0o700)?
+        }
+        let _ = created(std.path.join(root, "Database2/m.db"))?
+        std.sys.write_text(std.path.join(folder, "deep/one.wav"), "audio one")?
+        std.sys.write_text(std.path.join(folder, "notes.txt"), "not audio")?
+        std.sys.Fs.symlink(std.path.join(folder, "deep/one.wav"), std.path.join(folder, "link.wav"))?
+
+        // Looking creates nothing.
+        assert test_run(root, "intake.watch.list", "{}")?.0 == "{\"revision\":0,\"suspended\":false,\"reason\":\"\",\"manager\":\"inactive\",\"roots\":[]}"
+        assert !std.sys.Fs.exists(std.path.join(root, ".engine-cli/watch.db"))?
+
+        for (path, code) in [(root.clone(), "watch_root_excluded"), (std.path.join(root, "Database2"), "watch_root_excluded"),
+                (std.path.join(folder, "notes.txt"), "watch_root_invalid"), (std.path.join(base, "none"), "watch_root_invalid")] {
+            assert test_run(root, "intake.watch.add", "{\"path\":${std.json.encode(path)},\"revision\":0}")?.0 == code
+        }
+        let add = "{\"path\":${std.json.encode(folder)},\"revision\":0}"
+        let (added, _) = test_run(root, "intake.watch.add", add)?
+        assert added.contains("\"revision\":1,") && added.contains("\"enabled\":true,\"phase\":\"idle\"")
+        assert test_run(root, "intake.watch.add", add)?.0 == "watch_revision_changed"
+        assert test_run(root, "intake.watch.add", "{\"path\":${std.json.encode(folder)},\"revision\":1}")?.0 == "watch_root_exists"
+
+        // A file is queued only once it has stayed the same for a while.
+        let (first, _) = test_run(root, "intake.watch.reconcile", "{}")?
+        assert first.contains("\"observed\":1,\"queued\":0,\"associated\":0,\"pending\":1")
+        transaction(watch_database(root)?, "UPDATE WatchVersion SET stable_since=0;")?
+        let (second, _) = test_run(root, "intake.watch.reconcile", "{}")?
+        assert second.contains("\"queued\":1,\"associated\":0,\"pending\":0")
+
+        // The queued version is prepared from wherever the folder now has it.
+        std.sys.Fs.rename(std.path.join(folder, "deep/one.wav"), std.path.join(folder, "moved.wav"))?
+        let (moved, _) = test_run(root, "intake.watch.reconcile", "{}")?
+        assert moved.contains("\"observed\":1,\"queued\":0,\"associated\":0,\"pending\":0")
+        let (processed, _) = test_run(root, "intake.process", "{}")?
+        assert processed.contains("\"status\":\"staged\"") && processed.contains("deep/one.wav")
+
+        let id_at = moved.find("\"roots\":[{\"id\":\"")? + 16
+        let id = moved[id_at..id_at + 32].clone()
+        let (disabled, _) = test_run(root, "intake.watch.disable", "{\"id\":\"$id\",\"revision\":1}")?
+        assert disabled.contains("\"revision\":2,") && disabled.contains("\"phase\":\"disabled\"")
+        std.sys.write_text(std.path.join(folder, "two.wav"), "audio two")?
+        assert test_run(root, "intake.watch.reconcile", "{}")?.0.contains("\"completed\":true,\"roots\":0")
+        assert test_run(root, "intake.watch.enable", "{\"id\":\"$id\",\"revision\":2}")?.0.contains("\"revision\":3,")
+        assert test_run(root, "intake.watch.remove", "{\"id\":\"$id\",\"revision\":3}")?.0.contains("\"revision\":4,")
+        assert test_run(root, "intake.watch.list", "{}")?.0.contains("\"roots\":[]")
+        assert queue_rows(root)?.len() == 1
+    }
+}

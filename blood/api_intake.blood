@@ -313,14 +313,125 @@ priv fn intake_task()
     needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let config = ApiState.config()
     let opened = Set<str>.new()
+    let watched = Map<str, WatchMemory>.new()
+    let due = Map<str, i64>.new()
     while !ApiState.cancelled("") {
         let libraries = [config.library.clone()].to_vec()
         for library in ApiState.libraries() { if !library.is_default { libraries.push(library.path.clone()) } }
         for library in libraries {
             if ApiState.cancelled("") { break }
             intake_round(library, opened.insert(library.clone()))
+            let now = std.sys.Clock.wall().ns
+            if now >= (due.get_cloned(library) ?? 0) {
+                let memory = watched.remove(library) ?? WatchMemory {}
+                let wait = watch_round(library, mut memory)
+                watched.insert(library.clone(), move memory)
+                due.insert(library.clone(), std.sys.Clock.wall().ns + wait * 1_000_000)
+            }
         }
         std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+priv fn intake_watch_operation(library: str, bound: BoundOperation, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, Progress }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if bound.name == "intake.watch.list" { return std.json.encode(watch_list(library, signals)?) }
+    if bound.name == "intake.watch.reconcile" {
+        let (scan, failure) = reconcile_watch(library, signals)?
+        if !failure.is_empty() { fail StoppedOperation { result: std.json.encode(scan), reason: move failure } }
+        return std.json.encode(scan)
+    }
+    let revision = integer_parameter(bound, "revision")
+    if bound.name == "intake.watch.add" {
+        return std.json.encode(watch_add(library, text_parameter(bound, "path"), raw_parameter(bound, "recursive") != "false",
+            revision, signals)?)
+    }
+    let id = text_parameter(bound, "id")
+    let change: WatchChange = match bound.name {
+        "intake.watch.remove" => .Remove { id: move id },
+        "intake.watch.enable" => .SetEnabled { id: move id, enabled: true },
+        "intake.watch.disable" => .SetEnabled { id: move id, enabled: false },
+        _ => .Activate,
+    }
+    std.json.encode(change_watch(library, revision, change, signals)?)
+}
+
+/// Adds what the server's own polling of a library is doing to a watch result.
+priv fn with_watch_status(result: str, phase: str, code: str) -> str {
+    if phase.is_empty() { return result.clone() }
+    let failed = if code.is_empty() { "" } else { ",\"error_code\":${std.json.encode(code)}" }
+    result.replace("\"manager\":\"inactive\"", "\"manager\":\"$phase\"$failed")
+}
+
+priv fn intake_watch_response(library: str) -> http.Response
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        let (phase, code) = ApiState.watch_status(library)
+        api_json(200, escape_go_json(with_watch_status(std.json.encode(watch_list(library, signals)?), phase, code)))
+    } catch {
+        OperationError { message } => api_error(503, watch_failure_code(message), "Watched folders could not be read."),
+        PublicationWaitCancelled {} => api_error(503, "cancelled", "Watched folders could not be read."),
+        std.sys.IoError { .. } => api_error(503, "operation_failed", "Watched folders could not be read."),
+        engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+        | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } =>
+            api_error(503, "operation_failed", "Watched folders could not be read."),
+        std.json.Bad { .. } => api_error(503, "operation_failed", "Watched folders could not be read."),
+    }
+}
+
+/// Polls one library's watched folders: it walks often and writes when
+/// something changed, a file is still settling or half a minute has passed.
+/// Answers how long to wait before the next walk.
+priv fn watch_round(library: str, mut memory: WatchMemory) -> i64
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let environment = ApiState.config().environment.clone()
+    provide { std.sys.Env.Fixed(environment.clone()), LiveStore(sqlite_in(environment)), std.sys.Signals.Test, JobSignals(.Some("")), JobProgress("") } {
+        let started = std.sys.Clock.wall().ns
+        let phase = "inactive"
+        let code = ""
+        try {
+            if stat_if_present(watch_path(library))?.is_some() {
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                defer std.sys.Signals.close(move signals)?
+                let state = watch_list(library, signals)?
+                if state.suspended {
+                    phase = "degraded"
+                    code = "watch_suspended"
+                } else if state.roots.any({ root => root.enabled }) {
+                    phase = "running"
+                    let signature = watch_signature(library, state)?
+                    if signature != memory.signature || memory.pending > 0 || started - memory.written_ns >= 30_000_000_000 {
+                        let (scan, failure) = reconcile_watch(library, signals)?
+                        memory.signature = move signature
+                        memory.written_ns = started
+                        memory.pending = scan.pending
+                        if !failure.is_empty() {
+                            phase = "degraded"
+                            code = watch_failure_code(failure)
+                        }
+                        ApiState.record_watch(library, phase, code)
+                    }
+                }
+            }
+        } catch {
+            OperationError { message } => {
+                let found = watch_failure_code(message)
+                // Another process is watching; that is not this server's failure.
+                if found != "watch_owned" { phase = "degraded"; code = move found }
+            },
+            PublicationWaitCancelled {} => code = "cancelled",
+            std.sys.IoError { .. } => { phase = "degraded"; code = "operation_failed" },
+            engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+            | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => { phase = "degraded"; code = "operation_failed" },
+            std.json.Bad { .. } => { phase = "degraded"; code = "operation_failed" },
+        }
+        if phase != "running" { ApiState.record_watch(library, phase, code) }
+        // A large folder takes longer to walk, so it is walked less often.
+        let took = (std.sys.Clock.wall().ns - started) / 1_000_000
+        std.num.min(std.num.max(2000, took * 10), 30_000)
     }
 }
 

@@ -322,6 +322,12 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
                 _ => intake_change_items(library, bound, signals)?,
             }
         },
+        "intake.watch.list" | "intake.watch.add" | "intake.watch.remove" | "intake.watch.enable" | "intake.watch.disable"
+            | "intake.watch.activate" | "intake.watch.reconcile" => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            return intake_watch_operation(library, bound, signals)?
+        },
         "intake.import.review" | "intake.import" => {
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer std.sys.Signals.close(move signals)?

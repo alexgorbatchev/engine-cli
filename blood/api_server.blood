@@ -49,6 +49,7 @@ priv const ROUTE_UPLOAD: u32 = 35
 priv const ROUTE_REQUEST_UPLOAD: u32 = 36
 priv const ROUTE_SMARTLIST_PREVIEW: u32 = 37
 priv const ROUTE_INTAKE: u32 = 38
+priv const ROUTE_INTAKE_WATCH: u32 = 39
 
 priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
 
@@ -80,6 +81,7 @@ priv fn api_routes() -> Vec<ApiRoute> {
         ApiRoute { method: .Get, pattern: "/v1/sessions/{id}", id: ROUTE_SESSION, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/staging", id: ROUTE_STAGING, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/intake", id: ROUTE_INTAKE, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/intake/watch", id: ROUTE_INTAKE_WATCH, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/audio", id: ROUTE_TRACK_AUDIO, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/artwork", id: ROUTE_TRACK_ARTWORK, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks/{id}/waveform", id: ROUTE_TRACK_WAVEFORM, worker: true },

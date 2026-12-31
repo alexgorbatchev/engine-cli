@@ -50,6 +50,9 @@ priv shareable service ApiState {
     /// Keeps the code of the last failed preparation of a library, or none.
     fn record_intake(library: str, code: str)
     fn intake_failure(library: str) -> str
+    /// Keeps what the polling of a library's watched folders last found.
+    fn record_watch(library: str, phase: str, code: str)
+    fn watch_status(library: str) -> (str, str)
 }
 
 priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiState needs { std.sys.Clock } {
@@ -184,6 +187,17 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
 
     fn intake_failure(library: str) -> str {
         std.sync.Mutex.with(preparation, { mut failures => failures.get_cloned(library) ?? "" })
+    }
+
+    // Kept beside the preparation failures, under names no folder path has.
+    fn record_watch(library: str, phase: str, code: str) {
+        std.sync.Mutex.with(preparation, { mut kept => { kept.insert("watch\0$library", "$phase\0$code") } })
+    }
+
+    fn watch_status(library: str) -> (str, str) {
+        let kept = std.sync.Mutex.with(preparation, { mut kept => kept.get_cloned("watch\0$library") ?? "\0" })
+        let parts = kept.split("\0")
+        (parts[0].clone(), parts[1].clone())
     }
 
     fn owns_request(library: str, job: str, request: str) -> bool {

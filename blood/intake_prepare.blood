@@ -40,6 +40,44 @@ priv fn complete_intake(db: Database, claimed: IntakeRow, content_hash: str, err
          content_hash=${engine_library.sql_text(content_hash)},error_code=$failure")?
 }
 
+@derive(std.Json)
+priv struct WatchAliasRow { root: str, identity: str, path: str }
+
+/// Where to read a queued version from. A file found by a watched folder may
+/// have moved; another name of the same version below an enabled folder serves.
+priv fn preparation_path(library: str, item: IntakeRow, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let source = item_source(item)
+    if names_version(source.path, source)? || !regular_watch_file(watch_path(library))? { return source.path.clone() }
+    let held = lock_intake_state(library, signals)?
+    defer std.sys.IoChild.abort(move held)
+    if watch_state_held(library)?.suspended {
+        fail intake_refusal("watch_suspended", "restored alias authorization requires activation")
+    }
+    let rows = std.json.decode<Vec<WatchAliasRow>>(query_json(watch_database(library)?, "SELECT r.path AS root,r.identity,a.path
+        FROM WatchHandoff h JOIN WatchVersion v ON v.id=h.version_id JOIN WatchAlias a ON a.version_id=v.id
+        JOIN WatchRoot r ON r.id=a.root_id
+        WHERE h.item_id=${item.id} AND h.source_path=${engine_library.sql_text(source.path)}
+        AND v.identity=${engine_library.sql_text(source.identity)} AND v.size=${source.size} AND v.modified=${source.modified}
+        AND r.enabled=1 AND r.retired=0 ORDER BY r.sequence,a.path;")?)?
+    release_publication_lock(mut held)?
+    for alias in rows {
+        let pinned = try { require_pinned_root(library, alias.root, alias.identity)?; true } catch {
+            OperationError { .. } => false,
+            error => fail error,
+        }
+        if pinned && names_version(alias.path, source)? { return alias.path.clone() }
+    }
+    source.path.clone()
+}
+
+/// Whether a path still names exactly this version.
+priv fn names_version(path: str, source: LocalSource) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(info) = stat_if_present(path)? else { return false }
+    info.kind == .File && local_source(source.path, info) == source
+}
+
 /// Prepares the oldest queued item, or answers `.None` when there is none.
 priv fn prepare_next_intake(library: str, signals: std.sys.SignalWatcher) -> Option<IntakeRow>
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress }
@@ -66,7 +104,15 @@ priv fn prepare_next_intake(library: str, signals: std.sys.SignalWatcher) -> Opt
     if current.cancel_requested != 0 {
         error_code = "cancelled"
     } else {
-        try { content_hash = stage_local_copy(library, claimed.stage_id, item_source(claimed), signals)? } catch {
+        try {
+            let from = preparation_path(library, claimed, signals)?
+            content_hash = stage_local_copy(library, claimed.stage_id, item_source(claimed), from, signals)?
+            // A watched folder that was withdrawn during the copy takes it back.
+            if from != claimed.source_path && preparation_path(library, claimed, signals)? != from {
+                content_hash = ""
+                error_code = "watch_root_changed"
+            }
+        } catch {
             OperationError { message } => error_code = coded_failure(message).map({ move failure => failure.code.clone() }) ?? "operation_failed",
             std.sys.IoError { kind: .NotFound, .. } => error_code = "resource_not_found",
             std.sys.IoError { kind: .Denied, .. } => error_code = "permission_denied",
@@ -138,7 +184,7 @@ priv fn require_source_version(file: std.os.Fd, source: LocalSource)
 
 /// Copies one observed source version into its staged item and answers the
 /// content hash. The source is only read.
-priv fn stage_local_copy(library: str, id: str, source: LocalSource, signals: std.sys.SignalWatcher) -> str
+priv fn stage_local_copy(library: str, id: str, source: LocalSource, from: str, signals: std.sys.SignalWatcher) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     let root = staging_root(library)?
@@ -147,7 +193,7 @@ priv fn stage_local_copy(library: str, id: str, source: LocalSource, signals: st
     let (item, ready) = reserve_staged_copy(root, id, source)?
     if !ready.is_empty() { return move ready }
 
-    let input = std.sys.Fs.open(source.path, .ReadNonBlockNoFollow)?
+    let input = std.sys.Fs.open(from, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move input)
     require_source_version(input, source)?
     // The nonce isolates attempts; the name survives so an untagged track keeps its title.
@@ -174,7 +220,7 @@ priv fn stage_local_copy(library: str, id: str, source: LocalSource, signals: st
     // The file that was read, and the one its path names now, are both the
     // version that was discovered.
     require_source_version(input, source)?
-    let current = std.sys.Fs.open(source.path, .ReadNonBlockNoFollow)?
+    let current = std.sys.Fs.open(from, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move current)
     require_source_version(current, source)?
 

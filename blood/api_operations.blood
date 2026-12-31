@@ -171,7 +171,7 @@ priv fn accepts_type(kind: str, raw: str) -> bool {
     }
     match kind {
         "string" | "artwork.Shape" => json_text(raw).is_some(),
-        "bool" => raw == "true" || raw == "false",
+        "bool" | "*bool" => raw == "true" || raw == "false",
         "int" | "int64" => json_integer(raw).is_some(),
         "float64" => json_number(raw).is_some(),
         _ => accepts_structure(kind, raw),

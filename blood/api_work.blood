@@ -59,6 +59,7 @@ priv fn answer_read(req: http.Request, target: ApiTarget) -> http.Response
         ROUTE_SESSION => session_response(req, target),
         ROUTE_STAGING => staging_response(target.library.path),
         ROUTE_INTAKE => intake_response(target.library.path),
+        ROUTE_INTAKE_WATCH => intake_watch_response(target.library.path),
         ROUTE_TRACK_ARTWORK => artwork_response(req, target),
         ROUTE_STAGED_ARTWORK => staged_artwork_response(req, target),
         _ => unmatched_response(req),
@@ -107,7 +108,12 @@ priv fn run_job(run: ApiRun) -> ApiExecution
     // receipt would block every later write until somebody recovers it.
     let observed: Option<str> = if run.operation.writes { .None } else { .Some(run.id.clone()) }
     provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(config.environment)), std.sys.Signals.Test, JobSignals(observed), JobProgress(run.id) } {
-        run_operation(run.library, config, run.operation)
+        let execution = run_operation(run.library, config, run.operation)
+        if run.operation.name.starts_with("intake.watch.") {
+            let (phase, code) = ApiState.watch_status(run.library)
+            execution.result = with_watch_status(execution.result, phase, code)
+        }
+        move execution
     }
 }
 
