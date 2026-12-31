@@ -53,7 +53,7 @@ test "a playlist renamed behind its saved paths is reconnected, before a write o
 
         // The next collection write repairs first and reports it on its job.
         let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(root, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
-        let ran = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } {
+        let ran = provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } {
             run_operation(root, config, test_bound("playlist.create", "{\"name\":\"Fresh\"}")?)
         }
         assert ran.failure.is_none()

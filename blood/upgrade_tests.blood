@@ -1,0 +1,94 @@
+namespace engine_cli
+
+/// A stand-in for `fetch-track` that measures the original as dull and every
+/// other file as full, and downloads real, silent audio.
+priv const FAKE_UPGRADE_TRACK: str = r#"#!/bin/sh
+if [ "$1" = --version ] || [ "$1" = version ]; then echo "fetch-track version 9.0.0"; exit 0; fi
+out=
+verify=
+last=
+while [ $# -gt 0 ]; do
+    case "$1" in --out-dir) out=$2; shift ;; verify) verify=1 ;; esac
+    last=$1
+    shift
+done
+verdict() { echo "{\"bandwidth_hz\":$1,\"peak_dbfs\":-1,\"min_bandwidth_hz\":19000,\"meets_minimum\":$2}"; }
+if [ -n "$verify" ]; then
+    case "$last" in
+        */night.wav) v=$(verdict 17000 false) ;;
+        *) v=$(verdict 20000 true) ;;
+    esac
+    echo "{\"status\":\"success\",\"target\":\"$last\",\"verification\":$v}"
+    exit 0
+fi
+ffmpeg -v error -f lavfi -i anullsrc=r=8000:cl=mono -t 2 "$out/audio.wav" || exit 1
+echo "{\"status\":\"success\",\"output_file\":\"$out/audio.wav\",\"verification\":$(verdict 20000 true)}"
+"#
+
+priv fn upgrade_environment(folder: str) -> std.sys.EnvMap
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bin = std.path.join(folder, "bin")
+    std.sys.Fs.create_dir_mode(bin, 0o700)?
+    let program = std.path.join(bin, "fetch-track")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 0o700)?
+    std.sys.Fs.close_quiet(move file)
+    std.sys.write_text(program, FAKE_UPGRADE_TRACK)?
+    let search = std.sys.Env.var("PATH") ?? ""
+    std.sys.Env.snapshot().set("PATH", "$bin:$search")?.set("HOME", folder)?.set("XDG_DATA_HOME", std.path.join(folder, "data"))?
+}
+
+priv fn upgrade_run(library: str, operation: str, body: str) -> (str, str)
+    needs { Store, UpgradeReviews, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    fails { ApiFailure, std.NotFound } {
+    let config = ApiConfig { library: library.clone(), origins: [], state_path: std.path.join(library, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
+    let ended = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(library, config, test_bound(operation, body)?) }
+    if ended.failure is .Some(reason) { return (reason.code.clone(), "") }
+    (ended.result.clone(), ended.history_id.clone())
+}
+
+test "a track's audio is replaced, directly and after a review, and each change is undone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-upgrade")?
+        defer std.r#test.TempDir.close(move temp)?
+        let folder = std.sys.Fs.resolve(temp.path())?
+        let root = std.path.join(folder, "library")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+        let db = created(std.path.join(root, "Database2/m.db"))?
+        let track = engine_library.insert_track(native(db)?, "../night.wav", "night.wav", .Some("Night"))?
+        transaction(db, "DELETE FROM PerformanceData; UPDATE Track SET artist='Band',length=1 WHERE id=$track;")?
+        let original = std.path.join(folder, "night.wav")
+        let silence = std.sys.command("ffmpeg")
+        silence.args = ["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1", original.clone()].to_vec()
+        let _ = std.sys.Process.run(silence)?
+        let before = std.sys.Fs.read(original)?
+        let row = "SELECT path,length FROM Track;"
+        let kept = query_json(db, row)?
+        let request = "{\"identifier\":\"$track\""
+
+        provide { std.sys.Env.Fixed(upgrade_environment(folder)?), KeptUpgradeReviews } {
+            let (direct, entry) = upgrade_run(root, "track.upgrade", "$request}")?
+            assert direct.contains("\"original_path\":\"$original\"") && direct.contains("/night-upgraded-")
+            assert query_json(db, row)?.contains("\"length\":2") && std.sys.Fs.read(original)? == before
+            let _ = upgrade_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+            assert query_json(db, row)? == kept
+
+            let (fetched, _) = upgrade_run(root, "track.fetch", "{\"query\":\"a song\"}")?
+            let marker = "\"id\":\""
+            let at = fetched.find(marker)? + marker.len()
+            let staged = fetched[at..at + 32].clone()
+            let (review, _) = upgrade_run(root, "track.upgrade", "$request,\"dry_run\":true,\"staging_id\":\"$staged\"}")?
+            assert review.contains("\"target_name\":\"night.wav\"") && review.contains("\"restores_file_contents\"")
+            assert std.sys.Fs.read(original)? == before
+            let marker = "\"plan_token\":\""
+            let at = review.find(marker)? + marker.len()
+            let token = review[at..at + 32].clone()
+            let apply = "$request,\"plan_token\":\"$token\"}"
+            let (applied, entry) = upgrade_run(root, "track.upgrade", apply)?
+            assert applied.contains("\"comparison\":{") && !(std.sys.Fs.read(original)? == before)
+            assert upgrade_run(root, "track.upgrade", apply)?.0 == "upgrade_plan_stale"
+            let _ = upgrade_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+            assert std.sys.Fs.read(original)? == before && query_json(db, row)? == kept
+        }
+    }
+}

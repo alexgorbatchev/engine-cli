@@ -274,7 +274,7 @@ priv fn folder_export_request(bound: BoundOperation) -> FolderExportRequest fail
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, UpgradeReviews, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     if bound.name == "track.batch.update" && !text_parameter(bound, "report_id").trim().is_empty() &&
         !bound.admitted.contains("report") {
@@ -306,6 +306,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "track.tags.lookup" => return lookup_file_tags(library, bound)?,
         "track.candidates" | "mix.candidates" => return found_candidates(library, bound, cli_command_kit.Mode.Agent)?,
         "mix.inspect" => return inspected_mix(library, bound, cli_command_kit.Mode.Agent)?,
+        "track.upgrade" => return track_upgrade_operation(library, state, bound, no_backup)?,
         "track.fetch" => return fetched_track(library, bound, no_backup, origin)?,
         "mix.fetch" => return fetched_mix(library, bound, no_backup, origin)?,
         "track.verify" => return verify_tracks(library, bound, cli_command_kit.Mode.Agent)?,
@@ -518,7 +519,7 @@ priv fn stopped_failure(result: str, reason: str) -> ApiFailure {
 /// Runs one operation. A write that can change the collection runs inside a
 /// history entry, whose ID belongs on the job.
 priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation) -> ApiExecution
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, UpgradeReviews, std.tasks.Tasks } {
     let bound = requested.clone()
     let refused: Option<ApiFailure> = try { prepare_operation(mut bound)?; .None } catch {
         OperationError { message } => .Some(command_failure(message)),
@@ -580,13 +581,13 @@ priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin
 
 /// Only the checks an operation makes before a backup or a history entry is made.
 priv fn checked_operation(library: str, config: ApiConfig, bound: BoundOperation) -> Result<str, ApiFailure>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, UpgradeReviews, std.tasks.Tasks } {
     attempt_operation(library, config, bound, true, true)
 }
 
 /// Runs an operation, or only the checks it makes before anything is written.
 priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation, no_backup: bool, checking: bool = false) -> Result<str, ApiFailure>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, UpgradeReviews, std.tasks.Tasks } {
     let answer: Result<str, ApiFailure> = try {
         if checking {
             check_operation(library, config.state_path, bound)?

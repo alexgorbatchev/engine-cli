@@ -58,7 +58,7 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
         let parameters = if listed is .Some(command) { operation_command_parameters(matches, leaf, command)? }
             else { command_parameters(matches, leaf, operation) }
         let bound = bind_operation(spec, parameters)?
-        provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } {
+        provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } {
             // The command crops in one step, so it reviews and applies that review.
             if operation == "track.artwork.normalize" {
                 let reviewed = run_operation(library, config, bind_operation(spec, "{\"dry_run\":true}")?)

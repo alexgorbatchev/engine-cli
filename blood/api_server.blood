@@ -50,6 +50,8 @@ priv const ROUTE_REQUEST_UPLOAD: u32 = 36
 priv const ROUTE_SMARTLIST_PREVIEW: u32 = 37
 priv const ROUTE_INTAKE: u32 = 38
 priv const ROUTE_INTAKE_WATCH: u32 = 39
+priv const ROUTE_UPGRADE_AUDIO: u32 = 40
+priv const ROUTE_UPGRADE_PCM: u32 = 41
 
 priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
 
@@ -89,6 +91,8 @@ priv fn api_routes() -> Vec<ApiRoute> {
         ApiRoute { method: .Get, pattern: "/v1/staging/{id}/audio", id: ROUTE_STAGED_AUDIO, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/staging/{id}/artwork", id: ROUTE_STAGED_ARTWORK, worker: true },
         ApiRoute { method: .Post, pattern: "/v1/staging/{id}/pcm", id: ROUTE_STAGED_PCM, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/upgrades/{token}/audio", id: ROUTE_UPGRADE_AUDIO, worker: true },
+        ApiRoute { method: .Post, pattern: "/v1/upgrades/{token}/pcm", id: ROUTE_UPGRADE_PCM, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/pcm/{generation}", id: ROUTE_PCM, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/pcm/{generation}/windows", id: ROUTE_PCM_WINDOW, worker: true },
         ApiRoute { method: .Delete, pattern: "/v1/pcm/{generation}", id: ROUTE_PCM_RELEASE, worker: true },
@@ -389,10 +393,10 @@ priv fn oversized_response(req: http.Request, route: u32) -> http.Response needs
         if !ApiState.specs().contains(name) { return api_error(404, "unknown_operation", "operation not found") }
     }
     if target.route == ROUTE_UPLOAD || target.route == ROUTE_REQUEST_UPLOAD { return api_error(413, "invalid_artwork", "http: request body too large") }
-    let prepares = target.route == ROUTE_TRACK_PCM || target.route == ROUTE_STAGED_PCM
+    let prepares = target.route is ROUTE_TRACK_PCM | ROUTE_STAGED_PCM | ROUTE_UPGRADE_PCM
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", if prepares { "Use application/json." } else { "use application/json" }) }
     match target.route {
-        ROUTE_TRACK_PCM | ROUTE_STAGED_PCM => pcm_refusal(.Invalid),
+        ROUTE_TRACK_PCM | ROUTE_STAGED_PCM | ROUTE_UPGRADE_PCM => pcm_refusal(.Invalid),
         ROUTE_LIBRARIES_OPEN => api_error(400, "invalid_paths", "provide paths for 1 to 64 existing Engine libraries"),
         ROUTE_SMARTLIST_PREVIEW => api_error(400, "invalid_request", "Provide one Smartlist preview document."),
         ROUTE_PREFERENCES_UPDATE => api_error(400, "invalid_parameters", "The library preference could not be saved."),

@@ -274,12 +274,13 @@ priv struct TaggedStream {
     index: i64 = 0
     codec_type: str = ""
     codec_name: str = ""
+    bit_rate: str = ""
     disposition: ArtworkDisposition = ArtworkDisposition {}
     tags: Option<Map<str, str>> = .None
 }
 
 @derive(std.Json)
-priv struct TaggedFormat { tags: Option<Map<str, str>> = .None }
+priv struct TaggedFormat { tags: Option<Map<str, str>> = .None, duration: str = "", bit_rate: str = "" }
 
 @derive(std.Json)
 priv struct TaggedProbe { streams: Option<Vec<TaggedStream>> = .None, format: TaggedFormat = TaggedFormat {} }

@@ -1,0 +1,910 @@
+namespace engine_cli
+
+// `track.upgrade`: replaces a track's audio with a better download while its
+// row, its curated details and its playlists stay.
+
+/// No replacement below this measured cutoff is ever installed.
+priv const UPGRADE_FLOOR_HZ: i64 = 16000
+/// The smallest difference in measured cutoff that counts as a quality change.
+priv const UPGRADE_TOLERANCE_HZ: i64 = 500
+/// Lengths within a second, in microseconds, are the same edit.
+priv const UPGRADE_LENGTH_US: f64 = 1000000.0
+/// Fetch Track reports this peak for digital silence.
+priv const UPGRADE_SILENT_DBFS: f64 = -180.0
+priv const UPGRADE_PLAN_NS: i64 = 1_800_000_000_000
+/// Each prepared replacement holds a whole audio file.
+priv const UPGRADE_PLANS_KEPT: u64 = 32
+priv const UPGRADE_COVER_SIZE: u64 = 1400
+
+@derive(std.Json)
+priv struct UpgradeAudio {
+    duration_seconds: VerificationNumber
+    bandwidth_hz: i64
+    meets_minimum: bool
+    @std.Json(omit_empty)
+    low_quality_reasons: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct UpgradeComparison {
+    original: UpgradeAudio
+    replacement: UpgradeAudio
+    min_bandwidth_hz: i64
+    same_length: bool
+}
+
+/// What a refused comparison reports with its failed job.
+@derive(std.Json)
+priv struct UpgradeRefusal {
+    min_bandwidth_hz: i64
+    original: UpgradeAudio
+    replacement: UpgradeAudio
+}
+
+@derive(std.Json)
+priv struct UpgradeVerdict {
+    bandwidth_hz: Option<i64> = .None
+    peak_dbfs: Option<VerificationNumber> = .None
+    min_bandwidth_hz: i64 = 0
+    meets_minimum: Option<bool> = .None
+    low_quality_reasons: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct UpgradeToolAnswer {
+    status: str = ""
+    output_file: str = ""
+    target: str = ""
+    verification: Option<UpgradeVerdict> = .None
+}
+
+@derive(std.Json)
+priv struct UpgradedTrack {
+    track_id: i64
+    path: str
+    original_path: str
+    timing_cleared: bool
+    reanalysis_required: bool
+    @std.Json(omit_empty)
+    comparison: Option<UpgradeComparison> = .None
+    @std.Json(omit_empty)
+    analysis: Option<TrackAnalysisReport> = .None
+}
+
+/// The row of the track being replaced.
+@derive(std.Json)
+priv struct UpgradeTrack {
+    id: i64
+    path: str
+    title: str
+    artist: str
+    album: str
+    genre: str
+    comment: str
+    label: str
+    composer: str
+    remixer: str
+    year: Option<i64>
+    bpm: Option<i64>
+    rating: Option<i64>
+    art: Option<i64>
+    /// The path and edit time, to notice another writer.
+    state: str
+}
+
+priv struct UpgradeJob {
+    library: str
+    track: UpgradeTrack
+    /// The absolute path of the audio being replaced.
+    original: str
+    query: str
+    options: TrackLookupOptions
+    candidate_url: str
+    /// The minimum both files are judged against.
+    minimum_hz: i64
+    scale: f64
+}
+
+/// A tagged replacement in a private workspace.
+priv struct PreparedUpgrade {
+    path: str
+    duration: i64
+    bitrate: i64
+    comparison: UpgradeComparison
+}
+
+/// A reviewed replacement, kept until it is applied or expires.
+priv struct UpgradePlan {
+    library: str
+    track_id: i64
+    work: str
+    prepared: PreparedUpgrade
+    query: str
+    options: TrackLookupOptions
+    /// Everything the track held when the replacement was compared with it.
+    revision: str
+    original: str
+    seen: AudioSeen
+    target: str
+}
+
+priv struct KeptUpgradePlan { token: str, made_ns: i64, plan: UpgradePlan }
+
+priv shareable service UpgradeReviews {
+    /// Keeps a plan and answers the token that applies it, or an empty string
+    /// when too many are already kept.
+    fn keep(plan: UpgradePlan) -> str
+    /// The prepared audio a token previews.
+    fn audio(library: str, token: str) -> Option<str>
+    fn take(library: str, token: str, identifier: str) -> Option<UpgradePlan>
+}
+
+priv layer KeptUpgradeReviews: UpgradeReviews needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let plans: std.sync.Mutex<Vec<KeptUpgradePlan>> = std.sync.Mutex.new([])
+    defer drop_upgrade_plans(move plans)
+
+    fn keep(plan: UpgradePlan) -> str {
+        let now = std.sys.Clock.wall().ns
+        let token = new_job_id() ?? return ""
+        let (expired, kept) = std.sync.Mutex.with(plans, { mut held =>
+            let current = Vec<KeptUpgradePlan>.new()
+            let expired = Vec<str>.new()
+            for entry in held {
+                if now - entry.made_ns < UPGRADE_PLAN_NS { current.push(entry.clone()) } else { expired.push(entry.plan.work.clone()) }
+            }
+            let room = current.len() < UPGRADE_PLANS_KEPT
+            if room { current.push(KeptUpgradePlan { token: token.clone(), made_ns: now, plan: plan.clone() }) }
+            held = move current
+            (move expired, room)
+        })
+        for work in expired { std.sys.Fs.remove_tree(work) ?? () }
+        if kept { move token } else { "" }
+    }
+
+    fn audio(library: str, token: str) -> Option<str> {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Mutex.with(plans, { mut held =>
+            for entry in held {
+                if entry.token == token && entry.plan.library == library && now - entry.made_ns < UPGRADE_PLAN_NS {
+                    return .Some(entry.plan.prepared.path.clone())
+                }
+            }
+            .None
+        })
+    }
+
+    fn take(library: str, token: str, identifier: str) -> Option<UpgradePlan> {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Mutex.with(plans, { mut held =>
+            let current = Vec<KeptUpgradePlan>.new()
+            let found: Option<UpgradePlan> = .None
+            for entry in held {
+                if entry.token == token && entry.plan.library == library && now - entry.made_ns < UPGRADE_PLAN_NS
+                    && (identifier.is_empty() || identifier == "${entry.plan.track_id}") { found = .Some(entry.plan.clone()) }
+                else { current.push(entry.clone()) }
+            }
+            held = move current
+            move found
+        })
+    }
+}
+
+priv fn drop_upgrade_plans(move plans: std.sync.Mutex<Vec<KeptUpgradePlan>>) needs { std.sys.Fs } {
+    for entry in std.sync.Mutex.into_inner(move plans) { std.sys.Fs.remove_tree(entry.plan.work) ?? () }
+}
+
+// --- Request ---
+
+priv fn upgrade_problem(bound: BoundOperation) -> Option<str> {
+    let keep = flag_parameter(bound, "keep_timing")
+    let clear = flag_parameter(bound, "clear_timing")
+    if keep && clear { return .Some("choose keep_timing or clear_timing, not both") }
+    let token = text_parameter(bound, "plan_token")
+    let staging = text_parameter(bound, "staging_id")
+    let selection = text_parameter(bound, "selection_token")
+    let url = text_parameter(bound, "candidate_url")
+    let query = text_parameter(bound, "query")
+    let dry = bound.preview
+    try {
+        let options = request_track_options(bound)?
+        if dry && (options.auto_install || !token.is_empty() || options.skip_verify) {
+            return .Some("prepare a verified replacement without auto_install, skip_verify or plan_token")
+        }
+        if !staging.is_empty() && (!dry || !query.is_empty() || !url.is_empty() || !selection.is_empty()) {
+            return .Some("prepare one staged or online replacement")
+        }
+        if dry && staging.is_empty() && (selection.is_empty() || url.is_empty()) {
+            return .Some("prepare a staged item or a specifically selected online candidate")
+        }
+        if !token.is_empty() && (!query.is_empty() || !url.is_empty() || !selection.is_empty() ||
+            std.json.encode(options) != std.json.encode(TrackLookupOptions {})) {
+            return .Some("applying a prepared upgrade only accepts the reviewed source and timing choice")
+        }
+        .None
+    } catch { OperationError { message } => .Some(message.clone()) }
+}
+
+priv fn upgrade_stage(phase: str, percent: f64, scale: f64) needs { Progress } { progress_stage(phase, percent * scale) }
+
+priv fn stale_upgrade() -> OperationError { OperationError { message: "upgrade_plan_stale: the track changed after upgrade preparation" } }
+
+priv fn track_upgrade_operation(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, AnalysisReviews, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error, djtools.Error } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let answer = try {
+        if text_parameter(bound, "plan_token").is_empty() { upgrade_from_source(library, state, bound, no_backup, signals)? }
+        else { apply_upgrade_plan(library, state, bound, no_backup, signals)? }
+    } catch {
+        MediaCancelled {} => fail PublicationWaitCancelled {},
+        AcquisitionError { message, code } => fail OperationError { message: coded_message(code, message) },
+        error => fail error,
+    }
+    move answer
+}
+
+priv fn upgrade_from_source(library: str, state: str, bound: BoundOperation, no_backup: bool, signals: std.sys.SignalWatcher) -> str
+    needs { Store, AnalysisReviews, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, StoppedOperation, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error, djtools.Error } {
+    let options = request_track_options(bound)?
+    let selection = AcquisitionSelection { token: text_parameter(bound, "selection_token"), url: text_parameter(bound, "candidate_url") }
+    let query = text_parameter(bound, "query")
+    if !selection.token.is_empty() || !selection.url.is_empty() {
+        require_selection(library, selection, "track", acquisition_request_json("track", query, std.json.encode(options)))?
+    }
+    let staging_id = text_parameter(bound, "staging_id")
+    let dry = bound.preview
+    let keep = flag_parameter(bound, "keep_timing")
+    let clear = flag_parameter(bound, "clear_timing")
+    let scale = if clear && !dry { 0.5 } else { 1.0 }
+    upgrade_stage("resolve", 10.0, scale)
+    let job = upgrade_job(library, text_parameter(bound, "identifier"), query, options, selection.url, !staging_id.is_empty(), scale)?
+    if !dry { require_timing_choice(library, job.track.id, keep, clear)? }
+    if dry { return review_upgrade(move job, state, staging_id, signals)? }
+    let work = private_workspace("track-upgrade")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let prepared = prepare_upgrade(job, work, staging_id, signals)?
+    let result = publish_upgrade(job, prepared, keep, clear, signals)?
+    finished_upgrade(library, bound, mut result, clear, no_backup)?
+}
+
+/// Reads the track and settles what to search for.
+priv fn upgrade_job(library: str, identifier: str, query: str, given: TrackLookupOptions, candidate_url: str,
+        staged: bool, scale: f64) -> UpgradeJob
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, AcquisitionError, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let db = open_collection(library, false)?
+    let track = read_upgrade_track(db, library, identifier)? ?? fail OperationError { message: "track ${std.json.encode(identifier)} not found in collection" }
+    if track.path.is_empty() { fail OperationError { message: "track has no audio file path" } }
+    let original = stored_audio(library, track.path)
+    let info = try { discovery_stat(original)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail OperationError { message: "opening original audio: stat $original: no such file or directory" },
+        error => fail error,
+    }
+    if info.kind != .File { fail OperationError { message: "original track must be a regular audio file" } }
+    let search = query.trim().clone()
+    if search.is_empty() && !staged {
+        if track.artist.trim().is_empty() || track.title.trim().is_empty() {
+            fail OperationError { message: "track needs an artist and title; supply --query to search" }
+        }
+        search = "${track.artist} - ${track.title}"
+    }
+    let (tool, _) = inspect_tool_requirement("fetch-track", cli_command_kit.Mode.Agent)
+    let options = given.clone()
+    if !tool.satisfied {
+        let message = if options.auto_install { "Install a Blood fetch-track build before downloading tracks" } else { tool.error.clone() }
+        fail AcquisitionError { message: move message, code: tool.error_code.clone() }
+    }
+    if options.min_bandwidth_khz.value == 0.0 { options.min_bandwidth_khz = VerificationNumber { value: 19.0 } }
+    let minimum_hz = (options.min_bandwidth_khz.value * 1000.0).round().to_i64()
+    UpgradeJob { library: library.clone(), track, original: move original, query: move search, options: move options,
+        candidate_url: candidate_url.clone(), minimum_hz, scale }
+}
+
+priv fn read_upgrade_track(db: Database, library: str, identifier: str) -> Option<UpgradeTrack>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let ids = named_track_ids(db, library, [identifier.clone()].to_vec())?
+    let id = ids.get_cloned(0) ?? 0
+    if id == 0 { return .None }
+    std.json.decode<Vec<UpgradeTrack>>(query_json(db, "SELECT id,COALESCE(path,'') AS path,COALESCE(title,'') AS title,
+        COALESCE(artist,'') AS artist,COALESCE(album,'') AS album,COALESCE(genre,'') AS genre,COALESCE(comment,'') AS comment,
+        COALESCE(label,'') AS label,COALESCE(composer,'') AS composer,COALESCE(remixer,'') AS remixer,CAST(year AS INTEGER) AS year,
+        CAST(bpm AS INTEGER) AS bpm,CAST(rating AS INTEGER) AS rating,CAST(albumArtId AS INTEGER) AS art,$TRACK_STATE AS state
+        FROM Track WHERE id=$id;")?)?.get_cloned(0)
+}
+
+priv fn has_performance_data(db: Database) -> bool needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    query_json(db, "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='PerformanceData';")? != "[]"
+}
+
+priv fn has_timing(db: Database, id: i64) -> bool needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    has_performance_data(db)? && query_json(db, "SELECT 1 AS present FROM PerformanceData WHERE trackId=$id;")? != "[]"
+}
+
+priv fn require_timing_choice(library: str, id: i64, keep: bool, clear: bool)
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if keep || clear { return }
+    if has_timing(open_collection(library, false)?, id)? {
+        fail OperationError { message: "upgrade_timing_choice_required: track has timing data: choose --keep-timing for manual adjustment or --clear-timing for fresh analysis" }
+    }
+}
+
+// --- Acquisition and checks ---
+
+/// Runs one of the audio programs and answers what it printed.
+priv fn upgrade_tool(name: str, move args: Vec<str>, signals: std.sys.SignalWatcher) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, AcquisitionError, MediaCancelled } {
+    let result = if name == "fetch-track" { capture_acquisition_download(name, "tracks", false, move args, cli_command_kit.Mode.Agent, signals)? }
+        else {
+            let command = std.sys.command(name)
+            command.args = move args
+            try { capture_media_with_signals(command, signals)? } catch {
+                MediaCancelled {} => fail MediaCancelled {},
+                std.sys.IoError { kind, .. } => fail OperationError { message: "$name: ${kind.message()}" },
+            }
+        }
+    if result.truncated { fail OperationError { message: "$name output exceeded 1 MiB" } }
+    if !(result.status is .Code { code: 0 }) {
+        fail AcquisitionError { message: "$name failed: ${analysis_process_status(result.status)}; run $name separately for details", code: "tool_failed" }
+    }
+    move result.stdout
+}
+
+priv fn upgrade_probe(path: str, context: str, signals: std.sys.SignalWatcher) -> TaggedProbe
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, AcquisitionError, MediaCancelled } {
+    let data = try { upgrade_tool("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", path.clone()].to_vec(), signals)? } catch {
+        OperationError { message } => fail OperationError { message: "$context: $message" },
+        AcquisitionError { message, code } => fail AcquisitionError { message: "$context: $message", code },
+        error => fail error,
+    }
+    let probe = try { std.json.decode_bytes<TaggedProbe>(data[..])? } catch {
+        std.json.Bad { .. } => fail OperationError { message: "$context: ffprobe gave no readable answer" },
+    }
+    for stream in probe.streams ?? [] { if stream.codec_type == "audio" && !stream.codec_name.is_empty() { return move probe } }
+    fail OperationError { message: "$context: file contains no readable audio stream" }
+}
+
+priv fn probe_seconds(probe: TaggedProbe, context: str) -> f64 fails { OperationError } {
+    let seconds = try { std.num.parse_f64(probe.format.duration)? } catch { std.Malformed {} => 0.0 }
+    if !std.f64.is_finite(seconds) || seconds < 1.0 || seconds >= 9.0e18 { fail OperationError { message: "${context}audio has no valid duration" } }
+    seconds
+}
+
+priv fn parsed_verdict(data: Vec<u8>) -> Option<UpgradeToolAnswer> {
+    try { Option<UpgradeToolAnswer>.Some(std.json.decode_bytes<UpgradeToolAnswer>(data[..])?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn verify_args(minimum_hz: i64, path: str) -> Vec<str> {
+    let khz = verification_decimal(minimum_hz.to_f64() / 1000.0, true)
+    ["verify", "--json", "--min-bandwidth-khz", move khz, "--", path.clone()].to_vec()
+}
+
+/// Whether a file meets the bar, which only a verdict at the requested minimum
+/// can decide.
+priv fn meets_bar(verdict: UpgradeVerdict, minimum_hz: i64, context: str) -> bool fails { OperationError } {
+    let .Some(meets) = verdict.meets_minimum else {
+        fail OperationError { message: "tool_outdated: $context: fetch-track reported no quality verdict; update it with `engine-cli tool upgrade fetch-track`" }
+    }
+    if verdict.min_bandwidth_hz != minimum_hz {
+        fail OperationError { message: "$context: fetch-track judged audio quality against ${verdict.min_bandwidth_hz} Hz instead of the requested $minimum_hz Hz" }
+    }
+    meets
+}
+
+/// Refuses a replacement no upgrade can install, whatever it replaces.
+priv fn replacement_audio(verdict: UpgradeVerdict, minimum_hz: i64) -> UpgradeAudio fails { OperationError } {
+    let bandwidth = verdict.bandwidth_hz ?? 0
+    if bandwidth < UPGRADE_FLOOR_HZ {
+        fail OperationError { message: "upgrade_replacement_below_floor: replacement measures $bandwidth Hz, under the $UPGRADE_FLOOR_HZ Hz every replacement needs; original retained" }
+    }
+    let .Some(peak) = verdict.peak_dbfs else { fail OperationError { message: "fetch-track returned no usable signal measurement; original retained" } }
+    if peak.value <= UPGRADE_SILENT_DBFS { fail OperationError { message: "upgrade_replacement_silent: fetch-track returned silent audio; original retained" } }
+    UpgradeAudio { duration_seconds: VerificationNumber { value: 0.0 }, bandwidth_hz: bandwidth,
+        meets_minimum: meets_bar(verdict, minimum_hz, "checking replacement audio quality")?,
+        low_quality_reasons: verdict.low_quality_reasons.clone() ?? [] }
+}
+
+/// Downloads a replacement into the workspace.
+priv fn download_upgrade(job: UpgradeJob, work: str, signals: std.sys.SignalWatcher) -> (str, UpgradeAudio)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, AcquisitionError, MediaCancelled, std.sys.IoError } {
+    let args = track_lookup_args(job.query, job.options, work, job.candidate_url)
+    let output = try { upgrade_tool("fetch-track", move args, signals)? } catch {
+        OperationError { message } => fail OperationError { message: "fetch-track acquisition failed (install fetch-track and its dependencies): $message" },
+        AcquisitionError { message, code } => fail AcquisitionError { message: "fetch-track acquisition failed (install fetch-track and its dependencies): $message", code },
+        error => fail error,
+    }
+    let .Some(answer) = parsed_verdict(output) else {
+        fail OperationError { message: "fetch-track did not return valid JSON; use a version with working --json output" }
+    }
+    if job.options.skip_verify && answer.status == "success" {
+        let checked = upgrade_tool("fetch-track", verify_args(job.minimum_hz, answer.output_file), signals)?
+        let .Some(verified) = parsed_verdict(checked) else { fail OperationError { message: "fetch-track verify did not return valid JSON" } }
+        answer.status = verified.status.clone()
+        answer.output_file = verified.target.clone()
+        answer.verification = verified.verification.clone()
+    }
+    let verdict = if answer.status == "success" { answer.verification.clone() } else { Option<UpgradeVerdict>.None }
+    let .Some(found) = verdict else {
+        fail OperationError { message: "fetch-track did not return a verified replacement (status ${std.json.encode(answer.status)})" }
+    }
+    let audio = replacement_audio(found, job.minimum_hz)?
+    let path = std.sys.Fs.resolve(answer.output_file)?
+    if !path.starts_with("$work/") { fail OperationError { message: "fetch-track returned a file outside the upgrade workspace" } }
+    let info = std.sys.Fs.stat(path)?
+    if info.kind != .File || info.len == 0 { fail OperationError { message: "downloaded audio is empty or not a regular file" } }
+    (move path, move audio)
+}
+
+/// Copies a staged item's audio into the workspace and verifies the copy.
+priv fn staged_upgrade(job: UpgradeJob, work: str, id: str, signals: std.sys.SignalWatcher) -> (str, UpgradeAudio)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, AcquisitionError, MediaCancelled, std.sys.IoError, std.json.Bad } {
+    if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    let .Some(root) = storage(job.library, "staging", false)? else { fail std.sys.io(.NotFound, std.path.join(job.library, ".engine-cli/staging")) }
+    let source = checked_staged_audio(root, read_staged_item(root, id)?)?
+    let candidate = std.path.join(work, "staged-source${dotted_extension(source)}")
+    let _ = std.sys.Fs.copy_file_with(source, candidate, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    let checked = upgrade_tool("fetch-track", verify_args(job.minimum_hz, candidate), signals)?
+    let verdict = match parsed_verdict(checked) {
+        .Some(answer) => if answer.status == "success" { answer.verification.clone() } else { Option<UpgradeVerdict>.None },
+        .None => Option<UpgradeVerdict>.None,
+    }
+    let .Some(found) = verdict else { fail OperationError { message: "fetch-track did not verify the staged replacement" } }
+    (move candidate, replacement_audio(found, job.minimum_hz)?)
+}
+
+/// A file's extension with its dot, as spelled, or an empty string.
+priv fn dotted_extension(path: str) -> str {
+    let name = discovery_name(path)
+    let pieces = name.split(".")
+    if pieces.len() < 2 { return "" }
+    ".${pieces[pieces.len() - 1]}"
+}
+
+priv fn same_upgrade_length(a: f64, b: f64) -> bool { ((a * 1.0e6).round() - (b * 1.0e6).round()).abs() <= UPGRADE_LENGTH_US }
+
+priv fn bitrate_only(audio: UpgradeAudio) -> bool {
+    audio.low_quality_reasons.len() == 1 && audio.low_quality_reasons[0] == "bitrate_below_minimum"
+}
+
+/// Refuses a replacement that is not better than the original.
+priv fn decide_upgrade(comparison: UpgradeComparison) fails { StoppedOperation } {
+    let original = comparison.original.clone()
+    let replacement = comparison.replacement.clone()
+    let minimum = comparison.min_bandwidth_hz
+    let longer = replacement.duration_seconds.value > original.duration_seconds.value && !comparison.same_length
+    let (code, reason) = if replacement.meets_minimum && !original.meets_minimum { return }
+        else if original.meets_minimum && !replacement.meets_minimum {
+            ("upgrade_replacement_below_minimum", "replacement does not meet the quality minimum ($minimum Hz) that the original meets")
+        } else if original.meets_minimum {
+            if longer { return }
+            ("upgrade_not_longer", "both files meet the quality minimum ($minimum Hz) and the replacement is not more than 1 s longer")
+        } else if bitrate_only(original) || bitrate_only(replacement) {
+            if longer { return }
+            ("upgrade_not_longer", "neither file meets the quality minimum ($minimum Hz), a file short only of its codec's bitrate floor counts as equal in quality, and the replacement is not more than 1 s longer")
+        } else {
+            let gain = replacement.bandwidth_hz - original.bandwidth_hz
+            if gain >= UPGRADE_TOLERANCE_HZ { return }
+            if gain <= -UPGRADE_TOLERANCE_HZ {
+                ("upgrade_lower_bandwidth", "replacement has lower measured audio bandwidth (${replacement.bandwidth_hz} Hz versus ${original.bandwidth_hz} Hz)")
+            } else {
+                if longer { return }
+                ("upgrade_not_longer", "neither file meets the quality minimum ($minimum Hz), and the replacement is neither at least $UPGRADE_TOLERANCE_HZ Hz higher in measured audio bandwidth nor more than 1 s longer")
+            }
+        }
+    let refusal = UpgradeRefusal { min_bandwidth_hz: minimum, original: move original, replacement: move replacement }
+    fail StoppedOperation { result: escape_go_json(std.json.encode(refusal)), reason: "$code: $reason; original retained" }
+}
+
+/// Gets a replacement, compares it with the original and tags a copy of it.
+priv fn prepare_upgrade(job: UpgradeJob, work: str, staging_id: str, signals: std.sys.SignalWatcher) -> PreparedUpgrade
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, StoppedOperation, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    upgrade_stage("acquire", 15.0, job.scale)
+    let (candidate, replacement) = if staging_id.is_empty() { download_upgrade(job, work, signals)? }
+        else { staged_upgrade(job, work, staging_id, signals)? }
+    stop_when_cancelled()?
+    upgrade_stage("verify", 70.0, job.scale)
+    let old_probe = upgrade_probe(job.original, "reading original metadata", signals)?
+    let new_probe = upgrade_probe(candidate, "reading replacement audio", signals)?
+    require_engine_audio(candidate, new_probe)?
+    let old_seconds = probe_seconds(old_probe, "original audio duration: ")?
+    replacement.duration_seconds = VerificationNumber { value: probe_seconds(new_probe, "")? }
+    let checked = try { upgrade_tool("fetch-track", verify_args(job.minimum_hz, job.original), signals)? } catch {
+        OperationError { message } => fail OperationError { message: "checking original audio quality with fetch-track: $message" },
+        AcquisitionError { message, code } => fail AcquisitionError { message: "checking original audio quality with fetch-track: $message", code },
+        error => fail error,
+    }
+    let .Some(answer) = parsed_verdict(checked) else { fail OperationError { message: "fetch-track verify did not return valid JSON" } }
+    let verdict = if answer.status == "success" { answer.verification.clone() } else { Option<UpgradeVerdict>.None }
+    let unmeasured = OperationError { message: "fetch-track could not measure the original audio quality" }
+    let .Some(found) = verdict else { fail unmeasured }
+    let .Some(bandwidth) = found.bandwidth_hz else { fail unmeasured }
+    if bandwidth < 0 { fail unmeasured }
+    let original = UpgradeAudio { duration_seconds: VerificationNumber { value: old_seconds }, bandwidth_hz: bandwidth,
+        meets_minimum: meets_bar(found, job.minimum_hz, "checking original audio quality")?,
+        low_quality_reasons: found.low_quality_reasons.clone() ?? [] }
+    let same_length = same_upgrade_length(old_seconds, replacement.duration_seconds.value)
+    let comparison = UpgradeComparison { original: move original, replacement, min_bandwidth_hz: job.minimum_hz, same_length }
+    decide_upgrade(comparison)?
+    upgrade_stage("metadata", 80.0, job.scale)
+    let staged = tag_upgrade_copy(job, work, candidate, old_probe, new_probe, signals)?
+    let tagged = upgrade_probe(staged, "checking tagged replacement", signals)?
+    let duration = probe_seconds(tagged, "")?.to_i64()
+    let bit_rate = tagged.format.bit_rate.clone()
+    for stream in tagged.streams ?? [] {
+        if stream.codec_type == "audio" && !stream.bit_rate.is_empty() {
+            bit_rate = stream.bit_rate.clone()
+            break
+        }
+    }
+    let bitrate = try { std.text.parse_i64(bit_rate)? } catch { std.Malformed {} | std.Overflow {} => 0 }
+    if bitrate <= 0 { fail OperationError { message: "replacement has no valid bitrate" } }
+    PreparedUpgrade { path: move staged, duration, bitrate: bitrate / 1000, comparison }
+}
+
+/// The original's tags over the replacement's, under the curated details.
+priv fn upgrade_tags(track: UpgradeTrack, original: TaggedProbe, replacement: TaggedProbe) -> Map<str, str> {
+    let tags = song_tags(replacement)
+    for (name, value) in song_tags(original).entries() { tags.insert(name.clone(), value.clone()) }
+    for (name, value) in [("title", track.title.clone()), ("artist", track.artist.clone()), ("album", track.album.clone()),
+        ("genre", track.genre.clone()), ("comment", track.comment.clone()), ("label", track.label.clone()),
+        ("composer", track.composer.clone()), ("remixer", track.remixer.clone())] {
+        if !value.is_empty() { tags.insert(name.clone(), value.clone()) }
+    }
+    if track.year is .Some(year) {
+        // A full original date that agrees with the curated year stays.
+        if !(tags.get_cloned("date") ?? "").starts_with("$year") { tags.insert("date", "$year") }
+    }
+    if track.bpm is .Some(bpm) { tags.insert("bpm", "$bpm") }
+    if track.rating is .Some(rating) { tags.insert("rating", "$rating") }
+    move tags
+}
+
+priv fn cover_stream(probe: TaggedProbe) -> Option<i64> {
+    for stream in probe.streams ?? [] {
+        if stream.codec_type == "video" && stream.disposition.attached_pic == 1 { return .Some(stream.index) }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct UpgradeArt { art: str }
+
+/// Writes the collection's cover into the workspace, when the track has one.
+priv fn curated_cover(job: UpgradeJob, work: str) -> Option<str>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let .Some(id) = job.track.art else { return .None }
+    let db = open_collection(job.library, false)?
+    let rows = std.json.decode<Vec<UpgradeArt>>(query_json(db, "SELECT hex(albumArt) AS art FROM AlbumArt WHERE id=$id;")?)?
+    let .Some(row) = rows.get_view(0) else { return .None }
+    if row.art.is_empty() { return .None }
+    let path = std.path.join(work, "curated-cover")
+    std.sys.Fs.write(path, std.enc.hex_decode_vec(row.art)?)?
+    .Some(move path)
+}
+
+/// Ogg keeps artwork as a base64 FLAC picture block among its Vorbis comments.
+priv fn vorbis_cover(work: str, cover: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(cover)?
+    let mime = "image/jpeg"
+    let block = std.bytes.Bytes.new()
+    block.push_u32_be(3)
+    block.push_u32_be(std.u64.to_u32(mime.len()))
+    block.push_str(mime)
+    for value in [0u64, UPGRADE_COVER_SIZE, UPGRADE_COVER_SIZE, 24, 0, data.len()] { block.push_u32_be(std.u64.to_u32(value)) }
+    block.push_bytes(data[..])
+    let path = std.path.join(work, "cover.ffmetadata")
+    std.sys.write_text(path, ";FFMETADATA1\nMETADATA_BLOCK_PICTURE=${std.enc.base64_str(block.view_of(), .Standard)}\n")?
+    move path
+}
+
+/// Copies the replacement's audio, never re-encoded, with the tags and cover.
+priv fn tag_upgrade_copy(job: UpgradeJob, work: str, candidate: str, original_probe: TaggedProbe,
+        candidate_probe: TaggedProbe, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, AcquisitionError, MediaCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let extension = std.text.ascii_lower_str(dotted_extension(candidate))
+    if extension.is_empty() { fail OperationError { message: "downloaded audio has no file extension" } }
+    let output = std.path.join(work, "prepared$extension")
+    let args = ["-v", "error", "-nostdin", "-n", "-i", candidate.clone()].to_vec()
+    let vorbis = extension == ".ogg"
+    let source = job.original.clone()
+    let found = cover_stream(original_probe)
+    if curated_cover(job, work)? is .Some(curated) {
+        source = curated.clone()
+        found = .Some(0)
+    }
+    if found.is_none() {
+        source = candidate.clone()
+        found = cover_stream(candidate_probe)
+    }
+    if found is .Some(index) {
+        let cover = std.path.join(work, "cover.jpg")
+        let crop = "crop=min(iw\\,ih):min(iw\\,ih),scale=$UPGRADE_COVER_SIZE:$UPGRADE_COVER_SIZE"
+        try {
+            let _ = upgrade_tool("ffmpeg", ["-v", "error", "-nostdin", "-n", "-i", source.clone(), "-map", "0:$index", "-frames:v", "1",
+                "-vf", move crop, "-pix_fmt", "yuvj420p", "-q:v", "2", cover.clone()].to_vec(), signals)?
+        } catch {
+            OperationError { message } => fail OperationError { message: "preserving original artwork: $message" },
+        AcquisitionError { message, code } => fail AcquisitionError { message: "preserving original artwork: $message", code },
+            error => fail error,
+        }
+        if vorbis {
+            for part in ["-f", "ffmetadata", "-i"] { args.push(part.clone()) }
+            args.push(vorbis_cover(work, cover)?)
+        } else {
+            args.push("-i")
+            args.push(move cover)
+        }
+    }
+    for part in ["-map", "0:a:0", "-c:a", "copy", "-map_metadata", "-1", "-map_metadata:s:a", "-1", "-map_chapters", "-1"] { args.push(part.clone()) }
+    if found.is_some() && vorbis {
+        args.push("-map_metadata")
+        args.push("1")
+    }
+    if found.is_some() && !vorbis { for part in ["-map", "1:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"] { args.push(part.clone()) } }
+    if extension == ".mp3" {
+        args.push("-id3v2_version")
+        args.push("3")
+    }
+    let tags = upgrade_tags(job.track, original_probe, candidate_probe)
+    let names = tags.keys()
+    names.sort()
+    for name in names {
+        args.push("-metadata")
+        args.push("$name=${tags.get_cloned(name) ?? ""}")
+    }
+    args.push(output.clone())
+    try { let _ = upgrade_tool("ffmpeg", move args, signals)? } catch {
+        OperationError { message } => fail OperationError { message: "preserving metadata without re-encoding audio: $message" },
+        AcquisitionError { message, code } => fail AcquisitionError { message: "preserving metadata without re-encoding audio: $message", code },
+        error => fail error,
+    }
+    move output
+}
+
+// --- Publication ---
+
+/// Points the track's row at a new file, unless someone changed the track.
+priv fn commit_upgrade(job: UpgradeJob, stored: str, bytes: u64, prepared: PreparedUpgrade, keep: bool, clear: bool, stale: OperationError) -> bool
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_collection(job.library, false)?
+    let id = job.track.id
+    let guard = "(SELECT $TRACK_STATE FROM Track WHERE id=$id) IS ${engine_library.sql_text(job.track.state)}"
+    if !keep && !clear && has_performance_data(db)? { guard.push(" AND NOT EXISTS(SELECT 1 FROM PerformanceData WHERE trackId=$id)") }
+    let cleared = clear && has_timing(db, id)?
+    let extension = dotted_extension(stored)
+    let kind = if extension.is_empty() { "" } else { extension[1..].clone() }
+    let updates = "UPDATE Track SET path=${engine_library.sql_text(stored)},filename=${engine_library.sql_text(discovery_name(stored))},
+        fileType=${engine_library.sql_text(kind)},fileBytes=$bytes,length=${prepared.duration},bitrate=${prepared.bitrate},isAnalyzed=0,isAvailable=1,
+        lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=$id;
+        INSERT INTO temp.blood_edit_check VALUES (changes()=1);
+        ${if cleared { "DELETE FROM PerformanceData WHERE trackId=$id;" } else { "" }}\n"
+    checked_transaction(job.library, guard, updates, stale)?
+    cleared
+}
+
+/// Copies a finished file to a new name that history can remove again.
+priv fn install_upgrade_file(open: Recording, source: str, target: str, mode: u16)
+    needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let entry = open.entry.clone()
+    entry.before.files.insert(recorded_name(open.library, target), SavedFile {})
+    write_history_entry(open.history, entry)?
+    let _ = std.sys.Fs.copy_file_with(source, target, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    errdefer { let _ = remove_copy(target) }
+    give_mode(target, mode, target)?
+    let made = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move made)
+    std.sys.Fs.sync(made, .Stable)?
+    let parent = std.path.parent(target) catch { std.NotFound {} => fail std.sys.io(.NotFound, target) }
+    sync_directory(parent)?
+}
+
+/// Installs the replacement beside the original, which stays where it is.
+priv fn publish_upgrade(job: UpgradeJob, prepared: PreparedUpgrade, keep: bool, clear: bool, signals: std.sys.SignalWatcher) -> UpgradedTrack
+    needs { Store, Progress, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    stop_when_cancelled()?
+    upgrade_stage("install", 90.0, job.scale)
+    let current = dotted_extension(job.original)
+    let stem = job.original[..job.original.len() - current.len()].clone()
+    let random = try { std.sys.Random.bytes(4)? } catch { std.os.Errno { .. } => fail OperationError { message: "no randomness" } }
+    let number = 0u64
+    for byte in random { number = number * 256 + byte.to_u64() }
+    let installed = "$stem-upgraded-$number${dotted_extension(prepared.path)}"
+    let open = open_recording(job.library)?
+    install_upgrade_file(open, prepared.path, installed, 0o600)?
+    errdefer { let _ = remove_copy(installed) }
+    let stored = stored_name(job.library, installed)
+    let bytes = std.sys.Fs.stat(installed)?.len
+    upgrade_stage("commit", 95.0, job.scale)
+    let cleared = commit_upgrade(job, stored, bytes, prepared, keep, clear,
+        OperationError { message: "track changed during acquisition; retry the upgrade" })?
+    UpgradedTrack { track_id: job.track.id, path: move stored, original_path: job.original.clone(), timing_cleared: cleared,
+        reanalysis_required: true }
+}
+
+/// Analyzes a replacement whose timing was cleared, and answers.
+priv fn finished_upgrade(library: str, bound: BoundOperation, mut result: UpgradedTrack, clear: bool, no_backup: bool) -> str
+    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, std.json.Bad, std.Malformed, engine_library.Error, djtools.Error } {
+    if clear {
+        let (by_track, stopped) = analyze_imported(library, bound, [result.track_id].to_vec(), no_backup)?
+        result.analysis = by_track.get_cloned(result.track_id)
+        if !stopped.is_empty() { fail OperationError { message: move stopped } }
+        if result.analysis is .Some(report) {
+            if report.grid is .Some(grid) { result.reanalysis_required = grid.error.is_some() || grid.status == "failed" }
+        }
+    }
+    escape_go_json(std.json.encode(result))
+}
+
+// --- Review ---
+
+/// Refuses to replace audio that something else plays.
+priv fn require_unshared_original(library: str, state: str, id: i64, original: str)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let unknown = OperationError { message: "upgrade_shared_unknown: could not check whether other tracks use the original audio" }
+    let shared = OperationError { message: "upgrade_shared_audio: another track or library uses the original audio" }
+    let .Some(key) = audio_key(original) else { fail unknown }
+    let peers = peer_audio(library, state)?
+    let unclear = !peers.unavailable.is_empty()
+    for track in audio_tracks(open_collection(library, false)?)? {
+        if track.id == id || track.path.is_empty() { continue }
+        match audio_key(stored_audio(library, track.path)) {
+            .Some(other) => if other == key { fail shared },
+            .None => unclear = true,
+        }
+    }
+    for name in peers.libraries.keys_view() {
+        for path in peers.libraries.get_cloned(name) ?? [] {
+            match audio_key(path) {
+                .Some(other) => if other == key { fail shared },
+                .None => unclear = true,
+            }
+        }
+    }
+    if unclear { fail unknown }
+}
+
+@derive(std.Json)
+priv struct UpgradeColumn { name: str }
+
+@derive(std.Json)
+priv struct UpgradeState { state: str }
+
+/// A digest of the track's row and timing data.
+priv fn upgrade_revision(library: str, id: i64) -> str
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_collection(library, false)?
+    let parts = Vec<str>.new()
+    for (table, key) in [("Track", "id"), ("PerformanceData", "trackId")] {
+        let names = Vec<str>.new()
+        for column in std.json.decode<Vec<UpgradeColumn>>(query_json(db, "SELECT name FROM pragma_table_info('$table') ORDER BY cid;")?)? {
+            names.push("quote(\"${std.text.replace(column.name, "\"", "\"\"")}\")")
+        }
+        if names.is_empty() { continue }
+        let cells = std.text.join(names, "||'|'||")
+        for row in std.json.decode<Vec<UpgradeState>>(query_json(db, "SELECT $cells AS state FROM $table WHERE $key=$id;")?)? {
+            parts.push(row.state.clone())
+        }
+    }
+    sha256_hex(std.json.encode(parts))
+}
+
+/// The name a replacement takes: the original's, or a free one with the new
+/// extension.
+priv fn upgrade_destination(original: str, extension: str) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let current = dotted_extension(original)
+    if std.text.ascii_lower_str(current) == std.text.ascii_lower_str(extension) { return original.clone() }
+    let stem = original[..original.len() - current.len()].clone()
+    let path = "$stem$extension"
+    for suffix in 2..=10000u64 {
+        if stat_if_present(path)?.is_none() { return move path }
+        path = "$stem ($suffix)$extension"
+    }
+    fail OperationError { message: "upgrade_destination_unavailable: no free name available beside the original audio" }
+}
+
+priv struct PlannedUpgrade { token: str, coverage: str }
+
+/// Prepares a replacement without editing the library and keeps it for apply.
+priv fn review_upgrade(move job: UpgradeJob, state: str, staging_id: str, signals: std.sys.SignalWatcher) -> str
+    needs { Store, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, StoppedOperation, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let .Some(seen) = observed_audio(job.original) else {
+        fail OperationError { message: "upgrade_source_unsupported: reviewed upgrades require a regular original audio file" }
+    }
+    require_unshared_original(job.library, state, job.track.id, job.original)?
+    let revision = upgrade_revision(job.library, job.track.id)?
+    let work = private_workspace("track-upgrade")?
+    let kept = false
+    defer { if !kept { std.sys.Fs.remove_tree(work) ?? () } }
+    let prepared = prepare_upgrade(job, work, staging_id, signals)?
+    let extension = dotted_extension(prepared.path)
+    let target = upgrade_destination(job.original, extension)?
+    stop_when_cancelled()?
+    let in_place = target == job.original
+    let comparison = prepared.comparison.clone()
+    let token = UpgradeReviews.keep(UpgradePlan { library: job.library.clone(), track_id: job.track.id, work: work.clone(),
+        prepared, query: job.query.clone(), options: job.options.clone(), revision, original: job.original.clone(), seen, target: target.clone() })
+    if token.is_empty() {
+        fail OperationError { message: "upgrade_review_limit: too many prepared replacements; apply one or wait for a review to expire" }
+    }
+    kept = true
+    let coverage = if in_place { undo_effects([("restores_file_contents", 1, "file"), ("restores_values", 1, "track")]) }
+        else { undo_effects([("deletes_created_files", 1, "file"), ("restores_deleted_files", 1, "file"), ("restores_values", 1, "track")]) }
+    let head = "{\"plan_token\":${api_string(token)},\"track_id\":${job.track.id},\"file_type\":${api_string(extension)},\"target_name\":${api_string(discovery_name(target))},\"undo_coverage\":$coverage,"
+    "$head${escape_go_json(std.json.encode(comparison))[1..]}"
+}
+
+/// Installs exactly the reviewed file, after checking that nothing changed.
+priv fn apply_upgrade_plan(library: str, state: str, bound: BoundOperation, no_backup: bool, signals: std.sys.SignalWatcher) -> str
+    needs { Store, AnalysisReviews, UpgradeReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error, djtools.Error } {
+    let keep = flag_parameter(bound, "keep_timing")
+    let clear = flag_parameter(bound, "clear_timing")
+    let .Some(plan) = UpgradeReviews.take(library, text_parameter(bound, "plan_token"), text_parameter(bound, "identifier")) else {
+        fail OperationError { message: "upgrade_plan_stale: prepared upgrade is unavailable for this track" }
+    }
+    defer { std.sys.Fs.remove_tree(plan.work) ?? () }
+    let scale = if clear { 0.5 } else { 1.0 }
+    let db = open_collection(library, false)?
+    let .Some(track) = read_upgrade_track(db, library, "${plan.track_id}")? else { fail stale_upgrade() }
+    if upgrade_revision(library, plan.track_id)? != plan.revision { fail stale_upgrade() }
+    if observed_audio(plan.original) != .Some(plan.seen) { fail stale_upgrade() }
+    require_unshared_original(library, state, plan.track_id, plan.original)?
+    require_timing_choice(library, plan.track_id, keep, clear)?
+    let job = UpgradeJob { library: library.clone(), track, original: plan.original.clone(), query: plan.query.clone(),
+        options: plan.options.clone(), candidate_url: "", minimum_hz: plan.prepared.comparison.min_bandwidth_hz, scale }
+    stop_when_cancelled()?
+    upgrade_stage("install", 90.0, scale)
+    let open = open_recording(library)?
+    let name = recorded_name(open.library, std.sys.Fs.resolve(plan.original)?)
+    let before = preserve_file(mut open, name, signals)?
+    if observed_audio(plan.original) != .Some(plan.seen) { fail stale_upgrade() }
+    let stored = stored_name(library, plan.target)
+    let bytes = std.sys.Fs.stat(plan.prepared.path)?.len
+    // Once the audio changes, the write finishes or takes the change back.
+    let quiet = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move quiet)?
+    let in_place = plan.target == plan.original
+    if in_place {
+        replace_audio(TaggedCopy { path: plan.prepared.path.clone(), name: name.clone(), seen: plan.seen, before: before.clone() },
+            plan.original, open.entry.id)?
+    } else {
+        install_upgrade_file(open, plan.prepared.path, plan.target, before.mode)?
+        keep_owner(plan.target, plan.original)?
+        std.sys.Fs.remove(plan.original)?
+    }
+    let written: Result<bool, OperationError> = try {
+        .Ok(commit_upgrade(job, stored, bytes, plan.prepared, keep, clear, stale_upgrade())?)
+    } catch {
+        OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } =>
+            .Err(OperationError { message: message.clone() }),
+        std.sys.IoError { kind, path } => .Err(OperationError { message: "$path: ${kind.message()}" }),
+        error => fail error,
+    }
+    let cleared = match move written {
+        .Ok(done) => done,
+        .Err(refused) => {
+            try {
+                restore_file(open.library, open.history, name, before, !in_place, open.entry.id, quiet)?
+                if !in_place { let _ = remove_copy(plan.target) }
+            } catch {
+                OperationError { .. } | PublicationWaitCancelled {} | std.sys.IoError { .. } =>
+                    fail OperationError { message: "$HALFWAY: the audio was replaced but its track was not updated: ${refused.message}" },
+            }
+            fail refused.clone()
+        },
+    }
+    upgrade_stage("commit", 95.0, scale)
+    let result = UpgradedTrack { track_id: plan.track_id, path: move stored, original_path: plan.original.clone(),
+        timing_cleared: cleared, reanalysis_required: true, comparison: .Some(plan.prepared.comparison.clone()) }
+    finished_upgrade(library, bound, mut result, clear, no_backup)?
+}

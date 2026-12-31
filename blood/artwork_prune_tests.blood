@@ -35,7 +35,7 @@ test "unused covers are reviewed with a picture, removed except the excluded, an
         assert std.sys.Fs.read(orphan)? == picture
         let _ = audio_tool("sqlite3", [db.path.clone(), "UPDATE Track SET albumArtId=999 WHERE id=2;"].to_vec(), "breaking a link", 1024)?
         let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(root, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
-        let ended = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(root, config, test_bound("library.undo", "{\"id\":\"$entry\"}")?) }
+        let ended = provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } { run_operation(root, config, test_bound("library.undo", "{\"id\":\"$entry\"}")?) }
         let .Some(refused) = ended.failure else { assert false; return }
         assert refused.message == "undo would break a reference in Track"
         transaction(db, "UPDATE Track SET albumArtId=NULL WHERE id=2;")?

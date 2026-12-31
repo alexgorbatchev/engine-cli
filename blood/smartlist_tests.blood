@@ -48,7 +48,7 @@ test "saved rules match tracks, count in the tree and name the value they refuse
 
         let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(root, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
         let bad = "{\"title\":\"Bad\",\"match\":\"all\",\"rules\":[{\"filter\":\"key\",\"condition\":\"equal\",\"value\":\"24\"}]}"
-        let ended = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(root, config, test_bound("smartlist.create", bad)?) }
+        let ended = provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } { run_operation(root, config, test_bound("smartlist.create", bad)?) }
         assert ended.result == "{\"invalid_rule\":{\"index\":0,\"field\":\"value\",\"reason\":\"choice\"}}"
         let .Some(failure) = ended.failure else { assert false; return }
         assert failure.code == "smartlist_rules_invalid"

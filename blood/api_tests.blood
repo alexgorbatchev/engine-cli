@@ -308,7 +308,7 @@ priv fn test_run(library: str, operation: str, body: str) -> (str, str)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
     fails { ApiFailure, std.NotFound } {
     let config = ApiConfig { library: library.clone(), origins: [], state_path: std.path.join(library, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
-    let ended = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(library, config, test_bound(operation, body)?) }
+    let ended = provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } { run_operation(library, config, test_bound(operation, body)?) }
     if ended.failure is .Some(reason) { return (reason.code.clone(), "") }
     (ended.result.clone(), ended.history_id.clone())
 }

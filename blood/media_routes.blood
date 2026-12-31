@@ -62,14 +62,26 @@ priv fn missing_audio() -> http.Response {
 priv fn missing_staged() -> http.Response { api_error(404, "staged_media_unavailable", "This staged media is unavailable.") }
 
 /// The audio file a route plays, with its media type and state.
+/// The audio of a prepared replacement, while its review lasts.
+priv fn upgrade_audio(req: http.Request, target: ApiTarget) -> Result<str, http.Response> needs { UpgradeReviews, std.sys.Fs } {
+    let path = UpgradeReviews.audio(target.library.path, path_param(req, target.offset)) ?? ""
+    if path.is_empty() || media_file(path).is_none() {
+        return .Err(api_error(404, "upgrade_preview_unavailable", "This prepared replacement audio is unavailable."))
+    }
+    .Ok(move path)
+}
+
 priv fn playable_audio(req: http.Request, target: ApiTarget) -> Result<(str, str, std.sys.Stat), http.Response>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, UpgradeReviews, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     // Audio elements that load without CORS name no origin, which the allowlist needs.
     if req.header("Sec-Fetch-Dest") == .Some("audio") && req.header("Sec-Fetch-Site") != .Some("same-origin") && (req.header("Origin") ?? "").is_empty() {
         return .Err(api_error(403, "origin_required", "Audio previews require an allowed browser origin."))
     }
-    let staged = target.route == ROUTE_STAGED_AUDIO
-    let path = if staged { staged_route_file(req, target, false) ?? return .Err(missing_staged()) } else { track_audio_path(req, target)? }
+    let prepared = target.route == ROUTE_UPGRADE_AUDIO
+    let staged = prepared || target.route == ROUTE_STAGED_AUDIO
+    let path = if prepared { upgrade_audio(req, target)? }
+        else if staged { staged_route_file(req, target, false) ?? return .Err(missing_staged()) }
+        else { track_audio_path(req, target)? }
     let kind = media_type(path)
     if !kind.starts_with("audio/") {
         return .Err(if staged { api_error(415, "unsupported_media", "This file type is not available for preview.") }
@@ -80,7 +92,7 @@ priv fn playable_audio(req: http.Request, target: ApiTarget) -> Result<(str, str
 }
 
 priv fn audio_outcome(req: http.Request, target: ApiTarget, request: u64) -> http.Outcome
-    needs { Store, ApiState, MediaStreams, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, ApiState, MediaStreams, UpgradeReviews, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     if !ApiState.begin_read() { return .Reply(finish_response(req, cancelled_read())) }
     let found = playable_audio(req, target)
     ApiState.end_read()
@@ -207,11 +219,12 @@ priv fn pcm_facts_json(id: str, facts: PcmFacts) -> str {
 }
 
 priv fn prepare_pcm_response(req: http.Request, target: ApiTarget) -> http.Response
-    needs { Store, ApiState, PcmAudio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    needs { Store, ApiState, PcmAudio, UpgradeReviews, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "Use application/json.") }
     let (rate, int16) = pcm_request(req.body_bytes()) ?? return pcm_refusal(.Invalid)
     if !ApiState.begin_read() { return cancelled_read() }
-    let found: Result<str, http.Response> = if target.route == ROUTE_STAGED_PCM {
+    let found: Result<str, http.Response> = if target.route == ROUTE_UPGRADE_PCM { upgrade_audio(req, target) }
+    else if target.route == ROUTE_STAGED_PCM {
         let path = staged_route_file(req, target, false) ?? ""
         if path.is_empty() || media_file(path).is_none() { .Err(api_error(404, "staged_media_unavailable", "This staged audio is unavailable.")) } else { .Ok(move path) }
     } else { readable_track_audio(req, target) }
