@@ -78,6 +78,7 @@ test "a cover preview describes a picture and refuses anything else" {
 priv fn refusal(operation: str, body: str) -> str {
     try { let _ = test_bound(operation, body)?; "" } catch {
         ApiFailure { code, .. } => code.clone(),
+        std.NotFound {} => "unknown",
     }
 }
 
