@@ -395,6 +395,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             return backup_json(create_backup(library, BackupRequest { folder: text_parameter(bound, "out_dir"),
                 label: text_parameter(bound, "label"), reason: text_parameter(bound, "reason") }, signals)?)
         },
+        "library.fixture.capture" => return capture_fixture(text_parameter(bound, "before"), text_parameter(bound, "after"), text_parameter(bound, "out_dir"))?,
         "library.backups" => return backups_report(library, text_parameter(bound, "out_dir"))?,
         "library.restore" => return restore_review_json(review_restore(library, text_parameter(bound, "path"))?),
         "library.undo.status" => return undo_status(named_library(library, bound)?, token)?,

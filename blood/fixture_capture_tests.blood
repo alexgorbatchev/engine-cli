@@ -1,0 +1,22 @@
+namespace engine_cli
+
+test "a fixture capture records changed playlist rows and never reuses its output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-fixture")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        for side in ["before", "after"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, "$side/Database2"))?
+            let db = created(std.path.join(root, "$side/Database2/m.db"))?
+            let _ = engine_library.create_playlist(native(db)?, if side == "before" { "Old" } else { "New" }, 0)?
+        }
+        std.sys.Fs.create_dir_mode(std.path.join(root, "served"), 0o700)?
+        let request = "{\"before\":${std.json.encode(std.path.join(root, "before"))},\"after\":${std.json.encode(std.path.join(root, "after"))},\"out_dir\":${std.json.encode(std.path.join(root, "out"))}}"
+        let (report, _) = test_run(root, "library.fixture.capture", request)?
+        assert report.contains("\"privacy\":\"private raw evidence; not approved for publication\"")
+        let changes = std.sys.Fs.read_text(std.path.join(root, "out/row-changes.json"))?
+        assert changes.contains("\"table\":\"Playlist\"")
+        assert std.sys.Fs.exists(std.path.join(root, "out/complete.json"))?
+        assert test_run(root, "library.fixture.capture", request)?.0 == "fixture_capture_output_exists"
+    }
+}

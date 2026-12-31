@@ -288,7 +288,7 @@ priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8
     if bound.name == "track.artwork.write" && !bound.preview { bound.effect = cover_token_effect(text_parameter(bound, "plan_token")) }
     // A dry run only reads, so it never waits behind writes.
     if bound.preview { bound.effect = "read" }
-    bound.writes = bound.effect != "read" || bound.name == "library.backup"
+    bound.writes = bound.effect != "read" || bound.name == "library.backup" || bound.name == "library.fixture.capture"
         || (bound.name == "migrate.export" && !bound.preview)
         || (bound.name == "playlist.export" && !bound.preview)
     move bound

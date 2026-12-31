@@ -1,0 +1,384 @@
+namespace engine_cli
+
+// Captures an offline before-and-after handover of a library. Inputs are only
+// read as bytes; SQLite opens working copies, never the originals.
+
+priv const FIXTURE_SCOPE: str = "offline handover; observed byte and identity stability, not a live-copy guarantee"
+priv const FIXTURE_PRIVACY: str = "private raw evidence; not approved for publication"
+
+@derive(std.Json)
+priv struct FixtureFile { path: str, identity: str, size: u64, modified_ns: i64, sha256: str }
+
+priv struct FixtureImage { files: Vec<FixtureFile>, directories: Map<str, str> }
+
+priv fn fixture_refused(code: str, message: str) -> OperationError {
+    OperationError { message: "fixture_capture_$code: $message" }
+}
+
+priv fn fixture_identity(info: std.sys.Stat) -> str { "${info.dev}:${info.inode}" }
+
+priv fn fixture_image_json(image: FixtureImage) -> str {
+    let names = Vec<str>.new()
+    for name in image.directories.keys() { names.push(name.clone()) }
+    names.sort()
+    let directories = Vec<str>.new()
+    for name in names {
+        directories.push("${std.json.encode(name)}:${std.json.encode(image.directories.get_cloned(name) ?? "")}")
+    }
+    "{\"files\":${std.json.encode(image.files)},\"directories\":{${std.text.join(directories, ",")}}}"
+}
+
+/// Creates a private file that did not exist and writes it through to disk.
+priv fn fixture_write(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, data)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn fixture_json_file(path: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    fixture_write(path, std.bytes.of_str("${escape_go_json(value)}\n")[..])?
+}
+
+/// Creates a folder and its missing parents, each readable by the owner only.
+priv fn private_folders(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing = Vec<str>.new()
+    let current = path.clone()
+    while !std.sys.Fs.exists(current)? {
+        missing.push(current.clone())
+        current = export_parent(current)
+    }
+    while missing.len() > 0 {
+        let folder = missing[missing.len() - 1].clone()
+        let _ = missing.pop() ?? ""
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+    }
+}
+
+/// Reads one folder into the image, copying it when `destination` is not empty.
+priv fn fixture_walk(folder: str, relative: str, destination: str, mut image: FixtureImage)
+    needs { Progress, std.sys.Fs } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    stop_when_cancelled()?
+    let before = std.sys.Fs.lstat(folder)?
+    if before.kind != .Dir { fail fixture_refused("input_changed", "offline input changed during capture") }
+    image.directories.insert(relative.clone(), fixture_identity(before))
+    for entry in folder_entries(folder)? {
+        let name = entry.name
+        let inner = if relative.is_empty() { name.clone() } else { std.path.join(relative, name) }
+        let path = std.path.join(folder, name)
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind == .Symlink { fail fixture_refused("invalid_input", "linked input refused: ${std.json.encode(inner)}") }
+        if info.kind == .Dir {
+            if !destination.is_empty() { std.sys.Fs.create_dir_mode(std.path.join(destination, inner), 0o700)? }
+            fixture_walk(path, inner, destination, mut image)?
+            continue
+        }
+        if name.contains(".db-") && !name.ends_with(".db-wal") && !name.ends_with(".db-shm") && !name.ends_with(".db-journal") {
+            fail fixture_refused("invalid_input", "unknown database sidecar: ${std.json.encode(inner)}")
+        }
+        if info.kind != .File { fail fixture_refused("invalid_input", "input is not a regular file: ${std.json.encode(inner)}") }
+        let data = std.sys.Fs.read(path)?
+        let after = std.sys.Fs.lstat(path)?
+        if fixture_identity(info) != fixture_identity(after) || info.len != after.len || info.modified.ns != after.modified.ns {
+            fail fixture_refused("input_changed", "input changed while reading")
+        }
+        if !destination.is_empty() { fixture_write(std.path.join(destination, inner), data.view_of())? }
+        image.files.push(FixtureFile { path: inner.clone(), identity: fixture_identity(info), size: info.len,
+            modified_ns: info.modified.ns, sha256: std.enc.hex_32(std.crypto.sha256(data.view_of())) })
+    }
+}
+
+priv fn fixture_inventory(folder: str, destination: str) -> FixtureImage
+    needs { Progress, std.sys.Fs } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let image = FixtureImage { files: Vec<FixtureFile>.new(), directories: Map<str, str>.new() }
+    fixture_walk(folder, "", destination, mut image)?
+    move image
+}
+
+/// Whether `child` is `parent` or lies below it, by spelling.
+priv fn fixture_contains(parent: str, child: str) -> bool {
+    child == parent || child.starts_with(if parent.ends_with("/") { parent.clone() } else { "$parent/" })
+}
+
+/// Whether the folder `root` is `path` or one of its ancestors, by identity.
+priv fn fixture_within(root: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = fixture_identity(std.sys.Fs.stat(root)?)
+    let current = path.clone()
+    loop {
+        if fixture_identity(std.sys.Fs.stat(current)?) == want { return true }
+        let parent = export_parent(current)
+        if parent == current { return false }
+        current = parent
+    }
+    false
+}
+
+/// One stored value with its SQLite storage class and exact bytes.
+priv struct FixtureValue { kind: str, data: str }
+
+priv struct FixtureTable { name: str, sql: str, columns: Vec<str>, rows: Vec<Vec<FixtureValue>> }
+
+priv fn fixture_value_json(value: FixtureValue) -> str {
+    let data = if value.data.is_empty() { "" } else { ",\"data\":${std.json.encode(value.data)}" }
+    "{\"type\":${std.json.encode(value.kind)}$data}"
+}
+
+priv fn fixture_row_json(row: Vec<FixtureValue>) -> str {
+    let cells = Vec<str>.new()
+    for value in row { cells.push(fixture_value_json(value)) }
+    "[${std.text.join(cells, ",")}]"
+}
+
+priv fn fixture_table_json(table: FixtureTable) -> str {
+    let rows = Vec<str>.new()
+    for row in table.rows { rows.push(fixture_row_json(row)) }
+    "{\"name\":${std.json.encode(table.name)},\"sql\":${std.json.encode(table.sql)},\"columns\":${std.json.encode(table.columns)},\"rows\":[${std.text.join(rows, ",")}]}"
+}
+
+@derive(std.Json)
+priv struct FixtureSchemaRow { name: str, sql: str }
+
+@derive(std.Json)
+priv struct FixtureColumn { name: str }
+
+@derive(std.Json)
+priv struct FixtureData { data: str }
+
+priv fn fixture_value(kind: str, raw: str) -> FixtureValue fails { OperationError } {
+    match kind {
+        "null" => FixtureValue { kind: "null", data: "" },
+        "integer" => FixtureValue { kind: "integer", data: raw.clone() },
+        "real" => {
+            let number = try { std.num.parse_f64(raw)? } catch {
+                std.Malformed {} => if raw.starts_with("-") { -std.f64.INFINITY } else { std.f64.INFINITY },
+            }
+            FixtureValue { kind: "real", data: fingerprint_real(number) }
+        },
+        _ => {
+            let bytes = try { std.enc.hex_decode_vec(raw)? } catch {
+                _ => fail OperationError { message: "SQLite returned invalid bytes" },
+            }
+            FixtureValue { kind: kind.clone(), data: std.enc.base64_str(bytes[..], .Standard) }
+        },
+    }
+}
+
+priv fn fixture_tables(path: str) -> Vec<FixtureTable>
+    needs { Store, std.sys.Fs } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let db = open_database(path, false)?
+    let schema = std.json.decode<Vec<FixtureSchemaRow>>(query_json(db,
+        "SELECT name,COALESCE(sql,'') AS sql FROM sqlite_schema WHERE type='table' ORDER BY name;")?)?
+    let tables = Vec<FixtureTable>.new()
+    for entry in schema {
+        let columns = Vec<str>.new()
+        for column in std.json.decode<Vec<FixtureColumn>>(query_json(db,
+            "SELECT name FROM pragma_table_xinfo(${engine_library.sql_text(entry.name)}) WHERE hidden<>1 ORDER BY cid;")?)? {
+            columns.push(column.name.clone())
+        }
+        let cells = Vec<str>.new()
+        for column in columns {
+            let quoted = fingerprint_identifier(column)
+            cells.push("json_array(typeof($quoted),CASE typeof($quoted) WHEN 'text' THEN hex($quoted) WHEN 'blob' THEN hex($quoted)
+                WHEN 'real' THEN printf('%!.17g',$quoted) WHEN 'integer' THEN CAST($quoted AS TEXT) ELSE '' END)")
+        }
+        let rows = Vec<Vec<FixtureValue>>.new()
+        for found in std.json.decode<Vec<FixtureData>>(query_json(db,
+            "SELECT json_array(${std.text.join(cells, ",")}) AS data FROM ${fingerprint_identifier(entry.name)};")?)? {
+            let row = Vec<FixtureValue>.new()
+            for cell in std.json.decode<Vec<Vec<str>>>(found.data)? {
+                if cell.len() != 2 { fail OperationError { message: "SQLite returned an incomplete row" } }
+                row.push(fixture_value(cell[0], cell[1])?)
+            }
+            rows.push(move row)
+        }
+        tables.push(FixtureTable { name: entry.name.clone(), sql: entry.sql.clone(), columns: move columns, rows: move rows })
+    }
+    move tables
+}
+
+/// Recovers and exports every database of one archived image.
+priv fn fixture_snapshot(out: str, side: str, image: FixtureImage) -> Map<str, Vec<FixtureTable>>
+    needs { Store, Progress, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let archive = std.path.join(out, "archive/$side")
+    let working = std.path.join(out, "working/$side")
+    let snapshots = std.path.join(out, "snapshots/$side")
+    private_folders(working)?
+    let _ = fixture_inventory(archive, working)?
+    let files = Set<str>.new()
+    for file in image.files { files.insert(file.path.clone()) }
+    for file in image.files {
+        let path = file.path
+        for suffix in ["-journal", "-wal", "-shm"] {
+            if path.ends_with(".db$suffix") && !files.contains(path[0..path.len() - suffix.len()].clone()) {
+                fail fixture_refused("invalid_input", "orphan database sidecar: ${std.json.encode(path)}")
+            }
+        }
+        if path.ends_with(".db-shm") && !files.contains("${path[0..path.len() - 4]}-wal") {
+            fail fixture_refused("invalid_input", "shared-memory sidecar without WAL: ${std.json.encode(path)}")
+        }
+        if path.ends_with(".db-wal") && files.contains("${path[0..path.len() - 4]}-journal") {
+            fail fixture_refused("invalid_input", "ambiguous WAL and rollback journal: ${std.json.encode(path)}")
+        }
+    }
+    let exported = Map<str, Vec<FixtureTable>>.new()
+    for file in image.files {
+        if !file.path.ends_with(".db") { continue }
+        stop_when_cancelled()?
+        let destination = std.path.join(snapshots, file.path)
+        let folder = export_parent(destination)
+        private_folders(folder)?
+        let copy = std.path.join(working, file.path)
+        let checked = run_sqlite(["-safe", "-ifexists", "-nofollow", "--", copy.clone()].to_vec(), "", "PRAGMA integrity_check;")?
+        if checked.trim() != "[{\"integrity_check\":\"ok\"}]" {
+            fail fixture_refused("invalid_input", "working database integrity check refused: ${checked.trim()}")
+        }
+        snapshot_databases([DatabaseCopy { source: move copy, name: discovery_name(destination) }].to_vec(), folder)?
+        let tables = fixture_tables(destination)?
+        let pieces = Vec<str>.new()
+        for table in tables { pieces.push(fixture_table_json(table)) }
+        fixture_json_file("$destination.json", "[${std.text.join(pieces, ",")}]")?
+        exported.insert(file.path.clone(), move tables)
+    }
+    if exported.len() == 0 { fail OperationError { message: "resource_not_found: offline input contains no database files: file does not exist" } }
+    move exported
+}
+
+priv fn fixture_table(tables: Vec<FixtureTable>, name: str) -> Option<u64> {
+    for i in 0..tables.len() { if tables[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Rows of one table by the JSON of their identity value.
+priv fn fixture_keyed(tables: Vec<FixtureTable>, at: Option<u64>, key: u64) -> Map<str, u64> fails { OperationError } {
+    let rows = Map<str, u64>.new()
+    let .Some(index) = at else { return move rows }
+    let table = tables.get_view(index) ?? return move rows
+    for i in 0..table.rows.len() {
+        let row = table.rows.get_view(i) ?? continue
+        if key >= row.len() || row[key].kind == "null" {
+            fail OperationError { message: "invalid native row identity in ${std.json.encode(table.name)}" }
+        }
+        let identity = fixture_value_json(row[key])
+        if rows.contains(identity) { fail OperationError { message: "duplicate native row identity in ${std.json.encode(table.name)}" } }
+        rows.insert(move identity, i)
+    }
+    move rows
+}
+
+/// The playlist and Smartlist rows that differ between the two images.
+priv fn fixture_changes(before: Map<str, Vec<FixtureTable>>, after: Map<str, Vec<FixtureTable>>) -> str
+    fails { OperationError } {
+    let paths = Vec<str>.new()
+    for path in before.keys() { paths.push(path.clone()) }
+    for path in after.keys() { if !before.contains(path) { paths.push(path.clone()) } }
+    paths.sort()
+    let changes = Vec<str>.new()
+    for path in paths {
+        let old = before.get_cloned(path) ?? Vec<FixtureTable>.new()
+        let new = after.get_cloned(path) ?? Vec<FixtureTable>.new()
+        for name in ["Smartlist", "Playlist", "PlaylistEntity"] {
+            let left = fixture_table(old, name)
+            let right = fixture_table(new, name)
+            if left.is_none() && right.is_none() { continue }
+            let columns = Vec<str>.new()
+            if left is .Some(at) { columns = old[at].columns.clone() }
+            if right is .Some(at) {
+                if left.is_some() && std.json.encode(columns) != std.json.encode(new[at].columns) {
+                    fail OperationError { message: "comparison requires matching columns for ${std.json.encode(name)} in ${std.json.encode(path)}; inspect both raw exports" }
+                }
+                columns = new[at].columns.clone()
+            }
+            let key: Option<u64> = .None
+            for i in 0..columns.len() {
+                if columns[i] == "listUuid" || columns[i] == "id" {
+                    key = .Some(i)
+                    break
+                }
+            }
+            let .Some(index) = key else { fail OperationError { message: "comparison missing native row identity in ${std.json.encode(name)}" } }
+            let left_rows = fixture_keyed(old, left, index)?
+            let right_rows = fixture_keyed(new, right, index)?
+            let keys = Vec<str>.new()
+            for identity in left_rows.keys() { keys.push(identity.clone()) }
+            for identity in right_rows.keys() { if !left_rows.contains(identity) { keys.push(identity.clone()) } }
+            keys.sort()
+            for identity in keys {
+                let was = if left is .Some(at) && left_rows.get_cloned(identity) is .Some(row) {
+                    fixture_row_json(old[at].rows[row])
+                } else { "null" }
+                let now = if right is .Some(at) && right_rows.get_cloned(identity) is .Some(row) {
+                    fixture_row_json(new[at].rows[row])
+                } else { "null" }
+                if was == now { continue }
+                changes.push("{\"database\":${std.json.encode(path)},\"table\":${std.json.encode(name)},\"key\":$identity,\"columns\":${std.json.encode(columns)},\"before\":$was,\"after\":$now}")
+            }
+        }
+    }
+    "[${std.text.join(changes, ",")}]"
+}
+
+/// Archives both inputs byte for byte, exports their databases from working
+/// copies and records which playlist rows differ. The output must not exist; a
+/// failed one is kept for diagnosis.
+priv fn capture_fixture(before: str, after: str, output: str) -> str
+    needs { Store, Progress, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled } {
+    try {
+        let first = std.sys.Fs.resolve(before)?
+        let second = std.sys.Fs.resolve(after)?
+        for input in [first.clone(), second.clone()] {
+            if std.sys.Fs.stat(input)?.kind != .Dir { fail OperationError { message: "$input is not a directory" } }
+        }
+        let flavor = std.path.host_flavor()
+        let absolute = std.path.normalize_in(flavor, std.path.join_in(flavor, std.sys.Fs.resolve(".")?, output))
+        let parent = std.sys.Fs.resolve(export_parent(absolute))?
+        let out = std.path.join(parent, discovery_name(absolute))
+        for source in [first.clone(), second.clone()] {
+            if fixture_contains(source, out) || fixture_contains(out, source) {
+                fail fixture_refused("invalid_input", "output overlaps input")
+            }
+        }
+        if fixture_contains(first, second) || fixture_contains(second, first) { fail fixture_refused("invalid_input", "inputs overlap") }
+        if fixture_within(first, second)? || fixture_within(second, first)? || fixture_within(first, parent)? || fixture_within(second, parent)? {
+            fail fixture_refused("invalid_input", "native input/output directory identities overlap")
+        }
+        if stat_if_present(out)?.is_some() { fail fixture_refused("output_exists", "mkdir $out: file exists") }
+        std.sys.Fs.create_dir_mode(out, 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(out, "archive"), 0o700)?
+        let images = Vec<FixtureImage>.new()
+        for (side, input) in [("before", first.clone()), ("after", second.clone())] {
+            let destination = std.path.join(out, "archive/$side")
+            std.sys.Fs.create_dir_mode(destination, 0o700)?
+            images.push(fixture_inventory(input, destination)?)
+        }
+        let report = "{\"scope\":${std.json.encode(FIXTURE_SCOPE)},\"privacy\":${std.json.encode(FIXTURE_PRIVACY)},\"before\":${fixture_image_json(images[0])},\"after\":${fixture_image_json(images[1])}}"
+        // Both inputs are archived before any working database is opened.
+        require_fixture_unchanged(first, second, images)?
+        fixture_json_file(std.path.join(out, "archive.json"), report)?
+        let old = fixture_snapshot(out, "before", images[0])?
+        let new = fixture_snapshot(out, "after", images[1])?
+        require_fixture_unchanged(first, second, images)?
+        fixture_json_file(std.path.join(out, "row-changes.json"), fixture_changes(old, new)?)?
+        fixture_json_file(std.path.join(out, "complete.json"), report)?
+        escape_go_json(report)
+    } catch {
+        OperationError { message } => fail OperationError {
+            message: if message.starts_with("fixture_capture_") || message.starts_with("resource_not_found: ") { message.clone() } else { "fixture_capture_failed: $message" } },
+        std.sys.IoError { kind: .NotFound, path } => fail OperationError { message: "resource_not_found: lstat $path: no such file or directory" },
+        std.sys.IoError { kind, path } => fail OperationError { message: "fixture_capture_failed: $path: ${kind.message()}" },
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => fail OperationError { message: "fixture_capture_failed: $message" },
+        std.json.Bad { .. } => fail OperationError { message: "fixture_capture_failed: a database could not be read" },
+        PublicationWaitCancelled {} => fail PublicationWaitCancelled {},
+        error => fail OperationError { message: "fixture_capture_failed: the databases could not be copied" },
+    }
+}
+
+priv fn require_fixture_unchanged(first: str, second: str, images: Vec<FixtureImage>)
+    needs { Progress, std.sys.Fs } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    for (input, at) in [(first.clone(), 0u64), (second.clone(), 1u64)] {
+        if fixture_image_json(fixture_inventory(input, "")?) != fixture_image_json(images[at]) {
+            fail fixture_refused("input_changed", "offline input changed during capture")
+        }
+    }
+}
