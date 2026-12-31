@@ -437,6 +437,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
                 path_mode: text_parameter(bound, "path_mode"), skip_unavailable: flag_parameter(bound, "skip_unavailable") }, dry, token, true)?
         } else { export_folder(db, library, folder_export_request(bound)?, dry, token)? },
         "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" => membership_operation(db, library, bound, no_backup)?,
+        "track.add" => added_tracks(library, bound, no_backup)?,
         "track.analyze" => analysis_operation(db, library, bound, no_backup)?,
         "library.verify" => escape_go_json(std.json.encode(verify_library(db, library)?)),
         "track.cue.inspect" => inspect_cues(db, cue_track(db, library, bound)?.id, true)?,

@@ -102,6 +102,7 @@ priv const API_CATALOG: str = r#"[{"name":"ai.harness.inspect","mutates":false,"
 {"name":"tool.dependencies.inspect","mutates":false,"effect":"read","parameters":{"dependencies":"[]string","tool":"string"},"required":["tool"]},
 {"name":"tool.inspect","mutates":false,"effect":"read","parameters":{"tool":"string"},"required":["tool"]},
 {"name":"tools.inspect","mutates":false,"effect":"read","parameters":{"check_updates":"bool"},"required":null},
+{"name":"track.add","mutates":true,"effect":"collection","parameters":{"analyze":"bool","bpm_range":"string","move":"bool","paths":"[]string","to_playlist":"string"},"required":["paths"],"history_parameters":["group_id","history_source"]},
 {"name":"track.analysis.status","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"track.analyze","mutates":true,"effect":"collection","parameters":{"bpm":"bool","bpm_range":"string","compute":"bool","dry_run":"bool","exclude":"[]string","grid":"bool","identifiers":"[]string","key":"bool","missing_only":"bool","plan_token":"string","review_id":"string"},"required":["identifiers"],"limits":{"identifiers":500},"history_parameters":["group_id","history_source"]},
 {"name":"track.artwork.apply-album","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","plan_token":"string","source_id":"int64"},"required":["source_id"],"history_parameters":["group_id","history_source"]},

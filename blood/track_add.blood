@@ -1,0 +1,114 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct AddedTrack {
+    track_id: i64,
+    path: str,
+    @std.Json(omit_empty)
+    playlist_id: Option<i64> = .None,
+    moved: bool,
+    @std.Json(omit_empty)
+    analysis: Option<TrackAnalysisReport> = .None,
+}
+
+priv struct AddTarget {
+    uuid: str,
+    playlist: str,
+    moving: bool,
+}
+
+/// `track.add`: puts audio files into the collection one at a time. A file that
+/// cannot be added stops the batch; the ones before it stay added.
+priv fn added_tracks(library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let paths = text_parameters(bound, "paths")
+    let selector = text_parameter(bound, "to_playlist")
+    let moving = flag_parameter(bound, "move")
+    let db = open_collection(library, true)?
+    let uuid = database_identity(db)?
+    let added = Vec<AddedTrack>.new()
+    let target = AddTarget { uuid: move uuid, playlist: selector.clone(), moving }
+    for path in paths {
+        let one = try {
+            check_publication_signal(signals)?
+            add_one_track(db, library, path, target, signals)?
+        } catch {
+            AcquisitionError { message, code } => fail StoppedOperation { result: added_json(added), reason: coded_message(code, message) },
+            OperationError { message } => fail StoppedOperation { result: added_json(added), reason: message.clone() },
+            std.sys.IoError { kind, path } => fail StoppedOperation { result: added_json(added),
+                reason: coded_message(if kind == .NotFound { "resource_not_found" } else { "operation_failed" }, "$path: ${kind.message()}") },
+            error => fail error,
+        }
+        added.push(one)
+    }
+    let ids = Vec<i64>.new()
+    for one in added { ids.push(one.track_id) }
+    let analysis = imported_analysis(library, bound, ids, no_backup)
+    for one in mut added { one.analysis = analysis.by_track.get_cloned(one.track_id) }
+    if !analysis.stopped.is_empty() {
+        fail StoppedOperation { result: added_json(added), reason: analysis.stopped.clone() }
+    }
+    added_json(added)
+}
+
+priv fn added_json(added: Vec<AddedTrack>) -> str { escape_go_json(std.json.encode(added)) }
+
+priv fn added_playlist(db: Database, library: str, selector: str) -> Option<MembershipState>
+    needs { Store, std.sys.Fs }
+    fails { AcquisitionError, OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    staging_import_playlist(db, library, selector.trim())?
+}
+
+priv fn add_one_track(db: Database, library: str, path: str, target: AddTarget,
+        signals: std.sys.SignalWatcher) -> AddedTrack
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { AcquisitionError, OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    if path.is_empty() { fail OperationError { message: "file path cannot be empty" } }
+    let playlist = added_playlist(db, library, target.playlist)?
+    let info = discovery_stat(path)?
+    if info.kind == .Dir { fail OperationError { message: "${std.json.encode(path)} is a directory, expected an audio file" } }
+    let source = std.path.normalize(path)
+    let filename = discovery_name(source)
+    try { require_staged_import_audio(source, filename, signals)? } catch {
+        MediaCancelled {} => fail PublicationWaitCancelled {},
+        error => fail error,
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let actual = source.clone()
+    if target.moving {
+        let folder = std.path.join(library, "Music")
+        std.sys.Fs.make_dir_all(folder)?
+        let destination = std.path.join(folder, filename)
+        if destination != source {
+            let open = open_recording(library)?
+            move_recorded(mut open, recorded_name(open.library, resolved_entry(source)?),
+                recorded_name(open.library, resolved_entry(destination)?), signals)?
+            actual = move destination
+        }
+    }
+    let (fallback_title, extension) = import_filename_parts(filename)
+    let metadata = try {
+        staged_import_probe(actual,
+            ["-show_entries", "format=duration,bit_rate:format_tags=title,artist,album,genre,date,year,bpm,TBPM"].to_vec(), signals)?
+    } catch {
+        MediaCancelled {} => fail PublicationWaitCancelled {},
+        error => fail error,
+    }
+    let raw: Option<str> = if !metadata.truncated && !metadata.timed_out && metadata.status is .Code { code: 0 } && metadata.stdout.len() > 0 {
+        .Some(std.text.from_utf8_lossy(metadata.stdout.view_of()))
+    } else { .None }
+    let track = StagedImportTrack { source: actual.clone(), path: stored_name(library, actual),
+        filename: filename.clone(), file_type: move extension, file_bytes: info.len }
+    read_staged_import_metadata(mut track, move fallback_title, move raw)
+    let existing = staged_import_existing_row(db, track.path)?
+    let sql = staged_import_sql(target.uuid, track, existing, playlist)?
+    transaction(db, sql)?
+    let .Some(saved) = staged_import_existing_row(db, track.path)? else {
+        fail OperationError { message: "Cannot verify the added track in the collection." }
+    }
+    let playlist_id: Option<i64> = if playlist is .Some(state) { .Some(state.id) } else { .None }
+    AddedTrack { track_id: saved.id, path: track.path.clone(), playlist_id: move playlist_id, moved: target.moving }
+}

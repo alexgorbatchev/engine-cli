@@ -123,6 +123,8 @@ A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_
 
 Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments.
 
+Over HTTP, `track.add` puts audio files into the collection one at a time, optionally moving them into the library's `Music` folder, adding them to a playlist and analyzing them. A file that cannot be added stops the batch and the files before it stay added. The command line has no `track add` yet.
+
 ## Staged track and mix downloads
 
 Run `track fetch QUERY --json` to download into the library's staging area. For a reviewed choice, run `track candidates QUERY --json` first, then repeat the query and search options with `--selection-token TOKEN --candidate-url URL`. The URL must appear in the saved candidate set. Fetch uses local FFprobe and extracts any attached image with FFmpeg.
