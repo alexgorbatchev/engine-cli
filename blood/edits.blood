@@ -355,7 +355,13 @@ priv fn rename_playlist(db: Database, library: str, id: i64, raw_title: str, no_
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let title = raw_title.trim()
     if title.is_empty() { fail OperationError { message: "playlist title must not be empty" } }
-    let .Some(playlist) = playlist_title(db, id)? else { fail OperationError { message: "No playlist with ID $id" } }
+    let .Some(playlist) = playlist_title(db, id)? else {
+        fail OperationError { message: "playlist not found; refresh the collection and try again" }
+    }
+    if query_json(db, "SELECT 1 AS taken FROM Playlist WHERE id<>$id AND parentListId=${playlist.parentId}
+        AND title=${engine_library.sql_text(title.clone())};")? != "[]" {
+        fail OperationError { message: "renaming playlist: $TITLE_TAKEN" }
+    }
     let token = apply_edit(db, library, true, id, [Field { name: "title", encoded: std.json.encode(title) }], no_backup)?
     if json { return "{\"id\":$id,\"title\":${std.json.encode(title)},\"parentListId\":${playlist.parentId},\"undo_id\":${std.json.encode(token)}}" }
     "Renamed playlist to ${std.json.encode(title)}.${undo_hint(token)}"

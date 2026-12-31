@@ -38,6 +38,7 @@ priv fn folder_refusal(fixture: ListFixture, request: FolderExportRequest) -> st
 /// Reports a cancellation as soon as `path` exists.
 priv layer StopAt(path: str): Progress needs { std.sys.Fs } {
     fn emit(_step: ProgressStep) {}
+    fn backup_saved(_operation: str, _path: str) {}
     fn cancelled() -> bool { std.sys.Fs.exists(path) ?? false }
     fn watching() -> bool { false }
 }

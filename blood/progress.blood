@@ -26,6 +26,8 @@ priv struct ProgressStep {
 /// Where an operation reports its progress and learns that it should stop.
 priv shareable service Progress {
     fn emit(step: ProgressStep)
+    /// The safety copy a write just took, before the write changes anything.
+    fn backup_saved(operation: str, path: str)
     fn cancelled() -> bool
     /// Whether anyone sees the steps.
     fn watching() -> bool
@@ -33,6 +35,7 @@ priv shareable service Progress {
 
 priv layer QuietProgress: Progress {
     fn emit(_step: ProgressStep) {}
+    fn backup_saved(_operation: str, _path: str) {}
     fn watching() -> bool { false }
     fn cancelled() -> bool { false }
 }
@@ -40,6 +43,7 @@ priv layer QuietProgress: Progress {
 /// Events of an API job.
 priv layer JobProgress(job: str): Progress needs { ApiState, std.sys.Clock } {
     fn emit(step: ProgressStep) { ApiState.progress(job, api_now(), step) }
+    fn backup_saved(_operation: str, _path: str) {}
     fn cancelled() -> bool { ApiState.cancelled(job) }
     fn watching() -> bool { true }
 }

@@ -6,6 +6,7 @@ priv layer RecordedSteps(path: str): Progress needs { std.sys.Fs } {
         text.push("${step.kind} ${step.phase} ${step.subphase} ${step.percent}${step.relayed}\n")
         let _written = try std.sys.write_text(path, text)
     }
+    fn backup_saved(_operation: str, _path: str) {}
     fn cancelled() -> bool { false }
     fn watching() -> bool { true }
 }

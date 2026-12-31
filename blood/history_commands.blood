@@ -54,7 +54,7 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     }
     let json = enabled(matches, command, "json")
     let saved = if write.backup.is_empty() || json { "" } else { backup_line(write.backup, mode) }
-    if operation is "library.refresh" | "library.prune" && !saved.is_empty() { std.sys.Stdio.eprintln(saved) }
+    if operation == "library.prune" && !saved.is_empty() { std.sys.Stdio.eprintln(saved) }
     let named = if names_backup(operation) && !saved.is_empty() { "$saved\n" } else { "" }
     match write.outcome {
         // The entry replaces the receipt its writer named.

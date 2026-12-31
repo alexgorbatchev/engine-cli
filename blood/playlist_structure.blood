@@ -154,11 +154,14 @@ priv fn move_links(mut links: Map<i64, i64>, order: Vec<i64>) {
     }
 }
 
-priv fn playlist_collision(nodes: Vec<PlaylistNode>, parent: i64, title: str, except: i64)
+/// The released commands report a taken title as the database words it.
+priv const TITLE_TAKEN: str = "constraint failed: UNIQUE constraint failed: Playlist.title, Playlist.parentListId (2067)"
+
+priv fn playlist_collision(nodes: Vec<PlaylistNode>, parent: i64, title: str, except: i64, context: str)
     fails { OperationError } {
     for node in nodes {
         if node.id != except && node.parent == .Some(parent) && node.title == title {
-            fail structure_error("A playlist with that title already exists in the destination.")
+            fail structure_error("$context$TITLE_TAKEN")
         }
     }
 }
@@ -235,7 +238,7 @@ priv fn moved_structure(state: StructureState, source: PlaylistNode, parent: i64
     if before != 0 && (before == source.id || require_node(index, before)?.parent.unwrap_or(0) != parent) {
         fail structure_error("playlist_move_invalid: insertion sibling is not in the destination folder")
     }
-    playlist_collision(state.playlists, parent, source.title, source.id)?
+    playlist_collision(state.playlists, parent, source.title, source.id, "")?
     let old_parent = source.parent.unwrap_or(0)
     let old_order = sibling_ids(state.playlists, old_parent)?
     let destination = if old_parent == parent { old_order.clone() } else { sibling_ids(state.playlists, parent)? }
@@ -274,7 +277,7 @@ priv fn created_structure(state: StructureState, id: i64, parent: i64, title: st
     let index = node_index(state.playlists)
     let parents = ancestry(index, parent, id)?
     let _ = sibling_ids(state.playlists, parent)?
-    playlist_collision(state.playlists, parent, title, id)?
+    playlist_collision(state.playlists, parent, title, id, "creating playlist ${std.json.encode(title)}: ")?
     let nodes = Vec<PlaylistNode>.new()
     for row in state.playlists {
         let node = row.clone()
@@ -439,16 +442,17 @@ priv fn edit_structure(db: Database, library: str, request: StructureRequest,
     require_desktop_closed(DesktopProbe.status())?
     let operation = if request.creating { "playlist.create" } else { "playlist.move" }
     let subject = request.subject.trim()
-    if request.creating && subject.is_empty() { fail structure_error("playlist title must not be empty") }
+    if request.creating && subject.is_empty() { fail structure_error("playlist title cannot be empty") }
     if !request.creating && request.parent.trim().is_empty() { fail structure_error("Specify the destination with --to <ID|REF|0>") }
     if request.folder && !request.tracks.is_empty() { fail structure_error("invalid_request: folder playlists cannot be created with tracks") }
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
     let parent = if request.parent.trim().is_empty() || (!request.creating && request.parent.trim() == "0") { 0 }
-        else { playlist_selector(db, library, request.parent)? }
+        else if request.creating { named_playlist(db, library, request.parent, "resolving parent playlist ${std.json.encode(request.parent)}: ")? }
+        else { named_playlist(db, library, request.parent, "resolving destination parent ${std.json.encode(request.parent)}: ")? }
     let before_id = if request.before.trim().is_empty() { 0 } else { playlist_selector(db, library, request.before)? }
-    let target = if request.creating { 0 } else { playlist_selector(db, library, subject)? }
+    let target = if request.creating { 0 } else { named_playlist(db, library, subject, "finding playlist ${std.json.encode(subject)}: ")? }
     let has_smartlists = smartlist_schema(db)?
     let last_id = if request.creating { LAST_PLAYLIST } else { "0" }
     let rows = std.json.decode<Vec<StructureRead>>(query_json(db,
@@ -461,6 +465,12 @@ priv fn edit_structure(db: Database, library: str, request: StructureRequest,
     let current = std.json.decode<StructureState>(read.state)?
     let index = node_index(current.playlists)
     let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    if !request.creating && !index.contains(id) { fail structure_error("playlist ${std.json.encode(subject)} not found") }
+    if parent != 0 && !index.contains(parent) {
+        let asked = std.json.encode(request.parent.trim())
+        if request.creating { fail structure_error("playlist_not_found: parent playlist $asked not found") }
+        fail structure_error("destination parent $asked not found")
+    }
     let title = if request.creating { subject.clone() } else { require_node(index, id)?.title }
     let parent_name = if parent == 0 { "Collection" } else { require_node(index, parent)?.title }
     let next = if request.creating {

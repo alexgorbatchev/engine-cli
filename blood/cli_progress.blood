@@ -69,6 +69,12 @@ priv layer CliProgress(format: ProgressFormat, job: str, records: BatchRecords):
         }
         std.sys.Stdio.write_err_bytes_no_sigpipe(line) ?? ()
     }
+    /// A refresh names its safety copy before it starts to scan.
+    fn backup_saved(operation: str, path: str) {
+        if operation != "library.refresh" { return }
+        let label = if format is .Agent { "backup_snapshot: " } else { "Created automated backup snapshot at " }
+        std.sys.Stdio.write_err_bytes_no_sigpipe("$label$path\n") ?? ()
+    }
     fn cancelled() -> bool { false }
     fn watching() -> bool { !(format is .Silent) }
 }

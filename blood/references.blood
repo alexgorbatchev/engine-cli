@@ -106,3 +106,17 @@ priv fn playlist_selector(db: Database, library: str, selector: str) -> i64
     if value.starts_with("eng:") { return reference_id(reference_index(db, library, "playlist")?, value)? }
     id_from(value)?
 }
+
+/// A playlist a command names by number or stable reference. A refusal starts
+/// with `context`, which says what the command was looking for.
+priv fn named_playlist(db: Database, library: str, selector: str, context: str) -> i64
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let value = selector.trim()
+    if !value.starts_with("eng:") {
+        let id = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        if id <= 0 { fail OperationError { message: "${context}playlist identifier must be a positive numeric ID; list playlists to choose an ID" } }
+        return id
+    }
+    playlist_selector(db, library, selector)?
+}

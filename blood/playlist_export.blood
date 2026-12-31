@@ -111,7 +111,7 @@ priv fn read_export_source(db: Database, playlist: i64) -> ExportSource
             WHERE e.listId=p.id ORDER BY e.id,t.id)))) AS data
         FROM Information i CROSS JOIN Playlist p WHERE i.id=1 AND p.id=$playlist;")?
     let .Some(row) = std.json.decode<Vec<ExportRow>>(raw)?.get_cloned(0) else {
-        fail export_error("target", "Choose an existing playlist in a valid Engine library.")
+        fail export_error("target", "choose an existing playlist")
     }
     std.json.decode<ExportSource>(row.data)?
 }
@@ -277,7 +277,7 @@ priv fn review_export(db: Database, library: str, selector: str, request: Export
     needs { Store, std.sys.Fs }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let (options, parent) = normalize_export(request)?
-    let playlist = playlist_selector(db, library, selector)?
+    let playlist = named_playlist(db, library, selector, "")?
     let source = read_export_source(db, playlist)?
     let entries = Vec<ExportEntry>.new()
     let exported = 0i64

@@ -594,7 +594,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
             if !dry_run { prune_tag_playlists(db, library)? }
             move removed
         },
-        ("playlist", "rename") => rename_playlist(db, library, id_from(value(matches, command, "id"))?,
+        ("playlist", "rename") => rename_playlist(db, library, named_playlist(db, library, value(matches, command, "id"), "finding playlist to rename: ")?,
             value(matches, command, "title"), no_backup, json)?,
         ("playlist", "reorder") => reorder_playlist(db, library, playlist_selector(db, library, value(matches, command, "id"))?,
             reorder_intent(matches, command)?, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"),
@@ -622,8 +622,18 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
             if !["add", "rm", "move"].to_vec().contains(membership_action) {
                 fail OperationError { message: "Choose playlist track add, rm, or move" }
             }
-            let source = playlist_selector(db, library, value(matches, leaf, "playlist"))?
-            let destination = if membership_action == "move" { playlist_selector(db, library, value(matches, leaf, "destination"))? } else { source }
+            let asked = value(matches, leaf, "playlist")
+            let source = named_playlist(db, library, asked, "finding playlist ${std.json.encode(asked)}: ")?
+            let target = if membership_action == "move" { value(matches, leaf, "destination") } else { asked.clone() }
+            let destination = named_playlist(db, library, target, "finding playlist ${std.json.encode(target)}: ")?
+            let moving = membership_action == "move"
+            for (id, name, role) in [(source, asked, if moving { "source playlist" } else { "playlist" }), (destination, target, "destination playlist")] {
+                if playlist_title(db, id)?.is_none() { fail OperationError { message: "$role ${std.json.encode(name)} not found" } }
+            }
+            try { require_tracks(db, library, cli.texts(matches, leaf, "tracks"), "")? } catch {
+                OperationError { message } => fail OperationError { message: message.replace(": track ", "track ") },
+                error => fail error,
+            }
             edit_playlist_tracks(db, library, membership_action, source, destination, cli.texts(matches, leaf, "tracks"),
                 no_backup, enabled(matches, leaf, "json"), mode)?
         },

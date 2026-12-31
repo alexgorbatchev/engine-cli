@@ -183,7 +183,8 @@ priv fn plan_removal(db: Database, library: str, subject: str) -> RemovalPlan
     needs { Store, std.sys.Fs }
     fails { engine_library.Error, std.sys.IoError, std.Malformed, std.json.Bad, OperationError } {
     require_repair_clear(library)?
-    let id = playlist_selector(db, library, subject)?
+    let id = named_playlist(db, library, subject, "finding playlist ${std.json.encode(subject)}: ")?
+    if playlist_title(db, id)?.is_none() { fail structure_error("playlist ${std.json.encode(subject)} not found") }
     plan_removals(db, [id].to_vec())?
 }
 
