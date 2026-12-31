@@ -288,6 +288,13 @@ test "adding a track to a missing playlist names the missing playlist" {
         std.sys.write_text(std.path.join(root, "tone.mp3"), "audio")?
         let body = "{\"paths\":[${std.json.encode(std.path.join(root, "tone.mp3"))}],\"to_playlist\":\"99\"}"
         assert test_run(root, "track.add", body)?.0 == "playlist_not_found"
+        let gone = std.path.join(root, "gone.mp3")
+        let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(root, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
+        let ended = provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } {
+            run_operation(root, config, test_bound("track.add", "{\"paths\":[${std.json.encode(gone)}]}")?)
+        }
+        let .Some(missing) = ended.failure else { assert false; return }
+        assert missing.message == "accessing file ${std.json.encode(gone)}: stat $gone: no such file or directory"
     }
 }
 

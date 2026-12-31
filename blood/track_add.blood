@@ -68,7 +68,11 @@ priv fn add_one_track(db: Database, library: str, path: str, target: AddTarget,
     fails { AcquisitionError, OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     if path.is_empty() { fail OperationError { message: "file path cannot be empty" } }
     let playlist = added_playlist(db, library, target.playlist)?
-    let info = discovery_stat(path)?
+    let info = try { discovery_stat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail AcquisitionError {
+            message: "accessing file ${std.json.encode(path)}: stat $path: ${std.text.ascii_lower_str(kind.message())}",
+            code: if kind == .NotFound { "resource_not_found" } else { "operation_failed" } },
+    }
     if info.kind == .Dir { fail OperationError { message: "${std.json.encode(path)} is a directory, expected an audio file" } }
     let source = std.path.normalize(path)
     let filename = discovery_name(source)

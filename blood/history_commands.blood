@@ -63,6 +63,9 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
                 else if write.receipt.is_empty() { output.clone() }
                 else { std.text.replace(output, write.receipt, write.history_id) }
             if names_history_on_stderr(operation) && !write.history_id.is_empty() {
+                // As in the pinned command, the work is over before its history ID prints.
+                let group = operation.split(".")[0].clone()
+                if reports_progress(group) { progress_mark("complete", operation) }
                 std.sys.Stdio.eprintln("operation_id: ${write.history_id}")
                 return "$named${std.text.replace(shown, "\noperation_id: ${write.history_id}", "")}"
             }
