@@ -10,6 +10,24 @@ priv fn queue_rows(root: str) -> Vec<IntakeViewItem>
 @derive(std.Json)
 priv struct QueueView { items: Vec<IntakeViewItem> = Vec<IntakeViewItem>.new() }
 
+test "listing the queue of a library that is not there says why" {
+    provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-intake-missing")?
+        defer std.r#test.TempDir.close(move temp)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        assert intake_view_json(temp.join("gone")?, "", signals)?
+            == "{\"items\":[],\"control\":{\"paused\":false},\"recovery_error_code\":\"resource_not_found\"}"
+        let file = temp.join("file")?
+        std.sys.write_text(file, "x")?
+        let said = try { let _ = intake_view_json(file, "", signals)?; "" } catch {
+            OperationError { message } => message,
+            error => fail error,
+        }
+        assert said == "library path must be a directory"
+    }
+}
+
 test "the queue copies a source once and keeps its own record of it" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-intake")?

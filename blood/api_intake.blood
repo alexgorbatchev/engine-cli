@@ -124,6 +124,13 @@ priv fn enrich_intake_item(library: str, root: Option<str>, collection: Option<C
 priv fn intake_view_json(library: str, worker_error: str, signals: std.sys.SignalWatcher) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    // A library that is not there has no queue to show, and says so.
+    if stat_if_present(library)?.is_none() {
+        return "{\"items\":[],\"control\":{\"paused\":false},\"recovery_error_code\":\"resource_not_found\"}"
+    }
+    // A linked folder is a folder.
+    let found = std.sys.Fs.lstat(std.sys.Fs.resolve(library)?)?
+    if found.kind != .Dir { fail OperationError { message: "library path must be a directory" } }
     let items = Vec<IntakeViewItem>.new()
     let control = IntakeControl { paused: false }
     if intake_enrolled(library)? {
