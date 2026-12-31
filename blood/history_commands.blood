@@ -16,7 +16,7 @@ priv fn selected_operation(matches: cli.Matches) -> (str, cli.CmdId) {
 /// Runs one command. A write that can change the collection runs inside a
 /// history entry, which its output names.
 priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe, std.sys.ProcSys }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let (operation, command) = selected_operation(matches)
     if !records_collection(operation) || enabled(matches, command, "dry-run") { return run(matches, mode)? }

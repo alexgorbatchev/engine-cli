@@ -1,0 +1,38 @@
+namespace engine_cli
+
+test "a reviewed Rekordbox import writes its tracks and lists once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-rekordbox-import")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        let db = created(temp.join("Database2/m.db")?)?
+        let audio = std.path.join(root, "one.wav")
+        let tone = std.sys.command("ffmpeg")
+        tone.args = ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "sine=duration=2:sample_rate=44100", audio.clone()].to_vec()
+        let _ = std.sys.Process.run(tone)?
+        let xml = std.path.join(root, "set.xml")
+        let lines = ["<DJ_PLAYLISTS Version=\"1.0.0\"><COLLECTION Entries=\"1\">",
+            "<TRACK TrackID=\"0\" Name=\"One\" Grouping=\"g\" Location=\"file://localhost$audio\">",
+            "<POSITION_MARK Name=\"in\" Type=\"0\" Start=\"0.5\" Num=\"0\"/></TRACK></COLLECTION>",
+            "<PLAYLISTS><NODE Type=\"0\" Name=\"ROOT\"><NODE Type=\"1\" Name=\"Set\" KeyType=\"0\">",
+            "<TRACK Key=\"0\"/><TRACK Key=\"0\"/></NODE></NODE></PLAYLISTS></DJ_PLAYLISTS>"].to_vec()
+        std.sys.write_text(xml, std.text.join(lines, ""))?
+        let request = "\"path\":${std.json.encode(xml)},\"name\":\"Imported\""
+        // Source-only fields need consent before anything can be applied.
+        let (plan, _) = test_run(root, "migrate.import", "{$request,\"dry_run\":true}")?
+        assert plan.contains("\"can_apply\":false") && plan.contains("\"field\":\"Grouping\"")
+        assert plan.contains("\"field\":\"RepeatedMembership\"")
+        let consent = "$request,\"allow_unsupported\":true"
+        assert test_run(root, "migrate.import", "{$consent}")?.0 == "rekordbox_import_stale"
+        let (reviewed, _) = test_run(root, "migrate.import", "{$consent,\"dry_run\":true}")?
+        let token = json_text(json_member(reviewed, "plan_token")) ?? ""
+        let (result, _) = test_run(root, "migrate.import", "{$consent,\"plan_token\":\"$token\"}")?
+        assert result.contains("\"created_count\":1") && result.contains("\"skipped_count\":0")
+        assert query_json(db, "SELECT count(*) AS n FROM Playlist;")? == "[{\"n\":2}]"
+        assert query_json(db, "SELECT count(*) AS n FROM PlaylistEntity;")? == "[{\"n\":1}]"
+        assert read_imports(root)?.tracks.len() == 1
+        let (again, _) = test_run(root, "migrate.import", "{$consent,\"unique_name\":true,\"dry_run\":true}")?
+        assert again.contains("\"already_imported\":true") && again.contains("\"status\":\"retained\"")
+    }
+}

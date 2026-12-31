@@ -1,0 +1,301 @@
+namespace engine_cli
+
+// Reads a Rekordbox XML document for import. The exact bytes are the reviewed
+// source; anything Engine cannot hold stays there and is named in a warning.
+
+priv const SOURCE_ONLY: str = "import_source_only"
+
+priv struct XmlMark { name: str, kind: i64, number: i64, start: f64, end: f64 }
+
+priv struct XmlTempo { start: f64, bpm: f64, meter: str, beat: i64 }
+
+priv struct XmlTrack {
+    selector: str,
+    /// The local path the location names.
+    path: str,
+    title: str, artist: str, composer: str, album: str, genre: str, comment: str, label: str, remixer: str,
+    bitrate: i64, year: i64, bpm: f64, key: i64, rating: i64,
+    /// Seconds since the epoch, when the source names the day the track was added.
+    added: Option<i64>,
+    tempo: Vec<XmlTempo>,
+    marks: Vec<XmlMark>,
+    /// Fields that stay only in the source document.
+    source_only: Vec<str>,
+}
+
+/// One source playlist or folder, in source order.
+@derive(std.Json)
+priv struct XmlPlaylist {
+    name: str,
+    folder: bool,
+    tracks: Vec<str>,
+    children: Vec<XmlPlaylist>,
+}
+
+@derive(std.Json)
+priv struct ImportWarning { code: str, source_id: str, field: str }
+
+priv struct XmlSource {
+    id: str,
+    hex: str,
+    size: u64,
+    tracks: Vec<XmlTrack>,
+    playlists: Vec<XmlPlaylist>,
+    warnings: Vec<ImportWarning>,
+}
+
+priv fn source_refused(message: str) -> OperationError { OperationError { message: message.clone() } }
+
+priv fn rk_text(node: djtools.RekordboxNode, name: str) -> str {
+    for field in node.attributes { if field.name == name { return field.value.clone() } }
+    ""
+}
+
+priv fn rk_int(node: djtools.RekordboxNode, name: str) -> i64 fails { OperationError } {
+    let text = rk_text(node, name).trim().clone()
+    if text.is_empty() { return 0 }
+    try { std.text.parse_i64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail source_refused("reading Rekordbox source: $name is not a whole number"),
+    }
+}
+
+priv fn rk_number(node: djtools.RekordboxNode, name: str) -> f64 fails { OperationError } {
+    let text = rk_text(node, name).trim().clone()
+    if text.is_empty() { return 0.0 }
+    try { std.num.parse_f64(text)? } catch {
+        std.Malformed {} => fail source_refused("reading Rekordbox source: $name is not a number"),
+    }
+}
+
+/// The day a date names, as seconds since the epoch.
+priv fn rk_day(node: djtools.RekordboxNode, name: str) -> Option<i64> fails { OperationError } {
+    let text = rk_text(node, name)
+    if text.is_empty() { return .None }
+    let parsed = try { std.time.parse_rfc3339("${text}T00:00:00Z")? } catch {
+        _ => fail source_refused("error converting date to Unix timestamp: ${std.json.encode(text)}"),
+    }
+    .Some(parsed.ns / 1_000_000_000)
+}
+
+priv fn rk_rating(value: i64) -> i64 fails { OperationError } {
+    match value {
+        0 => 0, 51 => 20, 102 => 40, 153 => 60, 204 => 80, 255 => 100,
+        other => {
+            if other >= 1 && other <= 5 { return other * 20 }
+            if other > 0 && other <= 100 { return other }
+            fail source_refused("error converting song: unsupported rating $other")
+        },
+    }
+}
+
+/// The absolute local path of a file URI.
+priv fn rk_location(uri: str) -> str fails { OperationError } {
+    let refused = source_refused("error converting song: location must be a local file URI")
+    if uri.len() < 5 || std.text.ascii_lower_str(uri[0..5].clone()) != "file:" || uri.contains("?") || uri.contains("#") {
+        fail refused.clone()
+    }
+    let tail = uri[5..].clone()
+    if tail.starts_with("//") {
+        let rest = tail[2..].clone()
+        let slash = rest.find("/") ?? fail refused.clone()
+        let host = std.text.ascii_lower_str(rest[0..slash].clone())
+        if !host.is_empty() && host != "localhost" { fail source_refused("error converting song: remote file URI authorities are unsupported") }
+        tail = rest[slash..].clone()
+    }
+    let decoded = try {
+        let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(tail)[..])?
+        std.text.from_utf8_slice(bytes[..])?
+    } catch { _ => fail source_refused("error converting URI to filepath: invalid URL escape") }
+    if decoded.contains("\0") || !decoded.starts_with("/") { fail refused.clone() }
+    move decoded
+}
+
+priv fn rk_child(node: djtools.RekordboxNode, name: str) -> Option<djtools.RekordboxNode> {
+    for item in node.children { if item.name == name { return .Some(item.clone()) } }
+    .None
+}
+
+/// Whether the document holds an element or attribute that the import does not know.
+priv fn rk_unmapped(node: djtools.RekordboxNode, depth: u64) -> bool {
+    let attributes: str = match node.name {
+        "DJ_PLAYLISTS" => " Version ",
+        "PRODUCT" => " Name Version Company ",
+        "COLLECTION" => " Entries ",
+        "PLAYLISTS" => " ",
+        "TRACK" => if depth == 2 {
+            " TrackID Name Artist Composer Album Grouping Genre Kind Size TotalTime DiscNumber TrackNumber Year AverageBpm DateModified DateAdded BitRate SampleRate Comments PlayCount LastPlayed Rating Location Remixer Tonality Label Mix Colour "
+        } else { " Key " },
+        "TEMPO" => " Inizio Bpm Metro Battito ",
+        "POSITION_MARK" => " Name Type Start End Num ",
+        "NODE" => " Type Name Count Entries KeyType ",
+        _ => return true,
+    }
+    for field in node.attributes { if !attributes.contains(" ${field.name} ") { return true } }
+    for child in node.children {
+        let known = match node.name {
+            "DJ_PLAYLISTS" => child.name is "PRODUCT" | "COLLECTION" | "PLAYLISTS",
+            "COLLECTION" => child.name == "TRACK",
+            "PLAYLISTS" => child.name == "NODE",
+            "TRACK" => depth == 2 && (child.name is "TEMPO" | "POSITION_MARK"),
+            "NODE" => child.name is "TRACK" | "NODE",
+            _ => false,
+        }
+        if !known || rk_unmapped(child, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn rk_track(node: djtools.RekordboxNode) -> XmlTrack fails { OperationError } {
+    let tonality = rk_text(node, "Tonality")
+    let key: i64 = -1
+    if !tonality.trim().is_empty() {
+        let .Some(parsed) = djtools.parse_key(tonality) else {
+            fail source_refused("converting tonality: unrecognized musical key ${std.json.encode(tonality)}")
+        }
+        key = parsed
+    }
+    let _ = rk_day(node, "DateModified")?
+    let _ = rk_day(node, "LastPlayed")?
+    let _ = rk_number(node, "TotalTime")?
+    let _ = rk_number(node, "SampleRate")?
+    let _ = rk_int(node, "Size")?
+    let tempo = Vec<XmlTempo>.new()
+    let marks = Vec<XmlMark>.new()
+    for child in node.children {
+        if child.name == "TEMPO" {
+            tempo.push(XmlTempo { start: rk_number(child, "Inizio")?, bpm: rk_number(child, "Bpm")?,
+                meter: rk_text(child, "Metro"), beat: rk_int(child, "Battito")? - 1 })
+        } else if child.name == "POSITION_MARK" {
+            marks.push(XmlMark { name: rk_text(child, "Name"), kind: rk_int(child, "Type")?,
+                number: rk_int(child, "Num")?, start: rk_number(child, "Start")?, end: rk_number(child, "End")? })
+        }
+    }
+    let disc = rk_int(node, "DiscNumber")?
+    let number = rk_int(node, "TrackNumber")?
+    let plays = rk_int(node, "PlayCount")?
+    let source_only = Vec<str>.new()
+    let unsupported_meter = tempo.any { item => item.meter != "4/4" }
+    let unsupported_marks = marks.any { mark => (mark.kind != 0 && mark.kind != 4) || mark.number < 0 || mark.number >= 8 }
+    for (name, present) in [("Grouping", !rk_text(node, "Grouping").is_empty()), ("Mix", !rk_text(node, "Mix").is_empty()),
+        ("DiscNumber", disc != 0), ("TrackNumber", number != 0), ("Colour", !rk_text(node, "Colour").is_empty()),
+        ("PlayCount", plays != 0), ("DateModified", !rk_text(node, "DateModified").is_empty()),
+        ("LastPlayed", !rk_text(node, "LastPlayed").is_empty()), ("TempoMeter", unsupported_meter),
+        ("PositionMarks", unsupported_marks)] {
+        if present { source_only.push(name.clone()) }
+    }
+    XmlTrack { selector: "", path: rk_location(rk_text(node, "Location"))?, title: rk_text(node, "Name"),
+        artist: rk_text(node, "Artist"), composer: rk_text(node, "Composer"), album: rk_text(node, "Album"),
+        genre: rk_text(node, "Genre"), comment: rk_text(node, "Comments"), label: rk_text(node, "Label"),
+        remixer: rk_text(node, "Remixer"), bitrate: rk_int(node, "BitRate")?, year: rk_int(node, "Year")?,
+        bpm: rk_number(node, "AverageBpm")?, key, rating: rk_rating(rk_int(node, "Rating")?)?,
+        added: rk_day(node, "DateAdded")?, tempo: move tempo, marks: move marks, source_only: move source_only }
+}
+
+/// How playlist entries name collection records.
+priv struct XmlReferences {
+    by_id: Map<i64, str>,
+    /// Location to the selectors of the records that have it.
+    by_location: Map<str, Vec<str>>,
+}
+
+priv fn rk_playlists(node: djtools.RekordboxNode, references: XmlReferences, depth: u64) -> Vec<XmlPlaylist>
+    fails { OperationError } {
+    let found = Vec<XmlPlaylist>.new()
+    for child in node.children {
+        if child.name != "NODE" { continue }
+        let kind = rk_int(child, "Type")?
+        let key_type = rk_int(child, "KeyType")?
+        let title = rk_text(child, "Name")
+        if kind != 0 && kind != 1 { fail source_refused("resolving Rekordbox source: playlist ${std.json.encode(title)} has unsupported node type $kind") }
+        if kind == 1 && key_type != 0 && key_type != 1 {
+            fail source_refused("resolving Rekordbox source: playlist ${std.json.encode(title)} has unsupported key type $key_type")
+        }
+        let tracks = Vec<str>.new()
+        for entry in child.children {
+            if entry.name != "TRACK" { continue }
+            let key = rk_text(entry, "Key")
+            let selector = if key_type == 1 {
+                let held = references.by_location.get_cloned(key) ?? Vec<str>.new()
+                if held.len() != 1 {
+                    fail source_refused("resolving Rekordbox source: playlist ${std.json.encode(title)}: location reference ${std.json.encode(key)} matches ${held.len()} collection tracks")
+                }
+                held[0].clone()
+            } else {
+                let id = try { std.text.parse_i64(key)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail source_refused("resolving Rekordbox source: playlist ${std.json.encode(title)}: reading track ID reference ${std.json.encode(key)}"),
+                }
+                let .Some(found) = references.by_id.get_cloned(id) else {
+                    fail source_refused("resolving Rekordbox source: playlist ${std.json.encode(title)}: track ID reference $id is absent from the collection")
+                }
+                move found
+            }
+            tracks.push(move selector)
+        }
+        let name = title.trim().clone()
+        if name.is_empty() { fail source_refused("source playlist has no usable name") }
+        found.push(XmlPlaylist { name: move name, folder: kind == 0, tracks: move tracks,
+            children: rk_playlists(child, references, depth + 1)? })
+    }
+    move found
+}
+
+priv fn hierarchy_warnings(nodes: Vec<XmlPlaylist>, mut warnings: Vec<ImportWarning>) {
+    for node in nodes {
+        if node.folder && node.children.is_empty() {
+            warnings.push(ImportWarning { code: SOURCE_ONLY.clone(), source_id: "", field: "EmptyFolder" })
+        }
+        let seen = Set<str>.new()
+        for selector in node.tracks {
+            if !seen.insert(selector.clone()) {
+                warnings.push(ImportWarning { code: SOURCE_ONLY.clone(), source_id: selector.clone(), field: "RepeatedMembership" })
+            }
+        }
+        hierarchy_warnings(node.children, mut warnings)
+    }
+}
+
+priv fn parse_source(data: [u8]) -> XmlSource fails { OperationError } {
+    let tree = try { djtools.parse_rekordbox(data)? } catch {
+        djtools.Error.Invalid { message } => fail source_refused(if message == "expected DJ_PLAYLISTS root" {
+            "import_store_unavailable: source document is not a Rekordbox library"
+        } else { "import_store_unavailable: source document is malformed" }),
+        _ => fail source_refused("import_store_unavailable: source document is malformed"),
+    }
+    let collection = rk_child(tree.root, "COLLECTION")
+    let references = XmlReferences { by_id: Map<i64, str>.new(), by_location: Map<str, Vec<str>>.new() }
+    let tracks = Vec<XmlTrack>.new()
+    if collection is .Some(found) {
+        for node in found.children {
+            if node.name != "TRACK" { continue }
+            let track = rk_track(node)?
+            let selector = "ordinal:${tracks.len() + 1}"
+            if !rk_text(node, "TrackID").trim().is_empty() {
+                let id = rk_int(node, "TrackID")?
+                if references.by_id.contains(id) { fail source_refused("resolving Rekordbox source: duplicate collection track ID $id") }
+                selector = "id:$id"
+                references.by_id.insert(id, selector.clone())
+            }
+            let location = rk_text(node, "Location")
+            let held = references.by_location.get_cloned(location) ?? Vec<str>.new()
+            held.push(selector.clone())
+            references.by_location.insert(move location, move held)
+            track.selector = move selector
+            tracks.push(move track)
+        }
+    }
+    let playlists = Vec<XmlPlaylist>.new()
+    if rk_child(tree.root, "PLAYLISTS") is .Some(holder) {
+        if rk_child(holder, "NODE") is .Some(root) { playlists = rk_playlists(root, references, 0)? }
+    }
+    let warnings = Vec<ImportWarning>.new()
+    if rk_unmapped(tree.root, 0) { warnings.push(ImportWarning { code: SOURCE_ONLY.clone(), source_id: "", field: "XML" }) }
+    for track in tracks {
+        for field in track.source_only {
+            warnings.push(ImportWarning { code: SOURCE_ONLY.clone(), source_id: track.selector.clone(), field: field.clone() })
+        }
+    }
+    hierarchy_warnings(playlists, mut warnings)
+    let hex = std.text.upper(std.enc.hex_str(data))
+    XmlSource { id: std.enc.hex_32(std.crypto.sha256(data)), hex: move hex, size: data.len(), tracks: move tracks,
+        playlists: move playlists, warnings: move warnings }
+}

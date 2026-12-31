@@ -96,7 +96,7 @@ pub layer DesktopProbe.Live: DesktopProbe needs { NativeProcesses } {
 }
 
 priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { std.os.Libc, NativeProcesses, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, NativeDiscovery }
+    needs { std.os.Libc, NativeProcesses, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, NativeDiscovery, std.sys.ProcSys }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)

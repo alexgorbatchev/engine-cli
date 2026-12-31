@@ -1,0 +1,173 @@
+namespace engine_cli
+
+/// The statements that create one source folder or playlist and everything in
+/// it, in source order. `next` numbers the lists so their members can name them.
+priv fn import_list_sql(mut statements: Vec<str>, title: str, parent: str, created_at: str, mut next: i64) -> str {
+    let key = next
+    next += 1
+    statements.push("INSERT INTO Playlist(title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+        VALUES(${engine_library.sql_text(title)},$parent,1,0,'$created_at',1);
+        INSERT INTO blood_import_list VALUES($key,last_insert_rowid());")
+    "(SELECT id FROM blood_import_list WHERE key=$key)"
+}
+
+priv fn import_members_sql(mut statements: Vec<str>, list: str, selectors: Vec<str>, omitted: Set<str>) {
+    let added = Set<str>.new()
+    for selector in selectors {
+        // A repeated member and an omitted record are both disclosed by the review.
+        if omitted.contains(selector) || !added.insert(selector.clone()) { continue }
+        let track = "(SELECT id FROM blood_import_track WHERE selector=${engine_library.sql_text(selector)})"
+        let tail = "SELECT id FROM PlaylistEntity WHERE listId=$list AND (nextEntityId=0 OR nextEntityId IS NULL) ORDER BY id DESC LIMIT 1"
+        statements.push("DELETE FROM blood_import_tail; INSERT INTO blood_import_tail $tail;
+            INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference)
+            SELECT $list,originTrackId,originDatabaseUuid,0,0 FROM Track WHERE id=$track
+                AND NOT EXISTS(SELECT 1 FROM PlaylistEntity e WHERE e.listId=$list
+                    AND e.trackId=Track.originTrackId AND e.databaseUuid=Track.originDatabaseUuid);
+            UPDATE PlaylistEntity SET nextEntityId=last_insert_rowid()
+                WHERE id IN (SELECT id FROM blood_import_tail) AND id<>last_insert_rowid() AND changes()=1;")
+    }
+}
+
+priv fn import_hierarchy_sql(mut statements: Vec<str>, nodes: Vec<XmlPlaylist>, parent: str, created_at: str,
+        omitted: Set<str>, mut next: i64) {
+    for node in nodes {
+        let list = import_list_sql(mut statements, node.name, parent, created_at, mut next)
+        import_members_sql(mut statements, list, node.tracks, omitted)
+        import_hierarchy_sql(mut statements, node.children, list, created_at, omitted, mut next)
+    }
+}
+
+priv fn import_track_sql(mut statements: Vec<str>, track: XmlTrack, path: str, prepared: PreparedImport,
+        edited_at: str) {
+    let filename = discovery_name(track.path)
+    let extension = std.text.ascii_lower_str(std.path.extension(filename) ?? "")
+    let values = [engine_library.sql_text(track.title), engine_library.sql_text(track.artist),
+        engine_library.sql_text(track.album), engine_library.sql_text(track.genre), engine_library.sql_text(track.comment),
+        engine_library.sql_text(track.label), engine_library.sql_text(track.composer), engine_library.sql_text(track.remixer),
+        engine_library.sql_text(path), engine_library.sql_text(filename), engine_library.sql_text(extension)].to_vec()
+    statements.push("INSERT INTO Track(title,artist,album,genre,comment,label,composer,remixer,path,filename,fileType,
+        length,fileBytes,bitrate,bpm,bpmAnalyzed,year,key,rating,isAvailable,isAnalyzed,lastEditTime)
+        VALUES(${std.text.join(values, ",")},${prepared.length},${prepared.bytes},${track.bitrate},${track.bpm.to_i64()},${track.bpm},
+            ${track.year},${track.key},${track.rating},1,0,'$edited_at');
+        INSERT INTO blood_import_track VALUES(${engine_library.sql_text(track.selector)},last_insert_rowid());")
+    let row = "(SELECT id FROM blood_import_track WHERE selector=${engine_library.sql_text(track.selector)})"
+    if track.added is .Some(seconds) {
+        let day = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+        statements.push("UPDATE Track SET dateAdded='${day[0..10]} 00:00:00 +0000 UTC' WHERE id=$row;")
+    }
+    statements.push("UPDATE PerformanceData SET beatData=X'${std.enc.hex_str(prepared.beat[..])}',
+        quickCues=X'${std.enc.hex_str(prepared.cues[..])}',loops=X'${std.enc.hex_str(prepared.loops[..])}' WHERE trackId=$row;
+        INSERT INTO blood_import_check SELECT changes()=1;")
+}
+
+@derive(Copy, std.Json)
+priv struct ImportedRoot { id: i64 }
+
+/// Writes a reviewed import in one transaction, then publishes the source
+/// document and which track each of its records became.
+priv fn apply_rekordbox_import(library: str, review: RekordboxReview) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    require_desktop_closed(DesktopProbe.status())?
+    let writer = open_collection(library, true)?
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let edited_at = "${now[0..19]}.000Z"
+    let omitted = Set<str>.new()
+    let retained = Vec<NativeRow>.new()
+    let statements = ["CREATE TEMP TABLE blood_import_check(ok INT NOT NULL CHECK(ok=1));",
+        "CREATE TEMP TABLE blood_import_track(selector TEXT PRIMARY KEY,id INTEGER NOT NULL);",
+        "CREATE TEMP TABLE blood_import_list(key INTEGER PRIMARY KEY,id INTEGER NOT NULL);",
+        "CREATE TEMP TABLE blood_import_tail(id INTEGER);"].to_vec()
+    let natives = engine_library.sql_text(std.json.encode(review.natives))
+    statements.push("INSERT INTO blood_import_check SELECT EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=${engine_library.sql_text(review.uuid)});")
+    if review.parent != 0 {
+        statements.push("INSERT INTO blood_import_check SELECT EXISTS(SELECT 1 FROM Playlist WHERE id=${review.parent});")
+    }
+    statements.push("INSERT INTO blood_import_check SELECT NOT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=${review.parent} AND title=${engine_library.sql_text(review.name)});")
+    statements.push("INSERT INTO blood_import_check SELECT (SELECT count(*) FROM Track)=json_array_length($natives)
+        AND NOT EXISTS(SELECT 1 FROM json_each($natives) n WHERE NOT EXISTS(SELECT 1 FROM Track t
+            WHERE t.id=json_extract(n.value,'$$.id') AND COALESCE(t.path,'')=json_extract(n.value,'$$.path')
+            AND COALESCE(t.originDatabaseUuid,'')=json_extract(n.value,'$$.uuid')
+            AND COALESCE(t.originTrackId,0)=json_extract(n.value,'$$.origin_id')));")
+    let flavor = std.path.host_flavor()
+    let created = 0u64
+    let reused = 0u64
+    let skipped = 0u64
+    let prepared = 0u64
+    for i in 0..review.source.tracks.len() {
+        let track = review.source.tracks.get_view(i) ?? continue
+        let entry = review.entries.get_view(i) ?? continue
+        match entry.status {
+            "new" => {
+                let item = review.prepared.get_view(prepared) ?? continue
+                prepared += 1
+                created += 1
+                let stored = stored_name(library, std.path.normalize_in(flavor, track.path))
+                import_track_sql(mut statements, track, stored, item, edited_at)
+            },
+            "existing" | "retained" => {
+                reused += 1
+                let id = entry.track_id ?? 0
+                for row in review.natives {
+                    if row.id != id { continue }
+                    if row.uuid.is_empty() || row.origin_id <= 0 {
+                        fail rekordbox_refused("stale", "reviewed native target has no current origin")
+                    }
+                    retained.push(row.clone())
+                }
+                statements.push("INSERT INTO blood_import_track VALUES(${engine_library.sql_text(track.selector)},$id);")
+            },
+            _ => {
+                skipped += 1
+                omitted.insert(track.selector.clone())
+            },
+        }
+    }
+    let next: i64 = 0
+    let root = import_list_sql(mut statements, review.name, "${review.parent}", now, mut next)
+    import_hierarchy_sql(mut statements, review.source.playlists, root, now, omitted, mut next)
+    transaction(writer, std.text.join(statements, "\n"))?
+    let found = std.json.decode<Vec<ImportedRoot>>(query_json(writer,
+        "SELECT id FROM Playlist WHERE parentListId=${review.parent} AND title=${engine_library.sql_text(review.name)};")?)?
+    let .Some(imported) = found.get_cloned(0) else { fail rekordbox_refused("stale", "the imported playlist could not be read back") }
+    publish_import_archive(library, writer, review)?
+    escape_go_json("{\"root_id\":${imported.id},\"name\":${std.json.encode(review.name)},\"document_id\":\"${review.source.id}\",\"created_count\":$created,\"reused_count\":$reused,\"skipped_count\":$skipped}")
+}
+
+/// Keeps the exact source and maps each record that now has a native track.
+/// Records left out stay unmapped, so a partial import is never taken as whole.
+priv fn publish_import_archive(library: str, writer: Database, review: RekordboxReview)
+    needs { Store, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let rows = native_rows(writer)?
+    let by_path = Map<str, NativeRow>.new()
+    let by_id = Map<i64, NativeRow>.new()
+    for row in rows {
+        by_path.insert(row.path.clone(), row.clone())
+        by_id.insert(row.id, row.clone())
+    }
+    let flavor = std.path.host_flavor()
+    let next = ImportState { present: review.archive.present, documents: review.archive.documents.clone(),
+        tracks: review.archive.tracks.clone() }
+    let known = Set<str>.new()
+    for mapping in review.archive.tracks {
+        if mapping.document_id == review.source.id { known.insert(mapping.source_id.clone()) }
+    }
+    for i in 0..review.source.tracks.len() {
+        let track = review.source.tracks.get_view(i) ?? continue
+        let entry = review.entries.get_view(i) ?? continue
+        let row: Option<NativeRow> = if entry.status == "new" {
+            by_path.get_cloned(stored_name(library, std.path.normalize_in(flavor, track.path)))
+        } else if entry.status is "existing" | "retained" {
+            by_id.get_cloned(entry.track_id ?? 0)
+        } else { .None }
+        let .Some(found) = row else { continue }
+        if known.contains(track.selector) { continue }
+        next.tracks.push(ImportTrack { document_id: review.source.id.clone(), source_id: track.selector.clone(),
+            origin_uuid: found.uuid.clone(), origin_track_id: found.origin_id })
+    }
+    if !(next.documents.any { document => document.id == review.source.id }) {
+        next.documents.push(ImportDocument { id: review.source.id.clone(), xml: review.source.hex.clone() })
+    }
+    replace_imports(library, import_revision(review.archive), next)?
+}

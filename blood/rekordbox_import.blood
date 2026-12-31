@@ -1,0 +1,353 @@
+namespace engine_cli
+
+// Imports a reviewed Rekordbox XML document under a new playlist folder.
+
+priv const IMPORTED_MARKER_COLOR: str = "#FFFFFF"
+
+priv struct RekordboxOptions {
+    path: str, name: str, missing_media: str, conflicts: str, ambiguous: str, allow_unsupported: bool,
+    parent: str, unique_name: bool, plan_token: str,
+}
+
+/// A file as it was seen. A missing one has no identity.
+@derive(std.Json)
+priv struct SeenMedia { path: str, key: str, missing: bool, size: u64, modified: i64 }
+
+@derive(std.Json)
+priv struct NativeRow { id: i64, path: str, uuid: str, origin_id: i64 }
+
+@derive(std.Json)
+priv struct XmlEntry {
+    source_id: str,
+    path: str,
+    @std.Json(omit_empty)
+    title: str = "",
+    @std.Json(omit_empty)
+    artist: str = "",
+    status: str,
+    @std.Json(omit_empty)
+    track_id: Option<i64> = .None,
+}
+
+/// What a new track takes from its decoded audio.
+priv struct PreparedImport { selector: str, length: i64, bytes: u64, beat: Vec<u8>, cues: Vec<u8>, loops: Vec<u8> }
+
+priv struct RekordboxReview {
+    options: RekordboxOptions,
+    library: str,
+    source: XmlSource,
+    uuid: str,
+    name: str,
+    parent: i64,
+    archive: ImportState,
+    natives: Vec<NativeRow>,
+    entries: Vec<XmlEntry>,
+    prepared: Vec<PreparedImport>,
+    already_imported: bool,
+    can_apply: bool,
+    token: str,
+    json: str,
+}
+
+priv fn rekordbox_refused(code: str, message: str) -> OperationError {
+    OperationError { message: "rekordbox_import_$code: $message" }
+}
+
+priv fn rekordbox_options(bound: BoundOperation) -> RekordboxOptions
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let options = RekordboxOptions { path: text_parameter(bound, "path"), name: text_parameter(bound, "name").trim().clone(),
+        missing_media: text_parameter(bound, "missing_media"), conflicts: text_parameter(bound, "conflicts"),
+        ambiguous: text_parameter(bound, "ambiguous"), allow_unsupported: flag_parameter(bound, "allow_unsupported"),
+        parent: text_parameter(bound, "parent"), unique_name: flag_parameter(bound, "unique_name"),
+        plan_token: text_parameter(bound, "plan_token") }
+    let controlled = false
+    for c in std.text.chars(options.name) { if export_control(c) { controlled = true } }
+    if options.path.is_empty() || options.path.contains("\0") || options.name.is_empty() || controlled {
+        fail rekordbox_refused("invalid", "choose a source XML path and a usable new root name")
+    }
+    if options.missing_media.is_empty() { options.missing_media = "reject" }
+    if options.conflicts.is_empty() { options.conflicts = "reject" }
+    if options.ambiguous.is_empty() { options.ambiguous = "reject" }
+    if options.ambiguous != "reject" && options.ambiguous != "skip" {
+        fail rekordbox_refused("invalid", "ambiguous-match policy must be reject or skip")
+    }
+    if options.missing_media != "reject" && options.missing_media != "skip" {
+        fail rekordbox_refused("invalid", "missing-media policy must be reject or skip")
+    }
+    if options.conflicts != "reject" && options.conflicts != "reuse" {
+        fail rekordbox_refused("invalid", "conflict policy must be reject or reuse")
+    }
+    let flavor = std.path.host_flavor()
+    options.path = std.path.normalize_in(flavor, std.path.join_in(flavor, std.sys.Fs.resolve(".")?, options.path))
+    move options
+}
+
+priv fn observe_import_media(path: str) -> SeenMedia needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let info = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return SeenMedia { path: path.clone(), key: "", missing: true, size: 0, modified: 0 },
+        error => fail error,
+    }
+    if info.kind != .File { fail rekordbox_refused("media", "import media is not a regular file") }
+    SeenMedia { path: path.clone(), key: "${info.dev}:${info.inode_hi}:${info.inode}", missing: false, size: info.len,
+        modified: info.modified.ns }
+}
+
+priv fn require_unchanged_media(seen: SeenMedia) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let now = observe_import_media(seen.path)?
+    if now.key != seen.key || now.missing != seen.missing || now.size != seen.size || now.modified != seen.modified {
+        fail rekordbox_refused("stale", "reviewed import media changed; review again")
+    }
+}
+
+priv fn rekordbox_parent(db: Database, library: str, parent: str) -> i64
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if parent.is_empty() || parent == "0" { return 0 }
+    if !parent.starts_with("eng:") {
+        let id = decimal_id(parent) ?? 0
+        if id <= 0 { fail rekordbox_refused("target", "invalid parent playlist") }
+        return id
+    }
+    try { playlist_selector(db, library, parent)? } catch {
+        OperationError { .. } => fail rekordbox_refused("target", "the parent playlist no longer exists"),
+        error => fail error,
+    }
+}
+
+@derive(std.Json)
+priv struct LibraryUuid { uuid: Option<str> }
+
+/// The library's identity and the name the new root takes.
+priv fn rekordbox_destination(db: Database, parent: i64, options: RekordboxOptions) -> (str, str)
+    needs { Store } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let rows = std.json.decode<Vec<LibraryUuid>>(query_json(db, "SELECT uuid FROM Information WHERE id=1;")?)?
+    let uuid = if rows.get_cloned(0) is .Some(row) { row.uuid ?? "" } else { "" }
+    if uuid.is_empty() { fail rekordbox_refused("target", "destination library has no native identity") }
+    if parent != 0 && query_json(db, "SELECT 1 AS present FROM Playlist WHERE id=$parent;")? == "[]" {
+        fail rekordbox_refused("target", "the parent playlist no longer exists")
+    }
+    let name = free_playlist_name(db, parent, options.name)?
+    if name != options.name && !options.unique_name {
+        fail rekordbox_refused("target", "choose an unused name for the new import root")
+    }
+    (move uuid, move name)
+}
+
+priv const NATIVE_ROWS_SQL: str = "SELECT id,COALESCE(path,'') AS path,COALESCE(originDatabaseUuid,'') AS uuid,
+    COALESCE(originTrackId,0) AS origin_id FROM Track ORDER BY id;"
+
+priv fn native_rows(db: Database) -> Vec<NativeRow>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.json.decode<Vec<NativeRow>>(query_json(db, NATIVE_ROWS_SQL)?)?
+}
+
+/// The tracks an earlier import of this document mapped, the selectors whose
+/// mapping no longer resolves, and whether every record is already mapped.
+priv fn archived_tracks(source: XmlSource, archive: ImportState, natives: Vec<NativeRow>)
+    -> (Map<str, NativeRow>, Set<str>, bool) {
+    let by_origin = Map<(str, i64), NativeRow>.new()
+    for row in natives { by_origin.insert((row.uuid.clone(), row.origin_id), row.clone()) }
+    let selectors = Set<str>.new()
+    for track in source.tracks { selectors.insert(track.selector.clone()) }
+    let held = Map<str, NativeRow>.new()
+    let stale = Set<str>.new()
+    for mapping in archive.tracks {
+        if mapping.document_id != source.id { continue }
+        let found = by_origin.get_cloned((mapping.origin_uuid.clone(), mapping.origin_track_id))
+        if found is .Some(row) && selectors.contains(mapping.source_id) {
+            held.insert(mapping.source_id.clone(), row.clone())
+        } else {
+            stale.insert(mapping.source_id.clone())
+        }
+    }
+    let complete = stale.len() == 0 && archive.documents.any { document => document.id == source.id }
+        && source.tracks.all { track => held.contains(track.selector) }
+    (move held, move stale, complete)
+}
+
+/// Counts the decoded sample frames of a file at its own rate.
+priv fn native_extent(path: str) -> (f64, i64)
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { OperationError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    try {
+        let rate = analysis_native_rate(path, cancel)?
+        if std.f64.trunc(rate) != rate { fail source_refused("the audio stream has no usable native sample rate") }
+        let command = std.sys.command("ffmpeg")
+        command.args = ["-v", "error", "-nostdin", "-i", "file:$path", "-map", "0:a:0", "-ac", "1",
+            "-ar", "${rate.to_i64()}", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"]
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = .Null
+        options.stderr = .Null
+        options.own_group = true
+        let child = std.sys.spawn_io(command, options)?
+        defer std.sys.IoChild.abort(move child)
+        let chunk = std.bytes.Bytes.new()
+        let bytes = 0u64
+        loop {
+            chunk.clear()
+            if child.read_stdout_within(mut chunk, 60_000_000_000)? == 0 { break }
+            bytes += chunk.len()
+        }
+        let status = child.wait_within(60_000_000_000)?
+        if !(status is .Some(.Code { code: 0 })) { fail source_refused("decoding import media extent: decoding audio failed") }
+        if bytes < 4 { fail source_refused("decoding import media extent: the audio stream has no decoded samples") }
+        (rate, (bytes / 4).to_i64())
+    } catch {
+        AnalysisAudioError { message } => fail source_refused("decoding import media extent: $message"),
+        MediaCancelled {} => fail source_refused("decoding import media extent: cancelled"),
+        std.sys.IoError { kind, .. } => fail source_refused("decoding import media extent: ${kind.message()}"),
+        OperationError { message } => fail OperationError { message },
+    }
+}
+
+priv fn prepare_import_track(track: XmlTrack, seen: SeenMedia) -> PreparedImport
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { OperationError, std.sys.IoError } {
+    require_unchanged_media(seen)?
+    let (rate, frames) = native_extent(seen.path)?
+    require_unchanged_media(seen)?
+    let seconds = frames.to_f64() / rate
+    if !track.bpm.is_finite() || track.bpm < 0.0 || track.year < 0 || track.bitrate < 0 {
+        fail source_refused("source metadata has invalid numeric values")
+    }
+    let limit = frames.to_f64()
+    let grid = Vec<djtools.TempoMarker>.new()
+    // An unsupported meter stays in the source; a 4/4 grid is never invented.
+    if (track.tempo.all { item => item.meter == "4/4" }) {
+        for item in track.tempo { grid.push(djtools.TempoMarker { start: item.start, bpm: item.bpm, beat: item.beat }) }
+    }
+    let cues = Vec<djtools.HotCue>.new()
+    let loops = Vec<djtools.Loop>.new()
+    for mark in track.marks {
+        let position = mark.number + 1
+        if position < 1 || position > 8 { continue }
+        if mark.kind == 0 {
+            cues.push(djtools.HotCue { position, offset: mark.start, name: mark.name.clone(), color: IMPORTED_MARKER_COLOR.clone() })
+        } else if mark.kind == 4 {
+            loops.push(djtools.Loop { position, start: mark.start, end: mark.end, name: mark.name.clone(),
+                color: IMPORTED_MARKER_COLOR.clone(), locked: false })
+        }
+    }
+    try {
+        let beat = djtools.encode_tempo_grid(rate, limit, grid[..])?
+        let saved = djtools.encode_saved_markers(djtools.SavedMarkers { sample_rate: rate, sample_limit: limit,
+            main_cue: .None, hot_cues: move cues, loops: move loops })?
+        PreparedImport { selector: track.selector.clone(), length: seconds.to_i64(), bytes: seen.size,
+            beat: move beat, cues: saved.quick_cues.clone(), loops: saved.loops.clone() }
+    } catch {
+        djtools.Error.Invalid { message } => fail source_refused("preparing imported performance: $message"),
+    }
+}
+
+/// The entries of the review, one per source record in source order.
+priv fn classify_entries(source: XmlSource, natives: Vec<NativeRow>, files: Vec<SeenMedia>,
+        native_files: Vec<SeenMedia>, held: Map<str, NativeRow>, stale: Set<str>) -> Vec<XmlEntry> {
+    let by_file = Map<str, Vec<i64>>.new()
+    for i in 0..natives.len() {
+        if native_files[i].missing { continue }
+        let ids = by_file.get_cloned(native_files[i].key) ?? Vec<i64>.new()
+        ids.push(natives[i].id)
+        by_file.insert(native_files[i].key.clone(), move ids)
+    }
+    let counts = Map<str, u64>.new()
+    for file in files {
+        if !file.missing { counts.insert(file.key.clone(), (counts.get_cloned(file.key) ?? 0) + 1) }
+    }
+    let entries = Vec<XmlEntry>.new()
+    for i in 0..source.tracks.len() {
+        let track = source.tracks.get_view(i) ?? continue
+        let file = files[i]
+        let entry = XmlEntry { source_id: track.selector.clone(), path: file.path.clone(), title: track.title.clone(),
+            artist: track.artist.clone(), status: "new" }
+        let matches = if file.missing { Vec<i64>.new() } else { by_file.get_cloned(file.key) ?? Vec<i64>.new() }
+        if stale.contains(track.selector) { entry.status = "stale" }
+        else if !file.missing && (counts.get_cloned(file.key) ?? 0) > 1 { entry.status = "conflict" }
+        else if held.get_cloned(track.selector) is .Some(row) {
+            entry.status = "retained"
+            entry.track_id = .Some(row.id)
+            entry.path = row.path.clone()
+        }
+        else if file.missing { entry.status = "missing" }
+        else if matches.len() > 1 { entry.status = "conflict" }
+        else if matches.len() == 1 {
+            entry.status = "existing"
+            entry.track_id = .Some(matches[0])
+        }
+        entries.push(move entry)
+    }
+    move entries
+}
+
+priv fn count_playlists(nodes: Vec<XmlPlaylist>) -> i64 {
+    let total = nodes.len().to_i64()
+    for node in nodes { total += count_playlists(node.children) }
+    total
+}
+
+priv fn status_count(entries: Vec<XmlEntry>, status: str) -> i64 {
+    entries.filter { entry => entry.status == status }.len().to_i64()
+}
+
+/// Reads and checks everything an import would use, decoding new files. Nothing
+/// is written.
+priv fn review_rekordbox_import(db: Database, library: str, options: RekordboxOptions) -> RekordboxReview
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let parent = rekordbox_parent(db, library, options.parent)?
+    let document = observe_import_media(options.path)?
+    if document.missing { fail rekordbox_refused("invalid", "source XML is unavailable") }
+    let data = std.sys.Fs.read_regular_bounded(options.path, 268435456)?
+    require_unchanged_media(document)?
+    if data.len() != document.size { fail rekordbox_refused("stale", "source XML size changed; review again") }
+    let source = parse_source(data.view_of())?
+    require_repair_clear(library)?
+    let archive = read_imports(library)?
+    let (uuid, name) = rekordbox_destination(db, parent, options)?
+    let natives = native_rows(db)?
+    let files = Vec<SeenMedia>.new()
+    for track in source.tracks { files.push(observe_import_media(std.path.normalize(track.path))?) }
+    let flavor = std.path.host_flavor()
+    let native_files = Vec<SeenMedia>.new()
+    for row in natives {
+        native_files.push(observe_import_media(std.path.normalize_in(flavor, std.path.join_in(flavor, library, row.path)))?)
+    }
+    let (held, stale, complete) = archived_tracks(source, archive, natives)
+    let entries = classify_entries(source, natives, files, native_files, held, stale)
+    let prepared = Vec<PreparedImport>.new()
+    for i in 0..source.tracks.len() {
+        if entries[i].status != "new" { continue }
+        let track = source.tracks.get_view(i) ?? continue
+        prepared.push(prepare_import_track(track, files[i])?)
+    }
+    let new_count = status_count(entries, "new")
+    let reuse_count = status_count(entries, "existing")
+    let missing_count = status_count(entries, "missing")
+    let conflict_count = status_count(entries, "conflict")
+    let stale_count = status_count(entries, "stale")
+    let can_apply = !complete && stale_count == 0 && (conflict_count == 0 || options.ambiguous == "skip")
+        && (missing_count == 0 || options.missing_media == "skip") && (reuse_count == 0 || options.conflicts == "reuse")
+        && (source.warnings.is_empty() || options.allow_unsupported)
+    let head = "{\"path\":${std.json.encode(options.path)},\"name\":${std.json.encode(name)},\"requested_name\":${std.json.encode(options.name)},\"parent_id\":$parent,\"document_id\":\"${source.id}\",\"missing_media\":\"${options.missing_media}\",\"conflicts\":\"${options.conflicts}\",\"ambiguous\":\"${options.ambiguous}\",\"allow_unsupported\":${options.allow_unsupported},\"assigned_marker_color\":\"$IMPORTED_MARKER_COLOR\",\"entries\":${std.json.encode(entries)},\"playlists\":${std.json.encode(source.playlists)},\"warnings\":${std.json.encode(source.warnings)},\"new_count\":$new_count,\"reuse_count\":$reuse_count,\"retained_count\":${status_count(entries, "retained")},\"missing_count\":$missing_count,\"conflict_count\":$conflict_count,\"stale_count\":$stale_count,\"already_imported\":$complete,\"can_apply\":$can_apply"
+    let pieces = Vec<str>.new()
+    for item in prepared {
+        pieces.push("${item.selector}:${item.length}:${item.bytes}:${std.enc.hex_str(item.beat[..])}:${std.enc.hex_str(item.cues[..])}:${std.enc.hex_str(item.loops[..])}")
+    }
+    let token = sha256_hex(std.json.encode([head.clone(), uuid.clone(), library.clone(), import_revision(archive),
+        std.json.encode(natives), std.text.join(pieces, ";"), std.json.encode(files), std.json.encode(native_files),
+        std.json.encode([document.clone()].to_vec())].to_vec()))
+    let effects = undo_effects([("removes_added", new_count, "track"), ("removes_added", 1 + count_playlists(source.playlists), "playlist")])
+    let json = escape_go_json("$head,\"plan_token\":\"$token\",\"undo_coverage\":$effects}")
+    RekordboxReview { options: options.clone(), library: library.clone(), source, uuid, name, parent, archive, natives,
+        entries, prepared, already_imported: complete, can_apply, token, json }
+}
+
+priv fn require_reviewed_import(review: RekordboxReview) fails { OperationError } {
+    if review.options.plan_token.is_empty() || review.options.plan_token != review.token {
+        fail rekordbox_refused("stale", "review the current import plan before applying")
+    }
+    if review.already_imported {
+        fail rekordbox_refused("review_required", "this exact document is already completely mapped in the library")
+    }
+    if !review.can_apply {
+        fail rekordbox_refused("review_required", "resolve conflicts and explicitly review omissions, reuse and source-only fields")
+    }
+}
