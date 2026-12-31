@@ -362,7 +362,7 @@ priv fn rename_playlist(db: Database, library: str, id: i64, raw_title: str, no_
 }
 
 priv fn undo_hint(token: str) -> str {
-    if token.is_empty() { "" } else { "\nUndo ID: $token" }
+    if token.is_empty() { "" } else { "\noperation_id: $token" }
 }
 
 priv fn undo_marker(history: str, token: str) -> str {

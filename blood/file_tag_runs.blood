@@ -144,7 +144,10 @@ priv fn file_tag_command(matches: cli.Matches, mode: cli_command_kit.Mode) -> cl
     let failure = if write.outcome is .Err(reason) { if reason.code == "operation_failed" || reason.code == "cancelled" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } } else { "" }
     let result = match write.outcome { .Ok(answer) => answer.clone(), .Err(reason) => reason.result.clone() }
     if result.starts_with("{") {
-        if !write.history_id.is_empty() { result = extended_object(result, "\"undo_id\":\"${write.history_id}\"") }
+        if !write.history_id.is_empty() {
+            std.sys.Stdio.eprintln("operation_id: ${write.history_id}")
+            result = extended_object(result, "\"undo_id\":\"${write.history_id}\"")
+        }
         std.sys.Stdio.write_out_no_sigpipe("${structured_text(result, enabled(matches, command, "json"))?}\n")?
         let failed = json_integer(json_member(result, "failed")) ?? 0
         if failure.is_empty() && failed > 0 { failure = "$failed of ${failed + (json_integer(json_member(result, "succeeded")) ?? 0)} files failed; inspect per-file results" }

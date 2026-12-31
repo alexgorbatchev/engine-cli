@@ -365,7 +365,7 @@ priv fn remove_playlist(db: Database, library: str, subject: str, force: bool, d
     let token = apply_removal(db, library, move plan, [id].to_vec(), no_backup)?
     if json { return "{\"deleted_id\":$id,\"deleted_title\":$title,\"undo_id\":\"$token\"}" }
     if mode == .Agent {
-        return "status: ok\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(deleted_title)}\nundo_id: $token"
+        return "status: ok\ndeleted_id: $id\ndeleted_title: ${cli_command_kit.display_message(deleted_title)}\noperation_id: $token"
     }
     "[OK] Deleted playlist $title [id:$id]${undo_hint(token)}"
 }

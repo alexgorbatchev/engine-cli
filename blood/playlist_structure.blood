@@ -496,7 +496,7 @@ priv fn edit_structure(db: Database, library: str, request: StructureRequest,
     if mode == .Agent {
         let folder = if request.creating { "\nis_folder: ${request.folder}" } else { "" }
         if !added.is_empty() { folder.push("\nadded_tracks: ${added.len()}") }
-        let undo = if token.is_empty() { "" } else { "\nundo_id: $token" }
+        let undo = if token.is_empty() { "" } else { "\noperation_id: $token" }
         return "status: ok\nid: $id\ntitle: ${cli_command_kit.display_message(title)}\nparent_id: $parent$folder$undo"
     }
     let kind = if request.folder { "folder" } else { "playlist" }

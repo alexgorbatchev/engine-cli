@@ -201,7 +201,7 @@ test "library registration preserves copied playlist lineage" {
         let preimage = "$original\n"
         std.sys.write_text(path, preimage)?
         let fork = register_library(db, root, true, false, false)?
-        let fork_lines = fork.split("\nUndo ID: ")
+        let fork_lines = fork.split("\noperation_id: ")
         assert fork_lines.len() == 2
         let fork_token = fork_lines[1].clone()
         let forked = std.sys.Fs.read_text(path)?
@@ -1137,7 +1137,7 @@ test "track color edits publish checked assignments and review orphan cleanup" {
         assert color_state_matches(read_color_store(root)?, original)
 
         let cleaned = edit_colors(db, root, .Reconcile, revision, preview.plan_token, false, false)?
-        let clean_id = cleaned.split("\nUndo ID: ")[1].clone()
+        let clean_id = cleaned.split("\noperation_id: ")[1].clone()
         assert read_color_store(root)?.assignments.len() == 1
         assert std.sys.Fs.exists(temp.join(".engine-cli/backups/blood-$clean_id/.engine-cli/colors.db")?)?
         assert std.sys.Fs.read(main)? == before

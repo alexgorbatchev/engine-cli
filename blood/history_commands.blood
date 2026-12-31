@@ -53,8 +53,14 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
     match write.outcome {
         // The entry replaces the receipt its writer named.
         .Ok(output) => {
-            if checked { return "$named${undoable_result(output, write.history_id, json)}" }
-            let shown = if write.receipt.is_empty() { output.clone() } else { std.text.replace(output, write.receipt, write.history_id) }
+            let shown = if checked { undoable_result(output, write.history_id, json) }
+                else if write.receipt.is_empty() { output.clone() }
+                else { std.text.replace(output, write.receipt, write.history_id) }
+            if names_history_on_stderr(operation) && !write.history_id.is_empty() {
+                std.sys.Stdio.eprintln("operation_id: ${write.history_id}")
+                return "$named${std.text.replace(shown, "\noperation_id: ${write.history_id}", "")}"
+            }
+            if checked { return "$named$shown" }
             // Its report names no history entry, so the ID follows it as in Go.
             if operation != "library.refresh" || write.history_id.is_empty() { return "$named$shown" }
             if json {
@@ -71,6 +77,15 @@ priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> st
                 else { "${reason.code}: ${reason.message}" } }
         },
     }
+}
+
+/// Edits the pinned build runs as API operations name their history entry on
+/// stderr, apart from their report.
+priv fn names_history_on_stderr(operation: str) -> bool {
+    operation is "track.batch.update" | "track.batch.capitalize" | "track.batch.find-replace" | "track.batch.transform" | "playlist.reorder"
+        | "track.artwork.import"
+        || operation.starts_with("track.cue.") || operation.starts_with("track.grid.") || operation.starts_with("track.color.")
+        || operation.starts_with("track.custom-tags.") || operation.starts_with("tag.")
 }
 
 /// Whether a command reports its automatic backup ahead of its result.

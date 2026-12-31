@@ -152,8 +152,7 @@ priv fn report_membership_change(action: str, source: MembershipState, destinati
     let playlists = if action == "move" { "\"src_playlist_id\":${source.id},\"dst_playlist_id\":${destination.id}" }
         else { "\"playlist_id\":${source.id}" }
     if json { return "{$playlists,\"track_ids\":${std.json.encode(ids)},\"undo_id\":${std.json.encode(token)}}" }
-    if mode == .Agent && !token.is_empty() { lines.push("operation_id: $token") }
-    if mode != .Agent && !token.is_empty() { lines.push("Undo ID: $token") }
+    if !token.is_empty() { lines.push("operation_id: $token") }
     std.text.join(lines, "\n")
 }
 
