@@ -1,6 +1,6 @@
 # Engine CLI in Blood
 
-This review build targets Engine CLI at `f59c2020bd528b5cea2885256f9fb9c45c9c6a25`, the revision Engine UI uses. The HTTP API was compared with `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, and the later changes up to the target were compared with it. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
+This review build targets Engine CLI at `f59c2020bd528b5cea2885256f9fb9c45c9c6a25`, the revision Engine UI uses. The HTTP API was compared with `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, and the later changes up to the target were compared with it. Track removal, relocation between overlapping folders and parallel cover uploads were also compared with `4e34717`. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
 
 ## Build
 
