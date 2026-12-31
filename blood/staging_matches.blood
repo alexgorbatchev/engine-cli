@@ -36,7 +36,28 @@ priv struct CollectionFile {
 }
 
 /// One read of the collection, against which every staged item is compared.
-priv struct CollectionFiles { library: str, rows: Vec<CollectionFile> }
+priv struct CollectionFiles {
+    library: str
+    rows: Vec<CollectionFile>
+    /// Stored fingerprints by content hash, and the hash of each track that has one.
+    fingerprints: Map<str, FingerprintAudio> = Map<str, FingerprintAudio>.new()
+    indexed: Map<i64, str> = Map<i64, str>.new()
+}
+
+/// The collection with what is needed to match a file by how it sounds.
+priv fn heard_collection(library: str) -> CollectionFiles
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let collection = collection_files(library)?
+    collection.fingerprints = usable_fingerprints(library)
+    if collection.fingerprints.len() == 0 { return move collection }
+    for row in collection.rows {
+        if row.path.is_empty() { continue }
+        if readable_sha256(std.path.join(library, row.path)) is .Some(hash) && collection.fingerprints.contains(hash) {
+            collection.indexed.insert(row.id, hash.clone())
+        }
+    }
+    move collection
+}
 
 priv fn collection_files(library: str) -> CollectionFiles
     needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
@@ -89,8 +110,17 @@ priv fn readable_sha256(path: str) -> Option<str> needs { std.sys.Fs } {
     provide { QuietProgress } { try { .Some(file_sha256(path)?) } catch { std.sys.IoError { .. } => .None } }
 }
 
+/// Whether a track's stored fingerprint says it is the recording a staged file holds.
+priv fn sounds_like(collection: CollectionFiles, hash: str, id: i64) -> bool {
+    let .Some(staged) = collection.fingerprints.get_cloned(hash) else { return false }
+    let .Some(indexed) = collection.indexed.get_cloned(id) else { return false }
+    let .Some(stored) = collection.fingerprints.get_cloned(indexed) else { return false }
+    let compared = try { Option<bool>.Some(compare_fingerprints(staged, stored)?.duplicate_candidate) } catch { OperationError { .. } => .None }
+    compared == .Some(true)
+}
+
 /// The collection tracks a staged file matches, in track order: the same bytes
-/// count before the same artist and title.
+/// count before the same sound, and that before the same artist and title.
 priv fn staged_matches(collection: CollectionFiles, audio: str, item: StagedMedia,
         file_size: i64, duration: f64) -> Vec<StagedMatch> needs { std.sys.Fs } {
     let hash = std.text.ascii_lower_str(item.content_hash.trim())
@@ -110,10 +140,14 @@ priv fn staged_matches(collection: CollectionFiles, audio: str, item: StagedMedi
     let found = Vec<StagedMatch>.new()
     for row in collection.rows {
         // Only a file of the same size can hold the same bytes, so only those are read.
-        let same_bytes = !hash.is_empty() && file_size > 0 && row.file_bytes == file_size && !row.path.is_empty()
-            && readable_sha256(std.path.join(collection.library, row.path)) == .Some(hash.clone())
+        // An indexed file was already read, whatever size its row claims.
+        let same_bytes = !hash.is_empty() && (collection.indexed.get_cloned(row.id) == .Some(hash.clone())
+            || file_size > 0 && row.file_bytes == file_size && !row.path.is_empty()
+                && readable_sha256(std.path.join(collection.library, row.path)) == .Some(hash.clone()))
         if same_bytes {
             found.push(staged_match(row, duration, "exact"))
+        } else if !hash.is_empty() && sounds_like(collection, hash, row.id) {
+            found.push(staged_match(row, duration, "fingerprint"))
         } else if !artist_key.is_empty() && !title_key.is_empty()
             && match_key(row.artist) == artist_key && base_title(row.title) == title_key {
             found.push(staged_match(row, duration, "metadata"))

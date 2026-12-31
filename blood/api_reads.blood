@@ -585,7 +585,7 @@ priv fn staged_media_json(root: str, move item: StagedMedia, collection: Option<
 /// The collection to compare staged files with. The list itself does not need
 /// it, so a library whose database cannot be read is listed without matches.
 priv fn staged_collection(library: str) -> Option<CollectionFiles> needs { Store, std.sys.Fs } {
-    (try collection_files(library)).ok()
+    (try heard_collection(library)).ok()
 }
 
 /// Acquired items; the incoming queue keeps its own.
