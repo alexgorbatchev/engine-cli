@@ -734,7 +734,11 @@ test "cue preview works with Desktop running while writes and unsaved timing fai
         }
         transaction(db, "UPDATE PerformanceData SET beatData=NULL WHERE trackId=$id;")?
         provide { DesktopProbe.Closed } {
+            // The old revision no longer describes the row, which is said first.
             assert try { edit_cue(db, temp.path(), target, edit, false, false, true)?; false }
+                catch { OperationError { message } => message.contains("cue_revision_stale"), error => fail error }
+            let timeless = CueEdit { slot: 1, revision: cue_revision(id, cue_storage(db, id, true)?)?, cue: .None }
+            assert try { edit_cue(db, temp.path(), target, timeless, false, false, true)?; false }
                 catch { OperationError { message } => message.contains("saved_beat_data_required"), error => fail error }
         }
         assert !std.sys.Fs.exists(temp.join(".engine-cli")?)?
