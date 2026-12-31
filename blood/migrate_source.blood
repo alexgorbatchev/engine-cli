@@ -8,6 +8,7 @@ namespace engine_cli
 priv struct SongRow {
     id: i64
     origin: i64
+    origin_uuid: str
     title: str
     artist: str
     composer: str
@@ -39,7 +40,8 @@ priv struct SongLoop { name: str, position: i64, start: f64, end: f64 }
 
 priv struct Song {
     row: SongRow
-    /// The origin track's ID when Engine records one, else the track's own.
+    /// The track's own row ID. Tracks copied from different libraries share
+    /// origin IDs, so those cannot tell songs apart.
     song_id: i64
     corrupt: bool = false
     sample_rate: f64 = 0.0
@@ -51,7 +53,23 @@ priv struct Song {
     last_played: str = ""
 }
 
-/// `songs` of a playlist are the local track IDs its members name.
+/// How a membership names a track: the library the track came from and its ID
+/// there. A track that records neither came from the library holding it, under
+/// its own row ID.
+priv fn origin_key(uuid: str, origin: i64, library: str, row: i64) -> str {
+    "${if origin > 0 { origin } else { row }}:${if uuid.is_empty() { library } else { uuid }}"
+}
+
+@derive(std.Json)
+priv struct SongLibraryUuid { uuid: str }
+
+priv fn library_uuid(db: Database) -> str needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if !table_columns(db, "Information")?.contains("uuid") { return "" }
+    let rows = std.json.decode<Vec<SongLibraryUuid>>(query_json(db, "SELECT CAST(COALESCE(uuid,'') AS TEXT) AS uuid FROM Information LIMIT 1;")?)?
+    if rows.is_empty() { "" } else { rows[0].uuid.clone() }
+}
+
+/// `songs` of a playlist are the row IDs of the tracks its members name.
 priv struct SongPlaylist { id: i64, name: str, songs: Vec<i64>, subs: Vec<SongPlaylist> }
 
 priv struct SongLibrary { songs: Vec<Song>, playlists: Vec<SongPlaylist> }
@@ -63,13 +81,16 @@ priv struct ColumnName { name: str }
 priv struct PerformanceRow { track: i64, missing_beat: i64, beat: str, cues: str, loops: str }
 
 @derive(std.Json)
-priv struct HistoryPlays { id: Option<i64>, plays: i64, last_played: Option<str> }
+priv struct HistoryPlays { uuid: str, id: Option<i64>, plays: i64, last_played: Option<str> }
 
 @derive(std.Json)
 priv struct SongPlaylistRow { id: i64, title: Option<str>, parent: Option<i64>, next: Option<i64> }
 
 @derive(std.Json, Copy)
 priv struct SongEntityRow { id: Option<i64>, list: Option<i64>, track: Option<i64>, next: Option<i64> }
+
+@derive(std.Json)
+priv struct StoredEntityRow { id: Option<i64>, list: Option<i64>, track: Option<i64>, uuid: str, next: Option<i64> }
 
 priv fn table_columns(db: Database, table: str) -> Set<str>
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
@@ -100,7 +121,8 @@ priv fn song_rows(db: Database) -> Vec<SongRow>
     let columns = table_columns(db, "Track")?
     let analyzed = if columns.contains("bpmAnalyzed") { "COALESCE(CAST(bpmAnalyzed AS REAL),0.0)" } else { "0.0" }
     let fields = [
-        "id", "${number_column(columns, "originTrackId")} AS origin", "${text_column(columns, "title")} AS title",
+        "id", "${number_column(columns, "originTrackId")} AS origin",
+        "${text_column(columns, "originDatabaseUuid")} AS origin_uuid", "${text_column(columns, "title")} AS title",
         "${text_column(columns, "artist")} AS artist", "${text_column(columns, "composer")} AS composer",
         "${text_column(columns, "album")} AS album", "${text_column(columns, "genre")} AS genre",
         "${text_column(columns, "fileType")} AS file_type", "${number_column(columns, "fileBytes")} AS file_bytes",
@@ -237,21 +259,20 @@ priv fn read_performance(db: Database, mut songs: Vec<Song>, index: Map<i64, u64
     let by_track = Map<i64, PerformanceRow>.new()
     for row in move saved { by_track.insert(row.track, move row) }
     for row in rows {
-        let found = index.lookup(row.id) ?? (if row.origin > 0 { index.lookup(row.origin) ?? std.u64.MAX } else { std.u64.MAX })
-        if found == std.u64.MAX { continue }
+        let .Some(found) = index.lookup(row.id) else { continue }
         let .Some(performance) = by_track.get_view(row.id) else { continue }
         apply_performance(mut songs[found], performance)
     }
 }
 
-/// Plays by origin track, or nothing when the history cannot be read.
+/// Plays by the origin of the history's copy of each track, or nothing when the history cannot be read.
 priv fn saved_plays(path: str) -> Option<Vec<HistoryPlays>> needs { Store, std.sys.Fs } fails { std.json.Bad } {
     try {
         let db = open_database(path, false)?
-        Option<Vec<HistoryPlays>>.Some(std.json.decode<Vec<HistoryPlays>>(query_json(db, "SELECT Track.originTrackId AS id,
-            COUNT(HistorylistEntity.trackId) AS plays, ${export_date_sql("MAX(HistorylistEntity.startTime)")} AS last_played
+        Option<Vec<HistoryPlays>>.Some(std.json.decode<Vec<HistoryPlays>>(query_json(db, "SELECT CAST(COALESCE(Track.originDatabaseUuid,'') AS TEXT) AS uuid,
+            Track.originTrackId AS id, COUNT(HistorylistEntity.trackId) AS plays, ${export_date_sql("MAX(HistorylistEntity.startTime)")} AS last_played
             FROM Track JOIN HistorylistEntity ON Track.id=HistorylistEntity.trackId
-            GROUP BY Track.originTrackId ORDER BY Track.originTrackId;")?)?)
+            GROUP BY Track.originDatabaseUuid,Track.originTrackId ORDER BY Track.originDatabaseUuid,Track.originTrackId;")?)?)
     } catch {
         engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } | std.sys.IoError { .. } => .None,
         engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => .None,
@@ -260,14 +281,15 @@ priv fn saved_plays(path: str) -> Option<Vec<HistoryPlays>> needs { Store, std.s
 }
 
 /// Play counts from the players' history, when the library keeps one.
-priv fn read_plays(source: str, mut songs: Vec<Song>, index: Map<i64, u64>)
+priv fn read_plays(source: str, mut songs: Vec<Song>, index: Map<i64, u64>, library: str, origins: Map<str, i64>)
     needs { Store, std.sys.Fs } fails { std.json.Bad } {
     let path = std.path.join(std.path.join(source, "Database2"), "hm.db")
     if !(std.sys.Fs.exists(path) ?? false) { return }
     let .Some(rows) = saved_plays(path)? else { return }
     for row in rows {
         let .Some(id) = row.id else { continue }
-        let .Some(found) = index.lookup(id) else { continue }
+        let .Some(track) = origins.lookup(origin_key(row.uuid, id, library, 0)) else { continue }
+        let .Some(found) = index.lookup(track) else { continue }
         songs[found].play_count = row.plays
         songs[found].last_played = row.last_played.clone().unwrap_or("")
     }
@@ -349,14 +371,21 @@ priv fn playlist_nodes(parent: i64, children: Map<i64, Vec<SongPlaylistRow>>, so
 
 /// The released reader orders each depth of the tree as one chain, so siblings
 /// of different folders take their positions from the whole level.
-priv fn song_playlists(db: Database) -> Vec<SongPlaylist>
+priv fn song_playlists(db: Database, library: str, origins: Map<str, i64>) -> Vec<SongPlaylist>
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let rows = std.json.decode<Vec<SongPlaylistRow>>(query_json(db, "SELECT id, CAST(title AS TEXT) AS title,
         parentListId AS parent, nextListId AS next FROM Playlist ORDER BY id;")?)?
     if rows.is_empty() { return [] }
     for row in rows { if row.title is .None { return [] } }
-    let entities = std.json.decode<Vec<SongEntityRow>>(query_json(db,
-        "SELECT id, listId AS list, trackId AS track, nextEntityId AS next FROM PlaylistEntity ORDER BY listId;")?)?
+    let entities = Vec<SongEntityRow>.new()
+    for row in std.json.decode<Vec<StoredEntityRow>>(query_json(db, "SELECT id, listId AS list, trackId AS track,
+        CAST(COALESCE(databaseUuid,'') AS TEXT) AS uuid, nextEntityId AS next FROM PlaylistEntity ORDER BY listId;")?)? {
+        // A member naming no track stays in the chain as zero until it is walked.
+        let track: Option<i64> = if row.track is .Some(named) {
+            .Some(origins.lookup(origin_key(row.uuid, named, library, 0)) ?? 0)
+        } else { .None }
+        entities.push(SongEntityRow { id: row.id, list: row.list, track, next: row.next })
+    }
     let songs = playlist_songs(entities)
     let children = Map<i64, Vec<SongPlaylistRow>>.new()
     let orders = Map<i64, u64>.new()
@@ -404,18 +433,21 @@ priv fn read_song_library(source: str) -> SongLibrary
     let rows = song_rows(db)?
     let songs = Vec<Song>.with_capacity(rows.len())
     let index = Map<i64, u64>.new()
+    let library = library_uuid(db)?
+    let origins = Map<str, i64>.new()
     for row in rows {
-        let song_id = if row.origin > 0 { row.origin } else { row.id }
-        index.insert(song_id, songs.len())
-        songs.push(Song { row: row.clone(), song_id })
+        index.insert(row.id, songs.len())
+        origins.insert(origin_key(row.origin_uuid, row.origin, library, row.id), row.id)
+        songs.push(Song { row: row.clone(), song_id: row.id })
     }
     read_performance(db, mut songs, index, rows)?
-    read_plays(source, mut songs, index)?
-    let playlists = try { song_playlists(db)? } catch {
+    read_plays(source, mut songs, index, library, origins)?
+    let playlists = try { song_playlists(db, library, origins)? } catch {
         engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } => Vec<SongPlaylist>.new(),
         _ => ?,
     }
     let dropped = Set<i64>.new()
+    let _ = dropped.insert(0)
     let kept = Vec<Song>.new()
     for song in move songs {
         if song.corrupt { dropped.insert(song.song_id) } else { kept.push(move song) }

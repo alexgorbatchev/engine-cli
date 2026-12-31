@@ -44,3 +44,27 @@ test "a reviewed Rekordbox export copies once, names every track and stops on a 
         assert test_run(library, "migrate.export", export_body(out, ",\"tracks\":[\"3\"],\"name\":\"x\""))?.0 == "migrate_export_nothing"
     }
 }
+
+test "an export tells apart tracks that share an origin ID" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-export-origin")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let library = sync_library(base, ["First", "Second"])?
+        let db = open_database(std.path.join(library, "Database2/m.db"), true)?
+        transaction(db, "DELETE FROM PerformanceData;")?
+        let _ = test_run(library, "playlist.create", "{\"name\":\"Set\"}")?
+        let _ = test_run(library, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"1\",\"2\"]}")?
+        // Both came from another library's track 7, one stick each.
+        transaction(db, "UPDATE Track SET originDatabaseUuid='usb',originTrackId=7 WHERE id=1;
+            UPDATE Track SET originDatabaseUuid='other',originTrackId=7 WHERE id=2;
+            UPDATE PlaylistEntity SET databaseUuid=CASE trackId WHEN 1 THEN 'usb' ELSE 'other' END,trackId=7;")?
+        let out = std.path.join(base, "out")
+
+        let (applied, _) = test_run(library, "migrate.export", export_body(out, ",\"playlists\":[\"1\"]"))?
+        assert applied.contains("\"copied\":2")
+        let written = std.sys.Fs.read_text(std.path.join(out, "rekordbox.xml"))?
+        assert written.contains("<COLLECTION Entries=\"2\">") && written.contains("Name=\"First\"") && written.contains("Name=\"Second\"")
+        assert written.contains("Entries=\"2\" KeyType=\"0\">\n        <TRACK Key=\"1\"></TRACK>\n        <TRACK Key=\"2\"></TRACK>")
+    }
+}

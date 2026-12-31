@@ -368,7 +368,7 @@ priv fn apply_export(options: MigrateOptions) -> str
             report.left_out.push(entry.clone())
             continue
         }
-        let .Some(song_id) = reviewed.song_of.lookup(entry.track_id) else { continue }
+        let song_id = entry.track_id
         let .Some(at) = reviewed.songs.lookup(song_id) else { continue }
         if !seen.insert(song_id) { continue }
         let song = reviewed.library.songs[at].clone()

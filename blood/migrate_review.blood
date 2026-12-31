@@ -69,7 +69,7 @@ priv struct MigrateScope {
     name: str = ""
 }
 
-priv struct SourceTrack { id: i64, song_id: i64, title: str, artist: str, path: str }
+priv struct SourceTrack { id: i64, title: str, artist: str, path: str }
 
 priv struct SourcePlaylist { id: i64, title: str, members: Vec<i64>, children: Vec<SourcePlaylist> }
 
@@ -78,14 +78,12 @@ priv struct ExportReviewed {
     library: SongLibrary
     /// The position of each song in the library.
     songs: Map<i64, u64>
-    /// The song each in-scope track plays.
-    song_of: Map<i64, i64>
     scope: MigrateScope
     retained: Set<i64>
 }
 
 @derive(std.Json)
-priv struct SourceTrackRow { id: i64, origin: i64, title: str, artist: str, path: str }
+priv struct SourceTrackRow { id: i64, title: str, artist: str, path: str }
 
 @derive(std.Json, Copy)
 priv struct SourceMemberRow { entity: i64, next: i64, track: Option<i64> }
@@ -124,12 +122,12 @@ priv fn export_locations(options: MigrateOptions) -> (str, str)
 
 priv fn source_tracks(db: Database) -> Vec<SourceTrack>
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let rows = std.json.decode<Vec<SourceTrackRow>>(query_json(db, "SELECT id, COALESCE(originTrackId,0) AS origin,
+    let rows = std.json.decode<Vec<SourceTrackRow>>(query_json(db, "SELECT id,
         CAST(COALESCE(title,'') AS TEXT) AS title, CAST(COALESCE(artist,'') AS TEXT) AS artist,
         CAST(COALESCE(path,'') AS TEXT) AS path FROM Track ORDER BY id;")?)?
     let tracks = Vec<SourceTrack>.new()
     for row in move rows {
-        tracks.push(SourceTrack { id: row.id, song_id: if row.origin <= 0 { row.id } else { row.origin },
+        tracks.push(SourceTrack { id: row.id,
             title: row.title.clone(), artist: row.artist.clone(), path: row.path.clone() })
     }
     move tracks
@@ -372,13 +370,12 @@ priv fn review_rekordbox(options: MigrateOptions) -> ExportReviewed
         ids = move ordered
         retained = move kept
     }
-    let song_of = Map<i64, i64>.new()
     for id in ids {
         let .Some(at) = by_id.lookup(id) else { continue }
         let track = tracks[at]
         let entry = PlanEntry { track_id: id, title: track.title.clone(), artist: track.artist.clone(),
             path: stored_media_path(source, track.path), size: 0, status: "ready" }
-        let found = songs.lookup(track.song_id)
+        let found = songs.lookup(id)
         let info = followed_entry(entry.path)
         let regular = info is .Some(file) && file.kind == .File
         let size = if info is .Some(file) { file.len.to_i64() } else { 0 }
@@ -401,12 +398,11 @@ priv fn review_rekordbox(options: MigrateOptions) -> ExportReviewed
             plan.retained.push(id)
         }
         plan.entries.push(move entry)
-        song_of.insert(id, track.song_id)
     }
     count_plan(mut plan)
     if options.resume is .Some(_) { plan.can_apply = plan.can_apply && plan.export_count > plan.retained.len() }
     plan.plan_token = export_plan_token(plan, options.resume)
-    ExportReviewed { plan: move plan, library: move library, songs: move songs, song_of: move song_of,
+    ExportReviewed { plan: move plan, library: move library, songs: move songs,
         scope: move scope, retained: move retained }
 }
 
