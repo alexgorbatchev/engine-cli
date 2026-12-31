@@ -80,6 +80,7 @@ priv fn stage_mix_track(library: str, parent: str, track: MixInspectionTrack, op
         copy_mix_audio(source, audio, signals)?
         item.status = "ready"
         item.audio_path = "$id/$name"
+        enrich_staged_media(mut item, audio)
         write_edit_status(manifest_path, escape_go_json(std.json.encode(item)))?
         std.sys.Fs.create_dir_mode(std.path.join(path, "artwork-1"), 0o700)?
         if extract_track_artwork(audio, artwork, signals)? {

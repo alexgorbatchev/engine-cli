@@ -84,22 +84,22 @@ priv fn saved_acquisition(move source: str) -> SavedAcquisitionRequest
     move result
 }
 
-priv fn saved_track_acquisition(item: StagedMedia, auto_install: bool) -> TrackFetchRequest
+priv fn saved_track_acquisition(item: StagedMedia, auto_install: Option<bool>) -> TrackFetchRequest
     fails { OperationError, std.json.Bad } {
     let stored = saved_acquisition(item.request.clone())?
     let options = std.json.decode<TrackLookupOptions>(stored.options)?
-    if auto_install { options.auto_install = true }
+    if auto_install is .Some(chosen) { options.auto_install = chosen }
     validate_track_lookup_options(options.min_bandwidth_khz.value, options.js_runtime, options.sources)?
     let candidate = std.json.decode<SavedAcquisitionCandidate>(stored.options)?
     TrackFetchRequest { query: move stored.query, options: move options,
         selection: AcquisitionSelection { token: "", url: move candidate.candidate_url } }
 }
 
-priv fn saved_mix_acquisition(item: StagedMedia, auto_install: bool) -> MixFetchRequest
+priv fn saved_mix_acquisition(item: StagedMedia, auto_install: Option<bool>) -> MixFetchRequest
     fails { OperationError, std.json.Bad } {
     let stored = saved_acquisition(item.request.clone())?
     let options = std.json.decode<MixLookupOptions>(stored.options)?
-    if auto_install { options.auto_install = true }
+    if auto_install is .Some(chosen) { options.auto_install = chosen }
     validate_mix_lookup_options(options)?
     let candidate = std.json.decode<SavedAcquisitionCandidate>(stored.options)?
     MixFetchRequest { query: move stored.query, options: move options,
@@ -107,7 +107,7 @@ priv fn saved_mix_acquisition(item: StagedMedia, auto_install: bool) -> MixFetch
 }
 
 priv fn retry_mix_children(library: str, history: str, root: str, move item: StagedMedia,
-        mut entry: HistoryEntry, auto_install: bool, mode: cli_command_kit.Mode,
+        mut entry: HistoryEntry, auto_install: Option<bool>, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> (StagedMedia, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
@@ -151,7 +151,7 @@ priv fn retry_mix_children(library: str, history: str, root: str, move item: Sta
     (move refreshed, move failure)
 }
 
-priv fn stage_retry(library: str, id: str, compact: bool, auto_install: bool, mode: cli_command_kit.Mode,
+priv fn stage_retry(library: str, id: str, compact: bool, auto_install: Option<bool>, mode: cli_command_kit.Mode,
         signals: std.sys.SignalWatcher) -> (str, str, str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
@@ -209,7 +209,7 @@ priv fn staging_retry_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_co
     let operation = "staging.retry"
     media_phase(mode, operation, "phase_start")?
     let (output, receipt, failure) = try {
-        stage_retry(library, id, enabled(matches, cmd, "json"), auto_install, mode, signals)?
+        stage_retry(library, id, enabled(matches, cmd, "json"), if auto_install { .Some(true) } else { .None }, mode, signals)?
     } catch {
         PublicationWaitCancelled {} => {
             media_phase(mode, operation, "cancelled")?

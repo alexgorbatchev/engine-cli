@@ -1,0 +1,153 @@
+namespace engine_cli
+
+// `track.verify`: the spectral check of one file or a batch, and the verdict it
+// leaves in the quality cache.
+
+/// Known diagnostics of an input or network failure, or an empty string.
+priv fn verification_failure_code(message: str) -> str {
+    let lower = std.text.ascii_lower_str(message)
+    let groups = [
+        ("source_unreachable", ["failed to resolve", "no such host", "could not resolve", "name or service not known",
+            "temporary failure in name resolution", "connection refused", "network is unreachable", "host is unreachable",
+            "dial tcp", "unable to download", "failed to download", "could not reach", "unreachable", "timed out",
+            "http error 4", "http error 5", "status code 404", "status code 502", "status code 503"].to_vec()),
+        ("path_is_directory", ["is a directory", "is a folder"].to_vec()),
+        ("permission_denied", ["permission denied", "access is denied"].to_vec()),
+        ("file_not_found", ["no such file or directory", "audio file not found", "file not found", "does not exist",
+            "cannot find the file"].to_vec()),
+        ("unsupported_audio_format", ["unsupported audio format", "unsupported format",
+            "invalid data found when processing input", "could not find codec", "no audio stream", "not a valid audio"].to_vec()),
+    ]
+    for (code, needles) in groups {
+        for needle in needles { if lower.contains(needle) { return code.clone() } }
+    }
+    ""
+}
+
+/// The code a failed fetch result carries.
+priv fn fetch_failure_code(message: str) -> str {
+    if message.is_empty() { return "" }
+    let lower = std.text.ascii_lower_str(message)
+    if lower.contains("fingerprint") && (lower.contains("mismatch") || lower.contains("reject") || lower.contains("failed") ||
+        lower.contains("no candidate") || lower.contains("did not match") || lower.contains("not confirm")) {
+        return "fetch_fingerprint_rejected"
+    }
+    let code = verification_failure_code(message)
+    if code.is_empty() { "tool_failed" } else { move code }
+}
+
+priv fn verification_selected(bound: BoundOperation) -> MediaSelection fails { OperationError } {
+    let given = Vec<MediaSelection>.new()
+    for (source, single, several) in [(MediaSource.Library, "identifier", "identifiers"), (MediaSource.Staging, "staging_id", "staging_ids"), (MediaSource.Path, "target", "paths")] {
+        given.push(MediaSelection { source, items: [text_parameter(bound, single)].to_vec(), batch: false })
+        given.push(MediaSelection { source, items: text_parameters(bound, several), batch: true })
+    }
+    one_selection(given)?
+}
+
+priv fn verification_minimum(bound: BoundOperation) -> str fails { OperationError } {
+    let bandwidth = try { std.num.parse_f64(raw_parameter(bound, "min_bandwidth_khz"))? } catch { std.Malformed {} => 0.0 }
+    if bandwidth < 0.0 || bandwidth > 100.0 { fail OperationError { message: "min_bandwidth_khz must be between 0 and 100" } }
+    if bandwidth == 0.0 { "" } else { verification_decimal(bandwidth, true) }
+}
+
+priv fn verification_problem(bound: BoundOperation) -> Option<str> {
+    try {
+        let _ = verification_selected(bound)?
+        let _ = verification_minimum(bound)?
+        .None
+    } catch { OperationError { message } => .Some(message.clone()) }
+}
+
+/// One verified item: the tool's result as JSON, or why there is none.
+priv struct VerifyOutcome { result: str = "null", code: str = "", message: str = "" }
+
+priv fn verify_item(library: str, source: MediaSource, item: str, minimum: str, auto_install: bool,
+        mode: cli_command_kit.Mode, signals: std.sys.SignalWatcher) -> VerifyOutcome
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock } fails { MediaCancelled } {
+    let (entry, found) = resolve_media_item(library, source, item)
+    let .Some(path) = found else { return VerifyOutcome { code: entry.error_code.clone(), message: entry.error.clone() } }
+    let lower = std.text.ascii_lower_str(path.trim())
+    let remote = lower.starts_with("http://") || lower.starts_with("https://")
+    if !remote {
+        if local_audio_problem(path) is .Some(problem) {
+            record_quality_failure(library, path, problem.code)
+            return VerifyOutcome { code: problem.code.clone(), message: problem.message.clone() }
+        }
+    }
+    let (tool, _) = inspect_tool_requirement("fetch-track", mode)
+    if !tool.satisfied && !auto_install { return VerifyOutcome { code: tool.error_code.clone(), message: tool.error.clone() } }
+    let (decoded, diagnostic) = run_media_verification(path, minimum, auto_install, mode, signals)?
+    if !diagnostic.is_empty() {
+        if !remote {
+            if local_audio_problem(path) is .Some(problem) {
+                record_quality_failure(library, path, problem.code)
+                return VerifyOutcome { code: problem.code.clone(), message: problem.message.clone() }
+            }
+        }
+        let code = verification_failure_code(diagnostic)
+        if code.is_empty() {
+            code = if remote { "source_unreachable" }
+                else if diagnostic.contains("machine JSON result") { "operation_failed" } else { "tool_failed" }
+        }
+        if !remote { record_quality_failure(library, path, code) }
+        let result = if decoded is .Some(value) { escape_go_json(std.json.encode(value)) } else { "null" }
+        return VerifyOutcome { result: move result, code: move code, message: move diagnostic }
+    }
+    let .Some(value) = decoded else { return VerifyOutcome {} }
+    if value.target.is_empty() { value.target = path.clone() }
+    if !remote {
+        if value.verification is .Some(verdict) { record_verification(library, path, verdict) }
+    }
+    VerifyOutcome { result: escape_go_json(std.json.encode(value)) }
+}
+
+priv struct AudioProblem { code: str, message: str }
+
+priv fn local_audio_problem(path: str) -> Option<AudioProblem> needs { std.sys.Fs } {
+    try { require_audio_file(path)?; .None } catch {
+        OperationError { message } => coded_failure(message).map(|move reason: ApiFailure| AudioProblem { code: reason.code.clone(), message: reason.message.clone() }),
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The verification an API request asks for.
+priv fn verify_tracks(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, StoppedOperation, std.sys.IoError } {
+    let selected = verification_selected(bound)?
+    let minimum = verification_minimum(bound)?
+    let auto_install = flag_parameter(bound, "auto_install")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    if !selected.batch {
+        let outcome = try { verify_item(library, selected.source, selected.items[0], minimum, auto_install, mode, signals)? } catch {
+            MediaCancelled {} => fail StoppedOperation { result: "", reason: "" },
+        }
+        if !outcome.message.is_empty() {
+            fail StoppedOperation { result: if outcome.result == "null" { "" } else { outcome.result.clone() }, reason: coded_message(outcome.code, outcome.message) }
+        }
+        return outcome.result.clone()
+    }
+    let field = match selected.source { .Library => "identifier", .Path => "path", .Staging => "staging_id" }
+    let total = selected.items.len()
+    let shown = Vec<str>.new()
+    let failed = 0u64
+    for index in 0..total {
+        if asked_to_stop(signals)? { fail StoppedOperation { result: tag_batch_json("cancelled", index - failed, failed, shown), reason: "" } }
+        let item = selected.items[index].clone()
+        let named = "\"$field\":${api_string(item)}"
+        let outcome = try { verify_item(library, selected.source, item, minimum, auto_install, mode, signals)? } catch {
+            MediaCancelled {} => fail StoppedOperation { result: tag_batch_json("cancelled", index - failed, failed, shown), reason: "" },
+        }
+        if outcome.message.is_empty() { shown.push("{$named,\"result\":${outcome.result}}") }
+        else {
+            failed += 1
+            shown.push("{\"error\":${api_string(outcome.message)},\"error_code\":${api_string(outcome.code)},$named,\"result\":${outcome.result}}")
+        }
+        progress_item("track.verify", index + 1, total)
+    }
+    let result = tag_batch_json(batch_status(total - failed, failed), total - failed, failed, shown)
+    if failed == total { fail StoppedOperation { result, reason: all_failed(failed) } }
+    move result
+}

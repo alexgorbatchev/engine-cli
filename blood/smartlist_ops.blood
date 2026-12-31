@@ -338,7 +338,7 @@ priv fn read_smartlist_tracks(library: str, id: str) -> str
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let db = open_collection(library, false)?
     let ids = smartlist_members(db, library, smart_saved(db, id)?.rules)?
-    let tracks = api_tracks(db, ids, track_plays(library, db)?)?
+    let tracks = api_tracks(db, ids, track_plays(library, db)?, library)?
     let items = Vec<str>.new()
     for track_id in ids { if tracks.get_view(track_id) is .Some(track) { items.push("${track.data}}") } }
     "[${std.text.join(items, ",")}]"

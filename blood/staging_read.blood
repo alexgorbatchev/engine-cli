@@ -14,6 +14,20 @@ priv struct StagedMedia {
     @std.Json(omit_empty)
     album: str = ""
     @std.Json(omit_empty)
+    genre: str = ""
+    @std.Json(omit_empty)
+    year: Option<i64> = .None
+    @std.Json(omit_empty)
+    duration: Option<VerificationNumber> = .None
+    @std.Json(omit_empty)
+    format: str = ""
+    @std.Json(omit_empty)
+    bitrate: Option<i64> = .None
+    @std.Json(omit_empty)
+    file_size: Option<i64> = .None
+    @std.Json(omit_empty)
+    has_artwork: Option<bool> = .None
+    @std.Json(omit_empty)
     source_url: str = ""
     @std.Json(omit_empty)
     query: str = ""

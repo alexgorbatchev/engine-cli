@@ -249,6 +249,7 @@ priv fn attempt_staged_track(library: str, history: str, move item: StagedMedia,
         item.artwork_path = if extract_track_artwork(audio, artwork, signals)? {
             artwork_file[".engine-cli/staging/".len()..].clone()
         } else { "" }
+        enrich_staged_media(mut item, audio)
         check_publication_signal(signals)?
         item.status = "ready"
     } catch {

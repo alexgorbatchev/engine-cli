@@ -1,0 +1,35 @@
+namespace engine_cli
+
+test "a cached verdict follows the file's content, and a failure lasts until the file changes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("quality-cache-")?
+        defer std.r#test.TempDir.close(move temp)?
+        let library = std.path.join(temp.path(), "lib")
+        std.sys.Fs.make_dir_all(library)?
+        let song = std.path.join(library, "song.wav")
+        std.sys.write_text(song, "first take")?
+        let verdict = SpectralVerification {
+            bandwidth_hz: 11000, bandwidth_rating: "low", min_bandwidth_hz: .Some(19000), meets_minimum: .Some(false),
+            low_quality_reasons: ["bandwidth_below_minimum"].to_vec(), status: "low_quality",
+        }
+        record_verification(library, song, verdict)
+        let shown = quality_json(library, load_quality_cache(library), "song.wav")
+        assert shown.contains("\"meets_minimum\":false") && shown.contains("\"low_quality_reasons\":[\"bandwidth_below_minimum\"]")
+        std.sys.write_text(song, "a different take")?
+        assert quality_json(library, load_quality_cache(library), "song.wav") == "null"
+
+        record_quality_failure(library, "gone.wav", "file_not_found")
+        record_quality_failure(library, "song.wav", "tool_failed")
+        let cache = load_quality_cache(library)
+        assert quality_json(library, cache, "gone.wav").contains("\"error_code\":\"file_not_found\"")
+        std.sys.write_text(std.path.join(library, "gone.wav"), "back")?
+        assert quality_json(library, load_quality_cache(library), "gone.wav") == "null"
+        assert cache.by_path_error.len() == 1
+    }
+}
+
+test "a staged item keeps the audio facts another program recorded" {
+    let saved = "{\"id\":\"a\",\"kind\":\"track\",\"title\":\"t\",\"genre\":\"House\",\"year\":2020,\"duration\":2,\"format\":\"wav\",\"bitrate\":128,\"file_size\":9,\"has_artwork\":true,\"status\":\"ready\",\"created_at\":\"0001-01-01T00:00:00Z\"}"
+    let kept = std.json.encode(std.json.decode<StagedMedia>(saved)?)
+    assert kept == saved
+}

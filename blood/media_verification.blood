@@ -49,8 +49,20 @@ impl std.Json for VerificationNumber {
 @derive(std.Json)
 priv struct SpectralVerification {
     duration_seconds: VerificationNumber = VerificationNumber { value: 0.0 }
+    @std.Json(omit_empty)
+    codec: str = ""
+    @std.Json(omit_empty)
+    bitrate_bps: Option<i64> = .None
     bandwidth_hz: i64 = 0
     bandwidth_rating: str = ""
+    @std.Json(omit_empty)
+    min_bandwidth_hz: Option<i64> = .None
+    @std.Json(omit_empty)
+    min_bitrate_bps: Option<i64> = .None
+    @std.Json(omit_empty)
+    meets_minimum: Option<bool> = .None
+    @std.Json(omit_empty)
+    low_quality_reasons: Vec<str> = []
     peak_dbfs: VerificationNumber = VerificationNumber { value: 0.0 }
     rms_dbfs: VerificationNumber = VerificationNumber { value: 0.0 }
     gain_offset_db: VerificationNumber = VerificationNumber { value: 0.0 }
@@ -225,11 +237,10 @@ priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode
     let .Some(executable) = found else { return (.None, "Could not resolve fetch-track") }
     let result = try {
         let args = ["--json", "verify"].to_vec()
-        if !minimum.is_empty() {
-            args.push("--min-bandwidth-khz")
-            args.push(minimum.clone())
-        }
         if auto_install { args.push("--auto-install") }
+        // Club playback needs 19 kHz unless the request names another minimum.
+        args.push("--min-bandwidth-khz")
+        args.push(if minimum.is_empty() { "19" } else { minimum.clone() })
         args.push("--")
         args.push(path.clone())
         capture_companion("fetch-track", executable, move args, 330_000_000_000, signals)?
@@ -252,7 +263,10 @@ priv fn run_media_verification(path: str, minimum: str, auto_install: bool, mode
             "fetch-track did not return its machine JSON result; install a version supporting --json"
         } else { child_error.clone() }),
     }
-    if !decoded.error.is_empty() { decoded.error_code = "tool_failed" }
+    if !decoded.error.is_empty() {
+        let classified = verification_failure_code(decoded.error)
+        decoded.error_code = if classified.is_empty() { "tool_failed" } else { move classified }
+    }
     let diagnostic = if child_error.is_empty() { media_status_error(decoded.status, decoded.error) } else { child_error.clone() }
     (.Some(move decoded), move diagnostic)
 }

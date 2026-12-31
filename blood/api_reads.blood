@@ -97,15 +97,17 @@ priv struct ApiTrack { data: str, length: i64 }
 
 /// The pin's track records without their closing brace, so that callers can
 /// add a reference.
-priv fn api_tracks(db: Database, ids: Vec<i64>, plays: Option<Map<i64, ApiPlays>>) -> Map<i64, ApiTrack>
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn api_tracks(db: Database, ids: Vec<i64>, plays: Option<Map<i64, ApiPlays>>, library: str = "") -> Map<i64, ApiTrack>
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let tracks = Map<i64, ApiTrack>.new()
     if ids.is_empty() { return move tracks }
     let rows = std.json.decode<Vec<ApiTrackRow>>(query_json(db, "
         SELECT json_remove(${track_projection("t.path")},'$.playCount','$.lastPlayed','$.bpmAnalyzed') AS data,
             $REVISION_COLUMNS,t.length,CASE WHEN t.bpmAnalyzed IS NOT NULL THEN printf('%!.17g',t.bpmAnalyzed) END AS bpm,t.dateAdded AS added
         FROM Track t WHERE t.id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));")?)?
+    let cache = if library.is_empty() { QualityCache {} } else { load_quality_cache(library) }
     for row in rows {
+        let quality = quality_json(library, cache, row.path ?? "")
         let bpm = if row.bpm is .Some(text) { std.json.encode(std.num.parse_f64(text)?) } else { "null" }
         let count = "null"
         let last = "null"
@@ -115,7 +117,7 @@ priv fn api_tracks(db: Database, ids: Vec<i64>, plays: Option<Map<i64, ApiPlays>
             if played.last > 0 { last = "${played.last}" }
         }
         let added = if row.added is .Some(seconds) { "$seconds" } else { "null" }
-        let data = "${row.data[0..row.data.len() - 1]},\"bpmAnalyzed\":$bpm,\"dateAdded\":$added,\"playCount\":$count,\"lastPlayed\":$last,\"quality\":null,\"metadataRevision\":\"${metadata_revision(row)}\""
+        let data = "${row.data[0..row.data.len() - 1]},\"bpmAnalyzed\":$bpm,\"dateAdded\":$added,\"playCount\":$count,\"lastPlayed\":$last,\"quality\":$quality,\"metadataRevision\":\"${metadata_revision(row)}\""
         tracks.insert(row.id, ApiTrack { data: move data, length: row.length ?? 0 })
     }
     move tracks
@@ -166,12 +168,12 @@ priv fn read_api_details(library: str, kind: str, ids: Vec<i64>, refs: Vec<str>)
     }
     let plays = track_plays(library, db)?
     let items = Vec<str>.new()
-    let tracks = if kind == "track" { api_tracks(db, wanted, plays)? } else { Map<i64, ApiTrack>.new() }
+    let tracks = if kind == "track" { api_tracks(db, wanted, plays, library)? } else { Map<i64, ApiTrack>.new() }
     for index in 0..wanted.len() {
         let id = wanted[index]
         let record = if id == 0 { "" } else if kind == "track" {
             if tracks.get_view(id) is .Some(track) { "${track.data}${reference_field(references, "track", id)}}" } else { "" }
-        } else { api_playlist(db, id, plays, references)? }
+        } else { api_playlist(db, id, plays, references, library)? }
         let ref = if refs.is_empty() { if record.is_empty() { "" } else { reference_field(references, kind, id) } } else { ",\"ref\":${api_string(refs[index])}" }
         items.push(if !record.is_empty() { "{\"id\":$id,\"data\":$record$ref}" } else {
             let message = if id == 0 { "Reference is missing or belongs to a different library." } else { "$kind $id is not in this library" }
@@ -181,11 +183,11 @@ priv fn read_api_details(library: str, kind: str, ids: Vec<i64>, refs: Vec<str>)
     "{\"items\":[${std.text.join(items, ",")}]}"
 }
 
-priv fn api_playlist(db: Database, id: i64, plays: Option<Map<i64, ApiPlays>>, references: Option<ApiReferences>) -> str
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn api_playlist(db: Database, id: i64, plays: Option<Map<i64, ApiPlays>>, references: Option<ApiReferences>, library: str) -> str
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let .Some(playlist) = playlist_title(db, id)? else { return "" }
     let ids = local_ids(db, id)?
-    let tracks = api_tracks(db, ids, plays)?
+    let tracks = api_tracks(db, ids, plays, library)?
     let ordered = Vec<str>.new()
     let duration = 0i64
     for track_id in ids {
@@ -373,7 +375,7 @@ priv fn observe_api_read(library: str, request: ApiRead) -> str
         .Details { kind, ids, refs } => read_api_details(library, kind, ids, refs)?,
         .Track { id: selector } => {
             let (db, id) = route_track(library, selector)?
-            let tracks = api_tracks(db, [id].to_vec(), track_plays(library, db)?)?
+            let tracks = api_tracks(db, [id].to_vec(), track_plays(library, db)?, library)?
             let .Some(track) = tracks.get_view(id) else { fail read_refusal("track_not_found", "This track is no longer in the library.") }
             "${track.data}}"
         },
@@ -549,8 +551,7 @@ priv struct StagedMediaFacts {
 /// collection tracks it matches, and the same for the items of a mix.
 priv fn staged_media_json(root: str, move item: StagedMedia, collection: Option<CollectionFiles>) -> str
     needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
-    let manifest = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(root, item.id), "item.json"), 4_194_304)?
-    let facts = std.json.decode<StagedMediaFacts>(std.text.from_utf8_lossy(manifest.view_of()))?
+    let facts = staged_facts(item)
     let ready = item.kind != "mix" && item.status == "ready" && !item.audio_path.is_empty()
     let artwork = ready && !item.artwork_path.is_empty()
     let matches = Vec<StagedMatch>.new()
@@ -567,16 +568,11 @@ priv fn staged_media_json(root: str, move item: StagedMedia, collection: Option<
         }
     }
     let single = item.clone()
+    keep_staged_facts(mut single, facts)
+    if artwork { single.has_artwork = .Some(true) }
     let children = std.mem.replace(mut single.items, Vec<StagedMedia>.new())
     let text = std.json.encode(single)
     let fields = Vec<str>.new()
-    if !facts.genre.is_empty() { fields.push(",\"genre\":${std.json.encode(facts.genre)}") }
-    if facts.year != 0 { fields.push(",\"year\":${facts.year}") }
-    if facts.duration != 0.0 { fields.push(",\"duration\":${std.json.encode(facts.duration)}") }
-    if !facts.format.is_empty() { fields.push(",\"format\":${std.json.encode(facts.format)}") }
-    if facts.bitrate != 0 { fields.push(",\"bitrate\":${facts.bitrate}") }
-    if facts.file_size != 0 { fields.push(",\"file_size\":${facts.file_size}") }
-    if artwork { fields.push(",\"has_artwork\":true") }
     if !matches.is_empty() { fields.push(",\"matches\":${std.json.encode(matches)}") }
     if !children.is_empty() {
         let nested = Vec<str>.new()

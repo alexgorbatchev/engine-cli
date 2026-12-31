@@ -162,7 +162,7 @@ priv fn track_lookup_args(query: str, options: TrackLookupOptions, work: str = "
 
 priv fn track_lookup_result(text: str) -> TrackLookup fails { std.json.Bad } {
     let result = std.json.decode<Option<TrackLookup>>(text)? ?? TrackLookup {}
-    result.error_code = if result.error.is_empty() { "" } else { "tool_failed" }
+    result.error_code = fetch_failure_code(result.error)
     if result.candidate_count == .Some(0) { result.candidate_count = .None }
     if result.selected_candidate.take() is .Some(selected) {
         result.selected_candidate = .Some(normalize_track_candidate(selected))

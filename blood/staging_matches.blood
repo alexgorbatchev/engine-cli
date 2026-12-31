@@ -153,6 +153,35 @@ priv fn probe_staged_media(path: str) -> Option<StagedProbe> needs { std.sys.Pro
 
 priv fn staged_tag(tags: Map<str, str>, name: str) -> str { (tags.lookup(name) ?? "").trim().clone() }
 
+priv fn staged_facts(item: StagedMedia) -> StagedMediaFacts {
+    StagedMediaFacts {
+        genre: item.genre.clone(), year: item.year ?? 0,
+        duration: if item.duration is .Some(seconds) { seconds.value } else { 0.0 },
+        format: item.format.clone(), bitrate: item.bitrate ?? 0, file_size: item.file_size ?? 0,
+    }
+}
+
+priv fn keep_staged_facts(mut item: StagedMedia, facts: StagedMediaFacts) {
+    item.genre = facts.genre.clone()
+    item.year = if facts.year == 0 { .None } else { .Some(facts.year) }
+    item.duration = if facts.duration == 0.0 { .None } else { .Some(VerificationNumber { value: facts.duration }) }
+    item.format = facts.format.clone()
+    item.bitrate = if facts.bitrate == 0 { .None } else { .Some(facts.bitrate) }
+    item.file_size = if facts.file_size == 0 { .None } else { .Some(facts.file_size) }
+}
+
+/// Records what a downloaded file says about itself, as far as the item does not
+/// say already.
+priv fn enrich_staged_media(mut item: StagedMedia, audio: str) needs { std.sys.Fs, std.sys.Process } {
+    let facts = staged_facts(item)
+    if facts.format.is_empty() { facts.format = std.text.ascii_lower_str(std.path.extension(audio) ?? "") }
+    if facts.file_size == 0 {
+        facts.file_size = try { std.sys.Fs.stat(audio)?.len.to_i64() } catch { std.sys.IoError { .. } => 0 }
+    }
+    if probe_staged_media(audio) is .Some(probe) && apply_staged_probe(mut item, mut facts, probe) { item.has_artwork = .Some(true) }
+    keep_staged_facts(mut item, facts)
+}
+
 /// Fills what the manifest leaves out from the file itself. The item keeps its
 /// own title.
 priv fn apply_staged_probe(mut item: StagedMedia, mut facts: StagedMediaFacts, probe: StagedProbe) -> bool {

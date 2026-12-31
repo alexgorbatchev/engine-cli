@@ -290,6 +290,7 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         "track.tags.edit" => file_tag_problem(bound),
         "track.tags.update" => tag_update_problem(bound),
         "track.artwork.embed" => media_problem(bound),
+        "track.verify" => verification_problem(bound),
         "track.rm" => {
             if !flag_parameter(bound, "delete_file") && (bound.preview || reviewed) { return .Some("a removal review requires delete_file") }
             if bound.preview && reviewed { .Some("a removal preview does not take a plan token") } else { .None }

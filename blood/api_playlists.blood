@@ -190,7 +190,7 @@ priv fn read_track_list(library: str) -> str
     let db = open_collection(library, false)?
     let ids = Vec<i64>.new()
     for row in std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT id AS highest FROM Track ORDER BY id;")?)? { ids.push(row.highest) }
-    let tracks = api_tracks(db, ids, track_plays(library, db)?)?
+    let tracks = api_tracks(db, ids, track_plays(library, db)?, library)?
     let items = Vec<str>.new()
     for id in ids { if tracks.get_view(id) is .Some(track) { items.push("${track.data}}") } }
     "[${std.text.join(items, ",")}]"

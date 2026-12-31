@@ -485,7 +485,7 @@ test "an edit refuses a track that changed after it was opened, even while the e
 }
 
 priv fn opened_revision(db: Database, id: i64) -> str
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound } {
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound } {
     let shown = api_tracks(db, [id].to_vec(), .None)?.get(id)?
     json_text(json_member("${shown.data}}", "metadataRevision")) ?? ""
 }

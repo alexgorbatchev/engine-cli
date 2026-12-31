@@ -302,6 +302,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "track.artwork.write" => return review_cover_write(library, bound)?,
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,
         "track.tags.lookup" => return lookup_file_tags(library, bound)?,
+        "track.verify" => return verify_tracks(library, bound, cli_command_kit.Mode.Agent)?,
         "track.metadata.lookup" => return lookup_metadata(library, bound)?,
         "smartlist.catalog" | "smartlist.get" | "smartlist.tracks" | "smartlist.create" | "smartlist.update" | "smartlist.rename"
             | "smartlist.move" | "smartlist.rm" | "smartlist.convert" | "smartlist.convert.preview" => return smartlist_operation(library, bound, no_backup)?,
@@ -323,6 +324,17 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
                 imported_analysis(library, bound, tracks, no_backup)
             }?
             return import_report_json(move report, history, analysis)?
+        },
+        "staging.retry" => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            let choice: Option<bool> = if flag_parameter(bound, "skip_install") { .Some(false) }
+                else if flag_parameter(bound, "auto_install") { .Some(true) } else { .None }
+            let (output, history, failure) = stage_retry(library, text_parameter(bound, "id"), true, choice, cli_command_kit.Mode.Agent, signals)?
+            let result = if history.is_empty() { move output }
+                else { "${output[0..output.len() - 1]},\"undo_id\":${api_string(history)}}" }
+            if !failure.is_empty() { fail StoppedOperation { result, reason: coded_message("tool_failed", failure) } }
+            return move result
         },
         "intake.list" | "intake.process" | "intake.enqueue" | "intake.cancel" | "intake.retry" | "intake.pause" | "intake.resume" => {
             let signals = std.sys.Signals.open([.Int, .Term])?
