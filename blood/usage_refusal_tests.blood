@@ -31,6 +31,9 @@ test "a command line is refused in the pinned command's words" {
         ("library fixture capture", "required flag(s) \"after\", \"before\", \"out-dir\" not set"),
         ("track upgrade 1 --keep-timing --clear-timing", "if any flags in the group [keep-timing clear-timing] are set none of the others can be; [clear-timing keep-timing] were all set"),
         ("library sync --root", "proceed"),
+        ("track relocate --search-root /m --tracks 1", "proceed"),
+        ("track relocate --from /a", "required flag(s) \"to\" not set"),
+        ("track batch transform --library", "proceed"),
         ("library sync --from /a --root", "if any flags in the group [from to] are set they must all be set; missing [to]"),
     ] {
         assert checked(line) == wanted

@@ -45,7 +45,7 @@ priv fn operand_bounds(path: str, declared: (u64, u64)) -> (u64, u64) {
         "playlist inspect" | "track inspect" | "track analyze" | "track batch capitalize" |
         "track batch find-replace" | "track batch update" => (1u64, 500u64),
         "library undo" | "library discover" => (0u64, std.u64.MAX),
-        "track suggest" | "track transform" => (0u64, 500u64),
+        "track suggest" | "track batch transform" => (0u64, 500u64),
         _ => declared,
     }
 }
@@ -167,7 +167,9 @@ priv fn command_line_check(tree_routes: Map<cli.CmdId, CompletionRoute>, operand
         return .Refuse { message }
     }
     let missing = Vec<str>.new()
-    for name in required_flags(path) { if !line.given.contains(name) { missing.push("\"$name\"") } }
+    // A reviewed relocation names its files by search folder instead.
+    let prefixes = !(path == "track relocate" && line.given.contains("search-root"))
+    for name in required_flags(path) { if prefixes && !line.given.contains(name) { missing.push("\"$name\"") } }
     if !missing.is_empty() {
         return .Refuse { message: "required flag(s) ${std.text.join(missing, ", ")} not set" }
     }
