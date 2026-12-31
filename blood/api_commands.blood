@@ -369,7 +369,11 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer std.sys.Signals.close(move signals)?
             return match bound.name {
-                "intake.list" => intake_view_json(library, "", signals)?,
+                // Opening the queue first accounts for imports and undos made since.
+                "intake.list" => {
+                    let _ = settle_intake(library)
+                    intake_view_json(library, "", signals)?
+                },
                 "intake.process" => intake_process(library, signals)?,
                 "intake.enqueue" => intake_enqueue(library, text_parameters(bound, "paths"), signals)?,
                 "intake.pause" => intake_suspend(library, false, signals)?,

@@ -274,7 +274,6 @@ Differences from the target revision:
 - `library.restore` checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.tags.edit`, `track.tags.update` and `track.artwork.embed` accept `auto_install: true`, which installs `tag-track` first when it is missing or outdated. They do not pass on the progress steps of `tag-track`.
 - `track.tags.update` also tags a track whose path is a link, by writing the file the link names. The target revision refuses it.
-- `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - A history summary names changed fields in the order of the changed rows' IDs. The target revision uses the order in which SQLite's change log lists the rows.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
 - Every edit of a rating also updates the playlists kept by tags. The target revision skips this for a rating that belongs to a single track of a batch and for a rating sent with an uploaded cover.
@@ -330,8 +329,6 @@ An undo restores only the rows and fields the operation changed and keeps unrela
 A write that was interrupted, for example by a power loss, leaves an entry without a result. Every other write then stops with `history_recovery_required`. Review the interrupted entry with `--dry-run` and recover it with `library undo ID --force`. The recovery also deletes half-written copies that the write left beside its files.
 
 An entry of a file move names the old and the new path and holds no copy of the audio. Its undo moves the file back and stops if the file changed or if another file has its old name. An entry of a deletion holds a copy of the audio, so it takes as much space as the file.
-
-Some entries of the released CLI can only be undone there: moved libraries and changes to the intake queue.
 
 ## Track files
 
