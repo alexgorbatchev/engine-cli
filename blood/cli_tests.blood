@@ -1966,3 +1966,10 @@ test "staging import receipts persist both preimages and retain pending evidence
         assert database_fingerprint(saved_before, sqlite, signals)? != image.hash
     }
 }
+
+test "only a refused serve call turns a usage error into the pinned exit code" {
+    for (args, code) in [(["engine-cli", "--lib-dir", "/x", "api", "serve", "extra"].to_vec(), 1u8), (["engine-cli", "session", "list", "extra"].to_vec(), 2u8)] {
+        let refused = cli_command_kit.Response { text: "ERR: unexpected argument 'extra'\n", code: 2 }
+        assert serve_usage_exit(move refused, args.clone()).code == code
+    }
+}

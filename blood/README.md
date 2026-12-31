@@ -248,7 +248,7 @@ Collection writes run one at a time across all open libraries, in the order they
 Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
-- Some commands have no operation yet. `track.duplicate.inspect`, `track.tags.lookup` and the acquisition commands are not offered yet.
+- Some commands have no operation yet. `track.duplicate.inspect` and the acquisition commands are not offered yet.
 - `track.batch.update` reads `report_id` from the cleanup reports another build saved; this build saves none.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.artwork.normalize` applies only a reviewed plan, or one with exclusions. It refuses the unreviewed request, which the target revision runs by reading every audio file again.

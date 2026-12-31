@@ -335,6 +335,16 @@ priv fn commands() -> Commands {
     tree
 }
 
+/// The pinned command ends every refused `api serve` call with 1, which a
+/// program starting the server can tell from other commands' usage errors.
+priv fn serve_usage_exit(move response: cli_command_kit.Response, args: Vec<str>) -> cli_command_kit.Response {
+    if response.code != 2 { return move response }
+    for index in 1..args.len() {
+        if args[index - 1] == "api" && args[index] == "serve" { response.code = 1 }
+    }
+    move response
+}
+
 /// No `--play` imports the whole session.
 priv fn session_play_flags(move flags: Vec<str>) -> Option<Vec<str>> {
     if flags.is_empty() { .None } else { .Some(move flags) }
@@ -711,7 +721,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             other => move other,
         }
         match move routed {
-            .Print { response } => response,
+            .Print { response } => serve_usage_exit(move response, std.os.args()),
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
                 let domain = cli.chosen(matches, cli.ROOT_CMD)
