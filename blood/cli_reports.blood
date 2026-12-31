@@ -1,0 +1,156 @@
+namespace engine_cli
+
+// The text of the duplicate, upgrade, sync, migration and fixture commands.
+
+/// The raw elements of the array `key`; none when it is absent or null.
+priv fn printed_items(object: str, key: str) -> Vec<str> {
+    let fields = object_fields(object) ?? std.Map<str, str>.new()
+    json_items(fields.get_cloned(key) ?? "[]") ?? []
+}
+
+priv fn item_text(item: str, key: str) -> str fails { std.json.Bad } {
+    printed_text(std.json.Cursor.new(std.bytes.of_str(item).view_of()), key)?
+}
+
+priv fn item_number(item: str, key: str) -> i64 fails { std.json.Bad } {
+    printed_number(std.json.Cursor.new(std.bytes.of_str(item).view_of()), key)?
+}
+
+priv fn printed_folders(mut text: str, playlists: Vec<str>, depth: u64) fails { std.json.Bad } {
+    for playlist in playlists {
+        for _ in 0..depth + 1 { text.push("  ") }
+        let fields = object_fields(playlist) ?? std.Map<str, str>.new()
+        let kind = if (fields.get_cloned("folder") ?? "false") == "true" { "folder" } else { "playlist" }
+        text.push("$kind: ${item_text(playlist, "name")?} (${printed_items(playlist, "tracks").len()} source memberships)\n")
+        printed_folders(mut text, printed_items(playlist, "children"), depth + 1)?
+    }
+}
+
+priv fn rekordbox_review_text(result: str, at: std.json.Cursor) -> str needs { std.sys.Env } fails { std.json.Bad } {
+    let shown = cli_command_kit.display_message(printed_text(at, "path")?)
+    let text = "Rekordbox XML: $shown\nNew playlist root: ${printed_text(at, "name")?}\n"
+    text.push("New tracks: ${printed_number(at, "new_count")?}\nExisting tracks to reuse: ${printed_number(at, "reuse_count")?}\n")
+    text.push("Previously mapped tracks to retain: ${printed_number(at, "retained_count")?}\nUnavailable sources: ${printed_number(at, "missing_count")?}\n")
+    text.push("Conflicting sources: ${printed_number(at, "conflict_count")?}\nUnavailable-media policy: ${printed_text(at, "missing_media")?}\n")
+    text.push("Existing-media policy: ${printed_text(at, "conflicts")?}\nAssigned cue/loop color: ${printed_text(at, "assigned_marker_color")?}\n")
+    text.push("Original XML and source mappings are preserved with the library; reused tracks keep their native data.\n")
+    for entry in printed_items(result, "entries") {
+        let path = cli_command_kit.display_message(item_text(entry, "path")?)
+        text.push("  source ${item_text(entry, "source_id")?}: ${item_text(entry, "status")?} — $path\n")
+    }
+    printed_folders(mut text, printed_items(result, "playlists"), 0)?
+    for warning in printed_items(result, "warnings") {
+        text.push("Source-only field: ${item_text(warning, "field")?} (source ${item_text(warning, "source_id")?}); preserved in XML, not imported into Engine.\n")
+    }
+    if printed_flag(at, "already_imported")? {
+        text.push("Not applicable: this exact source document is already completely mapped to existing collection tracks.\n")
+    } else if !printed_flag(at, "can_apply")? {
+        text.push("Not applicable as reviewed: resolve conflicts or explicitly review the required omission, reuse and source-only policies.\n")
+    } else {
+        text.push("Plan token: ${printed_text(at, "plan_token")?}\nApply with the same source, root name and policies using --plan-token. One undo restores the collection and preserved source evidence.\n")
+    }
+    move text
+}
+
+priv fn rekordbox_export_text(result: str, at: std.json.Cursor, dry_run: bool) -> str needs { std.sys.Env } fails { std.json.Bad } {
+    if !dry_run {
+        let text = "exported: ${printed_number(at, "exported")?} of ${printed_number(at, "total")?}\ncopied: ${printed_number(at, "copied")?}\n"
+        text.push("existing: ${printed_number(at, "existing")?}\nfailed: ${printed_number(at, "failed")?}\nunavailable: ${printed_number(at, "unavailable")?}\n")
+        text.push("left out: ${printed_items(result, "left_out").len()}\nxml: ${cli_command_kit.display_message(printed_text(at, "xml")?)}\n")
+        return move text
+    }
+    let text = "tracks: ${printed_number(at, "track_count")?}\n"
+    text.push("exported: ${printed_number(at, "export_count")?} (${printed_number(at, "export_bytes")?} bytes, ${printed_number(at, "present_count")?} already present)\n")
+    text.push("left out: ${printed_number(at, "left_out_count")?}\nplaylists: ${printed_number(at, "playlist_count")?}\n")
+    for entry in printed_items(result, "entries") {
+        let status = item_text(entry, "status")?
+        if status == "ready" || status == "present" { continue }
+        text.push("  left out ($status): ${item_text(entry, "artist")?} — ${item_text(entry, "title")?}\n")
+    }
+    if !printed_flag(at, "can_apply")? {
+        text.push("Not applicable: nothing in this scope can be exported, or the destination lacks the free space it needs.\n")
+    } else {
+        text.push("Plan token: ${printed_text(at, "plan_token")?}\nApply the same options with --plan-token.\n")
+    }
+    move text
+}
+
+priv fn library_sync_text(result: str, at: std.json.Cursor, dry_run: bool) -> str fails { std.json.Bad } {
+    let summary = at.get_field("summary")? ?? at
+    let conflicts = printed_items(result, "conflicts")
+    let text = "applicable: ${printed_flag(at, "applicable")?}\ndry_run: $dry_run\nplan_token: ${printed_text(at, "plan_token")?}\n"
+    text.push("files_to_copy: ${printed_number(summary, "files_copied")?}\nbytes_to_copy: ${printed_number(summary, "bytes_to_copy")?}\n")
+    text.push("conflicts: ${conflicts.len()}\n")
+    for name in ["smartlists_added", "smartlists_updated", "smartlists_removed", "source_smartlists_reconnected",
+        "source_smartlists_omitted", "destination_smartlists_reconnected", "destination_smartlists_removed"] {
+        text.push("$name: ${printed_number(summary, name)?}\n")
+    }
+    let changes = printed_items(result, "changes")
+    for change in conflicts { changes.push(change.clone()) }
+    for change in changes {
+        text.push("${item_text(change, "action")?}: ${item_text(change, "entity")?} id: ${item_text(change, "id")?} ")
+        text.push("label: ${std.json.encode(item_text(change, "label")?)} source_id: ${item_number(change, "source_id")?} ")
+        text.push("destination_id: ${item_number(change, "destination_id")?} reason: ${item_text(change, "reason")?}\n")
+    }
+    let operation = printed_text(at, "operation_id")?
+    if !operation.is_empty() { text.push("operation_id: $operation\n") }
+    move text
+}
+
+priv fn audio_scan_text(result: str, agent: bool) -> str
+    needs { std.sys.Env }
+    fails { OperationError, std.json.Bad } {
+    let report = std.json.decode<AudioReport>(result)?
+    let mode: cli_command_kit.Mode = if agent { .Agent } else { .Human }
+    let home = std.sys.home_dir() ?? ""
+    let nonprintable = duplicate_nonprintable()?
+    let text = std.text.Builder.new()
+    text.push_str("groups: ${report.groups.len()}\ntracks: ${report.items.len()}\n")
+    for group in report.groups {
+        for track in group.tracks { duplicate_display(mut text, track, mode, home, nonprintable) }
+    }
+    for item in report.items {
+        if item.error is .Some(problem) {
+            text.push_str("id: ${item.id} error: ${problem.code} message: ${cli_command_kit.display_message(problem.message)}\n")
+        }
+    }
+    text.finish()
+}
+
+priv fn fixture_captured_text(output: str, result: str) -> str needs { std.sys.Env } {
+    let fields = object_fields(result) ?? std.Map<str, str>.new()
+    let counts = Vec<u64>.new()
+    for side in ["before", "after"] { counts.push(printed_items(fields.get_cloned(side) ?? "{}", "files").len()) }
+    "Captured private offline evidence in ${std.json.encode(cli_command_kit.display_message(output))}\nBefore files: ${counts[0]}\nAfter files: ${counts[1]}\nReview privacy before publishing any extracted fixtures.\n"
+}
+
+/// The text of a finished command, or none when it prints its result as JSON.
+priv fn report_text(operation: str, result: str, agent: bool, dry_run: bool) -> Option<str>
+    needs { std.sys.Env }
+    fails { OperationError, std.json.Bad } {
+    let at = std.json.Cursor.new(std.bytes.of_str(result).view_of())
+    match operation {
+        "track.duplicate.scan" => .Some(audio_scan_text(result, agent)?),
+        "track.duplicate.merge" => {
+            let survivor = at.get_field("kept")? ?? at
+            .Some("kept_id: ${printed_number(survivor, "id")?}\nmerged: ${printed_items(result, "removed").len()}\naudio_files: retained\n")
+        },
+        "track.upgrade" => {
+            let id = printed_number(at, "track_id")?
+            let path = cli_command_kit.display_message(printed_text(at, "path")?)
+            let original = cli_command_kit.display_message(printed_text(at, "original_path")?)
+            .Some(if agent {
+                "status: ok\ntrack_id: $id\npath: $path\noriginal_retained: $original\ntiming_cleared: ${printed_flag(at, "timing_cleared")?}\nreanalysis_required: ${printed_flag(at, "reanalysis_required")?}\n"
+            } else {
+                "[OK] Upgraded track [id:$id]\nReplacement: $path\nOriginal audio kept at: $original\nAnalyze the replacement in Engine DJ before playing it.\n"
+            })
+        },
+        "library.sync" => .Some(library_sync_text(result, at, dry_run)?),
+        "migrate.export" => .Some(rekordbox_export_text(result, at, dry_run)?),
+        "migrate.import" => {
+            if dry_run { return .Some(rekordbox_review_text(result, at)?) }
+            .Some("Created playlist root ${printed_number(at, "root_id")?}: ${printed_number(at, "created_count")?} tracks imported, ${printed_number(at, "reused_count")?} existing tracks reused or retained, ${printed_number(at, "skipped_count")?} unavailable sources skipped.\nPreserved source document: ${printed_text(at, "document_id")?}\n")
+        },
+        _ => .None,
+    }
+}

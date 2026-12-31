@@ -278,7 +278,6 @@ priv fn track_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_comm
     if query.trim().is_empty() { return tool_failure(mode, "query must not be empty") }
     let importing = enabled(matches, cmd, "import")
     if !value(matches, cmd, "to-playlist").is_empty() && !importing { return tool_failure(mode, "to_playlist requires import") }
-    if importing { return tool_failure(mode, "Importing a fetched track into the collection is unavailable in this Blood build") }
     let request = TrackFetchRequest { query: move query, options: track_lookup_options(matches, cmd)?,
         selection: AcquisitionSelection { token: value(matches, cmd, "selection-token"), url: value(matches, cmd, "candidate-url") } }
     let library = library_path(matches)?

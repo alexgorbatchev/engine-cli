@@ -363,7 +363,7 @@ priv fn commands() -> Commands {
     }
     let groups = Map<str, cli.CmdId>.new()
     for (words, group) in [("library", library), ("tool", tool), ("tool dependencies", dependencies),
-        ("tools", tools), ("track", track), ("playlist", playlist)] {
+        ("tools", tools), ("track", track), ("playlist", playlist), ("track duplicate", duplicate)] {
         groups.insert(words.clone(), group)
     }
     register_operation_commands(mut tree, mut groups)
@@ -670,7 +670,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
         let tree = commands()
         let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options {
             completion_command: false,
-            skill: .Some(cli_command_kit.SkillSource { repository: "alexgorbatchev/engine-cli", branch: "port/9830-blood-engine-cli" }),
+            skill: .Some(cli_command_kit.SkillSource { repository: "alexgorbatchev/engine-cli", branch: "main" }),
         })?
         let completion = register_completion(mut app.spec)
         let action = cli_command_kit.parse_env(app, mode, help)
@@ -782,6 +782,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     provider_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "api" {
                     provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
+                } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "fetch" && enabled(matches, command, "import") {
+                    let operation = if matches.spec.command_name(domain) == "mix" { "mix.fetch" } else { "track.fetch" }
+                    let result = provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
+                        operation_command(library_path(matches)?, matches, command, operation, mode == .Agent)?
+                    }
+                    cli_command_kit.success(result)
                 } else if !command_operation_name(selected_operation(matches).0).is_empty() {
                     let (operation, leaf) = selected_operation(matches)
                     let result = provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {

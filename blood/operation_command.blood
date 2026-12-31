@@ -40,6 +40,18 @@ priv fn command_parameters(matches: cli.Matches, leaf: cli.CmdId, operation: str
                 push_text(mut members, "shared_mode", value(matches, leaf, "shared-mode"))
             }
         },
+        // A fetch that imports is the whole operation; every flag given goes to it.
+        "track.fetch" | "mix.fetch" => {
+            push_text(mut members, "query", value(matches, leaf, "query"))
+            for flag_name in ["sources", "extractor", "llm-provider", "llm-model", "js-runtime", "selection-token", "candidate-url", "to-playlist"] {
+                push_text(mut members, std.text.replace(flag_name, "-", "_"), value(matches, leaf, flag_name))
+            }
+            for flag_name in ["import", "skip-verify", "skip-metadata", "no-cache", "auto-install", "confirm-fingerprint"] {
+                if !cli.texts(matches, leaf, flag_name).is_empty() { members.push("\"${std.text.replace(flag_name, "-", "_")}\":${enabled(matches, leaf, flag_name)}") }
+            }
+            let bandwidth = value(matches, leaf, "min-bandwidth-khz")
+            if !bandwidth.is_empty() { members.push("\"min_bandwidth_khz\":$bandwidth") }
+        },
         _ => {},
     }
     "{${std.text.join(members, ",")}}"
@@ -63,13 +75,17 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
         }
     } catch {
         std.NotFound {} => fail OperationError { message: "operation not found" },
-        ApiFailure { code, message, .. } => fail OperationError { message: "$code: $message" },
+        ApiFailure { message, .. } => fail OperationError { message: message.clone() },
         _ => ?,
     }
     // These commands end their printed result with the history ID, as their Go forms do.
     let listed_last = operation is "track.add" | "library.prune" | "track.artwork.normalize" && !enabled(matches, leaf, "json")
     let history = if ended.history_id.is_empty() { "" } else { "operation_id: ${ended.history_id}\n" }
-    if !history.is_empty() && !listed_last { std.sys.Stdio.eprintln("operation_id: ${ended.history_id}") }
+    // An upgrade's printed report carries its history ID on standard output.
+    if !history.is_empty() && !listed_last {
+        if operation == "track.upgrade" && !enabled(matches, leaf, "json") { std.sys.Stdio.write_out(std.bytes.of_str(history)[..])? }
+        else { std.sys.Stdio.eprintln("operation_id: ${ended.history_id}") }
+    }
     let saved = if !names_backup(operation) || ended.backup.is_empty() || enabled(matches, leaf, "json") { "" }
         else { "${backup_line(ended.backup, if agent { cli_command_kit.Mode.Agent } else { cli_command_kit.Mode.Human })}\n" }
     // The snapshot stays when the write fails, so its path still shows.
@@ -77,16 +93,31 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
     if operation == "track.artwork.normalize" && !agent && !enabled(matches, leaf, "json") {
         std.sys.Stdio.write_out(std.bytes.of_str("Normalizing collection artwork to 1:1 square (1400x1400)...\n")[..])?
     }
+    // A failed operation prints what it reported before the failure, as the pinned command does.
     if ended.failure is .Some(reason) {
+        if !ended.result.is_empty() && ended.result != "null" {
+            let partial = result_text(library, matches, leaf, operation, ended.result, agent)?
+            std.sys.Stdio.write_out(std.bytes.of_str(partial)[..])?
+        }
         if listed_last { std.sys.Stdio.write_out(std.bytes.of_str(history)[..])? }
-        fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } }
+        fail OperationError { message: reason.message.clone() }
     }
-    if enabled(matches, leaf, "json") { return "${ended.result}\n" }
+    let text = result_text(library, matches, leaf, operation, ended.result, agent)?
+    if listed_last && !enabled(matches, leaf, "json") { "$text$history" } else { move text }
+}
+
+/// How a command prints an operation's result.
+priv fn result_text(library: str, matches: cli.Matches, leaf: cli.CmdId, operation: str, result: str, agent: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error } {
+    if enabled(matches, leaf, "json") { return "$result\n" }
     let printed = try {
-        if operation == "track.add" { Option<str>.Some(added_text(library, ended.result, agent)?) }
-        else { operation_text(operation, ended.result, agent)? }
+        if operation == "track.add" { Option<str>.Some(added_text(library, result, agent)?) }
+        else if operation == "library.fixture.capture" { Option<str>.Some(fixture_captured_text(value(matches, leaf, "out-dir"), result)) }
+        else if report_text(operation, result, agent, enabled(matches, leaf, "dry-run"))? is .Some(report) { Option<str>.Some(report.clone()) }
+        else { operation_text(operation, result, agent)? }
     } catch { std.json.Bad { .. } => Option<str>.None, _ => ? }
-    if printed is .Some(text) { return if listed_last { "$text$history" } else { text.clone() } }
-    let shown = try { std.json.format_pretty(ended.result)? } catch { std.json.Bad { .. } => ended.result.clone() }
+    if printed is .Some(text) { return text.clone() }
+    let shown = try { std.json.format_pretty(result)? } catch { std.json.Bad { .. } => result.clone() }
     "$shown\n"
 }

@@ -158,7 +158,8 @@ priv fn import_report_json(move report: StagedImportReport, history: str, analys
         imported.analysis = analysis.by_track.get_cloned(imported.track_id)
         report.imported[index] = move imported
     }
-    let result = extended_object(escape_go_json(std.json.encode(report)), "\"undo_id\":\"$history\"")
+    let encoded = escape_go_json(std.json.encode(report))
+    let result = if history.is_empty() { move encoded } else { extended_object(encoded, "\"undo_id\":\"$history\"") }
     // The imports stay when their analysis stops early, so the job keeps their report.
     if !analysis.stopped.is_empty() { fail StoppedOperation { result: move result, reason: analysis.stopped.clone() } }
     move result

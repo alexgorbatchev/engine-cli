@@ -1,0 +1,51 @@
+namespace engine_cli
+
+priv fn parsed_parameters(move words: Vec<str>) -> str fails { OperationError } {
+    let tree = commands()
+    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false }) catch {
+        cli_command_kit.SetupError { message } => fail OperationError { message },
+    }
+    let .Domain { matches } = cli_command_kit.parse(app, move words, .Agent, cli_command_kit.HelpOptions { width: 0 }) else {
+        fail OperationError { message: "refused by the parser" }
+    }
+    let (operation, leaf) = selected_operation(matches)
+    let name = command_operation_name(operation)
+    for command in operation_commands() {
+        if command.operation == name { return operation_command_parameters(matches, leaf, command)? }
+    }
+    fail OperationError { message: "not an operation command" }
+}
+
+priv fn flag_refusal(move words: Vec<str>) -> str {
+    try { let _ = parsed_parameters(move words)? } catch { OperationError { message } => return message.clone() }
+    ""
+}
+
+test "sync and merge command lines become their operation parameters" {
+    assert parsed_parameters(["library", "sync", "--from", "/a", "--to", "/b", "--playlist-id", "1,2", "--map-playlist", "1:3", "--dry-run"].to_vec())?
+        == "{\"scope\":{\"playlist_ids\":[1,2]},\"source\":\"/a\",\"destination\":\"/b\",\"playlist_map\":[{\"source_id\":1,\"destination_id\":3}],\"dry_run\":true}"
+    assert parsed_parameters(["track", "duplicate", "merge", "2", "3", "--keep", "1"].to_vec())? == "{\"remove\":[2,3],\"keep\":1}"
+    assert parsed_parameters(["track", "upgrade", "7", "--min-bandwidth-khz", "17.5", "--keep-timing"].to_vec())?
+        == "{\"identifier\":\"7\",\"keep_timing\":true,\"min_bandwidth_khz\":17.5}"
+}
+
+test "flag rules are refused in the pinned command's words" {
+    assert flag_refusal(["library", "sync", "--root"].to_vec()) == ""
+    assert flag_refusal(["library", "sync", "--from", "/a", "--root"].to_vec())
+        == "if any flags in the group [from to] are set they must all be set; missing [to]"
+    assert flag_refusal(["track", "duplicate", "merge", "2"].to_vec()) == "at least one of the flags in the group [keep keep-ref] is required"
+    assert flag_refusal(["library", "fixture", "capture"].to_vec()) == "required flag(s) \"after\", \"before\", \"out-dir\" not set"
+    assert flag_refusal(["track", "upgrade", "1", "--keep-timing", "--clear-timing"].to_vec())
+        == "if any flags in the group [keep-timing clear-timing] are set none of the others can be; [clear-timing keep-timing] were all set"
+}
+
+test "duplicate merge, upgrade and export results print as the pinned commands print them" {
+    provide { std.sys.Host } {
+    assert (report_text("track.duplicate.merge", "{\"kept\":{\"id\":4},\"removed\":[{\"id\":5},{\"id\":6}]}", false, false)? ?? "")
+        == "kept_id: 4\nmerged: 2\naudio_files: retained\n"
+    assert (report_text("track.upgrade", "{\"track_id\":1,\"path\":\"/m/a.flac\",\"original_path\":\"/m/a.mp3\",\"timing_cleared\":false,\"reanalysis_required\":true}", true, false)? ?? "")
+        == "status: ok\ntrack_id: 1\npath: /m/a.flac\noriginal_retained: /m/a.mp3\ntiming_cleared: false\nreanalysis_required: true\n"
+    assert (report_text("migrate.export", "{\"exported\":2,\"total\":3,\"copied\":2,\"left_out\":[{}],\"xml\":\"/out/rekordbox.xml\"}", false, false)? ?? "")
+        == "exported: 2 of 3\ncopied: 2\nexisting: 0\nfailed: 0\nunavailable: 0\nleft out: 1\nxml: /out/rekordbox.xml\n"
+    }
+}

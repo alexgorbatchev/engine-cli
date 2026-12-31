@@ -253,7 +253,6 @@ priv fn mix_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_comman
     }
     let importing = enabled(matches, cmd, "import")
     if !value(matches, cmd, "to-playlist").is_empty() && !importing { return tool_failure(mode, "to_playlist requires import") }
-    if importing { return tool_failure(mode, "Importing a fetched mix into the collection is unavailable in this Blood build") }
     let request = MixFetchRequest { query: move query, options: move options,
         selection: AcquisitionSelection { token: value(matches, cmd, "selection-token"), url: value(matches, cmd, "candidate-url") } }
     let library = library_path(matches)?

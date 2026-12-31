@@ -459,7 +459,7 @@ priv fn fetched_track(library: str, bound: BoundOperation, no_backup: bool, orig
     if text_parameter(bound, "if_owned") != "import" {
         let owned = owned_copies(acquisition_collection(library), report)
         if !owned.is_empty() {
-            return escape_go_json("{\"acquisition\":$shown,\"import_withheld\":{\"reason\":\"in_collection\",\"matches\":${std.json.encode(owned)}},\"undo_id\":${api_string(receipt)}}")
+            return escape_go_json("{\"acquisition\":$shown,\"import_withheld\":{\"reason\":\"in_collection\",\"matches\":${std.json.encode(owned)}}${undo_member(receipt)}}")
         }
     }
     // Downloading and importing are one change: the import's undo entry takes
@@ -470,7 +470,7 @@ priv fn fetched_track(library: str, bound: BoundOperation, no_backup: bool, orig
     }?
     forget_fetch_entry(library, receipt)?
     let summary = import_report_json(move imported, "", analysis)?
-    "{\"acquisition\":$shown,\"import\":$summary,\"undo_id\":${api_string(history)}}"
+    "{\"acquisition\":$shown,\"import\":$summary${undo_member(history)}}"
 }
 
 /// `mix.fetch`: downloads a tracklist into staging and, when asked, imports
@@ -492,7 +492,7 @@ priv fn fetched_mix(library: str, bound: BoundOperation, no_backup: bool, origin
     }
     if !flag_parameter(bound, "import") {
         if receipt.is_empty() { return move shown }
-        return "${shown[0..shown.len() - 1]},\"undo_id\":${api_string(receipt)}}"
+        return "${shown[0..shown.len() - 1]}${undo_member(receipt)}}"
     }
     let fetched = fetched_files(library, receipt)?
     let (imported, history, analysis) = stage_import(library, [report.item.id.clone()].to_vec(), text_parameter(bound, "to_playlist"), no_backup, signals, origin, fetched) { tracks =>
@@ -500,5 +500,8 @@ priv fn fetched_mix(library: str, bound: BoundOperation, no_backup: bool, origin
     }?
     forget_fetch_entry(library, receipt)?
     let summary = import_report_json(move imported, "", analysis)?
-    "{\"acquisition\":$shown,\"import\":$summary,\"undo_id\":${api_string(history)}}"
+    "{\"acquisition\":$shown,\"import\":$summary${undo_member(history)}}"
 }
+
+/// A run outside a job has no undo group, and then the member is left out.
+priv fn undo_member(id: str) -> str { if id.is_empty() { "" } else { ",\"undo_id\":${api_string(id)}" } }
