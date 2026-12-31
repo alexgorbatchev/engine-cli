@@ -32,6 +32,7 @@ priv struct IntakeImported {
     history_id: str
     imported: Vec<MixedImported>
     left: Vec<str>
+    analysis: ImportAnalysis
 }
 
 @derive(std.Json)
@@ -229,7 +230,7 @@ priv fn abandon_intake_entry(library: str, history: str, entry: HistoryEntry, pl
 /// Applies exactly what a review showed. The caller checks that nothing else
 /// writes; this holds the writer, publisher, queue and staging locks.
 priv fn apply_intake_import(library: str, request: IntakeImportRequest, no_backup: bool, origin: WriteOrigin,
-        signals: std.sys.SignalWatcher) -> IntakeImported
+        signals: std.sys.SignalWatcher, analyze: |Vec<i64>| -> ImportAnalysis) -> IntakeImported
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     let .Some(writer_history) = storage(library, "blood-history", true)? else {
@@ -359,8 +360,13 @@ priv fn apply_intake_import(library: str, request: IntakeImportRequest, no_backu
         release_publication_lock(mut state)?
     }
     release_publication_lock(mut stage_lock)?
+    // The publisher stays held, so no other write lands between the import and its analysis.
+    let tracks = Vec<i64>.new()
+    for found in imported { tracks.push(found.track_id) }
+    let analysis = analyze(tracks)
+    if analysis.ran { extend_staging_import_history(library, history, entry.id, signals)? }
     release_publication_lock(mut publisher)?
-    IntakeImported { history_id: entry.id.clone(), imported: move imported, left: move left }
+    IntakeImported { history_id: entry.id.clone(), imported: move imported, left: move left, analysis: move analysis }
 }
 
 /// Matches each receipt with its history entry: an import that completed is

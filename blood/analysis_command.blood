@@ -251,13 +251,22 @@ priv fn analyze_tracks(library: str, db: Database, targets: Vec<CueTarget>, requ
         mut reports: Vec<TrackAnalysisReport>, no_backup: bool)
     needs { Store, AnalysisReviews, Progress, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
     fails { OperationError, MediaCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    analyze_tracks_locked(library, db, targets, request, mut reports, no_backup)?
+}
+
+/// `analyze_tracks` for a caller that already holds the writer lock.
+priv fn analyze_tracks_locked(library: str, db: Database, targets: Vec<CueTarget>, request: TrackAnalysisRequest,
+        mut reports: Vec<TrackAnalysisReport>, no_backup: bool)
+    needs { Store, AnalysisReviews, Progress, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, MediaCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
     require_desktop_closed(DesktopProbe.status())?
     if !request.plan_token.is_empty() && review_track_analysis(library, db, targets, request, false)?.plan_token != request.plan_token {
         fail OperationError { message: "track_analyze_plan_stale: analysis inputs changed after review" }
     }
     let history = storage(library, "blood-history", true)?.unwrap_or("")
-    let lock = lock_edits(history)?
-    defer std.sys.Fs.Lock.release(move lock)
     let has_performance = has_performance_table(db)?
     if has_performance && !cue_matches(db, cue_schema())? {
         fail OperationError { message: "A supported native PerformanceData table is required." }

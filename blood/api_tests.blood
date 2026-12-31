@@ -588,8 +588,10 @@ test "a staged import analyzes what it added only when asked" {
             catch { ApiFailure { message, .. } => message == "choose analyze to use a BPM range", error => fail error }
         let (plain, _) = test_run(root, "staging.import", "{\"ids\":[\"$first\"]}")?
         assert plain.contains("\"imported\":[{") && !plain.contains("\"analysis\"")
-        let (analyzed, _) = test_run(root, "staging.import", "{\"ids\":[\"$second\"],\"analyze\":true}")?
+        let (analyzed, entry) = test_run(root, "staging.import", "{\"ids\":[\"$second\"],\"analyze\":true}")?
         assert analyzed.contains("\"analysis\":{\"track_id\":2")
+        let (preview, _) = test_run(root, "library.undo", "{\"id\":\"$entry\",\"dry_run\":true}")?
+        assert preview.contains("\"conflicts\":[]") && preview.contains("\"removes\":{\"tracks\":1,")
     }
 }
 

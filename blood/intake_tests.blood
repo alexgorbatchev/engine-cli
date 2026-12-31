@@ -166,6 +166,30 @@ test "a reviewed import adds exactly its plan and one undo takes it back" {
     }
 }
 
+test "one undo takes back an import together with the analysis it asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-intake-analyze")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.path.join(std.sys.Fs.resolve(temp.path())?, "library")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+        let db = created(std.path.join(root, "Database2/m.db"))?
+        let source = temp.join("tone.wav")?
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", source.clone()].to_vec(), "making test audio", 1024)?
+        let _ = test_run(root, "intake.enqueue", "{\"paths\":[${std.json.encode(source)}]}")?
+        let _ = test_run(root, "intake.process", "{}")?
+        let (review, _) = test_run(root, "intake.import.review", "{\"id\":1}")?
+        let token = reviewed_token(review)?
+        let (imported, entry) = test_run(root, "intake.import", "{\"id\":1,\"analyze\":true,\"plan_token\":\"$token\"}")?
+        assert imported.contains("\"analysis\":{")
+
+        let (preview, _) = test_run(root, "library.undo", "{\"id\":\"$entry\",\"dry_run\":true}")?
+        assert preview.contains("\"conflicts\":[]") && preview.contains("\"removes\":{\"tracks\":1,")
+        let _ = test_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+        assert query_json(db, "SELECT count(*) AS tracks FROM Track;")? == "[{\"tracks\":0}]"
+    }
+}
+
 test "a watched folder queues quiet audio and follows it under a new name" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-intake-watch")?

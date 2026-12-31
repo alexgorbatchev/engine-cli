@@ -155,3 +155,36 @@ priv fn finish_staging_import_history(library: str, history: str, mut entry: His
         sync_directory(writer_history)?
     }
 }
+
+/// What the analysis an import asked for found.
+priv struct ImportAnalysis {
+    by_track: Map<i64, TrackAnalysisReport> = Map<i64, TrackAnalysisReport>.new()
+    stopped: str = ""
+    /// Whether any analysis was asked for, and so may have written.
+    ran: bool = false
+}
+
+/// Makes what was written to the databases since the import finished part of
+/// its entry, so one undo takes both back. The caller has held the publisher
+/// lock since before the import.
+priv fn extend_staging_import_history(library: str, history: str, id: str, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let entry = read_history_entry(std.path.join(history, "$id.json"))?
+    let .Some(after) = entry.after.clone() else { return }
+    // The new images take the same place, so the entry reads like any other.
+    // Until they are complete the earlier ones are only set aside.
+    let images = std.path.join(history, "$id/after")
+    let earlier = std.path.join(history, "$id/unanalyzed")
+    std.sys.Fs.rename(images, earlier)?
+    try { after.databases = capture_databases(library, id, "after", signals)? } catch {
+        error => {
+            std.sys.Fs.rename(earlier, images)?
+            fail error
+        },
+    }
+    entry.after = .Some(move after)
+    describe_entry(library, mut entry)?
+    write_history_entry(history, entry)?
+    std.sys.Fs.remove_tree(earlier)?
+}

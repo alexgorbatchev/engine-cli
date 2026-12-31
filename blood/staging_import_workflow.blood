@@ -117,7 +117,7 @@ priv fn remove_imported_staging(library: str, root: str, id: str, files: Vec<str
 }
 
 priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, no_backup: bool,
-        signals: std.sys.SignalWatcher, origin: WriteOrigin = WriteOrigin { operation: "staging.import" }) -> (StagedImportReport, str)
+        signals: std.sys.SignalWatcher, origin: WriteOrigin, analyze: |Vec<i64>| -> ImportAnalysis) -> (StagedImportReport, str, ImportAnalysis)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     for id in ids {
@@ -229,8 +229,13 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
     }
     finish_staging_import_history(library, history, mut entry, signals)?
     release_publication_lock(mut stage_lock)?
+    // The publisher stays held, so no other write lands between the import and its analysis.
+    let tracks = Vec<i64>.new()
+    for imported in report.imported { tracks.push(imported.track_id) }
+    let analysis = analyze(tracks)
+    if analysis.ran { extend_staging_import_history(library, history, entry.id, signals)? }
     release_publication_lock(mut publisher)?
-    (move report, entry.id.clone())
+    (move report, entry.id.clone(), move analysis)
 }
 
 priv fn staging_import_command(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
@@ -239,8 +244,9 @@ priv fn staging_import_command(matches: cli.Matches, command: cli.CmdId) -> cli_
     let library = library_path(matches)?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let (report, receipt) = stage_import(library, cli.texts(matches, command, "ids"),
-        value(matches, command, "to-playlist"), enabled(matches, cli.ROOT_CMD, "no-backup"), signals)?
+    let (report, receipt, _) = stage_import(library, cli.texts(matches, command, "ids"),
+        value(matches, command, "to-playlist"), enabled(matches, cli.ROOT_CMD, "no-backup"), signals,
+        WriteOrigin { operation: "staging.import" }) { _ => ImportAnalysis {} }?
     let payload = escape_go_json(std.json.encode(report))
     if enabled(matches, command, "json") {
         std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")?
