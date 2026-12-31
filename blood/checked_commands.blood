@@ -17,6 +17,10 @@ priv fn check_operation(library: str, state: str, bound: BoundOperation)
     let db = open_collection(library, false)?
     match bound.name {
         "track.duplicate.merge" => return check_merge(db, library, bound)?,
+        "session.import" => {
+            let review = review_session_import(db, library, session_import_request(bound))?
+            return check_session_import_plan(review.plan, raw_parameter(bound, "plays") != "null", text_parameter(bound, "plan_token"))?
+        },
         "migrate.import" => return require_reviewed_import(review_rekordbox_import(db, library, rekordbox_options(bound)?))?,
         "library.tag-copies.repair" => {
             let _ = reviewed_tag_copies(db, library, text_parameter(bound, "plan_token"))?
@@ -90,19 +94,17 @@ priv fn run_file_edit(library: str, state: str, bound: BoundOperation, text: Opt
 
 /// Runs a request a command line made and prints its result.
 priv fn checked_command(library: str, matches: cli.Matches, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let (_, command) = selected_operation(matches)
     let json = enabled(matches, command, "json")
-    provide { QuietProgress } {
-        if is_file_edit(bound.name) && !json { return run_file_edit(library, value(matches, command, "state-db"), bound, .Some(mode))? }
-        let result = run_checked(library, value(matches, command, "state-db"), bound)?
-        if json { return move result }
-        if is_tag_operation(bound.name) { return tag_text(bound.name, result) }
-        if is_text_edit(bound.name) { return text_edit_text(result, bound.preview, mode) }
-        if is_metadata_edit(bound.name) { return metadata_edit_text(result, bound.preview, mode) }
-        color_batch_text(result)
-    }
+    if is_file_edit(bound.name) && !json { return run_file_edit(library, value(matches, command, "state-db"), bound, .Some(mode))? }
+    let result = run_checked(library, value(matches, command, "state-db"), bound)?
+    if json { return move result }
+    if is_tag_operation(bound.name) { return tag_text(bound.name, result) }
+    if is_text_edit(bound.name) { return text_edit_text(result, bound.preview, mode) }
+    if is_metadata_edit(bound.name) { return metadata_edit_text(result, bound.preview, mode) }
+    color_batch_text(result)
 }
 
 /// The option or argument that gives a parameter its value.

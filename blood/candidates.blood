@@ -228,8 +228,6 @@ priv fn candidates_command(matches: cli.Matches, cmd: cli.CmdId, kind: str, mode
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let library = library_path(matches)?
-    let operation = "$kind.candidates"
-    if kind == "track" { media_phase(mode, operation, "phase_start")? }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
     let result = try {
@@ -238,20 +236,16 @@ priv fn candidates_command(matches: cli.Matches, cmd: cli.CmdId, kind: str, mode
         candidate_search(library, value(matches, cmd, "query"), wanted, mode, signals)?
     } catch {
         MediaCancelled {} => {
-            if kind == "track" { media_phase(mode, operation, "cancelled")? }
             return tool_failure(mode, "context canceled")
         },
         OperationError { message } | StoppedOperation { reason: message, .. } => {
-            if kind == "track" { media_phase(mode, operation, "error")? }
             return tool_failure(mode, message)
         },
         error => {
-            if kind == "track" { media_phase(mode, operation, "error")? }
             fail error
         },
     }
     let output = if enabled(matches, cmd, "json") { result } else { std.json.format_pretty(result)? }
-    if kind == "track" { media_phase(mode, operation, "complete")? }
     std.sys.Stdio.write_out_no_sigpipe("$output\n")?
     cli_command_kit.success("")
 }

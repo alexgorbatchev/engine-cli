@@ -399,18 +399,10 @@ priv fn inspected_files(library: str, bound: BoundOperation, lookup: Option<TagV
     move result
 }
 
-priv fn media_phase(mode: cli_command_kit.Mode, operation: str, phase: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let percent = if phase == "complete" { "100.0" } else { "0.0" }
-    std.sys.Stdio.write_err_bytes_no_sigpipe(if mode == .Agent {
-        "progress: $percent phase: $operation type: $phase\n"
-    } else { "$percent% $operation\n" })?
-}
-
 priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_command_kit.Mode) -> cli_command_kit.Response
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
     let selected = try { media_selection(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
     let compact = enabled(matches, cmd, "json")
-    media_phase(mode, "track.tags.inspect", "phase_start")?
     let entries = try { provide { QuietProgress } { inspect_media(given_library_path(matches)?, selected, mode)? } } catch {
         OperationError { message } => return tool_failure(mode, message),
         PublicationWaitCancelled {} => return tool_failure(mode, "context canceled"),
@@ -421,11 +413,9 @@ priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_c
         let batch = inspection_batch(entries)
         if batch.status == "failed" { failure = "all ${batch.failed} files failed; inspect per-file results" }
         else if batch.failed > 0 { failure = "${batch.failed} of ${entries.len()} files failed; inspect per-file results" }
-        media_phase(mode, "track.tags.inspect", if batch.status == "failed" { "error" } else { "complete" })?
         output = if compact { std.json.encode(batch) } else { std.json.encode_pretty(batch) }
     } else {
         failure = entries[0].error.clone()
-        media_phase(mode, "track.tags.inspect", if failure.is_empty() { "complete" } else { "error" })?
         if entries[0].result is .Some(result) { output = if compact { std.json.encode(result) } else { std.json.encode_pretty(result) } }
     }
     if !output.is_empty() { std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")? }

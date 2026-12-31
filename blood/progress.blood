@@ -14,6 +14,9 @@ priv struct ProgressStep {
     files_written: Option<u64> = .None
     /// Extra facts about the step as a JSON object, or an empty string.
     metadata: str = ""
+    /// Why the operation failed, for its final event.
+    error: str = ""
+    error_code: str = ""
 }
 
 /// Where an operation reports its progress and learns that it should stop.
@@ -24,16 +27,6 @@ priv shareable service Progress {
 
 priv layer QuietProgress: Progress {
     fn emit(_step: ProgressStep) {}
-    fn cancelled() -> bool { false }
-}
-
-/// Progress lines on stderr. The terminal ends a command with a signal.
-priv layer TextProgress(mode: cli_command_kit.Mode): Progress needs { std.sys.Stdio } {
-    fn emit(step: ProgressStep) {
-        let percent = std.text.fmt_f64_fixed(step.percent, 1)
-        std.sys.Stdio.write_err_bytes_no_sigpipe(if mode == .Agent { "progress: $percent phase: ${step.phase} type: ${step.kind}\n" }
-            else { "$percent% ${step.phase}\n" }) ?? ()
-    }
     fn cancelled() -> bool { false }
 }
 
@@ -50,9 +43,17 @@ priv fn progress_stage(phase: str, percent: f64) needs { Progress } {
 /// Reports `done` of `total` items between two percentages. An item's own
 /// outcome makes the event a `result`.
 priv fn progress_item(phase: str, done: u64, total: u64, result: str = "", from: f64 = 10.0, to: f64 = 95.0) needs { Progress } {
-    let share = if total == 0 { 0.0 } else { done.to_f64() / total.to_f64() }
+    let share = if total == 0 { 0.0 } else { (to - from) * done.to_f64() / total.to_f64() }
     Progress.emit(ProgressStep { kind: if result.is_empty() { "progress" } else { "result" }, phase: phase.clone(),
-        percent: from + (to - from) * share, processed: .Some(done), total, result: result.clone() })
+        percent: from + share, processed: .Some(done), total, result: result.clone() })
+}
+
+/// Reports `done` of `total` items of a step that covers `start` to `end` of its
+/// operation. The arithmetic follows the pinned build, so the figures match.
+priv fn progress_ranged(phase: str, done: u64, total: u64, start: f64, end: f64) needs { Progress } {
+    let within = if total == 0 { 10.0 } else { 10.0 + 85.0 * done.to_f64() / total.to_f64() }
+    Progress.emit(ProgressStep { kind: "progress", phase: phase.clone(), percent: start + (end - start) * within / 100.0,
+        processed: .Some(done), total, result: "" })
 }
 
 priv fn stop_when_cancelled() needs { Progress } fails { PublicationWaitCancelled } {

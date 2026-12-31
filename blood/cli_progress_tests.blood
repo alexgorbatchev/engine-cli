@@ -1,0 +1,19 @@
+namespace engine_cli
+
+test "progress events number a command and round an exact half to the even digit" {
+    assert shown_percent(81.25) == "81.2"
+    assert shown_percent(81.75) == "81.8"
+    assert shown_percent(17.5) == "17.5"
+    let step = ProgressStep { kind: "progress", phase: "verify.tracks", percent: 0.0, processed: .Some(2u64), total: 6u64, result: "" }
+    assert progress_line("job", 3u64, "now", step, 10.0)
+        == "{\"job_id\":\"job\",\"sequence\":3,\"timestamp\":\"now\",\"type\":\"progress\",\"phase\":\"verify.tracks\",\"percent\":10,\"processed\":2,\"total\":6}\n"
+}
+
+test "a failure that names its stable code keeps the code apart from the message" {
+    let stale = named_failure("playlist_import_stale: Review the import.")
+    assert stale.code == "playlist_import_stale" && stale.message == "Review the import."
+    let plain = named_failure("cannot open file: missing")
+    assert plain.code == "operation_failed" && plain.message == "cannot open file: missing"
+    assert named_failure("context canceled").code == "cancelled"
+    assert named_failure("tag-track is unavailable (it is missing)").code == "tool_unavailable"
+}

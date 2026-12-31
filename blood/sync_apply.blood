@@ -188,7 +188,7 @@ priv fn write_sync_database(plan: SyncPlan) -> std.Map<str, i64>
         let .Some(entity) = plan.desired.get_view(desired[i]) else { continue }
         if entity.kind != "track" { continue }
         track_statements(plan, entity, mut ids, mut statements)
-        progress_item("sync.tracks", i + 1, desired.len(), "", 75.0, 88.0)
+        progress_ranged("sync.tracks", i + 1, desired.len(), 75.0, 88.0)
     }
     // Native deletion triggers remove children even when the reviewed plan keeps
     // them. Detach retained movers before deleting their old parents.
@@ -431,7 +431,7 @@ priv fn apply_sync_plan(plan: SyncPlan)
         progress_stage("sync.copy", 25.0)
         for i in 0..pending.len() {
             staged.insert(pending[i].0.clone(), stage_media(pending[i].1, pending[i].0)?)
-            progress_item("sync.copy", i + 1, pending.len(), "", 25.0, 75.0)
+            progress_ranged("sync.copy", i + 1, pending.len(), 25.0, 75.0)
         }
     }
     require_same_companions(plan)?

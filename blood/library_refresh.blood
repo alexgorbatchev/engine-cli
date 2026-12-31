@@ -319,14 +319,17 @@ priv struct RefreshSummary {
 /// Copies every tag a file has over the track's values, then lists the files
 /// that are on disk and not in the collection.
 priv fn sync_tags(db: Database, library: str) -> RefreshSummary
-    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe, Progress }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
     let tracks = refresh_tracks(db, all_track_ids(db)?)?
     let root = std.path.normalize(library)
     let indexed = Set<str>.new()
     let changes = Map<i64, Vec<str>>.new()
     let missing = 0i64
-    for track in tracks {
+    progress_stage("refresh", 10.0)
+    for at in 0..tracks.len() {
+        progress_ranged("refresh.tracks", at, tracks.len(), 10.0, 85.0)
+        let track = tracks[at]
         if track.path.is_empty() {
             missing += 1
             continue
@@ -350,6 +353,7 @@ priv fn sync_tags(db: Database, library: str) -> RefreshSummary
         if !assignments.is_empty() { changes.insert(track.id, move assignments) }
     }
     write_refresh(library, changes.keys(), changes)?
+    progress_stage("refresh.scan", 90.0)
     let found = Vec<str>.new()
     unindexed_audio(library, "", indexed, mut found)?
     RefreshSummary { total: tracks.len(), updated: changes.len(), missing, unindexed: move found }
@@ -362,8 +366,9 @@ priv fn refresh_summary_json(summary: RefreshSummary) -> str {
 
 /// What `library refresh` prints. Only the first unlisted files are named for people.
 priv fn refresh_command(library: str, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe, Progress, std.sys.Stdio }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if mode != .Agent { std.sys.Stdio.write_err_bytes_no_sigpipe("Scanning on-disk audio files and synchronizing tags with database...\n")? }
     let summary = sync_tags(open_collection(library, false)?, library)?
     if mode == .Agent {
         let lines = ["status: complete", "total_tracks: ${summary.total}", "updated_records: ${summary.updated}",
@@ -389,7 +394,7 @@ priv fn refresh_is_unreviewed(bound: BoundOperation) -> bool {
 }
 
 priv fn run_refresh(library: str, bound: BoundOperation) -> str
-    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe }
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe, Progress }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let db = open_collection(library, false)?
     if !bound.preview && refresh_is_unreviewed(bound) { return refresh_summary_json(sync_tags(db, library)?) }

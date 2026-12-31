@@ -190,9 +190,12 @@ priv fn copy_artwork(source: str, destination: str, signals: std.sys.SignalWatch
 /// backup, artwork. The folder appears under its name only when complete. Each
 /// database is copied on its own, committed changes included.
 priv fn create_backup(library: str, request: BackupRequest, signals: std.sys.SignalWatcher) -> BackupInfo
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     if label_problem(request.label.trim()) is .Some(problem) { fail OperationError { message: move problem } }
+    // The safety copy of a write is the first tenth of the write.
+    let share = if request.automatic { 0.1 } else { 1.0 }
+    progress_stage("backup", 0.0)
     // SQLite refuses any link in a path, and the library may lie below one.
     let source = std.sys.Fs.resolve(library)?
     if request.folder.is_empty() { let _ = storage(source, "backups", true)? } else { std.sys.Fs.make_dir_all(request.folder)? }
@@ -211,9 +214,11 @@ priv fn create_backup(library: str, request: BackupRequest, signals: std.sys.Sig
         kind: if request.automatic { "automatic" } else { "manual" }, created: created.clone() }
     try {
         for section in ["Database2", "Root"] {
+            if section == "Root" { progress_stage("backup.root", 40.0 * share) }
             copy_databases(section_path(source, section, false), std.path.join(staging, section), signals, mut databases)?
         }
         copy_companions(source, staging, signals, mut databases)?
+        progress_stage("backup.artwork", 70.0 * share)
         if !request.automatic {
             copy_artwork(std.path.join(source, "Artwork"), std.path.join(staging, "Artwork"), signals, mut artwork)?
             record.history_head = newest_entry(source)
@@ -225,6 +230,7 @@ priv fn create_backup(library: str, request: BackupRequest, signals: std.sys.Sig
         sync_directory(staging)?
         std.sys.Fs.rename(staging, std.path.join(folder, name))?
         sync_directory(folder)?
+        progress_stage("backup.saved", 95.0 * share)
     } catch {
         error => {
             if real_directory(staging, false)? { std.sys.Fs.remove_tree(staging)? }
@@ -245,10 +251,12 @@ priv fn newest_entry(library: str) -> str needs { std.sys.Fs } {
 
 /// The safety copy a write takes before it changes the collection.
 priv fn automatic_backup(library: str, signals: std.sys.SignalWatcher) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     require_desktop_closed(DesktopProbe.status())?
-    create_backup(library, BackupRequest { automatic: true }, signals)?.path
+    let path = create_backup(library, BackupRequest { automatic: true }, signals)?.path
+    progress_stage("backup.saved", 10.0)
+    move path
 }
 
 priv fn read_backup_record(path: str) -> Option<BackupRecord> needs { std.sys.Fs } {
@@ -403,7 +411,7 @@ priv fn backup_listing(library: str, folder: str, mode: cli_command_kit.Mode) ->
 
 /// `library backup`: lists the backups of a folder with `--list`, or adds one.
 priv fn backup_command(library: str, request: BackupRequest, listing: bool, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
     if listing { return backup_listing(library, request.folder, mode)? }
     let signals = std.sys.Signals.open([.Int, .Term])?

@@ -118,7 +118,7 @@ priv fn remove_imported_staging(library: str, root: str, id: str, files: Vec<str
 
 priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, no_backup: bool,
         signals: std.sys.SignalWatcher, origin: WriteOrigin, created: Vec<str>, analyze: |Vec<i64>| -> ImportAnalysis) -> (StagedImportReport, str, ImportAnalysis)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     stage_import_within(library, ids, [], playlist_selector_text, no_backup, signals, origin, created) { imported =>
         let tracks = Vec<i64>.new()
@@ -133,7 +133,7 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
 priv fn stage_import_within(library: str, ids: Vec<str>, containers: Vec<str>, playlist_selector_text: str, no_backup: bool,
         signals: std.sys.SignalWatcher, origin: WriteOrigin, created: Vec<str>,
         finish: |Vec<StagedImportSuccess>| -> ImportAnalysis) -> (StagedImportReport, str, ImportAnalysis)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     for id in ids {
         if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
@@ -261,7 +261,7 @@ priv fn stage_import_within(library: str, ids: Vec<str>, containers: Vec<str>, p
 }
 
 priv fn staging_import_command(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     let library = library_path(matches)?
     let signals = std.sys.Signals.open([.Int, .Term])?

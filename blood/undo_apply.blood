@@ -3,7 +3,7 @@ namespace engine_cli
 /// Undoes records and returns the entry that records doing so. `state` names
 /// the database of known libraries, whose shared audio the undo respects.
 priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_backup: bool, state: Option<str> = .None) -> HistoryEntry
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let missing = OperationError { message: "operation ${std.json.encode(request.ids.get_cloned(0) ?? "")} not found in library history" }
     let _ = parse_exclusions(request.exclude)?

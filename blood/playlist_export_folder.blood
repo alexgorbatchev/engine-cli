@@ -337,7 +337,7 @@ priv fn export_folder(db: Database, library: str, request: FolderExportRequest, 
 }
 
 priv fn folder_export_command(db: Database, library: str, matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Fs, std.sys.Stdio }
+    needs { Store, std.sys.Fs, std.sys.Stdio, Progress }
     fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
     if !value(matches, command, "id").is_empty() || !value(matches, command, "path").is_empty() { fail folder_export_mixed() }
     let json = enabled(matches, command, "json")
@@ -347,7 +347,7 @@ priv fn folder_export_command(db: Database, library: str, matches: cli.Matches, 
         encoding: value(matches, command, "encoding"), path_mode: value(matches, command, "path-mode"),
         skip_unavailable: enabled(matches, command, "skip-unavailable"), resume_names: [] }
     try {
-        let result = provide { TextProgress(mode) } {
+        let result = {
             export_folder(db, library, request, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"))?
         }
         structured_text(result, json)?

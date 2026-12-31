@@ -131,20 +131,18 @@ priv fn file_tag_request(matches: cli.Matches, operation: str, command: cli.CmdI
 /// `track tags edit` and `track tags update`. The result is printed even when
 /// only some files could be written.
 priv fn file_tag_command(matches: cli.Matches, mode: cli_command_kit.Mode) -> cli_command_kit.Response
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, std.sys.Stdio, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, std.sys.Stdio, DesktopProbe, Progress }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let (operation, command) = selected_operation(matches)
     if enabled(matches, command, "auto-install") { fail OperationError { message: NO_TAG_INSTALL } }
     let bound = file_tag_request(matches, operation, command)?
-    media_phase(mode, operation, "phase_start")?
     let given = given_library_path(matches)?
     let library = if stat_if_present(given)?.is_some() { std.sys.Fs.resolve(given)? } else { move given }
-    let write = provide { TextProgress(mode) } {
+    let write = {
         run_file_tags(library, bound, WriteOrigin { operation: operation.clone(), no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }, mode)
     }
     let failure = if write.outcome is .Err(reason) { if reason.code == "operation_failed" || reason.code == "cancelled" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } } else { "" }
     let result = match write.outcome { .Ok(answer) => answer.clone(), .Err(reason) => reason.result.clone() }
-    media_phase(mode, operation, if failure.is_empty() { "complete" } else { "error" })?
     if result.starts_with("{") {
         if !write.history_id.is_empty() { result = extended_object(result, "\"undo_id\":\"${write.history_id}\"") }
         std.sys.Stdio.write_out_no_sigpipe("${structured_text(result, enabled(matches, command, "json"))?}\n")?

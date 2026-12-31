@@ -96,7 +96,7 @@ pub layer DesktopProbe.Live: DesktopProbe needs { NativeProcesses } {
 }
 
 priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { std.os.Libc, NativeProcesses, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, NativeDiscovery, std.sys.ProcSys }
+    needs { std.os.Libc, NativeProcesses, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, NativeDiscovery, std.sys.ProcSys, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
@@ -123,13 +123,13 @@ priv fn run_live(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
 priv fn track_analysis_live(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode)
     -> cli_command_kit.Response
     needs { std.os.Libc, NativeProcesses, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
-        std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+        std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Progress }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     provide { DesktopProbe.Live, LiveStore(sqlite_program()) } { track_analysis_command(matches, command, mode)? }
 }
 
 priv fn staging_import_live(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
-    needs { std.os.Libc, NativeProcesses, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.os.Libc, NativeProcesses, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     provide { DesktopProbe.Live, LiveStore(sqlite_program()) } { staging_import_command(matches, command)? }
 }

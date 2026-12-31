@@ -283,27 +283,19 @@ priv fn track_fetch_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_comm
     let library = library_path(matches)?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let operation = "track.fetch"
-    media_phase(mode, operation, "phase_start")?
     let (report, receipt) = try {
         stage_track_fetch(library, request, mode, signals)?
     } catch {
         PublicationWaitCancelled {} => {
-            media_phase(mode, operation, "cancelled")?
             return tool_failure(mode, "context canceled")
         },
         OperationError { message } => {
-            media_phase(mode, operation, "error")?
             return tool_failure(mode, message)
         },
         error => {
-            media_phase(mode, operation, "error")?
             fail error
         },
     }
-    let phase = if report.item.status == "ready" { "complete" }
-        else if report.item.error_code == "cancelled" { "cancelled" } else { "error" }
-    media_phase(mode, operation, phase)?
     if !receipt.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")? }
     let output = if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) }
     std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?

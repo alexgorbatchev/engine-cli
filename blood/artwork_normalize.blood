@@ -48,7 +48,7 @@ priv fn plan_normalize(db: Database, library: str, exclude: Vec<str>) -> Normali
     let rows = std.json.decode<Vec<StoredCover>>(query_json(db, "SELECT id,hex(albumArt) AS image FROM AlbumArt ORDER BY id;")?)?
     let total = rows.len()
     for index in 0..total {
-        progress_item("artwork.normalize.plan", index + 1, total)
+        progress_ranged("artwork.normalize.plan", index + 1, total, 10.0, 75.0)
         let row = rows[index].clone()
         let data = std.enc.hex_decode_vec(row.image)?
         let .Size { width, height } = picture_header(data[..]) else { continue }
@@ -160,7 +160,7 @@ priv fn apply_normalize(db: Database, library: str, bound: BoundOperation) -> st
     let (normalized, errors) = (0u64, 0u64)
     let total = plan.items.len()
     for index in 0..total {
-        progress_item("artwork.normalize.apply", index + 1, total)
+        progress_ranged("artwork.normalize.apply", index + 1, total, 10.0, 95.0)
         stop_when_cancelled()?
         let item = plan.items[index].clone()
         if item.excluded { continue }

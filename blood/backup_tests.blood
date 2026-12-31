@@ -17,15 +17,19 @@ priv fn backup_library(folder: str) -> BackupFixture
 priv fn quiet_backup(root: str, request: BackupRequest) -> BackupInfo
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
-    let signals = std.sys.Signals.open([])?
-    defer std.sys.Signals.close(move signals)?
-    create_backup(root, request, signals)?
+    provide { QuietProgress } {
+        let signals = std.sys.Signals.open([])?
+        defer std.sys.Signals.close(move signals)?
+        create_backup(root, request, signals)?
+    }
 }
 
 priv fn restored(root: str, path: str, token: str) -> RecordedWrite
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
-    restore_backup(root, path, token, WriteOrigin { operation: "library.restore", source: "Backups", no_backup: true })?
+    provide { QuietProgress } {
+        restore_backup(root, path, token, WriteOrigin { operation: "library.restore", source: "Backups", no_backup: true })?
+    }
 }
 
 priv fn restore_refusal(root: str, path: str, token: str) -> str
@@ -131,48 +135,52 @@ test "a restore refuses damaged backups, live links and a running Desktop before
 }
 
 test "a restore that stops halfway stays open until its recovery" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let temp = std.r#test.TempDir.with_prefix("engine-cli-backup-halfway")?
-        defer std.r#test.TempDir.close(move temp)?
-        let library = backup_library(temp.path())?
-        let root = library.root.clone()
-        let made = quiet_backup(root, BackupRequest {})?
-        transaction(library.db, "UPDATE Track SET title='Current' WHERE id=${library.track};")?
-        let write = record_write(root, WriteOrigin { operation: "library.restore", no_backup: true }) {
-            try {
-                replace_database(sqlite_program(), std.path.join(root, "Database2/m.db"), std.path.join(made.path, "Database2/m.db"))?
-            } catch { _ => return .Err(command_failure("the fixture could not be restored")) }
-            .Err(ApiFailure { code: HALFWAY, message: "the disk is full" })
+    provide { QuietProgress } {
+        provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+            let temp = std.r#test.TempDir.with_prefix("engine-cli-backup-halfway")?
+            defer std.r#test.TempDir.close(move temp)?
+            let library = backup_library(temp.path())?
+            let root = library.root.clone()
+            let made = quiet_backup(root, BackupRequest {})?
+            transaction(library.db, "UPDATE Track SET title='Current' WHERE id=${library.track};")?
+            let write = record_write(root, WriteOrigin { operation: "library.restore", no_backup: true }) {
+                try {
+                    replace_database(sqlite_program(), std.path.join(root, "Database2/m.db"), std.path.join(made.path, "Database2/m.db"))?
+                } catch { _ => return .Err(command_failure("the fixture could not be restored")) }
+                .Err(ApiFailure { code: HALFWAY, message: "the disk is full" })
+            }
+            assert write.outcome is .Err(reason) && reason.code == HALFWAY
+            assert library_history(root)?[0].after.is_none()
+            let blocked = record_write(root, WriteOrigin { operation: "track.update" }) { .Ok("must not run") }
+            assert blocked.outcome is .Err(refused) && refused.code == HALFWAY && blocked.backup.is_empty()
+            let _ = undo_all(root, UndoRequest { ids: [write.history_id.clone()].to_vec(), force: true })?
+            assert engine_library.track_json(native(library.db)?, library.track)?.contains("Current")
         }
-        assert write.outcome is .Err(reason) && reason.code == HALFWAY
-        assert library_history(root)?[0].after.is_none()
-        let blocked = record_write(root, WriteOrigin { operation: "track.update" }) { .Ok("must not run") }
-        assert blocked.outcome is .Err(refused) && refused.code == HALFWAY && blocked.backup.is_empty()
-        let _ = undo_all(root, UndoRequest { ids: [write.history_id.clone()].to_vec(), force: true })?
-        assert engine_library.track_json(native(library.db)?, library.track)?.contains("Current")
     }
 }
 
 test "every recorded write has one automatic backup that names it" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let temp = std.r#test.TempDir.with_prefix("engine-cli-backup-automatic")?
-        defer std.r#test.TempDir.close(move temp)?
-        let library = backup_library(temp.path())?
-        let root = library.root.clone()
-        let write = record_write(root, WriteOrigin { operation: "track.update" }) {
-            try { transaction(library.db, "UPDATE Track SET title='Later' WHERE id=${library.track};")? } catch {
-                _ => return .Err(command_failure("the fixture could not be edited"))
+    provide { QuietProgress } {
+        provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+            let temp = std.r#test.TempDir.with_prefix("engine-cli-backup-automatic")?
+            defer std.r#test.TempDir.close(move temp)?
+            let library = backup_library(temp.path())?
+            let root = library.root.clone()
+            let write = record_write(root, WriteOrigin { operation: "track.update" }) {
+                try { transaction(library.db, "UPDATE Track SET title='Later' WHERE id=${library.track};")? } catch {
+                    _ => return .Err(command_failure("the fixture could not be edited"))
+                }
+                .Ok("")
             }
-            .Ok("")
+            let listed = list_backups(root, "")?
+            assert listed.len() == 1 && listed[0].record.kind == "automatic" && listed[0].artwork == 0 && listed[0].path == write.backup
+            assert backups_report(root, "")?.contains("\"precedes\":\"${write.history_id}\"")
+            let saved = open_engine_database(std.path.join(write.backup, "Database2/m.db"), false)?
+            assert engine_library.track_json(native(saved)?, library.track)?.contains("Saved")
+            let _ = apply_undo(root, UndoRequest { ids: [write.history_id.clone()].to_vec() }, WriteOrigin { operation: "library.undo" }, false)?
+            assert list_backups(root, "")?.len() == 2
+            assert preceded_entry(library_history(root)?, "2000-01-01T00:00:00Z").is_empty()
         }
-        let listed = list_backups(root, "")?
-        assert listed.len() == 1 && listed[0].record.kind == "automatic" && listed[0].artwork == 0 && listed[0].path == write.backup
-        assert backups_report(root, "")?.contains("\"precedes\":\"${write.history_id}\"")
-        let saved = open_engine_database(std.path.join(write.backup, "Database2/m.db"), false)?
-        assert engine_library.track_json(native(saved)?, library.track)?.contains("Saved")
-        let _ = apply_undo(root, UndoRequest { ids: [write.history_id.clone()].to_vec() }, WriteOrigin { operation: "library.undo" }, false)?
-        assert list_backups(root, "")?.len() == 2
-        assert preceded_entry(library_history(root)?, "2000-01-01T00:00:00Z").is_empty()
     }
 }
 

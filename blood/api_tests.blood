@@ -188,9 +188,15 @@ test "request IDs are 48 lowercase hexadecimal characters" {
     for bad in ["", "0a", std.text.repeat("0A", 24), std.text.repeat("0g", 24), "${id}0"] { assert !is_request_id(bad) }
 }
 
-test "the published catalog decodes and its operations are unique" {
+test "the published catalog decodes, sorted by unique operation name" {
     let items = json_items(api_catalog()) ?? []
     assert !items.is_empty() && operation_specs().len() == items.len()
+    let previous = ""
+    for item in items {
+        let name = json_text(json_member(item, "name")) ?? ""
+        assert previous < name
+        previous = move name
+    }
 }
 
 test "track reads keep the pinned revision, exact numbers and plays by library track" {

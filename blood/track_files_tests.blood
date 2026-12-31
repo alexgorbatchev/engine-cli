@@ -18,13 +18,15 @@ priv fn audio_state(root: str) -> str { "${std.path.parent(root) ?? ""}/state/kn
 /// Runs one file edit inside a history entry, as a command does.
 priv fn file_edit(root: str, operation: str, members: str) -> RecordedWrite
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } fails { OperationError } {
-    let bound = text_asked(operation, members)?
-    record_write(root, WriteOrigin { operation: operation.clone(), no_backup: true }) {
-        provide { QuietProgress } {
-            try { .Ok(run_file_edit(root, audio_state(root), bound, .None)?) } catch {
-                OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(command_failure(message)),
-                std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
-                error => .Err(ApiFailure { code: "failed", message: "" }),
+    provide { QuietProgress } {
+        let bound = text_asked(operation, members)?
+        record_write(root, WriteOrigin { operation: operation.clone(), no_backup: true }) {
+            provide { QuietProgress } {
+                try { .Ok(run_file_edit(root, audio_state(root), bound, .None)?) } catch {
+                    OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(command_failure(message)),
+                    std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+                    error => .Err(ApiFailure { code: "failed", message: "" }),
+                }
             }
         }
     }
@@ -39,7 +41,9 @@ priv fn file_review(root: str, operation: str, members: str) -> str
 priv fn undone(root: str, id: str) -> HistoryEntry
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
-    apply_undo(root, UndoRequest { ids: [id.clone()].to_vec(), exclude: [], keep_later: false, force: false, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
+    provide { QuietProgress } {
+        apply_undo(root, UndoRequest { ids: [id.clone()].to_vec(), exclude: [], keep_later: false, force: false, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
+    }
 }
 
 priv fn stored_paths(root: str) -> str
@@ -150,34 +154,36 @@ test "a move whose path the collection refuses puts both files back" {
 }
 
 test "an interrupted move blocks later writes until its forced undo" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let temp = std.r#test.TempDir.with_prefix("engine-cli-half")?
-        defer std.r#test.TempDir.close(move temp)?
-        let root = audio_library(temp)?
-        let before = stored_paths(root)?
-        let half = record_write(root, WriteOrigin { operation: "track.move", no_backup: true }) {
-            try {
-                let signals = std.sys.Signals.open([])?
-                defer std.sys.Signals.close(move signals)?
-                let open = open_recording(root)?
-                move_recorded(mut open, "music/one.wav", "music/moved.wav", signals)?
-                std.sys.write_text(std.path.join(root, "music/$MOVE_COPY${open.entry.id}"), "half a copy")?
-                std.sys.write_text(std.path.join(root, "music/.moved.wav${PARTIAL_FILE}1-2"), "half a file")?
-                std.sys.write_text(std.path.join(root, "music/.two.wav${PARTIAL_FILE}1-2"), "another program's")?
-            } catch { _ => return .Err(ApiFailure { code: "failed", message: "" }) }
-            .Err(ApiFailure { code: HALFWAY, message: "the power went" })
+    provide { QuietProgress } {
+        provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+            let temp = std.r#test.TempDir.with_prefix("engine-cli-half")?
+            defer std.r#test.TempDir.close(move temp)?
+            let root = audio_library(temp)?
+            let before = stored_paths(root)?
+            let half = record_write(root, WriteOrigin { operation: "track.move", no_backup: true }) {
+                try {
+                    let signals = std.sys.Signals.open([])?
+                    defer std.sys.Signals.close(move signals)?
+                    let open = open_recording(root)?
+                    move_recorded(mut open, "music/one.wav", "music/moved.wav", signals)?
+                    std.sys.write_text(std.path.join(root, "music/$MOVE_COPY${open.entry.id}"), "half a copy")?
+                    std.sys.write_text(std.path.join(root, "music/.moved.wav${PARTIAL_FILE}1-2"), "half a file")?
+                    std.sys.write_text(std.path.join(root, "music/.two.wav${PARTIAL_FILE}1-2"), "another program's")?
+                } catch { _ => return .Err(ApiFailure { code: "failed", message: "" }) }
+                .Err(ApiFailure { code: HALFWAY, message: "the power went" })
+            }
+            assert failure_code(half) == HALFWAY && std.sys.Fs.exists(std.path.join(root, "music/moved.wav"))?
+            assert failure_code(file_edit(root, "track.rm", "\"tracks\":[\"2\"]")?) == HALFWAY
+            let id = ""
+            let .Some(history) = storage(root, "history", false)? else { fail OperationError { message: "no history" } }
+            for entry in history_entries(history)? { if entry.after.is_none() { id = entry.id.clone() } }
+            let _ = apply_undo(root, UndoRequest { ids: [id.clone()].to_vec(), exclude: [], keep_later: false, force: true, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
+            assert std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "audio of one" && !std.sys.Fs.exists(std.path.join(root, "music/moved.wav"))?
+            // Only the recorded files' leftovers go.
+            for entry in std.sys.Fs.list(std.path.join(root, "music"))? { assert !entry.name.starts_with(".") || entry.name.starts_with(".two.wav") }
+            assert std.sys.Fs.exists(std.path.join(root, "music/.two.wav${PARTIAL_FILE}1-2"))?
+            assert stored_paths(root)? == before && file_edit(root, "track.rm", "\"tracks\":[\"2\"]")?.outcome.is_ok()
         }
-        assert failure_code(half) == HALFWAY && std.sys.Fs.exists(std.path.join(root, "music/moved.wav"))?
-        assert failure_code(file_edit(root, "track.rm", "\"tracks\":[\"2\"]")?) == HALFWAY
-        let id = ""
-        let .Some(history) = storage(root, "history", false)? else { fail OperationError { message: "no history" } }
-        for entry in history_entries(history)? { if entry.after.is_none() { id = entry.id.clone() } }
-        let _ = apply_undo(root, UndoRequest { ids: [id.clone()].to_vec(), exclude: [], keep_later: false, force: true, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
-        assert std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "audio of one" && !std.sys.Fs.exists(std.path.join(root, "music/moved.wav"))?
-        // Only the recorded files' leftovers go.
-        for entry in std.sys.Fs.list(std.path.join(root, "music"))? { assert !entry.name.starts_with(".") || entry.name.starts_with(".two.wav") }
-        assert std.sys.Fs.exists(std.path.join(root, "music/.two.wav${PARTIAL_FILE}1-2"))?
-        assert stored_paths(root)? == before && file_edit(root, "track.rm", "\"tracks\":[\"2\"]")?.outcome.is_ok()
     }
 }
 

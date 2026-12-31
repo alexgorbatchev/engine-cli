@@ -1,0 +1,126 @@
+namespace engine_cli
+
+/// How a command's progress reaches stderr.
+@derive(Copy)
+priv enum ProgressFormat {
+    Silent,
+    Human,
+    Agent,
+    Lines,
+}
+
+/// The command groups that report progress.
+priv fn reports_progress(group: str) -> bool { group is "library" | "playlist" | "track" | "migrate" }
+
+/// Progress of one command on stderr. Percentages never go back, only a
+/// completed command reaches 100 and nothing follows its final event. The
+/// terminal ends a command with a signal.
+priv layer CliProgress(format: ProgressFormat, job: str): Progress needs { std.sys.Stdio, std.sys.Clock } {
+    let sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let reached: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn emit(step: ProgressStep) {
+        if ended.load(.SeqCst) != 0 { return }
+        let terminal = step.kind is "complete" | "error" | "cancelled"
+        if terminal { ended.store(1u64, .SeqCst) }
+        let limit = if step.kind == "complete" { 100.0 } else { 99.0 }
+        let offered = if step.kind == "complete" { 100.0 } else { std.num.min(limit, step.percent) }
+        let percent = std.num.max(std.f64.from_bits(reached.load(.SeqCst)), offered)
+        reached.store(std.f64.to_bits(percent), .SeqCst)
+        let line = match format {
+            .Silent => return,
+            .Lines => progress_line(job, sequence.fetch_add(1u64, .SeqCst) + 1, api_now(), step, percent),
+            .Human | .Agent => {
+                if step.kind == "smartlist_repair" { repair_lines(step.result) ?? "" }
+                else if format is .Agent { "progress: ${shown_percent(percent)} phase: ${step.phase} type: ${step.kind}\n" }
+                else { "${shown_percent(percent)}% ${step.phase}\n" }
+            },
+        }
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line) ?? ()
+    }
+    fn cancelled() -> bool { false }
+}
+
+/// A number as the pinned build writes it: whole values have no fraction.
+priv fn event_number(number: f64) -> str {
+    let text = std.json.encode(number)
+    if text.ends_with(".0") { text[..text.len() - 2].clone() } else { move text }
+}
+
+/// One decimal, an exact half going to the even digit as the pinned build rounds.
+priv fn shown_percent(percent: f64) -> str {
+    let quarters = percent * 4.0
+    let even_below = quarters == std.f64.floor(quarters) && quarters.to_u64() % 4 == 1
+    std.text.fmt_f64_fixed(if even_below { percent - 0.01 } else { percent }, 1)
+}
+
+/// One progress event as a JSON line.
+priv fn progress_line(job: str, sequence: u64, now: str, step: ProgressStep, percent: f64) -> str {
+    let line = "{\"job_id\":${api_string(job)},\"sequence\":$sequence,\"timestamp\":${api_string(now)},\"type\":\"${step.kind}\",\"phase\":${api_string(step.phase)},\"percent\":${event_number(percent)}"
+    if step.processed is .Some(processed) { line.push(",\"processed\":$processed,\"total\":${step.total}") }
+    if step.files_written is .Some(written) { line.push(",\"files_written\":$written") }
+    if !step.metadata.is_empty() { line.push(",\"metadata\":${step.metadata}") }
+    if !step.result.is_empty() { line.push(",\"result\":${step.result}") }
+    if !step.error.is_empty() { line.push(",\"error\":${api_string(step.error)},\"error_code\":${api_string(step.error_code)}") }
+    line.push("}\n")
+    move line
+}
+
+/// What a Smartlist repair changed, for a reader.
+priv fn repair_lines(result: str) -> str fails { std.json.Bad } {
+    let text = "Smartlist repair: reconnected ${item_number(result, "reconnected")?}, removed ${item_number(result, "removed")?}, amended deletions ${item_number(result, "amended_deletes")?}\n"
+    for row in printed_items(result, "rows") {
+        text.push("  ${item_text(row, "action")?}: ${std.json.encode(item_text(row, "name")?)} (${std.json.encode(item_text(row, "uuid")?)})\n")
+    }
+    let undo = item_text(result, "undo_id") ?? ""
+    if !undo.is_empty() { text.push("repair_undo_id: $undo\n") }
+    move text
+}
+
+/// Why a command failed: the printed message and the stable code.
+priv struct ProgressFailure {
+    message: str = ""
+    code: str = ""
+}
+
+/// Reports the start or the end of a command. A failure carries its message
+/// and stable code.
+priv fn progress_mark(kind: str, phase: str, failure: ProgressFailure = ProgressFailure {}) needs { Progress } {
+    Progress.emit(ProgressStep { kind: kind.clone(), phase: phase.clone(), percent: 0.0, processed: .None, total: 0, result: "",
+        error: failure.message.clone(), error_code: failure.code.clone() })
+}
+
+/// Splits a `code: message` failure; other messages are plain failures.
+priv fn named_failure(message: str) -> ProgressFailure {
+    if message == "context canceled" { return ProgressFailure { message: message.clone(), code: "cancelled" } }
+    if message.contains(" is unavailable (") { return ProgressFailure { message: message.clone(), code: "tool_unavailable" } }
+    let colon = try { message.find(": ")? } catch { std.NotFound {} => 0u64 }
+    let code = message[..colon].clone()
+    let named = code.contains("_") && for at in 0..code.len() {
+        let letter = code.byte(at)
+        if !(letter == '_' || (letter >= 'a' && letter <= 'z')) { break false }
+    } else { true }
+    if named { ProgressFailure { message: message[colon + 2..].clone(), code: move code } }
+    else { ProgressFailure { message: message.clone(), code: "operation_failed" } }
+}
+
+/// Ends the progress stream the way the command ended. With JSON events the
+/// failure event replaces the printed error.
+priv fn progress_finished(move response: cli_command_kit.Response, phase: str, format: ProgressFormat) -> cli_command_kit.Response
+    needs { Progress } {
+    if response.code == 0 {
+        if !phase.is_empty() { progress_mark("complete", phase) }
+        return move response
+    }
+    let printed = response.text.trim()
+    let message: str = if printed.starts_with("ERR: ") { printed[5..].clone() }
+        else if printed.starts_with("[ERROR] ") { printed[8..].clone() }
+        else if printed.starts_with("error: ") { printed[7..].clone() }
+        else { printed.clone() }
+    let failure = named_failure(message)
+    progress_mark(if failure.code == "cancelled" { "cancelled" } else { "error" }, if phase.is_empty() { "command" } else { phase }, failure)
+    if format is .Lines { return cli_command_kit.Response { text: "", code: response.code } }
+    let marked = if format is .Agent || printed.starts_with("ERR: ") { "ERR:" } else { "[ERROR]" }
+    cli_command_kit.Response { text: "$marked ${failure.message}\n", code: response.code }
+}

@@ -81,38 +81,40 @@ priv fn text_library(temp: std.r#test.TempDir) -> str
 }
 
 test "a step edit reviews every step, applies only its review and undoes text and spellings together" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let temp = std.r#test.TempDir.with_prefix("engine-cli-text")?
-        defer std.r#test.TempDir.close(move temp)?
-        let root = text_library(temp)?
-        let steps = "\"library\":true,\"keep_as_written_add\":[\"MAU\"],\"steps\":[{\"kind\":\"trim_spaces\",\"fields\":[\"title\"]},{\"kind\":\"capitalize\",\"fields\":[\"title\"],\"recipe\":\"smart_title\"},{\"kind\":\"split_artist_title\"}]"
-        let review = run_text_edit(root, text_asked("track.batch.transform", "$steps,\"dry_run\":true")?)?
-        assert review.contains("\"field\":\"artist\",\"before\":\"\",\"after\":\"MAU\",\"step_index\":2")
-        assert review.contains("\"field\":\"title\",\"before\":\"  mau  -  STROBE \",\"after\":\"Strobe\"")
-        assert review.contains("\"error_code\":\"metadata_split_artist_empty\",\"step_index\":2,\"excluded\":true")
-        assert review.contains("\"spelling\":\"MAU\",\"source\":\"draft\"") && review.contains("\"issue_fields\":1")
-        let token = member_text(review, "plan_token")
-        let apply = text_asked("track.batch.transform", "$steps,\"plan_token\":\"$token\"")?
-        let db = open_collection(root, true)?
-        transaction(db, "UPDATE Track SET comment='meanwhile' WHERE id=3;")?
-        assert try { let _ = run_text_edit(root, apply)?; false } catch { OperationError { message } => message.starts_with("metadata_transform_stale: "), error => fail error }
-        transaction(db, "UPDATE Track SET comment=NULL WHERE id=3;")?
-        // The track counts as edited even with its old comment back.
-        let latest = member_text(run_text_edit(root, text_asked("track.batch.transform", "$steps,\"dry_run\":true")?)?, "plan_token")
-        let apply = text_asked("track.batch.transform", "$steps,\"plan_token\":\"$latest\"")?
-        let write = record_write(root, WriteOrigin { operation: "track.batch.transform", no_backup: true }) {
-            try { .Ok(run_text_edit(root, apply)?) } catch {
-                OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(command_failure(message)),
-                std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
-                error => .Err(ApiFailure { code: "failed", message: "" }),
+    provide { QuietProgress } {
+        provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+            let temp = std.r#test.TempDir.with_prefix("engine-cli-text")?
+            defer std.r#test.TempDir.close(move temp)?
+            let root = text_library(temp)?
+            let steps = "\"library\":true,\"keep_as_written_add\":[\"MAU\"],\"steps\":[{\"kind\":\"trim_spaces\",\"fields\":[\"title\"]},{\"kind\":\"capitalize\",\"fields\":[\"title\"],\"recipe\":\"smart_title\"},{\"kind\":\"split_artist_title\"}]"
+            let review = run_text_edit(root, text_asked("track.batch.transform", "$steps,\"dry_run\":true")?)?
+            assert review.contains("\"field\":\"artist\",\"before\":\"\",\"after\":\"MAU\",\"step_index\":2")
+            assert review.contains("\"field\":\"title\",\"before\":\"  mau  -  STROBE \",\"after\":\"Strobe\"")
+            assert review.contains("\"error_code\":\"metadata_split_artist_empty\",\"step_index\":2,\"excluded\":true")
+            assert review.contains("\"spelling\":\"MAU\",\"source\":\"draft\"") && review.contains("\"issue_fields\":1")
+            let token = member_text(review, "plan_token")
+            let apply = text_asked("track.batch.transform", "$steps,\"plan_token\":\"$token\"")?
+            let db = open_collection(root, true)?
+            transaction(db, "UPDATE Track SET comment='meanwhile' WHERE id=3;")?
+            assert try { let _ = run_text_edit(root, apply)?; false } catch { OperationError { message } => message.starts_with("metadata_transform_stale: "), error => fail error }
+            transaction(db, "UPDATE Track SET comment=NULL WHERE id=3;")?
+            // The track counts as edited even with its old comment back.
+            let latest = member_text(run_text_edit(root, text_asked("track.batch.transform", "$steps,\"dry_run\":true")?)?, "plan_token")
+            let apply = text_asked("track.batch.transform", "$steps,\"plan_token\":\"$latest\"")?
+            let write = record_write(root, WriteOrigin { operation: "track.batch.transform", no_backup: true }) {
+                try { .Ok(run_text_edit(root, apply)?) } catch {
+                    OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(command_failure(message)),
+                    std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+                    error => .Err(ApiFailure { code: "failed", message: "" }),
+                }
             }
+            assert write_problem(write) == ""
+            assert write.outcome is .Ok(result) && result.contains("\"fields\":[\"title\",\"artist\"],\"keep_as_written_added\":[\"MAU\"]")
+            assert read_kept_spellings(root)? == ["MAU"].to_vec()
+            let _ = apply_undo(root, UndoRequest { ids: [write.history_id.clone()].to_vec(), exclude: [], keep_later: false, force: false, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
+            assert read_kept_spellings(root)?.is_empty()
+            assert engine_library.track_json(native(open_collection(root, false)?)?, 1)?.contains("  mau  -  STROBE ")
         }
-        assert write_problem(write) == ""
-        assert write.outcome is .Ok(result) && result.contains("\"fields\":[\"title\",\"artist\"],\"keep_as_written_added\":[\"MAU\"]")
-        assert read_kept_spellings(root)? == ["MAU"].to_vec()
-        let _ = apply_undo(root, UndoRequest { ids: [write.history_id.clone()].to_vec(), exclude: [], keep_later: false, force: false, plan_token: "" }, WriteOrigin { operation: "library.undo" }, true)?
-        assert read_kept_spellings(root)?.is_empty()
-        assert engine_library.track_json(native(open_collection(root, false)?)?, 1)?.contains("  mau  -  STROBE ")
     }
 }
 

@@ -500,13 +500,17 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             }
         },
         "session.import" => {
-            let result = import_session(db, library, SessionImportRequest { id: integer_parameter(bound, "session"), name: text_parameter(bound, "name"),
-                parent: text_parameter(bound, "parent"), skip_missing: flag_parameter(bound, "skip_missing"),
-                plays: if raw_parameter(bound, "plays") == "null" { .None } else { .Some(text_parameters(bound, "plays")) } }, dry, token, no_backup, true)?
+            let result = import_session(db, library, session_import_request(bound), dry, token, no_backup, true)?
             if dry { extended_object(result, undo_coverage("removes_added", 1, "playlist")) } else { move result }
         },
         _ => read_operation(library, bound)?,
     }
+}
+
+priv fn session_import_request(bound: BoundOperation) -> SessionImportRequest {
+    SessionImportRequest { id: integer_parameter(bound, "session"), name: text_parameter(bound, "name"),
+        parent: text_parameter(bound, "parent"), skip_missing: flag_parameter(bound, "skip_missing"),
+        plays: if raw_parameter(bound, "plays") == "null" { .None } else { .Some(text_parameters(bound, "plays")) } }
 }
 
 /// The first line of a message, short enough to publish.
@@ -587,7 +591,7 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
         else if tagging { run_file_tags(library, bound, origin, .Agent) }
         else if covering { run_cover_write(library, bound, origin) }
         // A write that repairs first may be refused only for what the repair fixes.
-        else if recorded && (is_checked(bound.name) || bound.name == "library.tag-copies.repair" || bound.name == "track.duplicate.merge" || bound.name == "migrate.import") && checked_operation(library, config, bound) is .Err(reason)
+        else if recorded && (is_checked(bound.name) || bound.name == "library.tag-copies.repair" || bound.name == "track.duplicate.merge" || bound.name == "migrate.import" || bound.name == "session.import") && checked_operation(library, config, bound) is .Err(reason)
             && reason.code != "smartlist_repair_required" {
             RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
         }
@@ -620,7 +624,7 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
 
 /// A restore names the artwork it replaces before its entry begins.
 priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin) -> RecordedWrite
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, Progress } {
     let reason = try { return restore_backup(library, text_parameter(bound, "path"), text_parameter(bound, "plan_token"), origin)? } catch {
         OperationError { message } => command_failure(message),
         std.sys.IoError { kind, path } => file_failure(kind, path),

@@ -62,22 +62,24 @@ test "names of a restored file include links to it, also while it is missing, bu
 /// Replaces a track's file as a tag write does, and returns the record's ID.
 priv fn tag_written(root: str, text: str) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } fails { OperationError } {
-    let write = record_write(root, WriteOrigin { operation: "track.tags.update", no_backup: true }) {
-        try {
-            let signals = std.sys.Signals.open([])?
-            defer std.sys.Signals.close(move signals)?
-            let open = open_recording(root)?
-            let _ = preserve_file(mut open, "music/one.wav", signals)?
-            open.entry.tagged_audio = std.json.encode([TaggedAudio { path: "music/one.wav", track: 1, origin_database: "tests", origin_track: 1 }].to_vec())
-            write_history_entry(open.history, open.entry)?
-            std.sys.write_text(std.path.join(root, "music/one.wav"), text)?
-            std.sys.write_text(std.path.join(root, "music/.$TAG_COPY${open.entry.id}.blood-tmp-1-2"), "half a copy")?
-            checked_transaction(root, "1", "UPDATE Track SET fileBytes=${text.len()} WHERE id=1;", OperationError { message: "changed" })?
-            .Ok("{}")
-        } catch { _ => .Err(ApiFailure { code: HALFWAY, message: "the write did not finish" }) }
+    provide { QuietProgress } {
+        let write = record_write(root, WriteOrigin { operation: "track.tags.update", no_backup: true }) {
+            try {
+                let signals = std.sys.Signals.open([])?
+                defer std.sys.Signals.close(move signals)?
+                let open = open_recording(root)?
+                let _ = preserve_file(mut open, "music/one.wav", signals)?
+                open.entry.tagged_audio = std.json.encode([TaggedAudio { path: "music/one.wav", track: 1, origin_database: "tests", origin_track: 1 }].to_vec())
+                write_history_entry(open.history, open.entry)?
+                std.sys.write_text(std.path.join(root, "music/one.wav"), text)?
+                std.sys.write_text(std.path.join(root, "music/.$TAG_COPY${open.entry.id}.blood-tmp-1-2"), "half a copy")?
+                checked_transaction(root, "1", "UPDATE Track SET fileBytes=${text.len()} WHERE id=1;", OperationError { message: "changed" })?
+                .Ok("{}")
+            } catch { _ => .Err(ApiFailure { code: HALFWAY, message: "the write did not finish" }) }
+        }
+        if write.outcome is .Err(reason) { fail OperationError { message: reason.message.clone() } }
+        move write.history_id
     }
-    if write.outcome is .Err(reason) { fail OperationError { message: reason.message.clone() } }
-    move write.history_id
 }
 
 priv fn stored_sizes(root: str) -> str needs { Store, std.sys.Fs } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {

@@ -65,7 +65,7 @@ priv fn forgets_unchanged(operation: str) -> bool { operation.starts_with("playl
 /// Runs one write between two snapshots of the library and keeps them as the
 /// entry that undoes it. The history lock is held throughout.
 priv fn record_write(library: str, origin: WriteOrigin, run: || -> Result<str, ApiFailure>) -> RecordedWrite
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress } {
     let reason = try { return record_between_snapshots(library, origin, run)? } catch {
         OperationError { message } => command_failure(message),
         PublicationWaitCancelled {} => ApiFailure { code: "cancelled", message: "context canceled" },
@@ -79,7 +79,7 @@ priv fn record_write(library: str, origin: WriteOrigin, run: || -> Result<str, A
 }
 
 priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Result<str, ApiFailure>) -> RecordedWrite
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     // Files outside a library can have tags before there is a library.
     if origin.scope == "files" { std.sys.Fs.make_dir_all(folder)? }
@@ -104,7 +104,7 @@ priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Re
 }
 
 priv fn record_holding_locks(folder: str, library: str, history: str, origin: WriteOrigin, signals: std.sys.SignalWatcher, run: || -> Result<str, ApiFailure>) -> RecordedWrite
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let files_only = origin.scope == "files"
     let entries = history_entries(history)?

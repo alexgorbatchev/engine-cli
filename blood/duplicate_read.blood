@@ -371,13 +371,11 @@ priv fn duplicate_command(matches: cli.Matches, command: cli.CmdId, mode: cli_co
     if !listing && selectors.is_empty() {
         return tool_failure(mode, "requires at least 1 arg(s), only received 0")
     }
-    let operation = if listing { "track.duplicate.list" } else { "track.duplicate.inspect" }
     let request = if listing {
         HistoryRead.DuplicateList { kind: cli.texts(matches, command, "type").get_cloned(0) ?? "all", mode }
     } else {
         HistoryRead.DuplicateInspection { selectors: move selectors, mode }
     }
-    media_phase(mode, operation, "phase_start")?
     let result = try {
         let library = library_path(matches)?
         let output = read_with_history(library, request, listing && enabled(matches, command, "json"))?
@@ -385,14 +383,12 @@ priv fn duplicate_command(matches: cli.Matches, command: cli.CmdId, mode: cli_co
         else { std.json.decode<DuplicateInspection>(output)? }
     } catch {
         OperationError { message } => {
-            media_phase(mode, operation, "error")?
             return tool_failure(mode, message)
         },
-        error => { media_phase(mode, operation, "error")?; fail error },
+        error => fail error,
     }
     // Structured results retain real paths.
     std.sys.Stdio.write_out_no_sigpipe(result.output)?
-    media_phase(mode, operation, if result.error.is_empty() { "complete" } else { "error" })?
     if !result.error.is_empty() { return tool_failure(mode, result.error) }
     cli_command_kit.success("")
 }

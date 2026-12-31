@@ -17,7 +17,7 @@ priv fn create_refusal(bound: BoundOperation) -> Option<ApiFailure> needs { std.
 
 /// Creates an empty library and records it, so that undo removes its database.
 priv fn create_library(bound: BoundOperation) -> RecordedWrite
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress } {
     let refused = ""
     let root = try {
         let path = absolute_path(text_parameter(bound, "path"))?

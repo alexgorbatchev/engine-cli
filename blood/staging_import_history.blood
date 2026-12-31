@@ -52,7 +52,7 @@ priv fn require_staging_import_clear(history: str)
 // Acquire the collection writer lock before the publisher and staging locks.
 priv fn begin_staging_import_history(library: str, history: str, operations: Vec<HistoryEntry>,
         origin: WriteOrigin, paths: Vec<str>, no_backup: bool, signals: std.sys.SignalWatcher) -> HistoryEntry
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     for operation in operations {
         if operation.state == "pending" && operation.after.is_none() {

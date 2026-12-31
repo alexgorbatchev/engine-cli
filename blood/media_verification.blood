@@ -277,22 +277,17 @@ priv fn verify_media_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_com
     let (source, item, minimum) = try { verification_selection(matches, cmd)? } catch {
         OperationError { message } => return tool_failure(mode, message),
     }
-    media_phase(mode, "track.verify", "phase_start")?
     let library = try { given_library_path(matches)? } catch { OperationError { message } => return tool_failure(mode, message) }
     let (entry, path) = resolve_media_item(library, source, item)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let cancelled = false
     let (result, diagnostic): (Option<VerifiedMedia>, str) = if path is .Some(resolved) {
         try { run_media_verification(resolved, minimum, enabled(matches, cmd, "auto-install"), mode, signals)? } catch {
             MediaCancelled {} => {
-                cancelled = true
                 (.Some(VerifiedMedia {}), "context canceled")
             },
         }
     } else { (.None, entry.error.clone()) }
-    let phase = if cancelled { "cancelled" } else if diagnostic.is_empty() { "complete" } else { "error" }
-    media_phase(mode, "track.verify", phase)?
     if result is .Some(value) {
         let output = if enabled(matches, cmd, "json") { std.json.encode(value) } else { std.json.encode_pretty(value) }
         std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?

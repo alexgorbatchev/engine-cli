@@ -90,7 +90,7 @@ priv fn plan_relocation(db: Database, library: str, bound: BoundOperation) -> Re
     } else {
         for index in 0..tracks.len() {
             stop_when_cancelled()?
-            progress_item("relocate.plan", index + 1, tracks.len(), "", 10.0, 90.0)
+            progress_ranged("relocate.plan", index + 1, tracks.len(), 10.0, 90.0)
             let track = tracks[index].clone()
             if track.path.is_empty() { continue }
             let .Some((path, filename)) = relocated_path(track.path, plan.from, plan.to)? else { continue }
@@ -146,7 +146,7 @@ priv fn search_relocations(library: str, search_root: str, tracks: Vec<AudioTrac
     if !lost.is_empty() { index_audio(root, mut wanted)? }
     let items = Vec<RelocationItem>.new()
     for index in 0..lost.len() {
-        progress_item("relocate.search", index + 1, lost.len(), "", 10.0, 90.0)
+        progress_ranged("relocate.search", index + 1, lost.len(), 10.0, 90.0)
         let track = lost[index].clone()
         let found = wanted.get_cloned(searched_name(track.path)) ?? []
         let item = RelocationItem { track: track.clone(), status: "not_found", reason: "file_not_found", excluded: true }

@@ -16,13 +16,15 @@ priv fn repaired(root: str) -> (str, str)
 /// A removal as an older tool wrote it: the playlist goes and the saved paths stay.
 priv fn removed_behind(root: str, db: Database, statements: str) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
-    let write = record_write(root, WriteOrigin { operation: "playlist.rm", no_backup: true }) {
-        try {
-            transaction(db, statements)?
-        } catch { _ => return .Err(command_failure("the fixture could not be changed")) }
-        .Ok("{}")
+    provide { QuietProgress } {
+        let write = record_write(root, WriteOrigin { operation: "playlist.rm", no_backup: true }) {
+            try {
+                transaction(db, statements)?
+            } catch { _ => return .Err(command_failure("the fixture could not be changed")) }
+            .Ok("{}")
+        }
+        write.history_id.clone()
     }
-    write.history_id.clone()
 }
 
 test "a playlist renamed behind its saved paths is reconnected, before a write or on request" {

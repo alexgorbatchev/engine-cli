@@ -79,7 +79,7 @@ priv fn normalize_embedded(db: Database, library: str) -> str
     let (normalized, square, missing, errors) = (0u64, 0u64, 0u64, 0u64)
     let total = tracks.len()
     for index in 0..total {
-        progress_item("artwork.tracks", index, total, "", 15.5, 62.25)
+        progress_ranged("artwork.tracks", index, total, 10.0, 65.0)
         stop_when_cancelled()?
         let track = tracks[index].clone()
         if track.path.is_empty() {
@@ -117,7 +117,7 @@ priv fn normalize_embedded(db: Database, library: str) -> str
     let input = std.path.join(work, "stored")
     let output = std.path.join(work, "stored.jpg")
     for index in 0..rows.len() {
-        progress_item("artwork.database.items", index, rows.len(), "", 71.0, 79.5)
+        progress_ranged("artwork.database.items", index, rows.len(), 70.0, 80.0)
         stop_when_cancelled()?
         let data = std.enc.hex_decode_vec(rows[index].image)?
         // A row a track cover above already rewrote is square.
@@ -137,7 +137,7 @@ priv fn normalize_embedded(db: Database, library: str) -> str
     for file in files { let _ = written.insert(file.name.clone()) }
     let entries = artwork_files(library)?
     for index in 0..entries.len() {
-        progress_item("artwork.cache.items", index, entries.len(), "", 86.0, 94.5)
+        progress_ranged("artwork.cache.items", index, entries.len(), 85.0, 95.0)
         stop_when_cancelled()?
         let name = "Artwork/${entries[index].name}"
         if written.contains(name) || !std.text.ascii_lower_str(name).ends_with(".jpg") { continue }

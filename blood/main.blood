@@ -10,6 +10,7 @@ priv fn commands() -> Commands {
     let _ = tree.routes.insert(cli.ROOT_CMD, CompletionRoute { path: "" })
     let _ = cli.default_sub(mut tree.spec, cli.ROOT_CMD, "")
     option(mut tree, cli.ROOT_CMD, "lib-dir", "l", "Engine Library directory")
+    flag(mut tree, cli.ROOT_CMD, "progress-json", "Write progress events with 0-100 percent completion as JSON lines to stderr")
     flag(mut tree, cli.ROOT_CMD, "no-backup", "Skip the automatic snapshot before an edit")
     let api = subcommand(mut tree, cli.ROOT_CMD, "api", "Access your library through a local HTTP API")
     let _ = cli.default_sub(mut tree.spec, api, "")
@@ -485,7 +486,7 @@ priv fn open_collection(root: str, writable: bool) -> Database
 
 /// Runs one command. A recorded write has its automatic backup already.
 priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = false) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let group = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, group)
@@ -581,26 +582,20 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
             reorder_intent(matches, command)?, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"),
             no_backup, json, mode)?,
         ("playlist", "import") => {
-            media_phase(mode, "playlist.import", "phase_start")?
-            errdefer { media_phase(mode, "playlist.import", "error") ?? () }
             let result = import_m3u(db, library, ImportRequest {
             path: value(matches, command, "path"), name: value(matches, command, "name"),
             parent: value(matches, command, "parent"), encoding: value(matches, command, "encoding"),
             skip_missing: enabled(matches, command, "skip-missing"), unique_name: enabled(matches, command, "unique-name"),
             given_library: discovery_absolute(given_library_path(matches)?)?,
         }, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"), no_backup, json)?
-            media_phase(mode, "playlist.import", "complete")?
             move result
         },
         ("playlist", "export") => {
-            media_phase(mode, "playlist.export", "phase_start")?
-            errdefer { media_phase(mode, "playlist.export", "error") ?? () }
             let result = if !value(matches, command, "folder").is_empty() { folder_export_command(db, library, matches, command, mode)? }
             else { export_playlist(db, library, value(matches, command, "id"), ExportRequest {
             path: value(matches, command, "path"), encoding: value(matches, command, "encoding"),
             path_mode: value(matches, command, "path-mode"), skip_unavailable: enabled(matches, command, "skip-unavailable"),
         }, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"), json)? }
-            media_phase(mode, "playlist.export", "complete")?
             move result
         },
         ("playlist", "track") => {
@@ -638,9 +633,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         ("track", "batch") => fail OperationError { message: "Choose track batch update, find-replace, capitalize, or transform" },
         ("library", "refresh") => refresh_command(library, mode)?,
         ("library", "verify") => {
-            media_phase(mode, "library.verify", "phase_start")?
-            let audit = provide { TextProgress(mode) } { verify_library(db, library)? }
-            media_phase(mode, "library.verify", "complete")?
+            let audit = verify_library(db, library)?
             if json { escape_go_json(std.json.encode_pretty(audit)) } else { library_check_text(audit, mode) }
         },
         ("library", "register") => register_library(db, library, enabled(matches, command, "new-copy"), no_backup, json)?,
@@ -661,6 +654,61 @@ priv fn help_width(columns: str) -> u64 needs { std.sys.Tty } {
     let width = try { std.sys.Tty.winsize(output)?.cols.to_u64() } catch { std.sys.IoError { .. } => 0u64 }
     let _ = std.os.into_raw(move output)
     width
+}
+
+/// Runs the parsed command.
+priv fn domain_response(app: cli_command_kit.App, matches: cli.Matches, routes: Map<cli.CmdId, CompletionRoute>, completion: cli.CmdId, mode: cli_command_kit.Mode, help: cli_command_kit.HelpOptions) -> cli_command_kit.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, NativeDiscovery, NativeProcesses, Progress }
+    fails { PublicationWaitCancelled, OperationError, std.sys.IoError, engine_library.Error, djtools.Error, std.json.Bad, std.Malformed } {
+    let domain = cli.chosen(matches, cli.ROOT_CMD)
+    let command = cli.chosen(matches, domain)
+    if domain == completion {
+        shell_completion(app, matches, domain, routes, mode, help)
+    } else if matches.spec.command_name(domain) == "ai" {
+        provider_command(matches, command, mode)?
+    } else if matches.spec.command_name(domain) == "api" {
+        provide { NativeDiscovery, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
+    } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "fetch" && enabled(matches, command, "import") {
+        let operation = if matches.spec.command_name(domain) == "mix" { "mix.fetch" } else { "track.fetch" }
+        let result = provide { NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
+            operation_command(library_path(matches)?, matches, command, operation, mode == .Agent)?
+        }
+        cli_command_kit.success(result)
+    } else if !command_operation_name(selected_operation(matches).0).is_empty() {
+        let (operation, leaf) = selected_operation(matches)
+        let result = provide { NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
+            operation_command(library_path(matches)?, matches, leaf, command_operation_name(operation), mode == .Agent)?
+        }
+        cli_command_kit.success(result)
+    } else if matches.spec.command_name(domain) is "tool" | "tools" {
+        tool_command(matches, domain, mode)?
+    } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
+        provide { std.os.Libc, NativeProcesses } { track_analysis_live(matches, command, mode)? }
+    } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
+        inspect_mix_command(matches, command, mode)?
+    } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "retry" {
+        staging_retry_command(matches, command, mode)?
+    } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "import" {
+        provide { std.os.Libc, NativeProcesses } { staging_import_live(matches, command)? }
+    } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
+        mix_fetch_command(matches, command, mode)?
+    } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
+        provide { std.os.Libc, LiveStore(sqlite_program()) } { candidates_command(matches, command, matches.spec.command_name(domain), mode)? }
+    } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "fetch" {
+        track_fetch_command(matches, command, mode)?
+    } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
+        provide { std.os.Libc, LiveStore(sqlite_program()) } { verify_media_command(matches, command, mode)? }
+    } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
+        provide { std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
+            let leaf = cli.chosen(matches, command)
+            if matches.spec.command_name(leaf) == "inspect" { tag_inspection_command(matches, leaf, mode)? } else { file_tag_command(matches, mode)? }
+        }
+    } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "duplicate" {
+        provide { std.os.Libc, LiveStore(sqlite_program()) } { duplicate_command(matches, cli.chosen(matches, command), mode)? }
+    } else {
+        let result = provide { NativeDiscovery, std.os.Libc, NativeProcesses } { run_live(matches, mode)? }
+        cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll } {
@@ -775,72 +823,40 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
                 let domain = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, domain)
-                if domain == completion {
-                    shell_completion(app, matches, domain, tree.routes, mode, help)
-                } else if matches.spec.command_name(domain) == "ai" {
-                    provider_command(matches, command, mode)?
-                } else if matches.spec.command_name(domain) == "api" {
-                    provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
-                } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "fetch" && enabled(matches, command, "import") {
-                    let operation = if matches.spec.command_name(domain) == "mix" { "mix.fetch" } else { "track.fetch" }
-                    let result = provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
-                        operation_command(library_path(matches)?, matches, command, operation, mode == .Agent)?
-                    }
-                    cli_command_kit.success(result)
-                } else if !command_operation_name(selected_operation(matches).0).is_empty() {
-                    let (operation, leaf) = selected_operation(matches)
-                    let result = provide { std.tasks.PoolTasks, NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
-                        operation_command(library_path(matches)?, matches, leaf, command_operation_name(operation), mode == .Agent)?
-                    }
-                    cli_command_kit.success(result)
-                } else if matches.spec.command_name(domain) is "tool" | "tools" {
-                    tool_command(matches, domain, mode)?
-                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "analyze" {
-                    provide { std.tasks.PoolTasks, std.os.Libc, NativeProcesses } { track_analysis_live(matches, command, mode)? }
-                } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "inspect" {
-                    inspect_mix_command(matches, command, mode)?
-                } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "retry" {
-                    staging_retry_command(matches, command, mode)?
-                } else if matches.spec.command_name(domain) == "staging" && matches.spec.command_name(command) == "import" {
-                    provide { std.os.Libc, NativeProcesses } { staging_import_live(matches, command)? }
-                } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
-                    mix_fetch_command(matches, command, mode)?
-                } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
-                    provide { std.os.Libc, LiveStore(sqlite_program()) } { candidates_command(matches, command, matches.spec.command_name(domain), mode)? }
-                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "fetch" {
-                    track_fetch_command(matches, command, mode)?
-                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
-                    provide { std.os.Libc, LiveStore(sqlite_program()) } { verify_media_command(matches, command, mode)? }
-                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
-                    provide { std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
-                        let leaf = cli.chosen(matches, command)
-                        if matches.spec.command_name(leaf) == "inspect" { tag_inspection_command(matches, leaf, mode)? } else { file_tag_command(matches, mode)? }
-                    }
-                } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "duplicate" {
-                    provide { std.os.Libc, LiveStore(sqlite_program()) } { duplicate_command(matches, cli.chosen(matches, command), mode)? }
-                } else {
-                    let result = provide { NativeDiscovery, std.os.Libc, NativeProcesses } { run_live(matches, mode)? }
-                    cli_command_kit.success(if result.is_empty() { "" } else { "$result\n" })
+                let group = matches.spec.command_name(domain)
+                let operation = selected_operation(matches).0
+                let named = command_operation_name(operation)
+                let phase = if !reports_progress(group) { "" } else if named.is_empty() { move operation } else { move named }
+                let format = if enabled(matches, cli.ROOT_CMD, "progress-json") { ProgressFormat.Lines }
+                    else if phase.is_empty() { ProgressFormat.Silent }
+                    else if mode == .Agent { ProgressFormat.Agent }
+                    else { ProgressFormat.Human }
+                provide { CliProgress(format, new_job_id() ?? "") } {
+                    if !phase.is_empty() { progress_mark("phase_start", phase) }
+                    let answered = try {
+                        provide { std.tasks.PoolTasks, NativeDiscovery, NativeProcesses } { domain_response(app, matches, tree.routes, completion, mode, help)? }
+                        } catch {
+                            PublicationWaitCancelled {} => cli_command_kit.Response {
+                                text: if mode == .Agent { "ERR: context canceled\n" } else { "[ERROR] context canceled\n" },
+                                code: 1,
+                            },
+                            OperationError { message } => cli_command_kit.failure(mode, message),
+                            std.sys.IoError { kind, path } => cli_command_kit.failure(mode, cli_command_kit.display_message("$path: ${kind.message()}")),
+                            engine_library.Error.Invalid { message } => cli_command_kit.failure(mode, message),
+                            engine_library.Error.Sqlite { message } => cli_command_kit.failure(mode, cli_command_kit.display_message(message)),
+                            engine_library.Error.Collision { path } => cli_command_kit.failure(mode, cli_command_kit.display_message("Already exists: $path")),
+                            engine_library.Error.Cleanup { path, published, operation, cleanup } =>
+                                cli_command_kit.failure(mode, cli_command_kit.display_message("$operation: cleanup failed (published: $published) at $path: $cleanup")),
+                            djtools.Error.Invalid { message } => cli_command_kit.failure(mode, message),
+                            std.json.Bad { at, .. } => cli_command_kit.failure(mode, "Invalid collection JSON at byte $at"),
+                            std.Malformed { at } => cli_command_kit.failure(mode, "Invalid data at byte $at"),
+                        }
+                    progress_finished(move answered, phase, format)
                 }
             },
         }
     } catch {
-        PublicationWaitCancelled {} => cli_command_kit.Response {
-            text: if mode == .Agent { "ERR: context canceled\n" } else { "[ERROR] context canceled\n" },
-            code: 1,
-        },
-        OperationError { message } => cli_command_kit.failure(mode, message),
         cli_command_kit.SetupError { message } => cli_command_kit.failure(mode, message),
-        std.sys.IoError { kind, path } => cli_command_kit.failure(mode, cli_command_kit.display_message("$path: ${kind.message()}")),
-        engine_library.Error.Invalid { message } => cli_command_kit.failure(mode, message),
-        engine_library.Error.Sqlite { message } => cli_command_kit.failure(mode, cli_command_kit.display_message(message)),
-        engine_library.Error.Collision { path } => cli_command_kit.failure(mode, cli_command_kit.display_message("Already exists: $path")),
-        engine_library.Error.Cleanup { path, published, operation, cleanup } =>
-            cli_command_kit.failure(mode, cli_command_kit.display_message("$operation: cleanup failed (published: $published) at $path: $cleanup")),
-        djtools.Error.Invalid { message } => cli_command_kit.failure(mode, message),
-        std.json.Bad { at, .. } => cli_command_kit.failure(mode, "Invalid collection JSON at byte $at"),
-        std.Malformed { at } => cli_command_kit.failure(mode, "Invalid data at byte $at"),
     }
     try { cli_command_kit.write(response)? } catch {
         std.sys.IoError { kind, path } => {

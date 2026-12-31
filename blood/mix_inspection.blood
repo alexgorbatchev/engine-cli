@@ -166,20 +166,15 @@ priv fn inspect_mix_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_comm
     let args = try { mix_inspection_args(value(matches, cmd, "query"), options)? } catch {
         OperationError { message } => return tool_failure(mode, message),
     }
-    media_phase(mode, "mix.inspect", "phase_start")?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let cancelled = false
     let (report, diagnostic) = try {
         run_mix_inspection(move args, enabled(matches, cmd, "auto-install"), mode, signals)?
     } catch {
         MediaCancelled {} => {
-            cancelled = true
             (MixInspection {}, "context canceled")
         },
     }
-    let phase = if cancelled { "cancelled" } else if diagnostic.is_empty() { "complete" } else { "error" }
-    media_phase(mode, "mix.inspect", phase)?
     let output = if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) }
     std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
     if !diagnostic.is_empty() { return tool_failure(mode, diagnostic) }

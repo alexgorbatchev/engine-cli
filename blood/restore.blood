@@ -168,7 +168,7 @@ priv fn restore_plan_stale() -> OperationError {
 /// database, companion store and artwork file as it was. A token from a review
 /// refuses anything that changed since, before the automatic backup.
 priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) -> RecordedWrite
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let library = std.sys.Fs.resolve(folder)?
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -310,7 +310,7 @@ priv fn install_artwork(source: str, destination: str, signals: std.sys.SignalWa
 
 /// `library restore`: reviews a restore with `--dry-run`, or applies one.
 priv fn restore_command(library: str, matches: cli.Matches, command: cli.CmdId, no_backup: bool, json: bool, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, std.sys.Stdio, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, std.sys.Stdio, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
     let path = value(matches, command, "path")
     let token = value(matches, command, "plan-token")

@@ -201,7 +201,7 @@ priv fn remove_playlist_operation(db: Database, library: str, bound: BoundOperat
     let count = ids.len()
     let history = apply_removal(db, library, move plan, ids, no_backup)?
     prune_tag_playlists(db, library)?
-    for index in 0..count { progress_item("playlist.rm", index + 1, count) }
+    for index in 0..count { progress_ranged("playlist.rm", index + 1, count, 10.0, 95.0) }
     "{\"deleted\":[${std.text.join(chosen, ",")}],\"count\":$count,\"undo_id\":\"$history\"}"
 }
 

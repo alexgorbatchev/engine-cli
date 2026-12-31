@@ -199,7 +199,7 @@ priv fn stop_analysis(signals: std.sys.SignalWatcher) needs { Progress, std.sys.
 priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: cli_command_kit.Mode)
     -> cli_command_kit.Response
     needs { Store, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Fs,
-        std.sys.Random, std.sys.Stdio, DesktopProbe, std.tasks.Tasks }
+        std.sys.Random, std.sys.Stdio, DesktopProbe, std.tasks.Tasks, Progress }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let request = TrackAnalysisRequest { identifiers: cli.texts(matches, command, "tracks"), selection: track_analysis_selection(matches, command)?,
         exclude: [], plan_token: "", review_id: "", compute: false }
@@ -207,8 +207,7 @@ priv fn track_analysis_command(matches: cli.Matches, command: cli.CmdId, mode: c
     let db = open_collection(library, false)?
     let targets = resolve_analysis_tracks(db, library, request.identifiers)?
     let json = enabled(matches, command, "json")
-    provide { TextProgress(mode), NoAnalysisReviews } {
-        progress_stage("track.analyze", 0.0)
+    provide { NoAnalysisReviews } {
         let reports = Vec<TrackAnalysisReport>.new()
         let refusal = ""
         let cancelled = false

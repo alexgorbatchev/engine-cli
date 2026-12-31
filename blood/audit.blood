@@ -371,7 +371,7 @@ priv fn audit_library(db: Database, named: str) -> Audit
     let used = Set<i64>.new()
     let hashes = Set<str>.new()
     for at in 0..tracks.len() {
-        progress_item("verify.tracks", at, tracks.len(), "", 15.5, 62.25)
+        progress_ranged("verify.tracks", at, tracks.len(), 10.0, 65.0)
         stop_when_cancelled()?
         let track = tracks[at]
         if track.art > 0 { let _ = used.insert(track.art) }
@@ -401,7 +401,7 @@ priv fn audit_library(db: Database, named: str) -> Audit
     let members = resolved_members(db)?
     let nonprintable = duplicate_nonprintable()?
     for at in 0..order.len() {
-        progress_item("verify.playlists", at, order.len(), "", 77.0, 94.0)
+        progress_ranged("verify.playlists", at, order.len(), 75.0, 95.0)
         stop_when_cancelled()?
         let id = order[at]
         if folders.contains(id) || members.contains(id) { continue }

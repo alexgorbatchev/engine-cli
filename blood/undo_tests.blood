@@ -10,12 +10,14 @@ priv fn undo_test_sql(sqlite: str, path: str, sql: str) needs { std.sys.Process 
 /// Records one change to the collection as a command would.
 priv fn recorded_change(root: str, operation: str, sql: str) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } {
-    let write = record_write(root, WriteOrigin { operation: operation.clone(), source: "Tracks", group: "run" }) {
-        try { undo_test_sql(sqlite_program(), std.path.join(root, COLLECTION_DATABASE), sql)?; .Ok("") }
-            catch { std.sys.IoError { kind, path } => .Err(file_failure(kind, path)) }
+    provide { QuietProgress } {
+        let write = record_write(root, WriteOrigin { operation: operation.clone(), source: "Tracks", group: "run" }) {
+            try { undo_test_sql(sqlite_program(), std.path.join(root, COLLECTION_DATABASE), sql)?; .Ok("") }
+                catch { std.sys.IoError { kind, path } => .Err(file_failure(kind, path)) }
+        }
+        assert write.outcome is .Ok(_)
+        write.history_id.clone()
     }
-    assert write.outcome is .Ok(_)
-    write.history_id.clone()
 }
 
 /// An Engine library with one playlist and two tracks, all with ID 1 and up.
@@ -34,7 +36,9 @@ priv fn undo_library(root: str) -> Database
 priv fn undo_all(root: str, request: UndoRequest) -> HistoryEntry
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
-    apply_undo(root, request, WriteOrigin { operation: "library.undo" }, true)?
+    provide { QuietProgress } {
+        apply_undo(root, request, WriteOrigin { operation: "library.undo" }, true)?
+    }
 }
 
 /// The code an undo is refused with, or nothing when it is applied.
@@ -80,24 +84,26 @@ test "a recorded edit says what it changed, and its undo is an entry that can be
 }
 
 test "a refused write leaves no entry unless it changed something" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let scratch = std.r#test.TempDir.with_prefix("engine-cli-history-refused")?
-        defer std.r#test.TempDir.close(move scratch)?
-        let root = std.sys.Fs.resolve(scratch.path())?
-        let db = undo_library(root)?
-        let refused = record_write(root, WriteOrigin { operation: "track.update" }) { .Err(ApiFailure { code: "edit_refused", message: "no" }) }
-        assert refused.history_id.is_empty() && library_history(root)?.is_empty()
-        let idle = record_write(root, WriteOrigin { operation: "playlist.track.add" }) { .Ok("") }
-        assert idle.history_id.is_empty() && library_history(root)?.is_empty()
+    provide { QuietProgress } {
+        provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+            let scratch = std.r#test.TempDir.with_prefix("engine-cli-history-refused")?
+            defer std.r#test.TempDir.close(move scratch)?
+            let root = std.sys.Fs.resolve(scratch.path())?
+            let db = undo_library(root)?
+            let refused = record_write(root, WriteOrigin { operation: "track.update" }) { .Err(ApiFailure { code: "edit_refused", message: "no" }) }
+            assert refused.history_id.is_empty() && library_history(root)?.is_empty()
+            let idle = record_write(root, WriteOrigin { operation: "playlist.track.add" }) { .Ok("") }
+            assert idle.history_id.is_empty() && library_history(root)?.is_empty()
 
-        let partial = record_write(root, WriteOrigin { operation: "track.analyze" }) {
-            undo_test_sql(sqlite_program(), std.path.join(root, COLLECTION_DATABASE), "UPDATE Track SET rating=20 WHERE id=2;") catch { std.sys.IoError { kind, path } => return .Err(file_failure(kind, path)) }
-            .Err(ApiFailure { code: "cancelled", message: "context canceled" })
+            let partial = record_write(root, WriteOrigin { operation: "track.analyze" }) {
+                undo_test_sql(sqlite_program(), std.path.join(root, COLLECTION_DATABASE), "UPDATE Track SET rating=20 WHERE id=2;") catch { std.sys.IoError { kind, path } => return .Err(file_failure(kind, path)) }
+                .Err(ApiFailure { code: "cancelled", message: "context canceled" })
+            }
+            let entry = library_history(root)?[0].clone()
+            assert entry.id == partial.history_id && entry.state == "failed" && entry.error_code == "cancelled"
+            let _ = undo_all(root, UndoRequest { ids: [entry.id.clone()].to_vec() })?
+            assert !titles(db)?.contains("/20")
         }
-        let entry = library_history(root)?[0].clone()
-        assert entry.id == partial.history_id && entry.state == "failed" && entry.error_code == "cancelled"
-        let _ = undo_all(root, UndoRequest { ids: [entry.id.clone()].to_vec() })?
-        assert !titles(db)?.contains("/20")
     }
 }
 
@@ -189,35 +195,37 @@ test "several operations undo as one entry" {
 }
 
 test "an interrupted write blocks others until its recovery" {
-    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
-        let scratch = std.r#test.TempDir.with_prefix("engine-cli-undo-interrupted")?
-        defer std.r#test.TempDir.close(move scratch)?
-        let root = std.sys.Fs.resolve(scratch.path())?
-        let db = undo_library(root)?
-        let original = titles(db)?
-        let earlier = recorded_change(root, "playlist.rename", "UPDATE Playlist SET title='Peak' WHERE id=1;")
-        let id = recorded_change(root, "track.update", "UPDATE Track SET title='Half' WHERE id=1;")
-        // The state a crash leaves: the entry never learned its result.
-        let .Some(history) = storage(root, "history", false)? else { assert false; return }
-        let entry = history_entries(history)?[0].clone()
-        entry.state = "pending"
-        entry.after = .None
-        entry.summary = ""
-        write_history_entry(history, entry)?
-        std.sys.Fs.remove_tree(std.path.join(std.path.join(history, id), "after"))?
+    provide { QuietProgress } {
+        provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+            let scratch = std.r#test.TempDir.with_prefix("engine-cli-undo-interrupted")?
+            defer std.r#test.TempDir.close(move scratch)?
+            let root = std.sys.Fs.resolve(scratch.path())?
+            let db = undo_library(root)?
+            let original = titles(db)?
+            let earlier = recorded_change(root, "playlist.rename", "UPDATE Playlist SET title='Peak' WHERE id=1;")
+            let id = recorded_change(root, "track.update", "UPDATE Track SET title='Half' WHERE id=1;")
+            // The state a crash leaves: the entry never learned its result.
+            let .Some(history) = storage(root, "history", false)? else { assert false; return }
+            let entry = history_entries(history)?[0].clone()
+            entry.state = "pending"
+            entry.after = .None
+            entry.summary = ""
+            write_history_entry(history, entry)?
+            std.sys.Fs.remove_tree(std.path.join(std.path.join(history, id), "after"))?
 
-        let blocked = record_write(root, WriteOrigin { operation: "track.update" }) { .Ok("must not run") }
-        assert blocked.outcome is .Err(reason) && reason.code == "history_recovery_required"
-        assert undo_refusal(root, UndoRequest { ids: [earlier.clone()].to_vec() })? == "history_recovery_required"
-        assert undo_refusal(root, UndoRequest { ids: [id.clone()].to_vec() })? == "history_recovery_required"
-        assert review_undo(root, UndoRequest { ids: [id.clone()].to_vec() })?.updates.tracks == 1
+            let blocked = record_write(root, WriteOrigin { operation: "track.update" }) { .Ok("must not run") }
+            assert blocked.outcome is .Err(reason) && reason.code == "history_recovery_required"
+            assert undo_refusal(root, UndoRequest { ids: [earlier.clone()].to_vec() })? == "history_recovery_required"
+            assert undo_refusal(root, UndoRequest { ids: [id.clone()].to_vec() })? == "history_recovery_required"
+            assert review_undo(root, UndoRequest { ids: [id.clone()].to_vec() })?.updates.tracks == 1
 
-        let _ = undo_all(root, UndoRequest { ids: [id.clone()].to_vec(), force: true })?
-        assert titles(db)? == original
-        let recovered = history_entries(history)?[1].clone()
-        assert recovered.id == id && recovered.state == "recovered"
-        let _ = recorded_change(root, "track.update", "UPDATE Track SET title='Next' WHERE id=1;")
-        assert titles(db)?.contains("Next")
+            let _ = undo_all(root, UndoRequest { ids: [id.clone()].to_vec(), force: true })?
+            assert titles(db)? == original
+            let recovered = history_entries(history)?[1].clone()
+            assert recovered.id == id && recovered.state == "recovered"
+            let _ = recorded_change(root, "track.update", "UPDATE Track SET title='Next' WHERE id=1;")
+            assert titles(db)?.contains("Next")
+        }
     }
 }
 

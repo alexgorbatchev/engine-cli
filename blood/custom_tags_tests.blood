@@ -236,7 +236,7 @@ test "removing a tag playlist from the command line forgets its query, and a pre
                 assert false
                 return
             }
-            let _ = run(matches, .Agent, true)?
+            let _ = provide { QuietProgress } { run(matches, .Agent, true)? }
             assert stored_tag_playlists(root)?.len() == left
         }
     }

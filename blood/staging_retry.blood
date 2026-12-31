@@ -208,31 +208,22 @@ priv fn staging_retry_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_co
     let auto_install = enabled(matches, cmd, "auto-install")
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let operation = "staging.retry"
-    media_phase(mode, operation, "phase_start")?
     let (output, receipt, failure) = try {
         stage_retry(library, id, enabled(matches, cmd, "json"), if auto_install { .Some(true) } else { .None }, mode, signals)?
     } catch {
         PublicationWaitCancelled {} => {
-            media_phase(mode, operation, "cancelled")?
             return tool_failure(mode, "context canceled")
         },
         OperationError { message } => {
-            media_phase(mode, operation, "error")?
             return tool_failure(mode, message)
         },
         std.json.Bad { .. } => {
-            media_phase(mode, operation, "error")?
             return tool_failure(mode, "staged item has no valid acquisition request")
         },
         error => {
-            media_phase(mode, operation, "error")?
             fail error
         },
     }
-    let phase = if failure.is_empty() { "complete" }
-        else if failure == "context canceled" { "cancelled" } else { "error" }
-    media_phase(mode, operation, phase)?
     if !receipt.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")? }
     std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
     if failure.is_empty() { cli_command_kit.success("") }

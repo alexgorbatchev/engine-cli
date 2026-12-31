@@ -221,7 +221,7 @@ priv fn audio_report(library: str, selection: AudioSelection, generate: bool) ->
         }
         hashes.insert(id, item.sha256.clone())
         items.push(move item)
-        progress_item("fingerprint", number + 1, ids.len(), "", 10.0, 78.0)
+        progress_ranged("fingerprint", number + 1, ids.len(), 0.0, 80.0)
     }
 
     let matches = Vec<FingerprintMatch>.new()
@@ -245,7 +245,7 @@ priv fn audio_report(library: str, selection: AudioSelection, generate: bool) ->
                     matches.push(move found)
                 }
             }
-            progress_item("duplicate.compare", first + 1, tracks.len(), "", 78.0, 94.0)
+            progress_ranged("duplicate.compare", first + 1, tracks.len(), 80.0, 99.0)
         }
     }
 

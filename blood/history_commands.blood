@@ -16,10 +16,12 @@ priv fn selected_operation(matches: cli.Matches) -> (str, cli.CmdId) {
 /// Runs one command. A write that can change the collection runs inside a
 /// history entry, which its output names.
 priv fn run_with_history(matches: cli.Matches, mode: cli_command_kit.Mode) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe, std.sys.ProcSys }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, DesktopProbe, std.sys.ProcSys, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let (operation, command) = selected_operation(matches)
-    if !records_collection(operation) || enabled(matches, command, "dry-run") { return run(matches, mode)? }
+    // An import without its reviewed plan is refused, so it takes no snapshot.
+    let unreviewed = operation == "playlist.import" && value(matches, command, "plan-token").is_empty()
+    if !records_collection(operation) || enabled(matches, command, "dry-run") || unreviewed { return run(matches, mode)? }
     let library = library_path(matches)?
     let checked = is_checked(operation)
     let request: Option<BoundOperation> = if checked { .Some(command_request(matches)?) } else { .None }
@@ -84,7 +86,7 @@ priv fn backup_line(path: str, mode: cli_command_kit.Mode) -> str needs { std.sy
 
 /// `library undo`: reviews an undo with `--dry-run`, or applies one.
 priv fn undo_command(library: str, matches: cli.Matches, command: cli.CmdId, no_backup: bool, json: bool) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let request = UndoRequest { ids: cli.texts(matches, command, "history-ids"), exclude: cli.texts(matches, command, "exclude"),
         keep_later: enabled(matches, command, "keep-later"), force: enabled(matches, command, "force"), plan_token: value(matches, command, "plan-token") }

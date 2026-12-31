@@ -157,7 +157,7 @@ priv fn remove_covers(library: str, names: Vec<str>, phase: str, from: f64) -> u
     let removed = 0u64
     for index in 0..total {
         stop_when_cancelled()?
-        progress_item(phase, index + 1, total, "", from)
+        progress_ranged(phase, index + 1, total, from, 95.0)
         let name = "Artwork/${names[index]}"
         let _ = preserve_file(mut open, name, signals)?
         // A file that went since the review is not one this call removed.
