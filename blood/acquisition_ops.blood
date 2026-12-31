@@ -166,6 +166,33 @@ priv fn acquisition_problem(bound: BoundOperation) -> Option<str> {
                 if planned && flag_parameter(bound, "auto_install") { return .Some("auto_install is unavailable during a mix plan review") }
                 let _ = request_mix_options(bound)?
             },
+            "mix.fetch" => {
+                let importing = flag_parameter(bound, "import")
+                if !importing && !text_parameter(bound, "to_playlist").is_empty() { return .Some("to_playlist requires import") }
+                if !importing && flag_parameter(bound, "analyze") { return .Some("analyze requires import") }
+                if !flag_parameter(bound, "analyze") {
+                    if !text_parameter(bound, "bpm_range").is_empty() { return .Some("choose analyze to use a BPM range") }
+                } else if analysis_minimum(text_parameter(bound, "bpm_range")).is_none() { return .Some(ANALYSIS_RANGES) }
+                let tracks = raw_parameter(bound, "tracks") != "null"
+                let owned = raw_parameter(bound, "owned") != "null"
+                let candidates = raw_parameter(bound, "candidates") != "null"
+                if text_parameter(bound, "plan_token").is_empty() {
+                    if tracks || owned || candidates { return .Some("tracks, owned and candidates require plan_token") }
+                    if text_parameter(bound, "query").trim().is_empty() { return .Some("query is required") }
+                } else {
+                    let selected = !(json_items(raw_parameter(bound, "tracks")) ?? []).is_empty()
+                    let placing = !owned_positions(bound).is_empty()
+                    if !selected && !placing { return .Some("select at least one track to fetch or place from the mix plan") }
+                    if placing && (!importing || text_parameter(bound, "to_playlist").is_empty()) {
+                        return .Some("placing collection tracks requires import and a destination playlist")
+                    }
+                    if !text_parameter(bound, "selection_token").is_empty() || !text_parameter(bound, "candidate_url").is_empty() ||
+                            flag_parameter(bound, "auto_install") {
+                        return .Some("a mix plan already fixes the source and cannot install tools")
+                    }
+                }
+                let _ = request_mix_options(bound)?
+            },
             _ => { let _ = request_mix_options(bound)? },
         }
         .None
@@ -437,6 +464,36 @@ priv fn fetched_track(library: str, bound: BoundOperation, no_backup: bool, orig
     }
     // Downloading and importing are one change: the import's undo entry takes
     // over the downloaded files.
+    let fetched = fetched_files(library, receipt)?
+    let (imported, history, analysis) = stage_import(library, [report.item.id.clone()].to_vec(), text_parameter(bound, "to_playlist"), no_backup, signals, origin, fetched) { tracks =>
+        imported_analysis(library, bound, tracks, no_backup)
+    }?
+    forget_fetch_entry(library, receipt)?
+    let summary = import_report_json(move imported, "", analysis)?
+    "{\"acquisition\":$shown,\"import\":$summary,\"undo_id\":${api_string(history)}}"
+}
+
+/// `mix.fetch`: downloads a tracklist into staging and, when asked, imports
+/// the tracks that arrived as part of the same change.
+priv fn fetched_mix(library: str, bound: BoundOperation, no_backup: bool, origin: WriteOrigin) -> str
+    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let request = MixFetchRequest { query: text_parameter(bound, "query"), options: request_mix_options(bound)?,
+        selection: AcquisitionSelection { token: text_parameter(bound, "selection_token"), url: text_parameter(bound, "candidate_url") } }
+    if !text_parameter(bound, "plan_token").is_empty() { return fetched_mix_plan(library, bound, no_backup, origin)? }
+    require_selection(library, request.selection, "mix",
+        acquisition_request_json("mix", request.query, std.json.encode(request.options)))?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let (report, receipt, failure) = stage_mix_fetch(library, request, cli_command_kit.Mode.Agent, signals)?
+    let shown = escape_go_json(std.json.encode(report))
+    if !failure.is_empty() {
+        fail StoppedOperation { result: shown, reason: coded_message(report.item.error_code, failure) }
+    }
+    if !flag_parameter(bound, "import") {
+        if receipt.is_empty() { return move shown }
+        return "${shown[0..shown.len() - 1]},\"undo_id\":${api_string(receipt)}}"
+    }
     let fetched = fetched_files(library, receipt)?
     let (imported, history, analysis) = stage_import(library, [report.item.id.clone()].to_vec(), text_parameter(bound, "to_playlist"), no_backup, signals, origin, fetched) { tracks =>
         imported_analysis(library, bound, tracks, no_backup)

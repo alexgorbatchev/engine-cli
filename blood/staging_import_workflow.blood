@@ -120,6 +120,21 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
         signals: std.sys.SignalWatcher, origin: WriteOrigin, created: Vec<str>, analyze: |Vec<i64>| -> ImportAnalysis) -> (StagedImportReport, str, ImportAnalysis)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    stage_import_within(library, ids, [], playlist_selector_text, no_backup, signals, origin, created) { imported =>
+        let tracks = Vec<i64>.new()
+        for found in imported { tracks.push(found.track_id) }
+        analyze(tracks)
+    }?
+}
+
+/// An import of chosen items. `containers` are mixes to discard once nothing is
+/// left in them, without importing what else they hold. With no items the
+/// import only records what `finish` changes in the collection.
+priv fn stage_import_within(library: str, ids: Vec<str>, containers: Vec<str>, playlist_selector_text: str, no_backup: bool,
+        signals: std.sys.SignalWatcher, origin: WriteOrigin, created: Vec<str>,
+        finish: |Vec<StagedImportSuccess>| -> ImportAnalysis) -> (StagedImportReport, str, ImportAnalysis)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     for id in ids {
         if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
     }
@@ -144,9 +159,16 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
     let db = open_collection(library, true)?
     let uuid = database_identity(db)?
     let operations = history_entries(history)?
-    let selected = select_staged_items(root, ids)?
+    let selected = if ids.is_empty() { Vec<StagedMedia>.new() } else { select_staged_items(root, ids)? }
     let paths = Vec<str>.new()
     let plans = Vec<StagedImportPlan>.new()
+    for id in containers {
+        let files = Vec<str>.new()
+        let directories = Vec<str>.new()
+        staging_inventory(library, ".engine-cli/staging/$id", mut files, mut directories)?
+        for relative in move files { paths.push(move relative) }
+        plans.push(.Mix { id: id.clone() })
+    }
     for item in selected {
         check_publication_signal(signals)?
         if item.kind == "mix" {
@@ -230,9 +252,9 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
     finish_staging_import_history(library, history, mut entry, created, signals)?
     release_publication_lock(mut stage_lock)?
     // The publisher stays held, so no other write lands between the import and its analysis.
-    let tracks = Vec<i64>.new()
-    for imported in report.imported { tracks.push(imported.track_id) }
-    let analysis = analyze(tracks)
+    let imported = Vec<StagedImportSuccess>.new()
+    for found in report.imported { imported.push(found.clone()) }
+    let analysis = finish(imported)
     if analysis.ran { extend_staging_import_history(library, history, entry.id, signals)? }
     release_publication_lock(mut publisher)?
     (move report, entry.id.clone(), move analysis)

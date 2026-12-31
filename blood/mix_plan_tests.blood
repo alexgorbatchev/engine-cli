@@ -1,0 +1,79 @@
+namespace engine_cli
+
+/// A stand-in for `fetch-mix` that previews a two-track list or downloads it.
+priv const FAKE_FETCH_MIX: str = r#"#!/bin/sh
+if [ "$1" = --version ] || [ "$1" = version ]; then echo "fetch-mix version 9.0.0"; exit 0; fi
+out=
+preview=
+while [ $# -gt 0 ]; do
+    case "$1" in --out-dir) out=$2; shift ;; --dry-run) preview=1 ;; esac
+    shift
+done
+if [ -n "$preview" ]; then
+    echo '{"status":"preview","title":"A set","source_url":"https://example.invalid/set","tracks":[{"index":1,"artist":"Band","title":"Night","status":"preview"},{"index":2,"artist":"Other","title":"Day","status":"preview"}]}'
+    exit 0
+fi
+ffmpeg -v error -f lavfi -i anullsrc=r=8000:cl=mono -t 2 "$out/1.wav" || exit 1
+echo "{\"status\":\"success\",\"title\":\"A set\",\"source_url\":\"\",\"tracks\":[{\"index\":1,\"artist\":\"Band\",\"title\":\"Night\",\"status\":\"completed\",\"output_file\":\"$out/1.wav\"},{\"index\":2,\"artist\":\"Other\",\"title\":\"Day\",\"status\":\"failed\",\"error\":\"gone\"}]}"
+"#
+
+/// A stand-in for `fetch-track` that downloads real, silent audio.
+priv const FAKE_FETCH_TRACK: str = r#"#!/bin/sh
+if [ "$1" = --version ] || [ "$1" = version ]; then echo "fetch-track version 9.0.0"; exit 0; fi
+out=
+while [ $# -gt 0 ]; do
+    case "$1" in --out-dir) out=$2; shift ;; esac
+    shift
+done
+ffmpeg -v error -f lavfi -i anullsrc=r=8000:cl=mono -t 1 "$out/audio.wav" || exit 1
+echo "{\"status\":\"success\",\"output_file\":\"$out/audio.wav\",\"metadata\":{\"artist\":\"Other\",\"title\":\"Day\"}}"
+"#
+
+priv fn mix_environment(folder: str) -> std.sys.EnvMap
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bin = std.path.join(folder, "bin")
+    std.sys.Fs.create_dir_mode(bin, 0o700)?
+    for (name, script) in [("fetch-mix", FAKE_FETCH_MIX), ("fetch-track", FAKE_FETCH_TRACK)] {
+        let program = std.path.join(bin, name)
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 0o700)?
+        std.sys.Fs.close_quiet(move file)
+        std.sys.write_text(program, script)?
+    }
+    let search = std.sys.Env.var("PATH") ?? ""
+    std.sys.Env.snapshot().set("PATH", "$bin:$search")?.set("HOME", folder)?.set("XDG_DATA_HOME", std.path.join(folder, "data"))?
+}
+
+test "a mix is downloaded from a query and from a reviewed tracklist" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-mix")?
+        defer std.r#test.TempDir.close(move temp)?
+        let folder = std.sys.Fs.resolve(temp.path())?
+        let root = std.path.join(folder, "library")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+        let db = created(std.path.join(root, "Database2/m.db"))?
+        let owned = engine_library.insert_track(native(db)?, "../night.wav", "night.wav", .Some("Night"))?
+        transaction(db, "UPDATE Track SET artist='Band',length=1 WHERE id=$owned;
+            INSERT INTO Playlist (id,title,parentListId,nextListId,isPersisted,isExplicitlyExported) VALUES (1,'Set',0,0,1,1);")?
+        provide { std.sys.Env.Fixed(mix_environment(folder)?) } {
+            let (fetched, history) = test_run(root, "mix.fetch", "{\"query\":\"a set\"}")?
+            assert fetched.starts_with("{\"item\":{") && fetched.contains("\"status\":\"completed\"") && !history.is_empty()
+
+            let (review, _) = test_run(root, "mix.inspect", "{\"query\":\"a set\",\"with_plan\":true}")?
+            let marker = "\"plan_token\":\""
+            let at = review.find(marker)? + marker.len()
+            let token = review[at..at + 64].clone()
+            assert test_run(root, "mix.fetch", "{\"plan_token\":\"$token\",\"tracks\":[9]}")?.0 == "mix_plan_selection_invalid"
+            let (imported, entry) = test_run(root, "mix.fetch",
+                "{\"plan_token\":\"$token\",\"tracks\":[2],\"owned\":{\"1\":$owned},\"import\":true,\"to_playlist\":\"1\"}")?
+            assert imported.contains("\"status\":\"placed\",\"track_id\":$owned") && imported.contains("\"status\":\"imported\"")
+            assert imported.contains("\"playlist_id\":1")
+            assert query_json(db, "SELECT count(*) AS n FROM PlaylistEntity;")? == "[{\"n\":2}]"
+            let _ = test_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+            assert query_json(db, "SELECT count(*) AS n FROM Track;")? == "[{\"n\":1}]"
+            // Undoing the import leaves the download in staging.
+            let (staged, _) = test_run(root, "staging.list", "{}")?
+            assert staged.contains("\"title\":\"Day\"")
+        }
+    }
+}

@@ -138,6 +138,7 @@ priv fn parameter_members(kind: str) -> Vec<(str, str)> {
         "suggest.CleanupRules" => [("fix_case", "bool"), ("strip_original_mix", "bool"), ("standardize_feat", "bool"),
             ("fill_blank_tags", "bool")].to_vec(),
         "smartlist.Rule" => [("original_index", "*int"), ("filter", "string"), ("condition", "string"), ("value", "string"), ("upper", "string")].to_vec(),
+        "api.mixTrackCandidate" => [("selection_token", "string"), ("candidate_url", "string")].to_vec(),
         "track.LookupTagPick" => [("track_id", "int64"), ("album", "*string"), ("genre", "*string"), ("year", "*int64")].to_vec(),
         "track.BatchTrackEdit" => [("identifier", "string"), ("fields", "track.MetadataFields"), ("baseline", "*track.MetadataFields")].to_vec(),
         _ => [],
@@ -185,10 +186,11 @@ priv fn accepts_type(kind: str, raw: str) -> bool {
         for item in items { if !accepts_type(item_kind, item) { return false } }
         return true
     }
-    if kind == "map[int64]string" {
+    if kind.starts_with("map[int64]") || kind.starts_with("map[int]") {
         let .Some(entries) = object_fields(raw) else { return false }
+        let entry_kind = if kind.starts_with("map[int64]") { kind[10..kind.len()] } else { kind[8..kind.len()] }
         for key in entries.keys_view() {
-            if json_integer(key).is_none() || !accepts_type("string", entries.get_cloned(key) ?? "null") { return false }
+            if json_integer(key).is_none() || !accepts_type(entry_kind, entries.get_cloned(key) ?? "null") { return false }
         }
         return true
     }
@@ -271,7 +273,7 @@ priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8
     if operation_problem(bound) is .Some(problem) { fail move problem }
     for key in spec.required.clone() ?? [] { require_parameter(bound, key)? }
     if writes_file_tags(bound.name) { bound.effect = tag_effect(bound) }
-    if bound.name == "track.fetch" && flag_parameter(bound, "import") { bound.effect = "collection" }
+    if bound.name is "track.fetch" | "mix.fetch" && flag_parameter(bound, "import") { bound.effect = "collection" }
     if bound.name == "track.suggest" && flag_parameter(bound, "auto_install") { bound.effect = "system" }
     if bound.name == "track.artwork.write" && !bound.preview { bound.effect = cover_token_effect(text_parameter(bound, "plan_token")) }
     // A dry run only reads, so it never waits behind writes.

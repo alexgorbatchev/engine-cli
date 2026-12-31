@@ -1,0 +1,419 @@
+namespace engine_cli
+
+// Downloading the tracks chosen from a reviewed tracklist and, when asked,
+// importing them and placing collection tracks in one playlist in mix order.
+
+@derive(std.Json)
+priv struct MixPlanSource {
+    candidate_url: str = ""
+    selection_token: str = ""
+}
+
+@derive(std.Json)
+priv struct MixDownloadRow {
+    index: i64
+    title: str
+    artist: str
+    status: str
+    @std.Json(rename: "staging_id", omit_empty)
+    staged: str = ""
+    @std.Json(omit_empty)
+    track_id: Option<i64> = .None
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    quality: Option<SpectralVerification> = .None
+    @std.Json(omit_empty)
+    collection_matches: Vec<StagedMatch> = Vec<StagedMatch>.new()
+}
+
+@derive(std.Json)
+priv struct ReviewedMixReport {
+    @std.Json(omit_empty)
+    item: Option<StagedMedia> = .None
+    tracks: Vec<MixDownloadRow> = Vec<MixDownloadRow>.new()
+    @std.Json(omit_empty)
+    playlist_id: Option<i64> = .None
+}
+
+/// What a finished download said it was, kept to check it again before import.
+priv struct DownloadedTrack {
+    audio_path: str
+    title: str
+    artist: str
+    matched_artist: str
+    matched_title: str
+    duration: f64
+}
+
+priv struct MixDownload {
+    track: MixInspectionTrack,
+    request: TrackFetchRequest,
+}
+
+priv fn mix_selection_refused(message: str) -> OperationError {
+    OperationError { message: "mix_plan_selection_invalid: $message" }
+}
+
+/// The collection track to place at each mix position.
+priv fn owned_positions(bound: BoundOperation) -> Map<i64, i64> {
+    let out = Map<i64, i64>.new()
+    let .Some(entries) = object_fields(raw_parameter(bound, "owned")) else { return move out }
+    for name in entries.keys_view() {
+        out.insert(json_integer(name) ?? 0, json_integer(entries.get_cloned(name) ?? "null") ?? 0)
+    }
+    move out
+}
+
+priv fn chosen_positions(bound: BoundOperation) -> Vec<i64> {
+    let out = Vec<i64>.new()
+    for item in json_items(raw_parameter(bound, "tracks")) ?? [] { out.push(json_integer(item) ?? 0) }
+    move out
+}
+
+/// The reviewed tracklist and the options it was read with.
+priv fn reviewed_mix(library: str, token: str) -> (MixInspection, SavedAcquisitionRequest)
+    needs { std.sys.Fs, std.sys.Clock } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let stale = "mix_fetch_plan_stale: Show the mix tracklist again before fetching"
+    if !valid_staging_hex(std.text.ascii_lower_str(token), 64) { fail OperationError { message: stale } }
+    let path = std.path.join(library, ".engine-cli/acquisition-selections/$token.json")
+    let modified = try { std.sys.Fs.stat(path)?.modified.ns } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail OperationError { message: stale },
+        error => fail error,
+    }
+    if std.sys.Clock.wall().ns - modified >= SELECTION_RETENTION_NS { fail OperationError { message: stale } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4_194_304)?
+    let record = std.json.decode_bytes<CandidateSelection>(bytes.view_of())?
+    if record.kind != "mix.plan" || record.plan.is_empty() { fail OperationError { message: stale } }
+    (decode_mix_inspection(record.plan)?, saved_acquisition(record.request.clone())?)
+}
+
+priv fn mix_plan_downloads(library: str, bound: BoundOperation) -> (MixInspection, Vec<MixDownload>)
+    needs { std.sys.Fs, std.sys.Clock } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let (mix, request) = reviewed_mix(library, text_parameter(bound, "plan_token"))?
+    let query = text_parameter(bound, "query")
+    if !query.is_empty() && query != request.query { fail mix_selection_refused("the query changed after the tracklist was reviewed") }
+    let owned = owned_positions(bound)
+    let selected = Map<i64, bool>.new()
+    for index in chosen_positions(bound) {
+        if index <= 0 || selected.contains(index) || owned.contains(index) {
+            fail mix_selection_refused("select each mix position for either fetching or placement")
+        }
+        selected.insert(index, true)
+    }
+    let sources = object_fields(raw_parameter(bound, "candidates")) ?? Map<str, str>.new()
+    for name in sources.keys_view() {
+        if !selected.contains(json_integer(name) ?? 0) {
+            fail mix_selection_refused("a retry source must target a position selected for fetching")
+        }
+    }
+    let reviewed = std.json.decode<MixLookupOptions>(request.options)?
+    let downloads = Vec<MixDownload>.new()
+    for track in mix.tracks ?? [] {
+        if !selected.contains(track.index) { continue }
+        if unidentified_title(track.title) {
+            fail mix_selection_refused("an unidentified track needs a source before it can be fetched")
+        }
+        let named = if track.artist.is_empty() { track.title.clone() } else { "${track.artist} - ${track.title}" }
+        let options = TrackLookupOptions {
+            sources: reviewed.sources.clone(), skip_verify: reviewed.skip_verify, skip_metadata: reviewed.skip_metadata,
+            no_cache: reviewed.no_cache, auto_install: false,
+            min_bandwidth_khz: VerificationNumber { value: 0.0 }, confirm_fingerprint: .None, js_runtime: "",
+        }
+        let selection = AcquisitionSelection { token: "", url: "" }
+        if sources.get_cloned("${track.index}") is .Some(raw) {
+            let source = std.json.decode<MixPlanSource>(raw)?
+            selection = AcquisitionSelection { token: source.selection_token.clone(), url: source.candidate_url.clone() }
+            require_selection(library, selection, "track", acquisition_request_json("track", named, std.json.encode(options)))?
+        }
+        downloads.push(MixDownload { track: track.clone(), request: TrackFetchRequest { query: move named, options: move options, selection: move selection } })
+    }
+    if downloads.len() != selected.len() { fail mix_selection_refused("a selected position is missing from the reviewed tracklist") }
+    (move mix, move downloads)
+}
+
+/// Stages the chosen tracks under one mix, as one record. Returns the report,
+/// what each download said it was, the record's ID and why nothing arrived.
+priv fn download_mix_selection(library: str, mix: MixInspection, downloads: Vec<MixDownload>, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> (ReviewedMixReport, Map<str, DownloadedTrack>, str, str)
+    needs { Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    create_state_directory(library)?
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    let operations = history_entries(history)?
+    for entry in operations {
+        if staging_write_interrupted(entry) {
+            fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before fetching more mixes." }
+        }
+    }
+    let .Some(staging) = storage(library, "staging", true)? else {
+        fail OperationError { message: "Cannot open the library staging directory." }
+    }
+    let stage_lock = hold_publication_lock(staging, signals, false)?
+    defer std.sys.IoChild.abort(move stage_lock)
+    let entry = new_history_entry(operations, "mix.fetch", "")?
+    let item = StagedMedia { id: std.text.replace(edit_id()?, "-", ""), kind: "mix", title: mix.title.clone(),
+        source_url: mix.source_url.clone(), status: "pending",
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    let manifest = ".engine-cli/staging/${item.id}/item.json"
+    let receipt = std.path.join(history, "${entry.id}.json")
+    entry.before.files.insert(manifest.clone(), SavedFile {})
+    write_history_file(receipt, "${std.json.encode(entry)}\n")?
+    std.sys.Fs.create_dir_mode(std.path.join(library, ".engine-cli/staging/${item.id}"), 0o700)?
+    write_history_file(std.path.join(library, manifest), escape_go_json(std.json.encode(item)))?
+
+    item.status = "ready"
+    let report = ReviewedMixReport {}
+    let found = Map<str, DownloadedTrack>.new()
+    let children = Vec<StagedMedia>.new()
+    let ready = 0u64
+    let first_error = ""
+    let first_code = ""
+    for download in downloads {
+        if asked_to_stop(signals)? { break }
+        let child = StagedMedia { id: std.text.replace(edit_id()?, "-", ""), kind: "track", parent_id: item.id.clone(),
+            index: .Some(download.track.index), title: download.track.title.clone(), artist: download.track.artist.clone(),
+            query: download.request.query.clone(), status: "pending",
+            created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+            request: acquisition_request_json("track", download.request.query, std.json.encode(download.request.options),
+                .Some(download.request.selection.url.clone())) }
+        let row = MixDownloadRow { index: download.track.index, title: download.track.title.clone(),
+            artist: download.track.artist.clone(), status: "failed", staged: child.id.clone() }
+        let fetched = attempt_staged_track(library, history, move child, download.request, mut entry, mode, signals)?
+        if fetched.item.status == "ready" {
+            row.status = "staged"
+            ready += 1
+        } else {
+            item.status = "failed"
+            row.error_code = fetched.item.error_code.clone()
+            if first_error.is_empty() {
+                first_error = fetched.item.error.clone()
+                first_code = fetched.item.error_code.clone()
+            }
+        }
+        row.quality = fetched.result.verification.clone()
+        let matched_artist = fetched.item.artist.clone()
+        let matched_title = fetched.item.title.clone()
+        if fetched.result.metadata is .Some(metadata) {
+            if !metadata.artist.is_empty() { matched_artist = metadata.artist.clone() }
+            if !metadata.title.is_empty() { matched_title = metadata.title.clone() }
+        }
+        found.insert(fetched.item.id.clone(), DownloadedTrack { audio_path: fetched.item.audio_path.clone(),
+            title: fetched.item.title.clone(), artist: fetched.item.artist.clone(),
+            matched_artist: move matched_artist, matched_title: move matched_title,
+            duration: if fetched.result.verification is .Some(verdict) { verdict.duration_seconds.value } else { 0.0 } })
+        report.tracks.push(move row)
+        children.push(fetched.item.clone())
+    }
+    let stopped = asked_to_stop(signals)?
+    if stopped { item.status = "failed" }
+    if !first_error.is_empty() {
+        item.error = first_error.clone()
+        item.error_code = first_code.clone()
+    }
+    write_edit_status(std.path.join(library, manifest), escape_go_json(std.json.encode(item)))?
+    item.items = move children
+    report.item = .Some(move item)
+    let failure = if stopped { "cancelled: context canceled" }
+        else if ready > 0 { "" }
+        else if first_error.is_empty() { "mix did not download any selected tracks" }
+        else { "${coded_message(first_code, first_error)}\nmix did not download any selected tracks" }
+    let receipt_id = finish_acquisition(library, history, mut entry, failure.is_empty(), signals)?
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    (move report, move found, move receipt_id, move failure)
+}
+
+/// The destination playlist and the collection tracks to place, checked against
+/// the collection as it is now.
+priv fn mix_placement(library: str, bound: BoundOperation, mix: MixInspection) -> (i64, Vec<MixDownloadRow>)
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    let selector = text_parameter(bound, "to_playlist")
+    let placed = Vec<MixDownloadRow>.new()
+    if selector.is_empty() { return (0, move placed) }
+    let db = open_collection(library, false)?
+    let playlist = try {
+        let .Some(state) = staging_import_playlist(db, library, selector.trim().clone())? else {
+            fail mix_selection_refused("the destination playlist no longer exists")
+        }
+        state.id
+    } catch {
+        AcquisitionError { .. } => fail mix_selection_refused("the destination playlist no longer exists"),
+        error => fail error,
+    }
+    let owned = owned_positions(bound)
+    if owned.is_empty() { return (playlist, move placed) }
+    let collection = collection_files(library)?
+    for track in mix.tracks ?? [] {
+        if owned.get_cloned(track.index) is .Some(id) {
+            let current = for found in titled_tracks(collection, track.artist, track.title, 0.0) {
+                if found.track_id == id { break true }
+            } else { false }
+            if unidentified_title(track.title) || !current {
+                fail mix_selection_refused("a collection match changed after the tracklist was reviewed")
+            }
+            placed.push(MixDownloadRow { index: track.index, artist: track.artist.clone(), title: track.title.clone(),
+                status: "collection", track_id: .Some(id) })
+        }
+    }
+    if placed.len() != owned.len() { fail mix_selection_refused("a placement is missing from the reviewed tracklist") }
+    (playlist, move placed)
+}
+
+/// Adds tracks to the end of a playlist in the order given.
+priv fn append_mix_tracks(library: str, playlist: i64, ids: Vec<i64>)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, DesktopProbe }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let db = open_collection(library, true)?
+    let selectors = Vec<TrackSelector>.new()
+    for id in ids { selectors.push(TrackSelector { id: .Some(id), path: .None }) }
+    let tracks = membership_track_rows(db, membership_tracks_sql(selectors), ids.len())?
+    let read = read_membership_state(db, playlist, "playlist_membership_target")?
+    let source = std.json.decode<MembershipState>(read.state.unwrap_or(""))?
+    let order = membership_order(source)?
+    let highest = std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT $LAST_MEMBER AS highest;")?)?[0].highest
+    let appended = append_selected(source, tracks, order, highest)?
+    if appended.members.len() == source.members.len() { return }
+    let receipt = MembershipReceipt { version: 1, history_id: edit_id()?, library_uuid: read.uuid.clone(),
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()), operation: "playlist.track.add",
+        before: [source.clone()].to_vec(), after: [move appended].to_vec() }
+    guarded_memberships(db, receipt, "1")?
+}
+
+priv fn mix_report_text(report: ReviewedMixReport, receipt: str) -> str {
+    let shown = escape_go_json(std.json.encode(report))
+    if receipt.is_empty() { move shown } else { extended_object(shown, "\"undo_id\":${api_string(receipt)}") }
+}
+
+priv fn fetched_mix_plan(library: str, bound: BoundOperation, no_backup: bool, origin: WriteOrigin) -> str
+    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let (mix, downloads) = mix_plan_downloads(library, bound)?
+    let importing = flag_parameter(bound, "import")
+    let playlist = 0i64
+    if importing {
+        require_desktop_closed(DesktopProbe.status())?
+        let (found, _) = mix_placement(library, bound, mix)?
+        playlist = found
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let report = ReviewedMixReport {}
+    let downloaded = Map<str, DownloadedTrack>.new()
+    let receipt = ""
+    if !downloads.is_empty() {
+        let (staged, found, id, failure) = download_mix_selection(library, mix, downloads, cli_command_kit.Mode.Agent, signals)?
+        if !failure.is_empty() { fail StoppedOperation { result: mix_report_text(staged, ""), reason: move failure } }
+        report = move staged
+        downloaded = move found
+        receipt = move id
+    }
+    if !importing { return mix_report_text(report, receipt) }
+
+    let (current, placed) = mix_placement(library, bound, mix)?
+    if playlist > 0 && playlist != current {
+        fail StoppedOperation { result: mix_report_text(report, receipt),
+            reason: mix_selection_refused("the destination playlist changed while downloading").message }
+    }
+    // A download that changed since, or that the collection now holds, stays staged.
+    let ids = Vec<str>.new()
+    let containers = Vec<str>.new()
+    if report.item is .Some(item) {
+        let collection = collection_files(library)?
+        let .Some(root) = storage(library, "staging", false)? else {
+            fail OperationError { message: "Cannot open the library staging directory." }
+        }
+        for index in 0..report.tracks.len() {
+            let row = report.tracks[index].clone()
+            if row.status != "staged" { continue }
+            let .Some(said) = downloaded.get_view(row.staged) else { continue }
+            let now = try { Option<StagedMedia>.Some(inspect_staged_item(root, row.staged)?) } catch {
+                OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => .None
+            }
+            let unchanged = if now is .Some(saved) {
+                saved.status == "ready" && saved.audio_path == said.audio_path && saved.title == said.title && saved.artist == said.artist
+            } else { false }
+            if !unchanged {
+                row.status = "failed"
+                row.error_code = "staging_import_stale"
+            } else {
+                let matches = Vec<StagedMatch>.new()
+                for found in titled_tracks(collection, said.matched_artist, said.matched_title, said.duration) {
+                    if found.same_length { matches.push(found.clone()) }
+                }
+                if matches.is_empty() { ids.push(row.staged.clone()) }
+                else {
+                    row.status = "held"
+                    row.collection_matches = move matches
+                }
+            }
+            report.tracks[index] = move row
+        }
+        if !ids.is_empty() { containers.push(item.id.clone()) }
+    }
+    if ids.is_empty() && placed.is_empty() {
+        for row in placed { report.tracks.push(row.clone()) }
+        return mix_report_text(report, receipt)
+    }
+    if storage(library, "staging", true)?.is_none() { fail OperationError { message: "Cannot open the library staging directory." } }
+    let positions = Vec<(i64, i64)>.new()
+    for row in placed { positions.push((row.index, row.track_id ?? 0)) }
+    let staged_positions = Map<str, i64>.new()
+    for row in report.tracks { if row.status == "staged" { staged_positions.insert(row.staged.clone(), row.index) } }
+    let (imported, history, analysis) = stage_import_within(library, ids, containers, "", no_backup, signals, origin, []) { done =>
+        let order = Vec<(i64, i64)>.new()
+        for entry in positions { order.push(entry) }
+        let tracks = Vec<i64>.new()
+        for found in done {
+            tracks.push(found.track_id)
+            order.push((staged_positions.lookup(found.id) ?? 0, found.track_id))
+        }
+        order.sort_by(|a, b| { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+        let appended = Vec<i64>.new()
+        for entry in order { appended.push(entry.1) }
+        if current != 0 && !appended.is_empty() {
+            try { append_mix_tracks(library, current, appended)? } catch {
+                OperationError { message } => return ImportAnalysis { stopped: message.clone(), ran: true },
+                engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => return ImportAnalysis { stopped: message.clone(), ran: true },
+                engine_library.Error.Collision { path } => return ImportAnalysis { stopped: "$path already exists", ran: true },
+                engine_library.Error.Cleanup { operation, .. } => return ImportAnalysis { stopped: operation.clone(), ran: true },
+                std.sys.IoError { kind, path } => return ImportAnalysis { stopped: "$path: ${kind.message()}", ran: true },
+                std.json.Bad { .. } => return ImportAnalysis { stopped: "saved library data could not be read", ran: true },
+            }
+        }
+        let analysis = imported_analysis(library, bound, tracks, no_backup)
+        analysis.ran = true
+        move analysis
+    }?
+    // The downloads came before this change, so undoing it returns them to staging.
+    forget_fetch_entry(library, receipt)?
+    for row in placed { report.tracks.push(row.clone()) }
+    report.tracks.sort_by(|a, b| { if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal } })
+    for index in 0..report.tracks.len() {
+        let row = report.tracks[index].clone()
+        for found in imported.imported {
+            if found.id == row.staged {
+                row.status = "imported"
+                row.track_id = .Some(found.track_id)
+            }
+        }
+        for failed in imported.failed {
+            if failed.id == row.staged {
+                if row.track_id.is_none() { row.status = "failed" }
+                row.error_code = failed.error_code.clone()
+            }
+        }
+        if current != 0 && row.status == "collection" { row.status = "placed" }
+        report.tracks[index] = move row
+    }
+    let placed_any = for row in report.tracks { if row.track_id.is_some() { break true } } else { false }
+    if current != 0 && placed_any { report.playlist_id = .Some(current) }
+    let result = mix_report_text(report, history)
+    if !analysis.stopped.is_empty() { fail StoppedOperation { result, reason: analysis.stopped.clone() } }
+    move result
+}

@@ -43,7 +43,9 @@ priv fn prepare_acquisition(library: str, history: str, item: StagedMedia, mut e
         else { write_history_file(receipt, "${std.json.encode(entry)}\n")? }
     } else {
         entry.before.files.insert(manifest, SavedFile {})
-        write_history_file(receipt, "${std.json.encode(entry)}\n")?
+        // A later track of the same download joins the record already written.
+        if stat_if_present(receipt)?.is_some() { write_edit_status(receipt, "${std.json.encode(entry)}\n")? }
+        else { write_history_file(receipt, "${std.json.encode(entry)}\n")? }
         std.sys.Fs.create_dir_mode(std.path.join(library, base), 0o700)?
         write_history_file(manifest_path, escape_go_json(std.json.encode(item)))?
     }
