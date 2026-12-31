@@ -50,7 +50,7 @@ priv fn decode_import(raw: [u8], encoding: str) -> str fails { OperationError } 
             for byte in bytes { out.push_char(std.text.Char(byte.to_u32())) }
             out.finish()
         },
-        _ => fail import_error("encoding", "Unsupported playlist encoding."),
+        _ => fail import_error("encoding", "unsupported playlist encoding"),
     }
 }
 
@@ -94,9 +94,9 @@ priv fn import_parent(db: Database, library: str, selector: str) -> i64
     needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     if selector.is_empty() || selector == "0" { return 0 }
     let parent = if selector.starts_with("eng:") { playlist_selector(db, library, selector)? } else { decimal_id(selector) ?? 0 }
-    if parent <= 0 { fail import_error("target", "Invalid parent playlist.") }
+    if parent <= 0 { fail import_error("target", "invalid parent playlist") }
     if query_json(db, "SELECT 1 AS present FROM Playlist WHERE id=$parent;")? == "[]" {
-        fail import_error("target", "Parent playlist no longer exists.")
+        fail import_error("target", "parent playlist no longer exists")
     }
     parent
 }
@@ -116,20 +116,20 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
     fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError } {
     let flavor = std.path.host_flavor()
     let path = std.path.normalize_in(flavor, std.path.join_in(flavor, std.sys.Fs.resolve(".")?, request.path))
-    let ext = std.text.ascii_lower_str(try { std.path.extension(path)? } catch { std.NotFound {} => fail import_error("format", "Choose an M3U or M3U8 file.") })
-    if ext != "m3u" && ext != "m3u8" { fail import_error("format", "Choose an M3U or M3U8 file.") }
+    let ext = std.text.ascii_lower_str(try { std.path.extension(path)? } catch { std.NotFound {} => fail import_error("format", "choose an M3U or M3U8 file") })
+    if ext != "m3u" && ext != "m3u8" { fail import_error("format", "choose an M3U or M3U8 file") }
     let encoding = if request.encoding.is_empty() { "utf-8" } else { request.encoding.clone() }
-    if ext == "m3u8" && encoding != "utf-8" { fail import_error("encoding", "M3U8 requires UTF-8.") }
+    if ext == "m3u8" && encoding != "utf-8" { fail import_error("encoding", "M3U8 requires UTF-8") }
     let raw = try { std.sys.Fs.read_regular_bounded(path, 10485760)? } catch {
         std.sys.IoError { .. } => fail import_error("unavailable", "Choose an accessible regular playlist file no larger than 10 MiB."),
     }
     let content = decode_import(raw.view_of(), encoding)?
     let name = request.name.trim()
-    if name.is_empty() { fail import_error("target", "Choose a name for the new playlist.") }
+    if name.is_empty() { fail import_error("target", "choose a name for the new playlist") }
     let parent = import_parent(db, library, request.parent)?
     let free = free_playlist_name(db, parent, name)?
     if free != name && !request.unique_name {
-        fail import_error("target", "A playlist with this name already exists in the destination.")
+        fail import_error("target", "a playlist with this name already exists in the destination")
     }
     let destination = review_import_destination(db, library, free, parent)?
     let by_path = Map<str, Option<ImportTrackRow>>.new()
@@ -162,10 +162,10 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
         if entry.is_empty() || entry.starts_with("#") { continue }
         if entries.len() >= 10000 { fail import_error("format", "Playlist exceeds 10000 paths.") }
         for c in std.text.chars(entry) {
-            if export_control(c) { fail import_error("format", "Playlist paths cannot contain control characters.") }
+            if export_control(c) { fail import_error("format", "playlist paths cannot contain control characters") }
         }
         let .Some(media) = export_media_path(export_parent(path), entry) else {
-            fail import_error("format", "Only local paths and local file URIs are supported.")
+            fail import_error("format", "only local paths and local file URIs are supported")
         }
         let candidate = by_path.get_cloned(media)
         let id: Option<i64> = .None
@@ -185,7 +185,7 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
         if id.is_none() { unresolved += 1 }
         entries.push(ImportEntry { line, path: move media, track_id: id, status })
     }
-    if entries.is_empty() { fail import_error("empty", "Playlist contains no music paths.") }
+    if entries.is_empty() { fail import_error("empty", "playlist contains no music paths") }
     let plan = ImportPlan { path, name: free, requested_name: name, parent_id: parent, encoding, skip_missing: request.skip_missing,
         entries, track_ids: ids, duplicate_count: duplicates, unresolved_count: unresolved,
         can_apply: !tracks.is_empty() && (unresolved == 0 || request.skip_missing), plan_token: "" }
@@ -274,6 +274,6 @@ priv fn commit_reviewed_import(writer: Database, history: str, id: str,
 }
 
 priv fn check_import_plan(plan: ImportPlan, token: str) fails { OperationError } {
-    if token.is_empty() || token != plan.plan_token { fail import_error("stale", "Review the current playlist before importing.") }
+    if token.is_empty() || token != plan.plan_token { fail import_error("stale", "review the current playlist before importing") }
     if !plan.can_apply { fail import_error("unresolved", "Resolve unmatched entries or explicitly review skipping them.") }
 }

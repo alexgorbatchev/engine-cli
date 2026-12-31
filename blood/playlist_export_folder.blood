@@ -106,7 +106,7 @@ priv fn folder_targets(source: FolderSource, request: FolderExportRequest) -> (V
     }
     let wanted = Set<i64>.new()
     for value in request.identifiers {
-        let .Some(id) = decimal_id(value) else { fail export_error("target", "Choose existing playlists.") }
+        let .Some(id) = decimal_id(value) else { fail export_error("target", "choose existing playlists") }
         let _ = wanted.insert(id)
     }
     let listed = !request.identifiers.is_empty() || !request.tracks.is_empty()
@@ -114,7 +114,7 @@ priv fn folder_targets(source: FolderSource, request: FolderExportRequest) -> (V
     let chosen = Vec<i64>.new()
     let tree = folder_nodes(FolderTree { nodes: move nodes, totals: move totals, parents: move parents,
         listed, wanted: move wanted }, 0, 0, mut chosen)?
-    if listed && chosen.len() != count { fail export_error("target", "Choose existing playlists.") }
+    if listed && chosen.len() != count { fail export_error("target", "choose existing playlists") }
     let members = Map<i64, Vec<ExportMember>>.new()
     for row in source.members {
         let held = members.remove(row.list) ?? []
@@ -183,7 +183,7 @@ priv fn free_export_name(folder: str, base: str, ext: str, mut used: Set<str>) -
 }
 
 priv fn folder_export_mixed() -> OperationError {
-    export_error("target", "A folder export takes playlists or tracks, not one playlist and a file.")
+    export_error("target", "a folder export takes playlists or tracks, not one playlist and a file")
 }
 
 priv fn folder_tracks(tracks: Vec<str>) -> Vec<i64> fails { OperationError } {
@@ -191,7 +191,7 @@ priv fn folder_tracks(tracks: Vec<str>) -> Vec<i64> fails { OperationError } {
     let seen = Set<i64>.new()
     for value in tracks {
         let id = decimal_id(value) ?? 0
-        if id <= 0 { fail export_error("target", "Choose existing tracks.") }
+        if id <= 0 { fail export_error("target", "choose existing tracks") }
         if seen.insert(id) { ids.push(id) }
     }
     move ids
@@ -199,19 +199,19 @@ priv fn folder_tracks(tracks: Vec<str>) -> Vec<i64> fails { OperationError } {
 
 /// The folder an export writes to and the extension of its files.
 priv fn normalize_folder_export(request: FolderExportRequest) -> (str, std.sys.Stat, str) needs { std.sys.Fs } fails { OperationError } {
-    if !request.identifiers.is_empty() && !request.tracks.is_empty() { fail export_error("target", "Choose playlists or tracks, not both.") }
+    if !request.identifiers.is_empty() && !request.tracks.is_empty() { fail export_error("target", "choose playlists or tracks, not both") }
     let named = !request.name.trim().is_empty()
-    if !request.tracks.is_empty() && !named { fail export_error("target", "Name the playlist file a track export creates.") }
-    if request.tracks.is_empty() && !request.name.is_empty() { fail export_error("target", "A name applies only to a track export.") }
-    if !safe_export_path(request.folder) { fail export_error("format", "Destination path cannot be represented safely.") }
+    if !request.tracks.is_empty() && !named { fail export_error("target", "name the playlist file a track export creates") }
+    if request.tracks.is_empty() && !request.name.is_empty() { fail export_error("target", "a name applies only to a track export") }
+    if !safe_export_path(request.folder) { fail export_error("format", "destination path cannot be represented safely") }
     let (folder, info) = try {
         let folder = std.sys.Fs.resolve(discovery_absolute(request.folder)?)?
         let info = std.sys.Fs.lstat(folder)?
         (folder, info)
     } catch {
-        std.sys.IoError { .. } => fail export_error("target", "Destination folder must already exist and be accessible."),
+        std.sys.IoError { .. } => fail export_error("target", "destination folder must already exist and be accessible"),
     }
-    if info.kind != .Dir { fail export_error("target", "Destination folder must already exist and be accessible.") }
+    if info.kind != .Dir { fail export_error("target", "destination folder must already exist and be accessible") }
     let ext = if request.encoding.is_empty() || request.encoding == "utf-8" { "m3u8" } else { "m3u" }
     (folder, info, ext)
 }
@@ -226,7 +226,7 @@ priv fn folder_source(db: Database, library: str, source: str) -> (Database, str
     } catch {
         std.sys.IoError { .. } | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
         | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } =>
-            fail export_error("source", "The source library cannot be read."),
+            fail export_error("source", "the source library cannot be read"),
     }
 }
 
@@ -239,10 +239,10 @@ priv fn review_folder_export(current: Database, library: str, request: FolderExp
     let (db, root) = folder_source(current, library, request.source)?
     let tracks = folder_tracks(request.tracks)?
     let source = read_folder_source(db, request, tracks)?
-    if source.members.len() < tracks.len() { fail export_error("target", "Choose existing tracks.") }
+    if source.members.len() < tracks.len() { fail export_error("target", "choose existing tracks") }
     let (targets, tree) = folder_targets(source, request)?
     let resuming = !request.resume_names.is_empty()
-    let changed = export_error("resume_changed", "The remaining playlist file names changed since the export stopped.")
+    let changed = export_error("resume_changed", "the remaining playlist file names changed since the export stopped")
     if resuming && (request.resume_names.len() != targets.len() || (request.identifiers.is_empty() && request.tracks.is_empty())) { fail move changed }
     let (path_mode, reason) = if request.path_mode.is_empty() { folder_path_mode(root, directory, targets) } else { (requested_mode, "") }
     let files = Vec<FolderFile>.new()
@@ -320,8 +320,8 @@ priv fn export_folder(db: Database, library: str, request: FolderExportRequest, 
     fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
     let review = review_folder_export(db, library, request)?
     if dry_run { return escape_go_json(review.plan) }
-    if token.is_empty() || token != review.token { fail export_error("stale", "Review the current export before saving.") }
-    if !review.can_apply { fail export_error("unavailable", "Resolve unavailable media or explicitly review skipping it.") }
+    if token.is_empty() || token != review.token { fail export_error("stale", "review the current export before saving") }
+    if !review.can_apply { fail export_error("unavailable", "resolve unavailable media or explicitly review skipping it") }
     let total = review.files.len()
     for index in 0..total {
         if Progress.cancelled() { fail StoppedOperation { result: escape_go_json(folder_result(review, index, true)), reason: "" } }

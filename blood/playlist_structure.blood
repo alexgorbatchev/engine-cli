@@ -439,7 +439,7 @@ priv fn edit_structure(db: Database, library: str, request: StructureRequest,
     require_desktop_closed(DesktopProbe.status())?
     let operation = if request.creating { "playlist.create" } else { "playlist.move" }
     let subject = request.subject.trim()
-    if request.creating && subject.is_empty() { fail structure_error("Playlist title must not be empty") }
+    if request.creating && subject.is_empty() { fail structure_error("playlist title must not be empty") }
     if !request.creating && request.parent.trim().is_empty() { fail structure_error("Specify the destination with --to <ID|REF|0>") }
     if request.folder && !request.tracks.is_empty() { fail structure_error("invalid_request: folder playlists cannot be created with tracks") }
     let history = storage(library, "blood-history", true)?.unwrap_or("")

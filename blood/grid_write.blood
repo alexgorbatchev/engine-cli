@@ -186,7 +186,7 @@ priv fn edit_grid(db: Database, library: str, target: CueTarget, edit: GridEdit,
     }
     if dry_run { return grid_preview(data.sample_rate, bpm, edited[..], json) }
     if edited[edited.len() - 1].sample < data.sample_limit {
-        fail grid_invalid("The grid must extend to the end of the track.")
+        fail grid_invalid("the grid must extend to the end of the track")
     }
     require_grid_unlocked(current.locked)?
     require_desktop_closed(DesktopProbe.status())?

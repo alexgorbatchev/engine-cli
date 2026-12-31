@@ -46,10 +46,10 @@ priv fn safe_export_path(path: str) -> bool {
 priv fn inspect_export_destination(path: str) needs { std.sys.Fs } fails { OperationError } {
     try {
         let _ = std.sys.Fs.lstat(path)?
-        fail export_error("exists", "Destination already exists; choose a new filename.")
+        fail export_error("exists", "destination already exists; choose a new filename")
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind != .NotFound { fail export_error("target", "Destination cannot be inspected.") }
+            if kind != .NotFound { fail export_error("target", "destination cannot be inspected") }
         },
         error => fail error,
     }
@@ -58,34 +58,34 @@ priv fn inspect_export_destination(path: str) needs { std.sys.Fs } fails { Opera
 priv fn export_encoding(requested: str, ext: str) -> str fails { OperationError } {
     let encoding = if requested.is_empty() { "utf-8" } else { requested.clone() }
     if encoding != "utf-8" && encoding != "windows-1252" && encoding != "iso-8859-1" {
-        fail export_error("encoding", "Unsupported playlist encoding.")
+        fail export_error("encoding", "unsupported playlist encoding")
     }
-    if ext == "m3u8" && encoding != "utf-8" { fail export_error("encoding", "M3U8 requires UTF-8.") }
+    if ext == "m3u8" && encoding != "utf-8" { fail export_error("encoding", "M3U8 requires UTF-8") }
     move encoding
 }
 
 priv fn export_path_mode(requested: str) -> str fails { OperationError } {
-    if !(requested is "" | "absolute" | "relative") { fail export_error("format", "Choose absolute or relative paths.") }
+    if !(requested is "" | "absolute" | "relative") { fail export_error("format", "choose absolute or relative paths") }
     if requested.is_empty() { "absolute" } else { requested.clone() }
 }
 
 priv fn normalize_export(request: ExportRequest) -> (ExportRequest, std.sys.Stat)
     needs { std.sys.Fs } fails { OperationError } {
-    if request.path.is_empty() { fail export_error("target", "Choose a destination file.") }
-    if !safe_export_path(request.path) { fail export_error("format", "Destination path cannot be represented safely.") }
+    if request.path.is_empty() { fail export_error("target", "choose a destination file") }
+    if !safe_export_path(request.path) { fail export_error("format", "destination path cannot be represented safely") }
     let requested = std.path.normalize_in(std.path.host_flavor(), request.path)
     let ext = std.text.ascii_lower_str(try { std.path.extension(requested)? } catch { std.NotFound {} => "(no extension)" })
-    if ext != "m3u" && ext != "m3u8" { fail export_error("format", "Choose an M3U or M3U8 destination.") }
+    if ext != "m3u" && ext != "m3u8" { fail export_error("format", "choose an M3U or M3U8 destination") }
     let parent = export_parent(requested)
     let directory = try { std.sys.Fs.resolve(parent)? } catch {
-        _ => fail export_error("target", "Destination parent must already exist and be accessible."),
+        _ => fail export_error("target", "destination parent must already exist and be accessible"),
     }
     let info = try { std.sys.Fs.lstat(directory)? } catch {
-        _ => fail export_error("target", "Destination parent must already exist and be accessible."),
+        _ => fail export_error("target", "destination parent must already exist and be accessible"),
     }
     if info.kind != .Dir { fail export_error("target", "Destination parent must be a directory.") }
-    let path = std.path.join(directory, try { std.path.file_name(requested)? } catch { std.NotFound {} => fail export_error("target", "Choose a destination file.") })
-    if !safe_export_path(path) { fail export_error("format", "Destination path cannot be represented safely.") }
+    let path = std.path.join(directory, try { std.path.file_name(requested)? } catch { std.NotFound {} => fail export_error("target", "choose a destination file") })
+    if !safe_export_path(path) { fail export_error("format", "destination path cannot be represented safely") }
     inspect_export_destination(path)?
     let encoding = export_encoding(request.encoding, ext)?
     let path_mode = export_path_mode(request.path_mode)?
@@ -121,7 +121,7 @@ priv fn ordered_export_members(members: Vec<ExportMember>) -> Vec<ExportMember> 
     let by_id = Map<i64, ExportMember>.new()
     let links = Map<i64, i64>.new()
     for member in members {
-        if links.contains(member.entity_id) { fail export_error("order", "Membership origin resolves ambiguously.") }
+        if links.contains(member.entity_id) { fail export_error("order", "membership origin resolves ambiguously") }
         links.insert(member.entity_id, member.next_id.unwrap_or(0))
         by_id.insert(member.entity_id, member.clone())
     }
@@ -230,7 +230,7 @@ priv fn prepare_export_entry(library: str, request: ExportRequest, member: Expor
     let saved = member.path.clone().unwrap_or("")
     if member.track_id.is_none() || saved.is_empty() { return move entry }
     let .Some(path) = export_media_path(library, saved) else { return move entry }
-    if !safe_export_path(path) { fail export_error("format", "Media path cannot be represented safely in M3U.") }
+    if !safe_export_path(path) { fail export_error("format", "media path cannot be represented safely in M3U") }
     entry.path = path.clone()
     let regular = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .File } catch { std.sys.IoError { .. } => false }
     if !regular || member.available == .Some(0) { return move entry }
@@ -239,11 +239,11 @@ priv fn prepare_export_entry(library: str, request: ExportRequest, member: Expor
     if relative {
         path = std.path.relative_in(flavor, export_parent(request.path), path)
         if std.path.is_abs_in(flavor, path) {
-            fail export_error("format", "Media cannot be represented relative to this destination volume.")
+            fail export_error("format", "media cannot be represented relative to this destination volume")
         }
     }
     if flavor == .Windows { path = std.text.replace(path, "\\", "/") }
-    if !safe_export_path(path) { fail export_error("format", "Media path cannot be represented safely in M3U.") }
+    if !safe_export_path(path) { fail export_error("format", "media path cannot be represented safely in M3U") }
     entry.path = if relative { explicit_export_path(path) } else { move path }
     entry.status = "ready"
     move entry
@@ -267,7 +267,7 @@ priv fn encode_export(text: str, encoding: str) -> Vec<u8> fails { OperationErro
         } else if special.get_cloned(point) is .Some(byte) {
             output.push(byte)
         } else {
-            fail export_error("encoding", "Playlist contains characters unavailable in the chosen encoding; use UTF-8.")
+            fail export_error("encoding", "playlist contains characters unavailable in the chosen encoding; use UTF-8")
         }
     }
     move output
@@ -333,10 +333,10 @@ priv fn remove_partial_export(path: str, owned: std.sys.Stat) -> bool needs { st
 /// reviewed directory it goes in.
 priv fn publish_playlist_export(path: str, output: Vec<u8>, folder: std.sys.Stat) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let parent = std.sys.Fs.lstat(export_parent(path))?
-    if !same_export_file(parent, folder) { fail export_error("stale", "Review the current export before saving.") }
+    if !same_export_file(parent, folder) { fail export_error("stale", "review the current export before saving") }
     let file = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? } catch {
         std.sys.IoError { kind, .. } => {
-            if kind == .Exists { fail export_error("exists", "Destination already exists; choose a new filename.") }
+            if kind == .Exists { fail export_error("exists", "destination already exists; choose a new filename") }
             fail export_error("write", "Could not create the destination: ${kind.message()}")
         },
     }
@@ -352,7 +352,7 @@ priv fn publish_playlist_export(path: str, output: Vec<u8>, folder: std.sys.Stat
     if !still_reviewed {
         std.sys.Fs.close_quiet(move file)
         let _ = remove_partial_export(path, original)
-        fail export_error("stale", "Review the current export before saving.")
+        fail export_error("stale", "review the current export before saving")
     }
     try {
         std.sys.Fs.write_all(file, output[..])?
@@ -402,8 +402,8 @@ priv fn export_playlist(db: Database, library: str, selector: str, request: Expo
         }
         return output.finish()
     }
-    if token != review.token { fail export_error("stale", "Review the current export before saving.") }
-    if !review.can_apply { fail export_error("unavailable", "Resolve unavailable media or explicitly review skipping it.") }
+    if token != review.token { fail export_error("stale", "review the current export before saving") }
+    if !review.can_apply { fail export_error("unavailable", "resolve unavailable media or explicitly review skipping it") }
     publish_playlist_export(review.result.path, review.output, review.parent)?
     if as_json { std.json.encode(result) }
     else { "Exported $exported memberships to $path (${result.encoding}, ${result.path_mode} paths); $unavailable unavailable memberships skipped. Source collection unchanged." }

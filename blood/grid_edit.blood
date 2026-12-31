@@ -56,7 +56,7 @@ priv fn grid_request(matches: cli.Matches, leaf: cli.CmdId) -> GridEdit fails { 
         "marker-add", "marker-move", "marker-remove", "tap", "reset"] {
         if !cli.texts(matches, leaf, name).is_empty() { chosen.push(name.clone()) }
     }
-    if chosen.len() != 1 { fail grid_invalid("Choose exactly one grid edit.") }
+    if chosen.len() != 1 { fail grid_invalid("choose exactly one grid edit") }
     let name = chosen[0].clone()
     let marker_text = cli.texts(matches, leaf, "marker").get_cloned(0)
     let marker = if marker_text is .Some(raw) { grid_index(raw)? } else { 0 }
@@ -164,7 +164,7 @@ priv fn grid_extend(mut anchors: Vec<djtools.BeatAnchor>, limit: f64, fused: boo
 }
 
 priv fn grid_bar_shift(mut anchors: Vec<djtools.BeatAnchor>, beats: i64) fails { OperationError } {
-    if beats == 0 || beats < -3 || beats > 3 { fail grid_invalid("Move downbeats by one to three beats.") }
+    if beats == 0 || beats < -3 || beats > 3 { fail grid_invalid("move downbeats by one to three beats") }
     for anchor in mut anchors { anchor.beat -= beats }
 }
 
@@ -210,7 +210,7 @@ priv fn grid_tap(mut anchors: Vec<djtools.BeatAnchor>, rate: f64, taps: [f64], f
     if taps.len < 4 || taps.len > 64 { fail grid_invalid("Tap between 4 and 64 beats.") }
     let start: u64 = 0
     for i in 1..taps.len {
-        if taps[i] <= taps[i - 1] { fail grid_invalid("Tap times must increase.") }
+        if taps[i] <= taps[i - 1] { fail grid_invalid("tap times must increase") }
         if taps[i] - taps[i - 1] > 2.0 { start = i }
     }
     if taps.len - start < 4 { fail grid_invalid("Tap at least 4 beats without pausing.") }
@@ -227,7 +227,7 @@ priv fn grid_tap(mut anchors: Vec<djtools.BeatAnchor>, rate: f64, taps: [f64], f
         beats.push(beats[beats.len() - 1] + count)
         times.push(tap)
     }
-    if times.len() < 4 { fail grid_invalid("Tap more steadily.") }
+    if times.len() < 4 { fail grid_invalid("tap more steadily") }
     let mean_beat: f64 = 0.0
     let mean_time: f64 = 0.0
     for i in 0..beats.len() {
@@ -254,7 +254,7 @@ priv fn grid_tap(mut anchors: Vec<djtools.BeatAnchor>, rate: f64, taps: [f64], f
     let sample_period = rate * period
     let moved = grid_mul_add(-(closest.beat - anchors[i].beat).to_f64(), sample_period, sample, fused)
     if i > 0 && moved <= anchors[i - 1].sample {
-        fail grid_invalid("The tapped tempo would move this segment past the previous marker.")
+        fail grid_invalid("the tapped tempo would move this segment past the previous marker")
     }
     grid_retime(mut anchors, i, moved, sample_period, fused)
 }
@@ -277,7 +277,7 @@ priv fn compute_grid(data: djtools.BeatData, edit: GridEdit, fused: bool) -> Vec
         .Reset | .Replace(_) => {},
         .Shift(seconds) => {
             if !seconds.is_finite() || seconds == 0.0 || seconds.abs() > 60.0 {
-                fail grid_invalid("Shift the grid by up to 60 seconds.")
+                fail grid_invalid("shift the grid by up to 60 seconds")
             }
             for anchor in mut anchors { anchor.sample = grid_mul_add(seconds, rate, anchor.sample, fused) }
         },
@@ -289,7 +289,7 @@ priv fn compute_grid(data: djtools.BeatData, edit: GridEdit, fused: bool) -> Vec
         },
         .Scale(double) => grid_scale(mut anchors, double)?,
         .Tempo { marker, bpm } => {
-            if marker < 0 || marker.to_u64() >= anchors.len() - 1 { fail grid_invalid("Choose a tempo segment.") }
+            if marker < 0 || marker.to_u64() >= anchors.len() - 1 { fail grid_invalid("choose a tempo segment") }
             if !bpm.is_finite() || bpm < 30.0 || bpm > 250.0 {
                 fail OperationError { message: "beatgrid_tempo_range: Choose a tempo between 30 and 250 BPM." }
             }
@@ -312,7 +312,7 @@ priv fn compute_grid(data: djtools.BeatData, edit: GridEdit, fused: bool) -> Vec
             let i = grid_inner_marker(anchors[..], marker)?
             let sample = seconds * rate
             if !sample.is_finite() || sample <= anchors[i - 1].sample || sample >= anchors[i + 1].sample {
-                fail grid_invalid("Keep the marker between its neighbouring markers.")
+                fail grid_invalid("keep the marker between its neighbouring markers")
             }
             anchors[i].sample = sample
         },
