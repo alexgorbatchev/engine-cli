@@ -1,0 +1,100 @@
+namespace engine_cli
+
+priv fn saves_smartlists(operation: str) -> bool {
+    operation is "smartlist.create" | "smartlist.update" | "smartlist.rename" | "smartlist.move" | "smartlist.rm" | "smartlist.convert"
+}
+
+priv fn requested_folder(bound: BoundOperation) -> Option<i64> { json_integer(raw_parameter(bound, "parent_id")) }
+
+/// A refused rule is also the failed job's result, so that a client can point at
+/// the field.
+priv fn save_smartlist(db: Database, library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError, StoppedOperation } {
+    let request = SmartSaveRequest {
+        id: text_parameter(bound, "uuid"), parent: integer_parameter(bound, "parent_id"), title: text_parameter(bound, "title"),
+        revision: text_parameter(bound, "revision"),
+        document: requested_document(text_parameter(bound, "match"), raw_parameter(bound, "rules"), text_parameter(bound, "time_zone")),
+    }
+    try {
+        if bound.name == "smartlist.create" { create_smartlist(db, library, request, no_backup)? }
+        else { update_smartlist(db, library, request, no_backup)? }
+    } catch {
+        RuleRefusal { index, field, reason } => fail StoppedOperation {
+            result: "{\"invalid_rule\":{\"index\":$index,\"field\":\"$field\",\"reason\":\"$reason\"}}",
+            reason: "smartlist_rules_invalid: rule ${index + 1} $field: ${refusal_text(reason)}",
+        },
+        error => fail error,
+    }
+}
+
+priv fn smartlist_operation(library: str, bound: BoundOperation, no_backup: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, OperationError, StoppedOperation } {
+    if bound.name == "smartlist.catalog" { return smart_rule_catalog() }
+    require_repair_clear(library)?
+    if bound.name == "smartlist.tracks" { return read_smartlist_tracks(library, text_parameter(bound, "uuid"))? }
+    if bound.name == "smartlist.get" { return read_smartlist(library, text_parameter(bound, "uuid"), text_parameter(bound, "time_zone"))? }
+    let db = open_collection(library, false)?
+    let id = text_parameter(bound, "uuid")
+    if bound.name == "smartlist.convert.preview" {
+        return conversion_review(db, library, id, text_parameter(bound, "title"), requested_folder(bound))?
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let history = storage(library, "blood-history", true)?.unwrap_or("")
+    let lock = lock_edits(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    match bound.name {
+        "smartlist.create" | "smartlist.update" => save_smartlist(db, library, bound, no_backup)?,
+        "smartlist.rename" => rename_smartlist(db, library, id, text_parameter(bound, "title"), no_backup)?,
+        "smartlist.rm" => remove_smartlist(db, library, id, no_backup)?,
+        "smartlist.move" => move_smartlist(db, library, id, SmartPlace { to: text_parameter(bound, "to"), before: text_parameter(bound, "before") }, no_backup)?,
+        _ => convert_smartlist(db, library, id, text_parameter(bound, "title"), requested_folder(bound), text_parameter(bound, "plan_token"), no_backup)?,
+    }
+}
+
+priv fn preview_text(fields: Map<str, str>, name: str) -> str { json_text(fields.get_cloned(name) ?? "") ?? "" }
+
+/// The counts and sample of rules being edited. It answers directly rather than
+/// through a job, so that a superseded draft is simply dropped.
+priv fn smartlist_preview_response(req: http.Request, library: str) -> http.Response
+    needs { Store, std.sys.Env, std.sys.Fs } {
+    if !media_type_is_json(req) { return api_error(415, "invalid_content_type", "use application/json") }
+    let decoded: Result<str, ApiFailure> = try decode_request(req.body_bytes())
+    let .Ok(body) = move decoded else { return api_error(400, "invalid_request", "Provide one Smartlist preview document.") }
+    let invalid = api_error(400, "invalid_parameters", "Check the Smartlist preview parameters.")
+    let .Some(fields) = object_fields(body) else { return move invalid }
+    for (name, value) in fields.entries() {
+        let kind = match name {
+            "uuid" | "revision" | "match" | "time_zone" => "string",
+            "rules" => "[]smartlist.Rule",
+            _ => return move invalid,
+        }
+        if !accepts_type(kind, value) { return move invalid }
+    }
+    let join = preview_text(fields, "match")
+    let rules = fields.get_cloned("rules") ?? "null"
+    let drafted = !join.is_empty() || rules != "null"
+    let failed: Result<str, str> = try {
+        require_repair_clear(library)?
+        .Ok(preview_smartlist(library, preview_text(fields, "uuid"), preview_text(fields, "revision"),
+            requested_document(join, rules, preview_text(fields, "time_zone")), drafted)?)
+    } catch {
+        OperationError { message } => .Err(move message),
+        RuleRefusal { .. } => .Err("smartlist_rules_invalid: refused"),
+        _ => .Err(""),
+    }
+    match move failed {
+        .Ok(result) => api_json(200, result),
+        .Err(message) => {
+            let coded = coded_failure(message) ?? ApiFailure { code: "library_unavailable", message: "" }
+            match coded.code {
+                "smartlist_changed" | "smartlist_rules_read_only" | "smartlist_rules_unsupported" =>
+                    api_error(409, coded.code, "These rules cannot be previewed."),
+                "smartlist_not_found" => api_error(404, coded.code, "This Smartlist is no longer in the library."),
+                "smartlist_rules_invalid" => api_error(400, coded.code, "Check the rules and try again."),
+                _ => api_error(503, coded.code, READ_FAILED),
+            }
+        },
+    }
+}

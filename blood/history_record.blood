@@ -31,7 +31,7 @@ priv struct RecordedWrite {
 /// Whether an operation's writes run inside a history entry of the whole
 /// collection. The others keep their own entries or change no library.
 priv fn records_collection(operation: str) -> bool {
-    edits_tags(operation) || is_text_edit(operation) || is_file_edit(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
+    saves_smartlists(operation) || edits_tags(operation) || is_text_edit(operation) || is_file_edit(operation) || operation is "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
         | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import"
         | "track.update" | "track.batch.update" | "track.metadata.lookup-apply" | "track.analyze" | "track.artwork.apply-album" | "track.artwork.import" | "track.artwork.normalize"
         | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.batch-update" | "track.color.reconcile"
@@ -169,7 +169,10 @@ priv fn finish_entry(library: str, history: str, mut entry: HistoryEntry, outcom
         entry.error = reason.message.clone()
         entry.error_code = reason.code.clone()
     }
-    describe_entry(library, mut entry)?
+    // Every Smartlist operation answers with the identity it was asked about.
+    let smartlist = ""
+    if saves_smartlists(entry.operation) && outcome is .Ok(result) { smartlist = json_text(json_member(result, "uuid")) ?? "" }
+    describe_entry(library, mut entry, smartlist)?
     write_history_entry(history, entry)?
     true
 }
@@ -254,8 +257,17 @@ priv fn remove_writer_receipts(library: str, earlier: Vec<str>) -> str needs { s
     move token
 }
 
+priv fn smartlist_title(library: str, snapshot: str, id: str) -> str
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if snapshot.is_empty() { return "" }
+    let db = open_database(std.path.join(library, snapshot), false)?
+    let rows = std.json.decode<Vec<DataRow>>(query_json(db,
+        "SELECT COALESCE(title,'') AS data FROM Smartlist WHERE listUuid=${engine_library.sql_text(id)};")?)?
+    if rows.is_empty() { "" } else { rows[0].data.clone() }
+}
+
 /// Names the rows an operation changed and sums them up for people.
-priv fn describe_entry(folder: str, mut entry: HistoryEntry)
+priv fn describe_entry(folder: str, mut entry: HistoryEntry, smartlist: str = "")
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let .Some(after) = entry.after.clone() else { return }
     let library = std.sys.Fs.resolve(folder)?
@@ -272,7 +284,12 @@ priv fn describe_entry(folder: str, mut entry: HistoryEntry)
         collect_entities("${entry.library_id}\0$path\0", changes, mut entities)
         if path != COLLECTION_DATABASE { continue }
         collection = path.clone()
-        for change in changes.rows { tally_change(mut tally, changes, change) }
+        for change in changes.rows {
+            tally_change(mut tally, changes, change)
+            if change.table == "Smartlist" && !smartlist.is_empty() && text_cell(change.key[0]) == smartlist && changes_rules(changes, change) {
+                tally.smartlist_rules = true
+            }
+        }
         if entry.operation is "playlist.import" | "migrate.import" { tally.imported = imported_playlist(changes) }
     }
     entry.entities = sorted_entities(entities)
@@ -280,6 +297,17 @@ priv fn describe_entry(folder: str, mut entry: HistoryEntry)
     if !collection.is_empty() {
         for state in [after.databases.get_cloned(collection) ?? SavedDatabase {}, entry.before.databases.get_cloned(collection) ?? SavedDatabase {}] {
             images.push(std.path.join(library, state.snapshot))
+        }
+    }
+    if !smartlist.is_empty() {
+        let was = entry.before.databases.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}
+        let now = after.databases.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}
+        let old = smartlist_title(library, was.snapshot, smartlist)?
+        let title = smartlist_title(library, now.snapshot, smartlist)?
+        if title.is_empty() { tally.smartlist_name = move old }
+        else {
+            if old != title { tally.smartlist_old_name = move old }
+            tally.smartlist_name = move title
         }
     }
     entry.summary = tally_summary(tally, sqlite, images, changed_files(entry.before, after).len(), (json_items(entry.moves) ?? []).len())?

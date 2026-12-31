@@ -72,7 +72,7 @@ priv fn rules_editable(rules: str) -> bool {
 }
 
 /// Smartlist nodes by the place they take, and the issue records of the rest.
-priv fn place_smartlists(playlists: Vec<PlaylistNode>, saved: Vec<TreeSmartlist>) -> (Map<str, Vec<str>>, Vec<str>) fails { OperationError } {
+priv fn place_smartlists(playlists: Vec<PlaylistNode>, saved: Vec<TreeSmartlist>, counts: Map<str, u64>) -> (Map<str, Vec<str>>, Vec<str>) fails { OperationError } {
     let ids = Map<str, Vec<i64>>.new()
     for (id, path) in structure_paths(playlists)?.entries() {
         let owners = ids.remove(path) ?? []
@@ -102,7 +102,8 @@ priv fn place_smartlists(playlists: Vec<PlaylistNode>, saved: Vec<TreeSmartlist>
         for id in chain {
             let .Some(member) = known.get_view(id) else { continue }
             let _ = placed.insert(id.clone())
-            nodes.push("{\"kind\":\"smartlist\",\"uuid\":${api_string(id)},\"title\":${api_string(member.title)},\"parentId\":$parent,\"readOnly\":${!rules_editable(member.rules)}}")
+            let held = if counts.get_cloned(id) is .Some(total) { "\"trackCount\":$total," } else { "" }
+            nodes.push("{$held\"kind\":\"smartlist\",\"uuid\":${api_string(id)},\"title\":${api_string(member.title)},\"parentId\":$parent,\"readOnly\":${!rules_editable(member.rules)}}")
         }
         places.insert("$parent/$next", move nodes)
     }
@@ -174,7 +175,8 @@ priv fn read_playlist_hierarchy(library: str, mixed: bool) -> str
         let (nodes, _) = forest_nodes(forest, 0, 0)?
         return if nodes.is_empty() { "null" } else { "[${std.text.join(nodes, ",")}]" }
     }
-    let (smartlists, issues) = place_smartlists(playlists, saved_smartlists(db)?)?
+    let saved = saved_smartlists(db)?
+    let (smartlists, issues) = place_smartlists(playlists, saved, smartlist_counts(db, library, saved))?
     let forest = PlaylistForest { index: node_index(playlists), playlists: move playlists, counts: move counts, tracks: move tracks,
         managed: managed_playlists(library)?, smartlists: move smartlists, mixed }
     let (nodes, _) = forest_nodes(forest, 0, 0)?

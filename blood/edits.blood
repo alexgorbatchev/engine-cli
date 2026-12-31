@@ -235,7 +235,7 @@ priv fn condition(edit: Edit, fields: Vec<Field>) -> str {
     std.text.join(parts, " AND ")
 }
 
-priv fn guarded_edit(db: Database, edit: Edit, reverse: bool, unchanged: str = "1")
+priv fn guarded_edit(db: Database, edit: Edit, reverse: bool, unchanged: str = "1", paths: Option<PathRewrite> = .None)
     needs { Store, std.sys.Process, DesktopProbe } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let expected = if reverse { edit.after } else { edit.before }
     let desired = if reverse { edit.before } else { edit.after }
@@ -256,14 +256,15 @@ priv fn guarded_edit(db: Database, edit: Edit, reverse: bool, unchanged: str = "
     }
     let table = table_name(edit.playlist)
     let uuid = engine_library.sql_text(edit.library_uuid)
-    let guard = smartlist_guard(db, edit.playlist)?
+    let rewrite = paths.clone() ?? PathRewrite { guard: smartlist_guard(db, edit.playlist)?, statements: [] }
     require_desktop_closed(DesktopProbe.status())?
     transaction(db, "
         CREATE TEMP TABLE blood_edit_check (ok INTEGER CHECK(ok=1) NOT NULL);
-        INSERT INTO blood_edit_check SELECT ($guard) AND ($unchanged)
+        INSERT INTO blood_edit_check SELECT (${rewrite.guard}) AND ($unchanged)
             AND EXISTS(SELECT 1 FROM Information WHERE id=1 AND uuid=$uuid)
             AND EXISTS(SELECT 1 FROM $table WHERE $where_clause);
-        UPDATE $table SET ${std.text.join(set, ",")} WHERE $where_clause; $finalize")?
+        UPDATE $table SET ${std.text.join(set, ",")} WHERE $where_clause; $finalize
+        ${std.text.join(rewrite.statements, "\n")}")?
 }
 
 /// Whether a write's own check stopped it, which SQLite answers by rolling back.
@@ -293,7 +294,14 @@ priv fn apply_edit(db: Database, library: str, playlist: bool, id: i64, requeste
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
-    let _ = smartlist_guard(db, playlist)?
+    // A new playlist title changes the paths that saved Smartlists link by.
+    let paths: Option<PathRewrite> = .None
+    if playlist {
+        for field in requested {
+            if field.name == "title" { paths = smartlist_path_rewrite(db, id, json_text(field.encoded) ?? "")? }
+        }
+    }
+    if paths.is_none() { let _ = smartlist_guard(db, playlist)? }
     let revision = Map<i64, str>.new()
     if !expected.is_empty() { revision.insert(id, expected.clone()) }
     let unchanged = if revision.is_empty() { "1" } else { require_track_revisions(db, revision)? }
@@ -326,7 +334,7 @@ priv fn apply_edit(db: Database, library: str, playlist: bool, id: i64, requeste
     let receipt = std.path.join(history, "$token.json")
     write_history_file(receipt, std.json.encode(edit))?
     let writer = open_collection(library, true)?
-    try { guarded_edit(writer, edit, false, unchanged)? } catch {
+    try { guarded_edit(writer, edit, false, unchanged, paths)? } catch {
         engine_library.Error.Sqlite { message } => {
             // A track that changed since its revision was checked is refused
             // like one that changed earlier.

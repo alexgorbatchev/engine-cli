@@ -357,7 +357,7 @@ priv fn audited_playlists(nodes: Vec<PlaylistNode>) -> Vec<i64> fails { Operatio
 }
 
 priv fn smartlist_damage(db: Database, nodes: Vec<PlaylistNode>) -> u64 needs { Store } {
-    try { place_smartlists(nodes, saved_smartlists(db)?)?.1.len() } catch {
+    try { place_smartlists(nodes, saved_smartlists(db)?, Map<str, u64>.new())?.1.len() } catch {
         // The pin counts no damage when the tree itself cannot be read.
         engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } | engine_library.Error.Collision { .. }
             | engine_library.Error.Cleanup { .. } | std.sys.IoError { .. } | std.json.Bad { .. } | OperationError { .. } => 0u64,

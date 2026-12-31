@@ -1,0 +1,587 @@
+namespace engine_cli
+
+priv const RULE_VERSION: str = "2.20.0"
+priv const LARGEST_RULE_NUMBER: i64 = 9007199254740991
+priv const LARGEST_RULE_DATE: i64 = 253402300799
+
+/// One field a rule can test. `column` is what Engine saves for it.
+priv struct SmartFilter {
+    id: str
+    label: str
+    editor: str
+    column: str
+    conditions: Vec<str>
+    /// The largest whole number, or length in seconds, a value may be.
+    largest: i64 = 0
+    pattern: str = ""
+}
+
+priv struct SmartRule {
+    /// The position of the saved rule this one was read from.
+    index: Option<i64>
+    filter: str
+    condition: str
+    value: str
+    upper: str = ""
+}
+
+priv struct SmartDocument { join: str, rules: Vec<SmartRule>, zone: str }
+
+@derive(std.Json)
+priv struct StoredRule { col: str, con: str, param: str, v: str }
+
+priv struct StoredRules { join: str, rules: Vec<StoredRule>, version: i64 }
+
+priv struct SmartZone { name: str, zone: time.TimeZone }
+
+/// Why one value of a rule is refused.
+priv struct RuleProblem { field: str, reason: str }
+
+/// The rule a document is refused for, by its position in the request.
+priv struct RuleRefusal { index: u64, field: str, reason: str }
+
+priv fn smart_text_filter(id: str, label: str) -> SmartFilter {
+    SmartFilter { id: id.clone(), label: label.clone(), editor: "text", column: id.clone(),
+        conditions: ["contains", "not_contains", "equal", "not_equal", "begins", "ends", "empty"].to_vec() }
+}
+
+priv fn smart_filters() -> Vec<SmartFilter> {
+    let numbers = ["greater", "less", "equal", "range"].to_vec()
+    let compared = ["greater", "less", "equal"].to_vec()
+    let exists = ["exists"].to_vec()
+    [
+        smart_text_filter("album", "Album"),
+        smart_text_filter("artist", "Artist"),
+        SmartFilter { id: "bpm", label: "BPM", editor: "number", column: "ROUND(bpmAnalyzed)", conditions: numbers.clone(), largest: LARGEST_RULE_NUMBER },
+        smart_text_filter("comment", "Comment"),
+        SmartFilter { id: "date_added", label: "Date added", editor: "date", column: "dateAdded", conditions: ["equal", "before", "after"].to_vec() },
+        SmartFilter { id: "file_type", label: "File type", editor: "text", column: "fileType", conditions: ["equal"].to_vec(), pattern: r"^\.?[A-Za-z0-9]+$" },
+        smart_text_filter("genre", "Genre"),
+        SmartFilter { id: "grid", label: "Beat grid", editor: "boolean", column: "isAnalyzed", conditions: exists.clone() },
+        SmartFilter { id: "key", label: "Key", editor: "key", column: "key", conditions: ["equal", "compatible"].to_vec() },
+        smart_text_filter("label", "Label"),
+        SmartFilter { id: "length", label: "Length", editor: "duration", column: "length", conditions: compared.clone(), largest: LARGEST_RULE_NUMBER },
+        SmartFilter { id: "rating", label: "Rating", editor: "rating", column: "IFNULL(rating, 0)", conditions: compared },
+        SmartFilter { id: "stems", label: "Stems", editor: "boolean", column: "stemsStatus", conditions: exists },
+        smart_text_filter("title", "Title"),
+        SmartFilter { id: "year", label: "Year", editor: "number", column: "year", conditions: numbers.clone(), largest: 9999 },
+    ].to_vec()
+}
+
+priv fn condition_label(condition: str) -> str {
+    match condition {
+        "contains" => "contains", "not_contains" => "does not contain", "equal" => "is equal to", "not_equal" => "is not equal to",
+        "begins" => "begins with", "ends" => "ends with", "empty" => "is empty", "greater" => "is greater than",
+        "less" => "is less than", "range" => "is in the range", "before" => "is before", "after" => "is after",
+        "exists" => "exists", "compatible" => "is compatible with", _ => "",
+    }
+}
+
+priv fn condition_operator(condition: str) -> str {
+    match condition {
+        "contains" => "LIKE", "not_contains" => "NOT LIKE", "equal" | "exists" => "=", "not_equal" => "!=",
+        "begins" => "BEGINSWITH", "ends" => "ENDSWITH", "empty" => "IS", "greater" | "after" => ">",
+        "less" | "before" => "<", "range" => "BETWEEN", "compatible" => "IN", _ => "",
+    }
+}
+
+priv fn smart_rule_catalog() -> str {
+    let filters = Vec<str>.new()
+    for filter in smart_filters() {
+        let conditions = Vec<str>.new()
+        for condition in filter.conditions { conditions.push("{\"id\":\"$condition\",\"label\":\"${condition_label(condition)}\"}") }
+        let extra = if filter.largest > 0 { ",\"max\":${filter.largest}" } else { "" }
+        if !filter.pattern.is_empty() { extra.push(",\"pattern\":${api_string(filter.pattern)}") }
+        filters.push("{\"id\":\"${filter.id}\",\"label\":\"${filter.label}\",\"editor\":\"${filter.editor}\",\"conditions\":[${std.text.join(conditions, ",")}]$extra}")
+    }
+    "{\"filters\":[${std.text.join(filters, ",")}],\"min_rules\":1,\"max_rules\":8}"
+}
+
+priv fn smart_invalid() -> OperationError { OperationError { message: "smartlist_rules_invalid: invalid Smartlist rules" } }
+
+priv fn smart_zone(name: str) -> SmartZone needs { std.sys.Env, std.sys.Fs } fails { OperationError } {
+    if name.is_empty() { return SmartZone { name: "UTC", zone: time.TimeZone.utc() } }
+    if name == "Local" { return SmartZone { name: local_zone_name(), zone: history_local_zone() } }
+    let .Some(zone) = history_zone(name) else { fail smart_invalid() }
+    SmartZone { name: name.clone(), zone }
+}
+
+/// What the pin calls the machine's own zone.
+priv fn local_zone_name() -> str needs { std.sys.Env } {
+    let .Some(setting) = std.sys.Env.var("TZ") else { return "Local" }
+    let requested = std.text.strip_prefix(setting, ":") ?? setting
+    if requested == "/etc/localtime" { "Local" } else if requested.is_empty() { "UTC" } else { requested.clone() }
+}
+
+priv fn zone_offset(zone: SmartZone, seconds: i64) -> i64 { zone.zone.offset_at(seconds).offset_secs.to_i64() }
+
+/// The instant a civil day begins, choosing as the pin's clock does when a
+/// zone change skips or repeats midnight.
+priv fn day_start(zone: SmartZone, days: i64) -> i64 { instant_of(zone, days * 86400) }
+
+priv fn instant_of(zone: SmartZone, local: i64) -> i64 { local - zone_offset(zone, local - zone_offset(zone, local)) }
+
+priv fn day_text(zone: SmartZone, seconds: i64) -> str {
+    let local = seconds + zone_offset(zone, seconds)
+    let days = if local >= 0 { local / 86400 } else { (local - 86399) / 86400 }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { return "" }
+    std.time.format_date(std.time.civil_from_days(days))
+}
+
+priv fn rule_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for byte in std.bytes.of_str(text) { if byte < '0' || byte > '9' { return false } }
+    true
+}
+
+/// The day number of a `YYYY-MM-DD` date.
+priv fn rule_day(text: str) -> Option<i64> {
+    if text.len() != 10 || text.byte(4) != '-' || text.byte(7) != '-' { return .None }
+    for index in [0u64, 1, 2, 3, 5, 6, 8, 9] { if text.byte(index) < '0' || text.byte(index) > '9' { return .None } }
+    let year = json_integer(text[0..4]) ?? return .None
+    let month = (text.byte(5) - '0') * 10 + (text.byte(6) - '0')
+    let day = (text.byte(8) - '0') * 10 + (text.byte(9) - '0')
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    try {
+        .Some(std.time.days_from_civil(std.time.date(year.to_i32(), month, day)?))
+    } catch { std.Malformed { .. } => .None }
+}
+
+/// A whole number written without signs, exponents or leading zeros.
+priv fn rule_integer(field: str, value: str, largest: i64) -> i64 fails { RuleProblem } {
+    if value.is_empty() { fail RuleProblem { field: field.clone(), reason: "required" } }
+    if !rule_digits(value) || value.len() > 1 && value.starts_with("0") { fail RuleProblem { field: field.clone(), reason: "whole_number" } }
+    let .Some(number) = json_integer(value) else { fail RuleProblem { field: field.clone(), reason: "too_large" } }
+    if number > largest { fail RuleProblem { field: field.clone(), reason: "too_large" } }
+    number
+}
+
+priv fn rule_choice(value: str, largest: i64) -> i64 fails { RuleProblem } {
+    try { rule_integer("value", value, largest)? } catch { RuleProblem { .. } => fail RuleProblem { field: "value", reason: "choice" } }
+}
+
+priv fn number_parameter(rule: SmartRule, largest: i64) -> str fails { RuleProblem } {
+    let lower = rule_integer("value", rule.value, largest)?
+    if rule.condition != "range" { return rule.value.clone() }
+    if rule_integer("upper", rule.upper, largest)? < lower { fail RuleProblem { field: "upper", reason: "range_order" } }
+    "${rule.value} AND ${rule.upper}"
+}
+
+/// A length, which every refusal other than its size calls a duration problem.
+priv fn length_number(value: str, largest: i64) -> i64 fails { RuleProblem } {
+    try { rule_integer("value", value, largest)? } catch {
+        RuleProblem { field, reason } => fail RuleProblem { field: move field, reason: if reason == "too_large" { move reason } else { "duration" } },
+    }
+}
+
+/// Seconds, written as seconds or as `minutes:seconds`.
+priv fn duration_parameter(value: str, largest: i64) -> str fails { RuleProblem } {
+    if value.is_empty() { fail RuleProblem { field: "value", reason: "required" } }
+    let colon = value.find(":") catch { NotFound { .. } => value.len() }
+    if colon == value.len() {
+        let _ = length_number(value, largest)?
+        return value.clone()
+    }
+    let seconds_text = value[colon + 1..value.len()]
+    if seconds_text.len() != 2 || !rule_digits(seconds_text) { fail RuleProblem { field: "value", reason: "duration" } }
+    let minutes = length_number(value[0..colon], largest / 60)?
+    let seconds = ((seconds_text.byte(0) - '0') * 10 + (seconds_text.byte(1) - '0')).to_i64()
+    if seconds > 59 { fail RuleProblem { field: "value", reason: "duration" } }
+    let total = minutes * 60 + seconds
+    if total > largest { fail RuleProblem { field: "value", reason: "too_large" } }
+    "$total"
+}
+
+priv fn stored_operator(filter: SmartFilter, rule: SmartRule) -> str {
+    if filter.id == "file_type" { return "LIKE" }
+    if filter.editor == "text" && rule.condition == "empty" && rule.value == "false" { return "IS NOT" }
+    if filter.editor == "date" && rule.condition == "equal" { return "BETWEEN" }
+    condition_operator(rule.condition).clone()
+}
+
+priv fn text_rule_parameter(filter: SmartFilter, rule: SmartRule) -> str fails { RuleProblem } {
+    let value = rule.value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    if filter.id == "file_type" {
+        if rule.value.is_empty() { fail RuleProblem { field: "value", reason: "required" } }
+        let bare = if rule.value.starts_with(".") { rule.value[1..rule.value.len()] } else { rule.value[0..rule.value.len()] }
+        if bare.is_empty() { fail RuleProblem { field: "value", reason: "file_type" } }
+        for byte in std.bytes.of_str(bare) {
+            if !(byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9') { fail RuleProblem { field: "value", reason: "file_type" } }
+        }
+        return "'$bare'"
+    }
+    match rule.condition {
+        "contains" | "not_contains" => return "'%$value%'",
+        "begins" => return "'$value%'",
+        "ends" => return "'%$value'",
+        "empty" => if rule.value != "true" && rule.value != "false" { fail RuleProblem { field: "value", reason: "choice" } },
+        _ => (),
+    }
+    "'$value'"
+}
+
+priv fn date_parameter(rule: SmartRule, zone: SmartZone) -> str fails { RuleProblem } {
+    if rule.value.is_empty() { fail RuleProblem { field: "value", reason: "required" } }
+    // Desktop reads a saved date back as unsigned digits, so a day before the
+    // epoch would return as another day.
+    let day = rule_day(rule.value) ?? -1
+    let start = day_start(zone, day)
+    if day == -1 || start < 0 { fail RuleProblem { field: "value", reason: "date" } }
+    // The pin adds a day to the clock time it got, which differs from midnight
+    // where a zone change skipped it.
+    let end = instant_of(zone, start + zone_offset(zone, start) + 86400) - 1
+    match rule.condition {
+        "equal" => "$start AND $end",
+        "before" => "$start",
+        _ => "$end",
+    }
+}
+
+priv fn encode_rule(rule: SmartRule, zone: SmartZone) -> StoredRule fails { RuleProblem } {
+    let found: Option<SmartFilter> = .None
+    for filter in smart_filters() { if filter.id == rule.filter { found = .Some(filter.clone()) } }
+    let .Some(filter) = move found else { fail RuleProblem { field: "filter", reason: "unsupported" } }
+    if !filter.conditions.contains(rule.condition) { fail RuleProblem { field: "condition", reason: "unsupported" } }
+    if rule.condition != "range" && !rule.upper.is_empty() { fail RuleProblem { field: "upper", reason: "unsupported" } }
+    let parameter = match filter.editor {
+        "text" => text_rule_parameter(filter, rule)?,
+        "date" => date_parameter(rule, zone)?,
+        "boolean" => {
+            if rule.value != "true" && rule.value != "false" { fail RuleProblem { field: "value", reason: "choice" } }
+            rule.value.clone()
+        },
+        "key" => {
+            let key = rule_choice(rule.value, 23)?
+            if rule.condition == "compatible" {
+                let relative = if key % 2 == 0 { key + 1 } else { key - 1 }
+                "($key,$relative,${(key + 22) % 24},${(key + 2) % 24})"
+            } else { rule.value.clone() }
+        },
+        "rating" => "${rule_choice(rule.value, 5)? * 20}",
+        "duration" => duration_parameter(rule.value, filter.largest)?,
+        _ => number_parameter(rule, filter.largest)?,
+    }
+    StoredRule { col: filter.column.clone(), con: stored_operator(filter, rule), param: move parameter, v: RULE_VERSION }
+}
+
+/// Encodes a document, keeping the saved form of rules given in `originals`.
+priv fn encode_rules(document: SmartDocument, originals: Map<u64, StoredRule>) -> StoredRules
+    needs { std.sys.Env, std.sys.Fs } fails { OperationError, RuleRefusal } {
+    let zone = smart_zone(document.zone)?
+    if !(document.join is "all" | "one") || document.rules.is_empty() || document.rules.len() > 8 { fail smart_invalid() }
+    let rules = Vec<StoredRule>.new()
+    for index in 0..document.rules.len() {
+        let rule = document.rules[index].clone()
+        if originals.get_cloned(index) is .Some(original) {
+            rules.push(move original)
+            continue
+        }
+        let encoded = try { encode_rule(rule, zone)? } catch {
+            RuleProblem { field, reason } => fail RuleRefusal { index, field: move field, reason: move reason },
+        }
+        rules.push(move encoded)
+    }
+    StoredRules { join: document.join.clone(), rules: move rules, version: 2 }
+}
+
+priv fn stored_rules_text(saved: StoredRules) -> str {
+    let rules = Vec<str>.new()
+    for rule in saved.rules {
+        rules.push("{\"col\":${api_string(rule.col)},\"con\":${api_string(rule.con)},\"param\":${api_string(rule.param)},\"v\":${api_string(rule.v)}}")
+    }
+    "{\"match\":${api_string(saved.join)},\"rules\":[${std.text.join(rules, ",")}],\"rv\":${saved.version}}"
+}
+
+/// Whether a rule's version can be read, and whether it is newer than that.
+priv fn rule_version(value: str) -> (bool, bool) {
+    let parts = value.split(".")
+    if parts.len() != 3 { return (false, false) }
+    let numbers = Vec<i64>.new()
+    for part in parts {
+        let .Some(number) = json_integer(part) else { return (false, false) }
+        if number < 0 || number > 1023 { return (false, false) }
+        numbers.push(number)
+    }
+    let readable = numbers[0] < 2 || numbers[0] == 2 && (numbers[1] < 21 || numbers[1] == 21 && numbers[2] == 0)
+    (readable, !readable)
+}
+
+/// A saved rule with no members other than its own.
+priv fn stored_rule(raw: str) -> Option<StoredRule> {
+    let .Some(fields) = object_fields(raw) else { return .None }
+    let text = StoredRule { col: "", con: "", param: "", v: "" }
+    for (name, value) in fields.entries() {
+        if value == "null" { continue }
+        let .Some(member) = json_text(value) else { return .None }
+        match name {
+            "col" => text.col = move member,
+            "con" => text.con = move member,
+            "param" => text.param = move member,
+            "v" => text.v = move member,
+            _ => return .None,
+        }
+    }
+    .Some(move text)
+}
+
+priv fn valid_json(raw: str) -> bool {
+    try { let _ = std.json.Doc.parse_bytes(std.bytes.of_str(raw)[..])? } catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// The saved form of a whole document this build can edit.
+priv fn parse_stored_rules(raw: str) -> Option<StoredRules> {
+    if !valid_json(raw) { return .None }
+    let .Some(fields) = object_fields(raw) else { return .None }
+    for name in fields.keys_view() { if !(name is "match" | "rules" | "rv") { return .None } }
+    let join = json_text(fields.get_cloned("match") ?? "") ?? return .None
+    let version = json_integer(fields.get_cloned("rv") ?? "") ?? return .None
+    let items = json_items(fields.get_cloned("rules") ?? "") ?? return .None
+    if !(version == 1 || version == 2) || items.is_empty() || items.len() > 8 || !(join is "all" | "one") { return .None }
+    let rules = Vec<StoredRule>.new()
+    for item in items {
+        let rule = stored_rule(item) ?? return .None
+        let (readable, _) = rule_version(rule.v)
+        if !readable { return .None }
+        rules.push(move rule)
+    }
+    .Some(StoredRules { join: move join, rules: move rules, version })
+}
+
+/// Drops the leading zeros Desktop saves as typed and ignores when it reads.
+priv fn unpad_numbers(parameter: str) -> str {
+    let parts = Vec<str>.new()
+    for part in parameter.split(" AND ") {
+        if !rule_digits(part) {
+            parts.push(part.clone())
+            continue
+        }
+        let start: u64 = 0
+        while start + 1 < part.len() && part.byte(start) == '0' { start += 1 }
+        parts.push(part[start..part.len()].clone())
+    }
+    std.text.join(parts, " AND ")
+}
+
+priv fn unescape_rule_text(value: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    for byte in std.bytes.of_str(value) {
+        if escaped {
+            if !(byte == '\\' || byte == '%' || byte == '_') { return .None }
+            escaped = false
+        } else if byte == '\\' {
+            escaped = true
+            continue
+        }
+        out.push_byte(byte)
+    }
+    if escaped { return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn decode_text_rule(filter: SmartFilter, saved: StoredRule, mut rule: SmartRule) -> bool {
+    let parameter = saved.param
+    if parameter.len() < 2 || !parameter.starts_with("'") || !parameter.ends_with("'") { return false }
+    let value = parameter[1..parameter.len() - 1].clone()
+    if filter.id == "file_type" && saved.con == "LIKE" { rule.condition = "equal" }
+    if saved.con == "IS NOT" { rule.condition = "empty" }
+    match rule.condition {
+        "contains" | "not_contains" => {
+            if value.len() < 2 || !value.starts_with("%") || !value.ends_with("%") { return false }
+            value = value[1..value.len() - 1].clone()
+        },
+        "begins" => {
+            if !value.ends_with("%") { return false }
+            value = value[0..value.len() - 1].clone()
+        },
+        "ends" => {
+            if !value.starts_with("%") { return false }
+            value = value[1..value.len()].clone()
+        },
+        _ => (),
+    }
+    rule.value = unescape_rule_text(value) ?? return false
+    true
+}
+
+priv fn decode_date_rule(saved: StoredRule, zone: SmartZone) -> Option<SmartRule> {
+    let parts = saved.param.split(" AND ")
+    let (condition, expected): (str, u64) = match saved.con {
+        "BETWEEN" => ("equal", 2),
+        "<" => ("before", 1),
+        ">" => ("after", 1),
+        _ => return .None,
+    }
+    if parts.len() != expected { return .None }
+    let start = try { rule_integer("value", parts[0], LARGEST_RULE_DATE)? } catch { RuleProblem { .. } => return .None }
+    if parts.len() == 2 {
+        let end = try { rule_integer("value", parts[1], LARGEST_RULE_DATE)? } catch { RuleProblem { .. } => return .None }
+        if end < start || end - start > 90000 { return .None }
+    }
+    .Some(SmartRule { index: .None, filter: "date_added", condition: condition.clone(), value: day_text(zone, start) })
+}
+
+/// The editable form of one saved rule, or nothing when saving it again would
+/// not give back exactly what Engine stored.
+priv fn decode_rule(saved: StoredRule, zone: SmartZone) -> Option<SmartRule> {
+    let found: Option<SmartFilter> = .None
+    for filter in smart_filters() { if filter.column == saved.col { found = .Some(filter.clone()) } }
+    let filter = move found ?? return .None
+    if filter.editor == "date" { return decode_date_rule(saved, zone) }
+    let parameter = if filter.editor == "number" { unpad_numbers(saved.param) } else { saved.param.clone() }
+    let rule = SmartRule { index: .None, filter: filter.id.clone(), condition: "", value: parameter.clone() }
+    for condition in filter.conditions {
+        if condition_operator(condition) == saved.con {
+            rule.condition = condition.clone()
+            break
+        }
+    }
+    if filter.editor == "text" {
+        if !decode_text_rule(filter, saved, mut rule) { return .None }
+    } else if filter.editor == "duration" {
+        // Earlier writers bounded the minutes before adding the seconds.
+        if rule.condition.is_empty() { return .None }
+        try { let _ = rule_integer("value", parameter, filter.largest - filter.largest % 60 + 59)? } catch { RuleProblem { .. } => return .None }
+        return .Some(move rule)
+    } else if filter.editor == "key" && saved.con == "IN" {
+        if !parameter.starts_with("(") { return .None }
+        let comma = parameter.find(",") catch { NotFound { .. } => parameter.len() }
+        let first = parameter[1..comma].clone()
+        rule.value = move first
+    } else if filter.editor == "rating" {
+        let stars = try { rule_integer("value", parameter, 100)? } catch { RuleProblem { .. } => return .None }
+        if stars % 20 != 0 { return .None }
+        rule.value = "${stars / 20}"
+    } else if rule.condition == "range" {
+        let parts = parameter.split(" AND ")
+        if parts.len() != 2 { return .None }
+        rule.value = parts[0].clone()
+        rule.upper = parts[1].clone()
+    }
+    let encoded = try { encode_rule(rule, zone)? } catch { RuleProblem { .. } => return .None }
+    if encoded.col != saved.col || encoded.con != saved.con || encoded.param != parameter { return .None }
+    .Some(move rule)
+}
+
+/// The editable document and its saved form, or nothing when any rule cannot be
+/// edited.
+priv fn parse_smart_rules(raw: str, zone: SmartZone) -> Option<(SmartDocument, StoredRules)> {
+    let stored = parse_stored_rules(raw) ?? return .None
+    let rules = Vec<SmartRule>.new()
+    for index in 0..stored.rules.len() {
+        let saved = stored.rules[index].clone()
+        let rule = decode_rule(saved, zone) ?? return .None
+        rule.index = .Some(index.to_i64())
+        rules.push(move rule)
+    }
+    .Some((SmartDocument { join: stored.join.clone(), rules: move rules, zone: zone.name.clone() }, move stored))
+}
+
+priv fn same_rule(a: SmartRule, b: SmartRule) -> bool {
+    a.index == b.index && a.filter == b.filter && a.condition == b.condition && a.value == b.value && a.upper == b.upper
+}
+
+/// The text to save for an edited document. An unchanged one keeps the original
+/// bytes, and unchanged rows keep their saved form.
+priv fn updated_rules(raw: str, document: SmartDocument) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { OperationError, RuleRefusal } {
+    let zone = smart_zone(document.zone)?
+    let .Some((before, stored)) = parse_smart_rules(raw, zone) else {
+        fail OperationError { message: "smartlist_rules_read_only: invalid Smartlist rules" }
+    }
+    if before.join == document.join && before.rules.len() == document.rules.len()
+        && (for index in 0..document.rules.len() { if !same_rule(document.rules[index], before.rules[index]) { break false } } else { true }) {
+        return raw.clone()
+    }
+    let seen = Set<i64>.new()
+    let originals = Map<u64, StoredRule>.new()
+    for position in 0..document.rules.len() {
+        let rule = document.rules[position].clone()
+        let .Some(index) = rule.index else { continue }
+        if index < 0 || index.to_u64() >= before.rules.len() || !seen.insert(index) {
+            fail RuleRefusal { index: position, field: "original_index", reason: "unsupported" }
+        }
+        if same_rule(rule, before.rules[index.to_u64()]) { originals.insert(position, stored.rules[index.to_u64()].clone()) }
+    }
+    stored_rules_text(encode_rules(document, originals)?)
+}
+
+/// The SQL condition on `Track` of saved rules that `decode_rule` accepted.
+/// `stems` is the JSON list of the library's saved stem files.
+priv fn rules_condition(saved: StoredRules, count: u64, stems: str) -> str fails { OperationError } {
+    let clauses = Vec<str>.new()
+    for position in 0..count {
+        let rule = saved.rules[position].clone()
+        let column = rule.col
+        let operator: str = rule.con.clone()
+        if operator == "IS" || operator == "IS NOT" {
+            clauses.push("($column $operator NULL)")
+        } else if column == "stemsStatus" {
+            let compared = if rule.param == "true" { "NOT LIKE" } else { "LIKE" }
+            clauses.push("(CASE WHEN (originTrackId || ' ' || originDatabaseUuid || '.stems') IN (SELECT value FROM json_each(${engine_library.sql_text(stems)})) THEN 3 ELSE 0 END $compared 0)")
+        } else if column == "isAnalyzed" {
+            clauses.push("($column $operator ${if rule.param == "true" { "1" } else { "0" }})")
+        } else if rule.param.starts_with("'") {
+            let value = rule.param[1..rule.param.len() - 1]
+            if operator == "BEGINSWITH" || operator == "ENDSWITH" { operator = "LIKE" }
+            // The pin finds nothing for an escaped value compared without LIKE.
+            if value.contains("\\") && operator != "LIKE" && operator != "NOT LIKE" { return "0" }
+            let escape = if value.contains("\\") { " ESCAPE '\\'" } else { "" }
+            clauses.push("($column $operator ${engine_library.sql_text(value)}$escape)")
+        } else {
+            let parts = if operator == "BETWEEN" { rule.param.split(" AND ") }
+                else if operator == "IN" { rule.param.replace("(", "").replace(")", "").split(",") }
+                else { [rule.param.clone()].to_vec() }
+            let numbers = Vec<str>.new()
+            for part in parts {
+                let .Some(number) = json_integer(part) else { fail OperationError { message: "smartlist_rules_unsupported: Smartlist operation refused" } }
+                numbers.push("$number")
+            }
+            let compared = if operator == "BETWEEN" { std.text.join(numbers, " AND ") }
+                else if operator == "IN" { "(${std.text.join(numbers, ",")})" }
+                else { std.text.join(numbers, ",") }
+            clauses.push("($column $operator $compared)")
+        }
+    }
+    std.text.join(clauses, if saved.join == "one" { " OR " } else { " AND " })
+}
+
+/// A rule document as a request gives it.
+priv fn requested_document(join: str, rules: str, zone: str) -> SmartDocument {
+    let requested = Vec<SmartRule>.new()
+    for item in json_items(rules) ?? [] {
+        let fields = object_fields(item) ?? Map<str, str>.new()
+        requested.push(SmartRule {
+            index: json_integer(fields.get_cloned("original_index") ?? ""),
+            filter: json_text(fields.get_cloned("filter") ?? "") ?? "",
+            condition: json_text(fields.get_cloned("condition") ?? "") ?? "",
+            value: json_text(fields.get_cloned("value") ?? "") ?? "",
+            upper: json_text(fields.get_cloned("upper") ?? "") ?? "",
+        })
+    }
+    SmartDocument { join: join.clone(), rules: move requested, zone: zone.clone() }
+}
+
+priv fn rule_json(rule: SmartRule) -> str {
+    let out = "{"
+    if rule.index is .Some(index) { out.push("\"original_index\":$index,") }
+    out.push("\"filter\":${api_string(rule.filter)},\"condition\":${api_string(rule.condition)},\"value\":${api_string(rule.value)}")
+    if !rule.upper.is_empty() { out.push(",\"upper\":${api_string(rule.upper)}") }
+    out.push("}")
+    move out
+}
+
+priv fn refusal_text(reason: str) -> str {
+    match reason {
+        "required" => "is required",
+        "whole_number" => "must be a whole number of 0 or more",
+        "too_large" => "is larger than the field allows",
+        "range_order" => "must not be below the lower value",
+        "duration" => "must be seconds or minutes:seconds",
+        "date" => "must be a date from 1970 onward",
+        "file_type" => "must be letters and digits, optionally after a dot",
+        "choice" => "is not one of the listed values",
+        _ => "is not supported here",
+    }
+}

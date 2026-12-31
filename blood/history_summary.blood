@@ -17,6 +17,10 @@ priv struct ChangeTally {
     memberships: u64 = 0
     fields: Map<str, SummaryValue> = Map<str, SummaryValue>.new()
     imported: str = ""
+    /// The Smartlist a Smartlist operation was asked about.
+    smartlist_name: str = ""
+    smartlist_old_name: str = ""
+    smartlist_rules: bool = false
     stores: Vec<str> = []
 }
 
@@ -53,6 +57,13 @@ priv fn tally_change(mut tally: ChangeTally, changes: DatabaseDiff, change: RowC
         },
         _ => {},
     }
+}
+
+priv fn changes_rules(changes: DatabaseDiff, change: RowChange) -> bool {
+    if change.op != "update" { return false }
+    let .Some(table) = changes.tables.get_cloned(change.table) else { return false }
+    for index in changed_columns(table, change.before, change.after) { if table.columns[index] == "rules" { return true } }
+    false
 }
 
 priv fn tally_playlist(mut tally: ChangeTally, op: str) {
@@ -98,6 +109,9 @@ priv fn tally_summary(tally: ChangeTally, sqlite: str, images: Vec<str>, files: 
     for title in smartlists { if playlist_names.len() < SUMMARY_NAMES { playlist_names.push(title.clone()) } }
     push_texts(mut parts, "playlist_names", playlist_names)
     if !tally.imported.is_empty() { parts.push("\"imported_playlist\":${api_string(tally.imported)}") }
+    if !tally.smartlist_name.is_empty() { parts.push("\"smartlist_name\":${api_string(tally.smartlist_name)}") }
+    if !tally.smartlist_old_name.is_empty() { parts.push("\"smartlist_old_name\":${api_string(tally.smartlist_old_name)}") }
+    if tally.smartlist_rules { parts.push("\"smartlist_rules_changed\":true") }
     let fields = Vec<str>.new()
     for name in tally.fields.keys() { if tally.fields.get_cloned(name) is .Some(field) { fields.push(summary_field(name, field)) } }
     if !fields.is_empty() { parts.push("\"fields\":[${std.text.join(fields, ",")}]") }

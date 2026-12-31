@@ -1,0 +1,542 @@
+namespace engine_cli
+
+/// Everything a Smartlist operation decides from: the saved Smartlists, the
+/// playlists they are placed among and whether their links are whole.
+priv struct SmartInventory {
+    present: bool
+    uuid: str
+    /// The collection state a write is guarded by.
+    state: str
+    last_id: i64
+    playlists: Vec<PlaylistNode>
+    paths: Map<i64, str>
+    saved: Vec<TreeSmartlist>
+    damaged: bool
+}
+
+@derive(std.Json)
+priv struct SavedRules { title: str, rules: str, parent: str }
+
+priv struct SmartPlace { to: str, before: str }
+
+priv struct SmartSaveRequest { id: str, parent: i64, title: str, revision: str, document: SmartDocument }
+
+@derive(std.Json)
+priv struct ConversionTrack { id: i64, title: str, artist: str }
+
+priv struct SmartConversion {
+    title: str
+    parent: i64
+    parent_path: str
+    tracks: Vec<ConversionTrack>
+    /// The reviewed plan without its token or undo coverage.
+    review: str
+    token: str
+    inventory: SmartInventory
+}
+
+priv fn smart_refused(code: str) -> OperationError { OperationError { message: "$code: Smartlist operation refused" } }
+
+priv fn smart_damaged_links(playlists: Vec<PlaylistNode>, paths: Map<i64, str>, saved: Vec<TreeSmartlist>) -> bool {
+    let ids = Map<str, Vec<i64>>.new()
+    for (id, path) in paths.entries() {
+        let owners = ids.remove(path) ?? []
+        owners.push(id)
+        ids.insert(path.clone(), move owners)
+    }
+    smartlist_issues(playlists, ids, saved).len() > 0
+}
+
+priv fn smart_inventory(db: Database) -> SmartInventory
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let present = smartlist_schema(db)?
+    let rows = std.json.decode<Vec<StructureRead>>(query_json(db,
+        "SELECT uuid,${structure_sql(present, 0, "0")} AS state,$LAST_PLAYLIST AS last_id,CURRENT_TIMESTAMP AS moved_at
+            FROM Information WHERE id=1;")?)?
+    let .Some(read) = rows.get_cloned(0) else { fail structure_error("The collection has no Engine database UUID") }
+    if read.uuid.is_empty() { fail structure_error("The collection has no Engine database UUID") }
+    let state = std.json.decode<StructureState>(read.state)?
+    let paths = structure_paths(state.playlists)?
+    let saved = saved_smartlists(db)?
+    let damaged = smart_damaged_links(state.playlists, paths, saved)
+    SmartInventory { present, uuid: read.uuid.clone(), state: read.state.clone(), last_id: read.last_id,
+        playlists: state.playlists.clone(), paths: move paths, saved: move saved, damaged }
+}
+
+priv fn smart_saved(db: Database, id: str) -> SavedRules
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<SavedRules>>(query_json(db,
+        "SELECT COALESCE(title,'') AS title,COALESCE(rules,'') AS rules,COALESCE(parentPlaylistPath,'') AS parent
+            FROM Smartlist WHERE listUuid=${engine_library.sql_text(id)};")?)?
+    let .Some(row) = rows.get_cloned(0) else { fail smart_refused("smartlist_not_found") }
+    move row
+}
+
+priv fn smart_revision(title: str, rules: str) -> str {
+    let joined = std.bytes.Bytes.new()
+    joined.push_str(title)
+    joined.push_byte(0)
+    joined.push_str(rules)
+    std.enc.hex_32(std.crypto.sha256(joined.view_of()))
+}
+
+priv struct PathRewrite { guard: str, statements: Vec<str> }
+
+/// The Smartlist links that renaming a playlist moves, or nothing without saved
+/// Smartlists.
+priv fn smartlist_path_rewrite(db: Database, id: i64, title: str) -> Option<PathRewrite>
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if !smartlist_schema(db)? { return .None }
+    let inventory = smart_inventory(db)?
+    if inventory.saved.is_empty() { return .None }
+    let renamed = Vec<PlaylistNode>.new()
+    for row in inventory.playlists {
+        let node = row.clone()
+        if node.id == id { node.title = title.clone() }
+        renamed.push(move node)
+    }
+    let after = structure_paths(renamed)?
+    let changes = Map<str, str>.new()
+    for (playlist, path) in inventory.paths.entries() {
+        let next = after.get_cloned(playlist) ?? path.clone()
+        if playlist != 0 && next != path { changes.insert(path.clone(), move next) }
+    }
+    let statements = Vec<str>.new()
+    for row in inventory.saved {
+        let parent = changes.get_cloned(row.parent) ?? row.parent.clone()
+        let next = changes.get_cloned(row.next) ?? row.next.clone()
+        if parent == row.parent && next == row.next { continue }
+        statements.push("UPDATE Smartlist SET parentPlaylistPath=${engine_library.sql_text(parent)},nextPlaylistPath=${engine_library.sql_text(next)}
+            WHERE listUuid=${engine_library.sql_text(row.id)};")
+    }
+    let guard = same_json(structure_sql(true, 0, "0"), engine_library.sql_text(inventory.state))
+    .Some(PathRewrite { guard, statements: move statements })
+}
+
+/// Applies `statements` while the collection is still as `inventory` saw it.
+priv fn smart_write(db: Database, library: str, inventory: SmartInventory, statements: Vec<str>, no_backup: bool)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, OperationError } {
+    let unchanged = same_json(structure_sql(inventory.present, 0, "0"), engine_library.sql_text(inventory.state))
+    let script = ["CREATE TEMP TABLE blood_smartlist_check(ok INT NOT NULL CHECK(ok=1));",
+        "INSERT INTO blood_smartlist_check SELECT (EXISTS(SELECT 1 FROM Information WHERE id=1
+            AND uuid=${engine_library.sql_text(inventory.uuid)}) AND $unchanged);"].to_vec()
+    for statement in statements { script.push(statement.clone()) }
+    if !no_backup { snapshot_edit(db, library, edit_id()?)? }
+    let writer = open_collection(library, true)?
+    require_desktop_closed(DesktopProbe.status())?
+    transaction(writer, std.text.join(script, "\n"))?
+}
+
+/// The path of an ordinary playlist that a Smartlist can be saved under.
+priv fn smart_parent_path(inventory: SmartInventory, parent: i64, code: str) -> str fails { OperationError } {
+    if parent == 0 { return "" }
+    let .Some(path) = inventory.paths.get_cloned(parent) else { fail smart_refused(code) }
+    move path
+}
+
+priv fn require_free_smart_name(inventory: SmartInventory, title: str, parent: str, excluded: str) fails { OperationError } {
+    for row in inventory.saved {
+        if row.id != excluded && row.title == title && row.parent == parent { fail smart_refused("smartlist_name_conflict") }
+    }
+}
+
+priv fn create_smartlist(db: Database, library: str, request: SmartSaveRequest, no_backup: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError, RuleRefusal } {
+    let title = request.title.trim()
+    if title.is_empty() { fail smart_invalid() }
+    let rules = stored_rules_text(encode_rules(request.document, Map<u64, StoredRule>.new())?)
+    let inventory = smart_inventory(db)?
+    if !inventory.present { fail smart_refused("smartlist_schema_unavailable") }
+    if inventory.damaged { fail smart_refused("smartlist_paths_damaged") }
+    let parent = smart_parent_path(inventory, request.parent, "smartlist_parent_not_found")?
+    require_free_smart_name(inventory, title, parent, "")?
+    let id = edit_id()?
+    let identity = engine_library.sql_text(id)
+    let statements = Vec<str>.new()
+    for row in inventory.saved {
+        if row.parent == parent && row.next.is_empty() && row.next_id.is_empty() {
+            statements.push("UPDATE Smartlist SET nextListUuid=$identity WHERE listUuid=${engine_library.sql_text(row.id)};")
+        }
+    }
+    statements.push("INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules,lastEditTime)
+        VALUES($identity,${engine_library.sql_text(title)},${engine_library.sql_text(parent)},'','',${engine_library.sql_text(rules)},DATETIME('now'));")
+    smart_write(db, library, inventory, statements, no_backup)?
+    "{\"uuid\":${api_string(id)}}"
+}
+
+priv fn update_smartlist(db: Database, library: str, request: SmartSaveRequest, no_backup: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError, RuleRefusal } {
+    let title = request.title.trim()
+    if title.is_empty() { fail smart_invalid() }
+    let inventory = smart_inventory(db)?
+    let row = smart_saved(db, request.id)?
+    if request.revision.is_empty() || request.revision != smart_revision(row.title, row.rules) { fail smart_refused("smartlist_changed") }
+    require_free_smart_name(inventory, title, row.parent, request.id)?
+    let rules = updated_rules(row.rules, request.document)?
+    if rules != row.rules || title != row.title {
+        smart_write(db, library, inventory, ["UPDATE Smartlist SET title=${engine_library.sql_text(title)},rules=${engine_library.sql_text(rules)}
+            WHERE listUuid=${engine_library.sql_text(request.id)};"].to_vec(), no_backup)?
+    }
+    "{\"uuid\":${api_string(request.id)}}"
+}
+
+priv fn saved_smartlist(inventory: SmartInventory, id: str) -> TreeSmartlist fails { OperationError } {
+    for row in inventory.saved { if row.id == id { return row.clone() } }
+    fail smart_refused("smartlist_not_found")
+}
+
+/// Changes only the title: rules and links stay as saved, readable or not.
+priv fn rename_smartlist(db: Database, library: str, id: str, requested: str, no_backup: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let title = requested.trim()
+    if id.trim().is_empty() || title.is_empty() { fail OperationError { message: "invalid_parameters: Smartlist UUID and title are required" } }
+    let inventory = smart_inventory(db)?
+    let row = saved_smartlist(inventory, id)?
+    require_free_smart_name(inventory, title, row.parent, id)?
+    if row.title != title {
+        smart_write(db, library, inventory, ["UPDATE Smartlist SET title=${engine_library.sql_text(title)}
+            WHERE listUuid=${engine_library.sql_text(id)};"].to_vec(), no_backup)?
+    }
+    "{\"uuid\":${api_string(id)}}"
+}
+
+priv fn remove_smartlist(db: Database, library: str, id: str, no_backup: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let inventory = smart_inventory(db)?
+    let row = saved_smartlist(inventory, id)?
+    if inventory.damaged { fail OperationError { message: "playlist_order_invalid: Smartlist links need repair" } }
+    let parent: i64 = 0
+    for (playlist, path) in inventory.paths.entries() {
+        if playlist != 0 && path == row.parent { parent = playlist; break }
+    }
+    let identity = engine_library.sql_text(id)
+    // Parking first frees the unique (parent, next) place its predecessor takes.
+    smart_write(db, library, inventory, [
+        "UPDATE Smartlist SET parentPlaylistPath=listUuid WHERE listUuid=$identity;",
+        "UPDATE Smartlist AS target SET nextPlaylistPath=removed.nextPlaylistPath,nextListUuid=removed.nextListUuid
+            FROM (SELECT listUuid,nextPlaylistPath,nextListUuid FROM Smartlist WHERE listUuid=$identity) AS removed
+            WHERE target.nextListUuid=removed.listUuid;",
+        "DELETE FROM Smartlist WHERE listUuid=$identity;",
+    ].to_vec(), no_backup)?
+    "{\"parent_id\":$parent,\"uuid\":${api_string(id)}}"
+}
+
+priv fn move_refusal(code: str, message: str) -> OperationError { OperationError { message: "$code: $message" } }
+
+priv fn move_smartlist(db: Database, library: str, id: str, requested: SmartPlace, no_backup: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    let to = requested.to
+    let before = requested.before
+    if id.trim().is_empty() { fail move_refusal("invalid_parameters", "Smartlist UUID is required") }
+    let inventory = smart_inventory(db)?
+    let source = saved_smartlist(inventory, id)?
+    if inventory.damaged { fail move_refusal("playlist_order_invalid", "Smartlist links need repair") }
+    let parent: i64 = 0
+    let parent_path = ""
+    if !to.is_empty() && to != "0" {
+        let number = json_integer(to) ?? 0
+        if number <= 0 { fail move_refusal("smartlist_move_parent", "destination must be an ordinary playlist") }
+        let .Some(path) = inventory.paths.get_cloned(number) else { fail move_refusal("smartlist_move_parent", "destination playlist no longer exists") }
+        parent = number
+        parent_path = move path
+    }
+    require_free_smart_name(inventory, source.title, parent_path, id)?
+    let next_path = ""
+    let next_id = ""
+    if before.starts_with("smart:") {
+        let sibling = before[6..before.len()]
+        if sibling == id { fail move_refusal("smartlist_move_self", "a Smartlist cannot precede itself") }
+        for row in inventory.saved { if row.id == sibling && row.parent == parent_path { next_id = row.id.clone() } }
+        if next_id.is_empty() { fail move_refusal("smartlist_move_anchor", "insertion sibling is not in the destination folder") }
+    } else if !before.is_empty() {
+        let number = json_integer(before) ?? 0
+        for node in inventory.playlists {
+            if node.id == number && (node.parent ?? 0) == parent { next_path = inventory.paths.get_cloned(number) ?? "" }
+        }
+        if next_path.is_empty() { fail move_refusal("smartlist_move_anchor", "insertion sibling is not in the destination folder") }
+    }
+    if source.parent == parent_path && source.next == next_path && source.next_id == next_id {
+        fail move_refusal("smartlist_move_unchanged", "Smartlist already occupies the requested position")
+    }
+    let identity = engine_library.sql_text(id)
+    let place = engine_library.sql_text(parent_path)
+    let following = engine_library.sql_text(next_path)
+    let sibling = engine_library.sql_text(next_id)
+    // Saved paths end with a separator, so the temporary parent aliases none.
+    smart_write(db, library, inventory, [
+        "UPDATE Smartlist SET parentPlaylistPath='-1' WHERE listUuid=$identity;",
+        "UPDATE Smartlist AS target SET nextPlaylistPath=moving.nextPlaylistPath,nextListUuid=moving.nextListUuid
+            FROM (SELECT nextPlaylistPath,nextListUuid FROM Smartlist WHERE listUuid=$identity) AS moving
+            WHERE target.nextListUuid=$identity;",
+        "UPDATE Smartlist SET nextPlaylistPath='',nextListUuid=$identity WHERE COALESCE(parentPlaylistPath,'')=$place
+            AND COALESCE(nextPlaylistPath,'')=$following AND COALESCE(nextListUuid,'')=$sibling;",
+        "UPDATE Smartlist SET nextPlaylistPath=$following,nextListUuid=$sibling WHERE listUuid=$identity;",
+        "UPDATE Smartlist SET parentPlaylistPath=$place WHERE listUuid=$identity;",
+    ].to_vec(), no_backup)?
+    "{\"parent_id\":$parent,\"uuid\":${api_string(id)}}"
+}
+
+/// The names of the saved stem files, as the JSON list a condition searches.
+priv fn saved_stems(library: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(library, "Stems")
+    let names = Vec<str>.new()
+    let entries = try { std.sys.Fs.list(folder)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "[]",
+        error => fail error,
+    }
+    for entry in entries {
+        if !entry.name.ends_with(".stems") { continue }
+        let file = try { std.sys.Fs.stat(std.path.join(folder, entry.name))?.kind == .File } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            error => fail error,
+        }
+        if file { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    std.json.encode(names)
+}
+
+/// A Smartlist whose rules cannot be evaluated has no count, as at the pin.
+priv fn smartlist_count(db: Database, library: str, rules: str) -> Option<u64> needs { Store, std.sys.Fs } {
+    try { .Some(smartlist_members(db, library, rules)?.len()) } catch {
+        OperationError { .. } | std.sys.IoError { .. } | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+            | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } | std.json.Bad { .. } => .None,
+    }
+}
+
+/// How many tracks each Smartlist holds, for the tree.
+priv fn smartlist_counts(db: Database, library: str, saved: Vec<TreeSmartlist>) -> Map<str, u64>
+    needs { Store, std.sys.Fs } {
+    let counts = Map<str, u64>.new()
+    for row in saved {
+        if smartlist_count(db, library, row.rules) is .Some(total) { counts.insert(row.id.clone(), total) }
+    }
+    move counts
+}
+
+/// The tracks a Smartlist holds now, in collection order.
+priv fn smartlist_members(db: Database, library: str, rules: str) -> Vec<i64>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let utc = SmartZone { name: "UTC", zone: time.TimeZone.utc() }
+    let .Some((_, stored)) = parse_smart_rules(rules, utc) else { fail smart_refused("smartlist_rules_unsupported") }
+    let condition = rules_condition(stored, stored.rules.len(), saved_stems(library)?)?
+    let ids = Vec<i64>.new()
+    for row in std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT id AS highest FROM Track WHERE $condition ORDER BY id;")?)? {
+        ids.push(row.highest)
+    }
+    move ids
+}
+
+priv fn read_smartlist_tracks(library: str, id: str) -> str
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let ids = smartlist_members(db, library, smart_saved(db, id)?.rules)?
+    let tracks = api_tracks(db, ids, track_plays(library, db)?)?
+    let items = Vec<str>.new()
+    for track_id in ids { if tracks.get_view(track_id) is .Some(track) { items.push("${track.data}}") } }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// What can still be shown of rules this build cannot edit.
+priv fn describe_read_only(raw: str, zone: SmartZone) -> (str, Vec<str>, str, Option<u64>) {
+    let shown = Vec<str>.new()
+    let reason = "smartlist_rules_unreadable"
+    let join = ""
+    let .Some(fields) = object_fields(raw) else { return (join, move shown, reason, .None) }
+    if !valid_json(raw) { return (join, move shown, reason, .None) }
+    if (json_integer(fields.get_cloned("rv") ?? "") ?? 0) > 2 { reason = "smartlist_rules_newer_format" }
+    let saved_join = json_text(fields.get_cloned("match") ?? "") ?? ""
+    if saved_join is "all" | "one" { join = move saved_join }
+    let .Some(items) = json_items(fields.get_cloned("rules") ?? "") else { return (join, move shown, reason, .None) }
+    for index in 0..items.len() {
+        let item = items[index].clone()
+        let .Some(saved) = stored_rule(item) else { continue }
+        let (readable, newer) = rule_version(saved.v)
+        if newer { reason = "smartlist_rules_newer_format" }
+        if !readable { continue }
+        let .Some(rule) = decode_rule(saved, zone) else { continue }
+        rule.index = .Some(index.to_i64())
+        shown.push(rule_json(rule))
+    }
+    (join, move shown, reason, .Some(items.len()))
+}
+
+priv fn read_smartlist(library: str, id: str, zone_name: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_collection(library, false)?
+    let zone = smart_zone(zone_name)?
+    let row = smart_saved(db, id)?
+    let head = "{\"uuid\":${api_string(id)},\"title\":${api_string(row.title)},\"revision\":\"${smart_revision(row.title, row.rules)}\""
+    let .Some((document, stored)) = parse_smart_rules(row.rules, zone) else {
+        let (join, shown, reason, count) = describe_read_only(row.rules, zone)
+        head.push(",\"read_only\":true,\"reason\":\"$reason\"")
+        if count is .Some(total) { head.push(",\"rule_count\":$total") }
+        head.push(",\"match\":\"$join\",\"rules\":[${std.text.join(shown, ",")}],\"time_zone\":${api_string(zone.name)}}")
+        return move head
+    }
+    head.push(",\"read_only\":false")
+    // The saved range stays exact even when the display zone changes.
+    let bounds = Vec<str>.new()
+    let rules = Vec<str>.new()
+    for index in 0..document.rules.len() {
+        let rule = document.rules[index].clone()
+        rules.push(rule_json(rule))
+        if rule.filter == "date_added" && rule.condition == "equal" {
+            let parts = stored.rules[index].param.split(" AND ")
+            bounds.push("\"$index\":[${parts[0]},${parts[1]}]")
+        }
+    }
+    if !bounds.is_empty() { head.push(",\"date_added_bounds\":{${std.text.join(bounds, ",")}}") }
+    head.push(",\"match\":\"${document.join}\",\"rules\":[${std.text.join(rules, ",")}],\"time_zone\":${api_string(document.zone)}}")
+    move head
+}
+
+priv fn conversion_name(name: str, parent: str, paths: Set<str>) -> str {
+    let candidate = name.clone()
+    let suffix: u64 = 1
+    while paths.contains("$parent$candidate;") {
+        suffix += 1
+        candidate = "$name $suffix"
+    }
+    move candidate
+}
+
+/// Plans one static copy from a single observation of the collection.
+/// `parent` is the requested folder, or the Smartlist's own.
+priv fn plan_conversion(db: Database, library: str, id: str, requested: str, chosen: Option<i64>) -> SmartConversion
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let row = smart_saved(db, id)?
+    let name = row.title.trim()
+    if name.is_empty() { fail smart_invalid() }
+    let inventory = smart_inventory(db)?
+    if inventory.damaged { fail smart_refused("smartlist_paths_damaged") }
+    let parent: i64 = 0
+    let parent_path = ""
+    if chosen is .Some(folder) {
+        parent = folder
+        parent_path = inventory.paths.get_cloned(folder) ?? ""
+        if folder != 0 && parent_path.is_empty() { fail smart_refused("smartlist_parent_not_found") }
+    } else {
+        parent_path = row.parent.clone()
+        for (playlist, path) in inventory.paths.entries() {
+            if playlist != 0 && path == parent_path { parent = playlist; break }
+        }
+    }
+    // Semicolons in titles can alias paths at another depth.
+    let paths = Set<str>.new()
+    for (playlist, path) in inventory.paths.entries() { if playlist != 0 { let _ = paths.insert(path.clone()) } }
+    for saved in inventory.saved {
+        if saved.parent == parent_path { let _ = paths.insert("${saved.parent}${saved.title};") }
+    }
+    let title = requested.trim().clone()
+    if title.is_empty() { title = conversion_name(name, parent_path, paths) }
+    else if paths.contains("$parent_path$title;") { fail smart_refused("smartlist_conversion_name_conflict") }
+    let ids = smartlist_members(db, library, row.rules)?
+    let tracks = std.json.decode<Vec<ConversionTrack>>(query_json(db,
+        "SELECT id,COALESCE(NULLIF(title,''),filename,'') AS title,COALESCE(artist,'') AS artist FROM Track
+            WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))})) ORDER BY id;")?)?
+    let items = Vec<str>.new()
+    for track in tracks { items.push("{\"id\":${track.id},\"title\":${api_string(track.title)},\"artist\":${api_string(track.artist)}}") }
+    let review = "\"uuid\":${api_string(id)},\"title\":${api_string(title)},\"parent_id\":$parent,\"parent_path\":${api_string(parent_path)},\"track_count\":${tracks.len()},\"tracks\":[${std.text.join(items, ",")}],\"can_apply\":${!tracks.is_empty()}"
+    let token = sha256_hex("{$review,\"name\":${api_string(name)},\"rules\":${api_string(row.rules)}}")
+    SmartConversion { title: move title, parent, parent_path: move parent_path, tracks: move tracks, review: move review, token: move token,
+        inventory: move inventory }
+}
+
+priv fn conversion_review(db: Database, library: str, id: str, title: str, parent: Option<i64>) -> str
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let plan = plan_conversion(db, library, id, title, parent)?
+    "{${plan.review},\"plan_token\":\"${plan.token}\",${undo_coverage("removes_added", 1, "playlist")}}"
+}
+
+priv fn convert_smartlist(db: Database, library: str, id: str, title: str, parent: Option<i64>, token: str, no_backup: bool) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plan = try { plan_conversion(db, library, id, title, parent)? } catch {
+        OperationError { message } => {
+            if message.starts_with("smartlist_conversion_name_conflict: ") || message.starts_with("smartlist_parent_not_found: ") {
+                fail smart_refused("smartlist_conversion_changed")
+            }
+            fail OperationError { message: move message }
+        },
+        error => fail error,
+    }
+    if token.is_empty() || token != plan.token { fail smart_refused("smartlist_conversion_changed") }
+    if plan.tracks.is_empty() { fail smart_refused("smartlist_conversion_empty") }
+    let before = std.json.decode<StructureState>(plan.inventory.state)?
+    let playlist = plan.inventory.last_id + 1
+    let created = std.time.format_rfc3339(std.sys.Clock.wall())
+    let after = created_structure(before, playlist, plan.parent, plan.title, created)?
+    // Insert triggers keep only the ordinary sibling chain, so the Smartlists
+    // at the end of the folder move in front of the new playlist.
+    let links = Vec<SmartlistLink>.new()
+    for link in after.smartlists {
+        let moved = link.clone()
+        if (moved.parent ?? "") == plan.parent_path && (moved.next ?? "").is_empty() && (moved.next_uuid ?? "").is_empty() {
+            moved.next = .Some("${plan.parent_path}${plan.title};")
+            moved.next_uuid = .Some("")
+        }
+        links.push(move moved)
+    }
+    after.smartlists = move links
+    let selectors = Vec<str>.new()
+    for track in plan.tracks { selectors.push("${track.id}") }
+    let requested = membership_track_selectors(db, library, selectors)?
+    let selected = membership_track_rows(db, membership_tracks_sql(requested), requested.len())?
+    let highest = std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT $LAST_MEMBER AS highest;")?)?[0].highest
+    after.members = created_members(playlist, selected, highest)?
+    let receipt = StructureReceipt { version: 1, history_id: edit_id()?, library_uuid: plan.inventory.uuid.clone(), created_at: created,
+        operation: "playlist.create", id: playlist, has_smartlists: plan.inventory.present, before: move before, after: move after }
+    let sql = structure_edit_sql(receipt, false)?
+    if !no_backup { snapshot_edit(db, library, receipt.history_id)? }
+    let writer = open_collection(library, true)?
+    require_desktop_closed(DesktopProbe.status())?
+    transaction(writer, sql)?
+    "{\"uuid\":${api_string(id)},\"playlist_id\":$playlist,\"title\":${api_string(plan.title)},\"track_count\":${plan.tracks.len()}}"
+}
+
+@derive(std.Json)
+priv struct SmartPreviewRead { library_count: i64, counts: str, seconds: i64, sample: str }
+
+/// Counts and a sample for the rules a save would keep, from one statement.
+priv fn preview_smartlist(library: str, id: str, revision: str, document: SmartDocument, drafted: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs }
+    fails { OperationError, RuleRefusal, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_collection(library, false)?
+    let saved = if id.is_empty() {
+        encode_rules(document, Map<u64, StoredRule>.new())?
+    } else {
+        let row = smart_saved(db, id)?
+        if (drafted || !revision.is_empty()) && revision != smart_revision(row.title, row.rules) { fail smart_refused("smartlist_changed") }
+        let raw = if drafted { updated_rules(row.rules, document)? } else { row.rules.clone() }
+        let .Some((_, stored)) = parse_smart_rules(raw, smart_zone("UTC")?) else { fail smart_refused("smartlist_rules_unsupported") }
+        move stored
+    }
+    let stems = saved_stems(library)?
+    let counts = Vec<str>.new()
+    let condition = ""
+    for index in 0..saved.rules.len() {
+        condition = rules_condition(saved, index + 1, stems)?
+        counts.push("(SELECT COUNT(*) FROM Track WHERE $condition)")
+    }
+    let rows = std.json.decode<Vec<SmartPreviewRead>>(query_json(db, "
+        SELECT (SELECT COUNT(*) FROM Track) AS library_count,
+            ''||json_array(${std.text.join(counts, ",")}) AS counts,
+            (SELECT COALESCE(SUM(MAX(length,0)),0) FROM Track WHERE $condition) AS seconds,
+            (SELECT ''||json_group_array(json(item)) FROM (SELECT json_object('id',id,
+                'title',COALESCE(NULLIF(title,''),filename,''),'artist',COALESCE(artist,''),
+                'bpm',CASE WHEN COALESCE(bpmAnalyzed,bpm)=CAST(COALESCE(bpmAnalyzed,bpm) AS INTEGER)
+                    THEN CAST(COALESCE(bpmAnalyzed,bpm) AS INTEGER) ELSE COALESCE(bpmAnalyzed,bpm) END,
+                'key',key) AS item FROM Track WHERE $condition ORDER BY id LIMIT 20)) AS sample;")?)?
+    let read = rows[0].clone()
+    let totals = std.json.decode<Vec<i64>>(read.counts)?
+    "{\"track_count\":${totals[totals.len() - 1]},\"total_seconds\":${read.seconds},\"library_count\":${read.library_count},\"rule_counts\":${read.counts},\"sample\":${escape_go_json(read.sample)}}"
+}

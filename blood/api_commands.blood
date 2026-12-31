@@ -136,6 +136,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,
         "track.tags.lookup" => return lookup_file_tags(library, bound)?,
         "track.metadata.lookup" => return lookup_metadata(library, bound)?,
+        "smartlist.catalog" | "smartlist.get" | "smartlist.tracks" | "smartlist.create" | "smartlist.update" | "smartlist.rename"
+            | "smartlist.move" | "smartlist.rm" | "smartlist.convert" | "smartlist.convert.preview" => return smartlist_operation(library, bound, no_backup)?,
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
         "library.preferences.update" => {
             let hidden = raw_parameter(bound, "hidden")

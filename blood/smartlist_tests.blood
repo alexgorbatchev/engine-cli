@@ -1,0 +1,105 @@
+namespace engine_cli
+
+priv fn smart_library(root: str) -> Database
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+    let db = created(std.path.join(root, "Database2/m.db"))?
+    for name in ["one", "two", "three"] {
+        let _ = engine_library.insert_track(native(db)?, "../$name.mp3", "$name.mp3", .Some(name.clone()))?
+    }
+    transaction(db, "UPDATE Track SET genre='House',rating=60,length=100 WHERE id=1;
+        UPDATE Track SET genre='Deep House',rating=100,length=200 WHERE id=2;
+        UPDATE Track SET genre='100%',rating=20,length=300 WHERE id=3;")?
+    db
+}
+
+priv fn genre_rules(value: str) -> str { "\"match\":\"all\",\"rules\":[{\"filter\":\"genre\",\"condition\":\"contains\",\"value\":\"$value\"}]" }
+
+priv fn made_smartlist(root: str, title: str, value: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    fails { ApiFailure, std.NotFound } {
+    json_text(json_member(test_run(root, "smartlist.create", "{\"title\":\"$title\",${genre_rules(value)}}")?.0, "uuid")) ?? ""
+}
+
+/// Each saved Smartlist as `title:parent>next`, following sibling links by title.
+priv fn smart_links(db: Database) -> str needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    query_json(db, "SELECT group_concat(line,' ') AS data FROM (SELECT s.title||':'||COALESCE(s.parentPlaylistPath,'')||'>'
+        ||COALESCE(n.title,s.nextPlaylistPath,'') AS line FROM Smartlist s LEFT JOIN Smartlist n ON n.listUuid=s.nextListUuid ORDER BY s.title);")?
+}
+
+test "saved rules match tracks, count in the tree and name the value they refuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-smart")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = smart_library(root)?
+        let id = made_smartlist(root, "Houses", "house")?
+        assert test_run(root, "smartlist.tracks", "{\"uuid\":\"$id\"}")?.0.contains("\"title\":\"one\"")
+        let (tree, _) = test_run(root, "playlist.tree", "{}")?
+        assert tree.contains("\"trackCount\":2,\"kind\":\"smartlist\"")
+        let preview = preview_smartlist(root, "", "", requested_document("one",
+            "[{\"filter\":\"genre\",\"condition\":\"contains\",\"value\":\"100%\"},{\"filter\":\"rating\",\"condition\":\"greater\",\"value\":\"3\"}]", ""), true)?
+        assert preview.contains("\"track_count\":2,\"total_seconds\":500,\"library_count\":3,\"rule_counts\":[1,2]")
+
+        let dated = "{\"title\":\"Day\",\"time_zone\":\"UTC\",\"match\":\"all\",\"rules\":[{\"filter\":\"date_added\",\"condition\":\"equal\",\"value\":\"1970-01-02\"}]}"
+        let (day, _) = test_run(root, "smartlist.create", dated)?
+        let (read, _) = test_run(root, "smartlist.get", "{\"uuid\":${json_member(day, "uuid")}}")?
+        assert read.contains("\"date_added_bounds\":{\"0\":[86400,172799]}")
+
+        let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(root, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
+        let bad = "{\"title\":\"Bad\",\"match\":\"all\",\"rules\":[{\"filter\":\"key\",\"condition\":\"equal\",\"value\":\"24\"}]}"
+        let ended = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(root, config, test_bound("smartlist.create", bad)?) }
+        assert ended.result == "{\"invalid_rule\":{\"index\":0,\"field\":\"value\",\"reason\":\"choice\"}}"
+        let .Some(failure) = ended.failure else { assert false; return }
+        assert failure.code == "smartlist_rules_invalid"
+    }
+}
+
+test "Smartlists move and are removed in order, follow a renamed playlist and come back with an undo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-smart-order")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = smart_library(root)?
+        let _ = test_run(root, "playlist.create", "{\"name\":\"Sets\"}")?
+        let first = made_smartlist(root, "A", "house")?
+        let second = made_smartlist(root, "B", "house")?
+        assert smart_links(db)?.contains("A:>B B:>")
+        let _ = test_run(root, "smartlist.move", "{\"uuid\":\"$second\",\"before\":\"smart:$first\"}")?
+        assert smart_links(db)?.contains("A:> B:>A")
+        let _ = test_run(root, "smartlist.move", "{\"uuid\":\"$second\",\"to\":\"1\"}")?
+        assert smart_links(db)?.contains("A:> B:Sets;>")
+        let _ = test_run(root, "playlist.rename", "{\"identifier\":\"1\",\"title\":\"Gigs\"}")?
+        assert smart_links(db)?.contains("A:> B:Gigs;>")
+        let (_, removal) = test_run(root, "smartlist.rm", "{\"uuid\":\"$first\"}")?
+        assert !smart_links(db)?.contains("A:")
+        let _ = test_run(root, "library.undo", "{\"id\":\"$removal\"}")?
+        assert smart_links(db)?.contains("A:> B:Gigs;>")
+        assert test_run(root, "smartlist.rename", "{\"uuid\":\"$first\",\"title\":\"B\"}")?.0 == "{\"uuid\":\"$first\"}"
+        assert test_run(root, "smartlist.move", "{\"uuid\":\"$first\",\"to\":\"1\"}")?.0 == "smartlist_name_conflict"
+    }
+}
+
+test "a reviewed copy becomes a playlist, and unreadable rules are shown but not saved over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-smart-copy")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = smart_library(root)?
+        let id = made_smartlist(root, "Houses", "house")?
+        let (plan, _) = test_run(root, "smartlist.convert.preview", "{\"uuid\":\"$id\"}")?
+        assert plan.contains("\"track_count\":2") && plan.contains("\"can_apply\":true")
+        assert test_run(root, "smartlist.convert", "{\"uuid\":\"$id\",\"plan_token\":\"stale\"}")?.0 == "smartlist_conversion_changed"
+        let (copy, history) = test_run(root, "smartlist.convert", "{\"uuid\":\"$id\",\"plan_token\":${json_member(plan, "plan_token")}}")?
+        assert copy.contains("\"playlist_id\":1,\"title\":\"Houses 2\",\"track_count\":2")
+        assert query_json(db, "SELECT nextPlaylistPath AS data FROM Smartlist;")? == "[{\"data\":\"Houses 2;\"}]"
+        let _ = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+        assert query_json(db, "SELECT id FROM Playlist;")? == "[]"
+
+        transaction(db, "UPDATE Smartlist SET rules='{\"match\":\"all\",\"rules\":[],\"rv\":3}';")?
+        let (read, _) = test_run(root, "smartlist.get", "{\"uuid\":\"$id\"}")?
+        assert read.contains("\"read_only\":true,\"reason\":\"smartlist_rules_newer_format\",\"rule_count\":0")
+        let update = "{\"uuid\":\"$id\",\"title\":\"Houses\",\"revision\":${json_member(read, "revision")},${genre_rules("x")}}"
+        assert test_run(root, "smartlist.update", update)?.0 == "smartlist_rules_read_only"
+    }
+}
