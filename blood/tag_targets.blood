@@ -72,7 +72,7 @@ priv fn requested_media(bound: BoundOperation) -> MediaSelection fails { Operati
 }
 
 /// Writes the tags inside audio files rather than the collection's columns.
-priv fn writes_file_tags(operation: str) -> bool { operation is "track.tags.edit" | "track.tags.update" }
+priv fn writes_file_tags(operation: str) -> bool { operation is "track.tags.edit" | "track.tags.update" | "track.artwork.embed" }
 
 /// What a tag write changes, as far as its selectors tell. A path can still
 /// turn out to belong to the collection.

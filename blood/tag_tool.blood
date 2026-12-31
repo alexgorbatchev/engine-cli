@@ -16,6 +16,8 @@ priv struct TagValues {
     source_url: str = ""
     refresh: bool = false
     no_cache: bool = false
+    /// Only puts `artwork` into the file. No field changes.
+    cover_only: bool = false
 }
 
 /// tag-track's answer for one file, with why it failed and the code for that.
@@ -29,6 +31,9 @@ priv fn inspect_tags(path: str, mode: cli_command_kit.Mode) -> TagToolRun needs 
 /// would write.
 priv fn copy_with_tags(path: str, work: str, values: TagValues, dry: bool, mode: cli_command_kit.Mode) -> TagToolRun
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if values.cover_only {
+        return run_tag_tool(["--json", "artwork", "embed", "--out-dir", work.clone(), "--artwork", values.artwork.clone(), "--", path.clone()].to_vec(), TAG_WRITE_NS, mode)
+    }
     let args = ["--json", "track", "update"].to_vec()
     for (name, text) in [("out-dir", work.clone()), ("artwork", values.artwork.clone())] {
         if text.is_empty() { continue }

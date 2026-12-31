@@ -221,7 +221,7 @@ Operations take the parameter names that the target revision documents. Review o
 | Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.files`, `library.folders`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
 | Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.tags.inspect`, `track.tags.edit`, `track.tags.update`, `track.rm`, `track.move`, `track.relocate`, `track.duplicate.list` |
-| Covers | `track.artwork.probe`, `track.artwork.apply-album`, `track.artwork.import` |
+| Covers | `track.artwork.probe`, `track.artwork.apply-album`, `track.artwork.import`, `track.artwork.embed` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.batch-update`, `track.color.reconcile` |
 | Custom tags | `tag.category.list`, `tag.category.create`, `tag.category.update`, `tag.category.move`, `tag.category.mode`, `tag.category.delete`, `tag.value.create`, `tag.value.update`, `tag.value.move`, `tag.value.merge`, `tag.value.delete`, `tag.reconcile`, `tag.playlist.list`, `tag.playlist.create`, `tag.playlist.reconcile`, `tag.playlist.delete`, `track.custom-tags.list`, `track.custom-tags.inspect`, `track.custom-tags.batch-inspect`, `track.custom-tags.update`, `track.custom-tags.batch-update` |
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
@@ -243,10 +243,10 @@ Collection writes run one at a time across all open libraries, in the order they
 Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
-- Some commands have no operation yet. `track.duplicate.inspect`, `track.tags.lookup`, `track.artwork.embed`, `track.artwork.write` and the acquisition commands are not offered yet.
+- Some commands have no operation yet. `track.duplicate.inspect`, `track.tags.lookup`, `track.artwork.write` and the acquisition commands are not offered yet.
 - These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `report_id` for `track.batch.update`, because this build saves no suggestion reports; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
-- `track.tags.edit` and `track.tags.update` refuse `auto_install: true` with `tool_install_failed`. They do not pass on the progress steps of `tag-track`.
+- `track.tags.edit`, `track.tags.update` and `track.artwork.embed` refuse `auto_install: true` with `tool_install_failed`. They do not pass on the progress steps of `tag-track`.
 - `track.tags.update` also tags a track whose path is a link, by writing the file the link names. The target revision refuses it.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - A history summary names changed fields in the order of the changed rows' IDs. The target revision uses the order in which SQLite's change log lists the rows.

@@ -19,7 +19,8 @@ priv fn file_tag_problem(bound: BoundOperation) -> Option<str> {
 /// The same values for every selected file.
 priv fn shared_tag_values(bound: BoundOperation) -> TagValues {
     let values = TagValues { artwork: text_parameter(bound, "artwork"), lookup: text_parameter(bound, "lookup") == "replace",
-        source_url: text_parameter(bound, "source_url"), refresh: flag_parameter(bound, "refresh"), no_cache: flag_parameter(bound, "no_cache") }
+        source_url: text_parameter(bound, "source_url"), refresh: flag_parameter(bound, "refresh"), no_cache: flag_parameter(bound, "no_cache"),
+        cover_only: bound.name == "track.artwork.embed" }
     for field in ["artist", "title", "album", "date", "genre", "comment"] {
         if json_text(raw_parameter(bound, field)) is .Some(text) { values.fields.push((field.clone(), move text)) }
     }
@@ -56,7 +57,7 @@ priv fn update_file_tags(library: str, bound: BoundOperation, mode: cli_command_
             failed += 1
             shown.push("{\"error\":${api_string(reason.message)},\"error_code\":${api_string(reason.code)},$named,\"result\":${reason.result}}")
         }
-        progress_item("track.tags.update", index + 1, total)
+        progress_item(bound.name, index + 1, total)
         if outcome is .Err(reason) && reason.code == HALFWAY {
             fail StoppedOperation { result: tag_batch_json(batch_status(index + 1 - failed, failed), index + 1 - failed, failed, shown), reason: "$HALFWAY: ${reason.message}" }
         }
@@ -91,7 +92,7 @@ priv fn run_file_tags(library: str, bound: BoundOperation, origin: WriteOrigin, 
 priv fn attempt_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode, checking: bool) -> Result<str, ApiFailure>
     needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
     try {
-        if bound.name == "track.tags.update" { return .Ok(update_file_tags(library, bound, mode)?) }
+        if bound.name is "track.tags.update" | "track.artwork.embed" { return .Ok(update_file_tags(library, bound, mode)?) }
         if checking {
             let _ = reviewed_file_tags(library, bound, mode)?
             return .Ok("{}")
