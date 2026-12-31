@@ -293,6 +293,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "suggestion.list" | "suggestion.get" | "suggestion.dismiss" => return suggestion_report_operation(library, state, bound)?,
         "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
+        "ai.harness.inspect" => return harnesses_report(),
         "track.artwork.probe" => return probe_cover(bound)?,
         "track.artwork.write" => return review_cover_write(library, bound)?,
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,

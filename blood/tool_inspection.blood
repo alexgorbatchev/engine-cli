@@ -93,13 +93,16 @@ priv fn tool_repository(name: str) -> str {
     if name is "fetch-mix" | "fetch-track" | "tag-track" { "$name-cli" } else { name.clone() }
 }
 
-priv fn tool_version(path: str, name: str) -> str needs { std.sys.Process } {
+/// The version the program prints and, when asking it fails, how it failed.
+priv fn tool_version(path: str, name: str) -> (str, str) needs { std.sys.Process } {
     let command = std.sys.command(path)
     command.args = ["--version"]
     command.timeout_ns = 10_000_000_000
-    let result = try { std.sys.run_bytes(command, 65_536)? } catch { std.sys.IoError { .. } => return "" }
-    if result.timed_out || result.truncated || !(result.status is .Code { code: 0 }) { return "" }
-    cli_deps.version_banner(name, std.text.from_utf8_lossy(result.stdout.view_of()))
+    let result = try { std.sys.run_bytes(command, 65_536)? } catch { std.sys.IoError { .. } => return ("", "it could not be run") }
+    if result.timed_out { return ("", "it timed out") }
+    if result.status is .Code { code } && code != 0 { return ("", "exit status $code") }
+    if result.truncated || !(result.status is .Code { code: 0 }) { return ("", "it stopped early") }
+    (cli_deps.version_banner(name, std.text.from_utf8_lossy(result.stdout.view_of())), "")
 }
 
 priv fn inspect_tool_requirement(name: str, mode: cli_command_kit.Mode) -> (ToolInspection, Option<str>)
@@ -118,24 +121,33 @@ priv fn inspect_tool_requirement(name: str, mode: cli_command_kit.Mode) -> (Tool
     }
     tool.available = report.path.is_some()
     tool.satisfied = report.satisfied()
-    tool.version = if report.version is .Some(version) {
-        version.clone()
+    let program = tool_executable(name)
+    let failure = ""
+    if report.version is .Some(version) {
+        tool.version = version.clone()
     } else if report.path is .Some(path) {
-        tool_version(path, tool_executable(name))
-    } else { "" }
+        let (version, failed) = tool_version(path, program)
+        tool.version = version.clone()
+        failure = failed.clone()
+    }
     if tool.version.starts_with("v") { tool.version = tool.version[1..].clone() }
-    if !tool.available {
+    if !failure.is_empty() {
+        tool.available = false
+        tool.satisfied = false
+        tool.error = "$program is unavailable (failed to check $program version: $failure); install it with `engine-cli tool upgrade $name`"
+        tool.error_code = "tool_unavailable"
+    } else if !tool.available {
         let repository = tool_repository(name)
         let detail = if mode == .Agent {
-            "$name is missing in $$PATH. Ask user for confirmation to install $name version ${tool.minimum_version} or newer."
+            "$program is missing in $$PATH. Ask user for confirmation to install $program version ${tool.minimum_version} or newer."
         } else {
-            "$name is missing in $$PATH, please install $name (https://github.com/alexgorbatchev/$repository)"
+            "$program is missing in $$PATH, please install $program (https://github.com/alexgorbatchev/$repository)"
         }
-        tool.error = "$name is unavailable ($detail); install it with `engine-cli tool upgrade $name`"
+        tool.error = "$program is unavailable ($detail); install it with `engine-cli tool upgrade $name`"
         tool.error_code = "tool_unavailable"
     } else if !tool.satisfied {
         let found = if tool.version.is_empty() { "an unrecognized version" } else { "version ${tool.version}" }
-        tool.error = "$name reports $found but requires ${tool.minimum_version} or newer; update it with `engine-cli tool upgrade $name`"
+        tool.error = "$program reports $found but requires ${tool.minimum_version} or newer; update it with `engine-cli tool upgrade $name`"
         tool.error_code = "tool_outdated"
     }
     (move tool, report.path.clone())

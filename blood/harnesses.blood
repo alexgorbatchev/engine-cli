@@ -1,0 +1,118 @@
+namespace engine_cli
+
+// Whether the AI applications that metadata cleanup can ask are installed and
+// signed in, and which models each offers.
+
+priv struct HarnessModel { id: str, label: str, efforts: str, thinking: str }
+
+priv struct Harness {
+    id: str
+    name: str
+    default_efforts: str
+    models: Vec<HarnessModel>
+}
+
+priv const THINKING_MODES: str = "[\"auto\",\"on\",\"off\"]"
+priv const FOUR_EFFORTS: str = "[\"low\",\"medium\",\"high\",\"xhigh\"]"
+priv const THREE_EFFORTS: str = "[\"low\",\"medium\",\"high\"]"
+
+priv fn cleanup_harnesses() -> Vec<Harness> {
+    [
+        Harness { id: "codex", name: "Codex", default_efforts: FOUR_EFFORTS.clone(), models: [
+            HarnessModel { id: "gpt-5.4", label: "GPT-5.4", efforts: FOUR_EFFORTS.clone(), thinking: THINKING_MODES.clone() },
+            HarnessModel { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", efforts: FOUR_EFFORTS.clone(), thinking: THINKING_MODES.clone() },
+            HarnessModel { id: "gpt-5.2-codex", label: "GPT-5.2 Codex", efforts: THREE_EFFORTS.clone(), thinking: THINKING_MODES.clone() },
+            HarnessModel { id: "o3", label: "o3", efforts: THREE_EFFORTS.clone(), thinking: THINKING_MODES.clone() },
+        ].to_vec() },
+        Harness { id: "claude", name: "Claude Code", default_efforts: THREE_EFFORTS.clone(), models: [
+            HarnessModel { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", efforts: THREE_EFFORTS.clone(), thinking: THINKING_MODES.clone() },
+            HarnessModel { id: "claude-opus-4-6", label: "Claude Opus 4.6", efforts: "[\"low\",\"medium\",\"high\",\"max\"]", thinking: THINKING_MODES.clone() },
+            HarnessModel { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", efforts: "[\"low\",\"medium\"]", thinking: "[\"auto\",\"off\"]" },
+        ].to_vec() },
+    ].to_vec()
+}
+
+/// The program `name` finds on the search path.
+priv fn program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if folder.is_empty() { continue }
+        let found = try {
+            let path = std.sys.Fs.resolve(std.path.join(folder, name))?
+            let stat = std.sys.Fs.lstat(path)?
+            stat.kind == .File && (stat.mode.to_u32() & 0o111) != 0
+        } catch { std.sys.IoError { .. } => false }
+        if found { return .Some(std.path.join(folder, name)) }
+    }
+    .None
+}
+
+priv fn harness_version(program: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = ["--version"]
+    command.timeout_ns = 3_000_000_000
+    let result = try { std.sys.run_bytes(command, 65_536)? } catch { std.sys.IoError { .. } => return "" }
+    if result.timed_out || result.truncated || !(result.status is .Code { code: 0 }) { return "" }
+    let text = std.text.from_utf8_lossy(result.stdout.view_of())
+    let lines = text.trim().split("\n")
+    (lines.get_cloned(0) ?? "").trim().clone()
+}
+
+/// Whether the application has a key in the environment or a saved sign-in.
+/// The saved files are only measured, never read.
+priv fn harness_signed_in(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let keys = if id == "codex" { ["OPENAI_API_KEY"].to_vec() } else { ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"].to_vec() }
+    for key in keys { if !(std.sys.Env.var(key) ?? "").trim().is_empty() { return true } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let configured = (std.sys.Env.var(if id == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }) ?? "").trim().clone()
+    let folder = if !configured.is_empty() { move configured }
+        else if home.is_empty() { "" }
+        else { std.path.join(home, if id == "codex" { ".codex" } else { ".claude" }) }
+    let saved = Vec<str>.new()
+    if !folder.is_empty() {
+        let names = if id == "codex" { ["auth.json"].to_vec() } else { [".credentials.json", "credentials.json"].to_vec() }
+        for name in names { saved.push(std.path.join(folder, name)) }
+    }
+    if id == "claude" && !home.is_empty() { saved.push(std.path.join(home, ".claude.json")) }
+    for path in saved { if file_has_content(path) { return true } }
+    false
+}
+
+priv fn file_has_content(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)?
+        return stat.kind != .Dir && stat.len > 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn harness_json(harness: Harness) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let program = program_on_path(harness.id)
+    let installed = program.is_some()
+    let version = if program is .Some(path) { harness_version(path) } else { "" }
+    let signed = installed && harness_signed_in(harness.id)
+    let out = "{\"id\":\"${harness.id}\",\"name\":\"${harness.name}\",\"installed\":$installed"
+    if !version.is_empty() { out.push(",\"version\":${api_string(version)}") }
+    out.push(",\"signed_in\":$signed,\"ready\":$signed,\"status\":")
+    out.push(if !installed { "\"not_installed\",\"error_code\":\"harness_not_installed\"" }
+        else if !signed { "\"not_signed_in\",\"error_code\":\"harness_not_signed_in\"" }
+        else { "\"ready\"" })
+    let models = Vec<str>.new()
+    for model in harness.models {
+        models.push("{\"id\":\"${model.id}\",\"label\":\"${model.label}\",\"efforts\":${model.efforts},\"thinking_modes\":${model.thinking}}")
+    }
+    out.push(",\"default_efforts\":${harness.default_efforts},\"default_thinking_modes\":$THINKING_MODES,\"models\":[${std.text.join(models, ",")}]}")
+    move out
+}
+
+priv fn harnesses_report() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (tool, _) = inspect_tool_requirement("agent-ask-cli", cli_command_kit.mode_from_env())
+    let out = "{\"agent_ask_satisfied\":${tool.satisfied}"
+    if !tool.version.is_empty() { out.push(",\"agent_ask_version\":${api_string(tool.version)}") }
+    out.push(",\"agent_ask_min_version\":${api_string(tool.minimum_version)}")
+    if !tool.satisfied {
+        out.push(",\"agent_ask_error_code\":${api_string(tool.error_code)},\"agent_ask_error\":${api_string(tool.error)}")
+    }
+    let shown = Vec<str>.new()
+    for harness in cleanup_harnesses() { shown.push(harness_json(harness)) }
+    out.push(",\"harnesses\":[${std.text.join(shown, ",")}]}")
+    move out
+}

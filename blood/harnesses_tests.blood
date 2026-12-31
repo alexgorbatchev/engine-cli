@@ -1,0 +1,12 @@
+namespace engine_cli
+
+test "the AI applications are reported with what each offers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-harness")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (report, _) = test_run(std.sys.Fs.resolve(temp.path())?, "ai.harness.inspect", "{}")?
+        assert report.starts_with("{\"agent_ask_satisfied\":") && report.contains("\"agent_ask_min_version\":\"")
+        assert report.contains("{\"id\":\"codex\",\"name\":\"Codex\",\"installed\":")
+        assert report.contains("\"id\":\"claude-opus-4-6\",\"label\":\"Claude Opus 4.6\",\"efforts\":[\"low\",\"medium\",\"high\",\"max\"]")
+    }
+}
