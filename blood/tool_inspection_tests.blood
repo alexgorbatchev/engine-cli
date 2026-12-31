@@ -1,0 +1,23 @@
+namespace engine_cli
+
+test "a failed tool's reason is the line that says what went wrong" {
+    assert stderr_reason("Traceback (most recent call last):\n  File \"a.py\", line 1\nValueError: bad\n") == "ValueError: bad"
+    assert stderr_reason("loading\nERROR: no network\nretrying\n") == "ERROR: no network"
+    assert stderr_reason("panic: boom\n\ngoroutine 1 [running]:\n") == "panic: boom"
+    assert stderr_reason("Error: missing module\n    at load (a.js:1)\n    at main (b.js:2)\n") == "Error: missing module"
+    assert stderr_reason("warming up\n  last words  \n\n") == "last words"
+    assert stderr_reason(" \n") == ""
+}
+
+test "asking a broken program for its version says why it failed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-broken-tool")?
+        defer std.r#test.TempDir.close(move temp)?
+        let program = std.path.join(std.sys.Fs.resolve(temp.path())?, "fetch-mix")
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 0o700)?
+        std.sys.Fs.close_quiet(move file)
+        std.sys.write_text(program, "#!/bin/sh\necho 'unsupported system' >&2\nexit 1\n")?
+        let (version, failure) = tool_version(program, "fetch-mix")
+        assert version.is_empty() && failure == "exit status 1: unsupported system"
+    }
+}
