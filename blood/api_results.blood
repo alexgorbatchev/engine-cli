@@ -324,6 +324,7 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         },
         "intake.import.review" => intake_choice_problem(bound),
         "library.backup" => label_problem(text_parameter(bound, "label")),
+        "track.duplicate.merge" => if bound.preview && !text_parameter(bound, "plan_token").is_empty() { .Some("plan_token applies a reviewed merge; a dry run returns a new one") } else { .None },
         "library.restore" => if bound.preview && reviewed { .Some("plan_token applies a reviewed restore; a dry run returns a new one") } else { .None },
         "library.preferences.update" => {
             let absolute = std.path.OsPath.from_str(text_parameter(bound, "path")).is_absolute_in(std.path.host_flavor())

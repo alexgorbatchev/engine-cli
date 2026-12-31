@@ -120,6 +120,8 @@ priv fn parameter_members(kind: str) -> Vec<(str, str)> {
             ("to_playlist", "string"), ("new_playlist", "string"), ("tags", "*track.TagOverrides")].to_vec(),
         "track.TagOverrides" => [("title", "*string"), ("artist", "*string"), ("album", "*string"), ("genre", "*string"),
             ("year", "*int")].to_vec(),
+        "duplicate.MergeGroupRequest" => [("group_key", "string"), ("keep", "int64"), ("remove", "[]int64"), ("performance_from", "int64"),
+            ("keep_ref", "string"), ("remove_refs", "[]string"), ("performance_from_ref", "string"), ("color", "string")].to_vec(),
         "sync.RefreshExclusion" => [("track_id", "int64"), ("field", "string")].to_vec(),
         "track.TransformExclusion" => [("track_id", "int64"), ("field", "string")].to_vec(),
         "track.TransformStep" => [("kind", "string"), ("fields", "[]string"), ("find", "string"), ("replacement", "*string"), ("mode", "string"),

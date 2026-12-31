@@ -43,7 +43,24 @@ test "a scan groups two encodings of one recording, a listing reads what it stor
             let (again, unchanged) = upgrade_run(root, "track.duplicate.scan", "{}")?
             assert again.contains("\"undo_coverage\":{\"scope\":\"none\"") && unchanged.is_empty()
 
-            let _ = upgrade_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+            // The two encodings share neither metadata nor a file name, so only
+            // their sound lets them be merged.
+            let merge = "{\"groups\":[{\"keep\":1,\"remove\":[2]}]"
+            let (review, _) = upgrade_run(root, "track.duplicate.merge", "$merge,\"dry_run\":true}")?
+            assert review.contains("\"can_apply\":true") && review.contains("\"tracks_removed\":1")
+            let marker = "\"plan_token\":\""
+            let at = review.find(marker)? + marker.len()
+            let apply = "$merge,\"plan_token\":\"${review[at..at + 64].clone()}\"}"
+            let count = "SELECT count(*) AS n FROM Track;"
+            let (merged, merge_entry) = upgrade_run(root, "track.duplicate.merge", apply)?
+            assert merged.contains("\"merged_count\":1") && query_json(db, count)?.contains(":2")
+            assert upgrade_run(root, "track.duplicate.merge", apply)?.0 == "duplicate_merge_plan_applied"
+            let _ = upgrade_run(root, "library.undo", "{\"id\":\"$merge_entry\"}")?
+            assert query_json(db, count)?.contains(":3")
+            let (unrelated, _) = upgrade_run(root, "track.duplicate.merge", "{\"keep\":1,\"remove\":[3]}")?
+            assert unrelated == "merge_not_duplicate"
+
+            let _ = upgrade_run(root, "library.undo", "{\"id\":\"$entry\",\"force\":true}")?
             assert !std.sys.Fs.exists(store)?
         }
     }

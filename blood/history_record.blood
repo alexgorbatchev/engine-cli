@@ -19,6 +19,8 @@ priv struct WriteOrigin {
     stages: bool = false
     /// Where the write moves the whole library, its history included.
     relocates_to: str = ""
+    /// The review a client applied, kept so that it can ask later whether it ran.
+    plan_token: str = ""
 }
 
 /// A write's own outcome and the entry that can undo it. The ID is empty when
@@ -38,7 +40,7 @@ priv struct RecordedWrite {
 /// collection. The others keep their own entries or change no library.
 priv fn records_collection(operation: str) -> bool {
     saves_smartlists(operation) || edits_tags(operation) || is_text_edit(operation) || is_file_edit(operation) || operation is "library.prune" | "library.refresh" | "library.tag-copies.repair" | "library.register" | "playlist.create" | "playlist.move" | "playlist.rename" | "playlist.rm" | "playlist.reorder"
-        | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import" | "track.add" | "track.upgrade" | "track.duplicate.scan"
+        | "playlist.import" | "playlist.track.add" | "playlist.track.rm" | "playlist.track.move" | "session.import" | "track.add" | "track.upgrade" | "track.duplicate.scan" | "track.duplicate.merge"
         | "track.update" | "track.batch.update" | "track.metadata.lookup-apply" | "track.analyze" | "track.artwork.apply-album" | "track.artwork.import" | "track.artwork.normalize"
         | "track.cue.set" | "track.cue.clear" | "track.grid.update" | "track.color.update" | "track.color.batch-update" | "track.color.reconcile"
         | "tag.playlist.create" | "tag.playlist.delete" | "tag.playlist.reconcile"
@@ -142,6 +144,7 @@ priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, orig
     entry.scope = origin.scope.clone()
     entry.source = origin.source.clone()
     entry.group_id = origin.group.clone()
+    entry.plan_token = origin.plan_token.clone()
     let files = recorded_files(origin.operation)
     for path in origin.files { files.push(path.clone()) }
     if !files.is_empty() {
@@ -198,7 +201,11 @@ priv fn finish_entry(library: str, history: str, mut entry: HistoryEntry, outcom
     // Every Smartlist operation answers with the identity it was asked about.
     let smartlist = ""
     if saves_smartlists(entry.operation) && outcome is .Ok(result) { smartlist = json_text(json_member(result, "uuid")) ?? "" }
-    describe_entry(library, mut entry, smartlist)?
+    let merged = if entry.operation == "track.duplicate.merge" && outcome is .Ok(result) {
+        (json_integer(json_member(result, "merged_count")) ?? 1).to_u64()
+    } else { 0 }
+    if refused { entry.plan_token = "" }
+    describe_entry(library, mut entry, smartlist, merged)?
     write_history_entry(history, entry)?
     true
 }
@@ -291,12 +298,13 @@ priv fn smartlist_title(library: str, snapshot: str, id: str) -> str
 }
 
 /// Names the rows an operation changed and sums them up for people.
-priv fn describe_entry(folder: str, mut entry: HistoryEntry, smartlist: str = "")
+priv fn describe_entry(folder: str, mut entry: HistoryEntry, smartlist: str = "", merged: u64 = 0)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     let .Some(after) = entry.after.clone() else { return }
     let library = std.sys.Fs.resolve(folder)?
     let sqlite = sqlite_program()
     let tally = ChangeTally {}
+    tally.merged_groups = merged
     let entities = Map<str, HistoryEntity>.new()
     let collection = ""
     for path in changed_databases(entry.before, after) {

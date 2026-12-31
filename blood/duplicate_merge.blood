@@ -1,0 +1,704 @@
+namespace engine_cli
+
+// Merging duplicate tracks into one of them: its playlists take the others'
+// places, and their rows are removed. Audio files stay where they are.
+
+priv const MERGE_GROUP_LIMIT: u64 = 200
+
+@derive(std.Json)
+priv struct MergeRequest {
+    group_key: str = "",
+    keep: i64 = 0,
+    remove: Vec<i64> = [],
+    performance_from: i64 = 0,
+    keep_ref: str = "",
+    remove_refs: Vec<str> = [],
+    performance_from_ref: str = "",
+    color: str = "",
+}
+
+/// What merging needs of a track beyond what a comparison shows.
+@derive(std.Json)
+priv struct MergeRow {
+    id: i64,
+    origin_id: i64,
+    origin_uuid: str,
+    timed: i64,
+    timing: str,
+}
+
+priv struct MergeLibrary {
+    tracks: Vec<DuplicateTrack>
+    positions: Map<i64, u64>
+    rows: Map<i64, MergeRow>
+    /// For each track, the tracks its metadata or file name groups it with.
+    candidates: Map<i64, u64>
+}
+
+@derive(std.Json)
+priv struct MergePlanGroup {
+    group_key: str = "",
+    @std.Json(omit_empty)
+    kept: Option<DuplicateTrack> = .None,
+    /// Null when none of the named tracks exists, empty before they are read.
+    removed: Option<Vec<DuplicateTrack>>,
+    playlists_gained: Vec<str> = [],
+    @std.Json(omit_empty)
+    resulting_color: str = "",
+    @std.Json(omit_empty)
+    available_colors: Vec<str> = [],
+    @std.Json(omit_empty)
+    performance_from: Option<i64> = .None,
+    keeper_timing_replaced: bool = false,
+    keeper_cue_count: u64 = 0,
+    keeper_loop_count: u64 = 0,
+    keeper_has_grid: bool = false,
+    source_cue_count: u64 = 0,
+    source_loop_count: u64 = 0,
+    source_has_grid: bool = false,
+    @std.Json(omit_empty)
+    keeper_duration_seconds: Option<f64> = .None,
+    @std.Json(omit_empty)
+    source_duration_seconds: Option<f64> = .None,
+    same_length: bool = false,
+    excluded: bool = false,
+    can_apply: bool = false,
+    @std.Json(omit_empty)
+    blocker_code: str = "",
+    @std.Json(omit_empty)
+    blocker_message: str = "",
+}
+
+@derive(std.Json)
+priv struct MergePlan {
+    plan_token: str = "",
+    groups: Vec<MergePlanGroup> = [],
+    total_groups: u64 = 0,
+    included_groups: u64 = 0,
+    excluded_groups: u64 = 0,
+    blocked_groups: u64 = 0,
+    tracks_removed: u64 = 0,
+    can_apply: bool = false,
+}
+
+@derive(std.Json)
+priv struct MergedGroup {
+    @std.Json(omit_empty)
+    group_key: str = "",
+    kept: DuplicateTrack,
+    removed: Vec<DuplicateTrack>,
+    @std.Json(omit_empty)
+    playlists_gained: Vec<str> = [],
+    @std.Json(omit_empty)
+    resulting_color: str = "",
+    @std.Json(omit_empty)
+    performance_from: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct MergeBatch {
+    groups: Vec<MergedGroup>,
+    merged_count: u64,
+    removed_count: u64,
+    @std.Json(omit_empty)
+    plan_token: str = "",
+}
+
+/// A reviewed group with the colour its request chose.
+priv struct PlannedMerge { plan: MergePlan, colors: Vec<str> }
+
+/// A request that names groups, a review token or exclusions is planned as a batch.
+priv fn batch_merge(bound: BoundOperation) -> bool {
+    !(json_items(raw_parameter(bound, "groups")) ?? []).is_empty() || !text_parameter(bound, "plan_token").is_empty() ||
+        !text_parameters(bound, "exclude").is_empty()
+}
+
+priv fn merge_refused(code: str, message: str) -> OperationError { OperationError { message: "$code: $message" } }
+
+priv fn top_request(bound: BoundOperation) -> MergeRequest {
+    MergeRequest {
+        keep: integer_parameter(bound, "keep"), remove: integer_parameters(bound, "remove"),
+        performance_from: integer_parameter(bound, "performance_from"), keep_ref: text_parameter(bound, "keep_ref"),
+        remove_refs: text_parameters(bound, "remove_refs"), performance_from_ref: text_parameter(bound, "performance_from_ref"),
+        color: text_parameter(bound, "color"),
+    }
+}
+
+priv fn merge_requests(bound: BoundOperation) -> Vec<MergeRequest> fails { OperationError, std.json.Bad } {
+    let top = top_request(bound)
+    let items = json_items(raw_parameter(bound, "groups")) ?? []
+    if items.is_empty() { return [move top].to_vec() }
+    if top.keep != 0 || !top.remove.is_empty() || !top.keep_ref.is_empty() || !top.remove_refs.is_empty() {
+        fail OperationError { message: "provide groups or top-level keep/remove, not both" }
+    }
+    if items.len() > MERGE_GROUP_LIMIT {
+        fail merge_refused("batch_limit_exceeded", "groups accepts at most $MERGE_GROUP_LIMIT items in one job")
+    }
+    let found = Vec<MergeRequest>.new()
+    for item in items { found.push(std.json.decode<MergeRequest>(item)?) }
+    move found
+}
+
+/// Turns a request's references into IDs.
+priv fn resolve_merge(known: Map<str, i64>, mut request: MergeRequest) fails { OperationError } {
+    if !request.keep_ref.is_empty() && request.keep != 0 || !request.remove_refs.is_empty() && !request.remove.is_empty() ||
+            !request.performance_from_ref.is_empty() && request.performance_from != 0 {
+        fail OperationError { message: "choose references or numeric IDs for each selection" }
+    }
+    if !request.keep_ref.is_empty() { request.keep = reference_id(known, request.keep_ref)? }
+    if !request.performance_from_ref.is_empty() { request.performance_from = reference_id(known, request.performance_from_ref)? }
+    for reference in request.remove_refs { request.remove.push(reference_id(known, reference)?) }
+}
+
+priv fn names_references(request: MergeRequest) -> bool {
+    !request.keep_ref.is_empty() || !request.performance_from_ref.is_empty() || !request.remove_refs.is_empty()
+}
+
+priv fn merge_references(db: Database, library: str, requests: Vec<MergeRequest>) -> Map<str, i64>
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    for request in requests { if names_references(request) { return reference_index(db, library, "track")? } }
+    Map<str, i64>.new()
+}
+
+priv fn merge_library(db: Database, library: str) -> MergeLibrary
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let tracks = compared_tracks(db, library)?
+    let rows = Map<i64, MergeRow>.new()
+    for row in std.json.decode<Vec<MergeRow>>(query_json(db, "
+        SELECT t.id,COALESCE(t.originTrackId,0) AS origin_id,COALESCE(t.originDatabaseUuid,'') AS origin_uuid,
+            p.trackId IS NOT NULL AS timed,
+            COALESCE(hex(p.trackData),'')||'|'||COALESCE(hex(p.beatData),'')||'|'||COALESCE(hex(p.quickCues),'')||'|'||COALESCE(hex(p.loops),'') AS timing
+        FROM Track t LEFT JOIN PerformanceData p ON p.trackId=t.id ORDER BY t.id;")?)? {
+        rows.insert(row.id, row.clone())
+    }
+    let ids = Vec<i64>.new()
+    for track in tracks { ids.push(track.id) }
+    let memberships = duplicate_memberships(db, ids)?
+    let index = usable_fingerprints(library)
+    let positions = Map<i64, u64>.new()
+    for position in 0..tracks.len() {
+        tracks[position].playlists = memberships.get_cloned(tracks[position].id) ?? Vec<str>.new()
+        positions.insert(tracks[position].id, position)
+        if index.len() == 0 { continue }
+        let hash = provide { QuietProgress } { audio_hash(track_file(library, tracks[position].path)) }
+        if index.get_view(hash) is .Some(audio) && audio.profile == FINGERPRINT_PROFILE && audio.duration_seconds > 0.0 {
+            tracks[position].duration_seconds = .Some(audio.duration_seconds)
+        }
+    }
+    let candidates = Map<i64, u64>.new()
+    let groups = duplicate_groups(tracks, "all")
+    for number in 0..groups.len() {
+        for position in groups[number] { candidates.insert(tracks[position].id, number) }
+    }
+    MergeLibrary { tracks: move tracks, positions: move positions, rows: move rows, candidates: move candidates }
+}
+
+priv fn merge_track(found: MergeLibrary, id: i64) -> Option<DuplicateTrack> {
+    if found.positions.get_cloned(id) is .Some(position) { .Some(found.tracks[position].clone()) } else { .None }
+}
+
+priv fn has_identity(found: MergeLibrary, id: i64) -> bool {
+    if found.rows.get_view(id) is .Some(row) { row.origin_id > 0 && !row.origin_uuid.is_empty() } else { false }
+}
+
+priv fn merge_timed(found: MergeLibrary, id: i64) -> bool {
+    if found.rows.get_view(id) is .Some(row) { row.timed != 0 } else { false }
+}
+
+/// Whether two tracks may be merged: by their metadata, or else by how they sound.
+priv fn mergeable(library: str, found: MergeLibrary, keep: DuplicateTrack, other: DuplicateTrack) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    if found.candidates.get_cloned(keep.id) is .Some(group) && found.candidates.get_cloned(other.id) == .Some(group) { return true }
+    let index = load_fingerprints(library)?
+    let checked = false
+    let pair = Vec<FingerprintAudio>.new()
+    for track in [keep.clone(), other.clone()].to_vec() {
+        let (item, audio) = provide { QuietProgress } { audio_item(library, track, mut index, false, mut checked)? }
+        if item.error.is_some() { return false }
+        if audio is .Some(stored) { pair.push(stored.clone()) }
+    }
+    if pair.len() != 2 { return false }
+    compare_fingerprints(pair[0], pair[1])?.duplicate_candidate
+}
+
+priv fn color_origin(found: MergeLibrary, id: i64) -> ColorTrackOrigin {
+    let row = found.rows.get_cloned(id) ?? MergeRow { id, origin_id: 0, origin_uuid: "", timed: 0, timing: "" }
+    ColorTrackOrigin { id, origin_uuid: row.origin_uuid.clone(), origin_track_id: row.origin_id }
+}
+
+priv fn chosen_merge_color(chosen: str) -> str fails { OperationError } {
+    let trimmed = chosen.trim()
+    if std.text.eq_ignore_ascii_case(trimmed, "none") { return "" }
+    requested_track_color(trimmed)?
+}
+
+/// The assignments once the removed tracks' colours have moved to the kept one.
+priv fn merged_colors(assignments: Vec<ColorAssignment>, keep: ColorTrackOrigin, removed: Vec<ColorTrackOrigin>,
+        chosen: str) -> Vec<ColorAssignment> fails { OperationError } {
+    let assigned = assigned_color(assignments, keep)
+    let explicit = !chosen.trim().is_empty()
+    let selected = if explicit { chosen_merge_color(chosen)? } else { assigned.clone() }
+    let next = Vec<ColorAssignment>.new()
+    for entry in assignments {
+        if entry.origin_uuid == keep.origin_uuid && entry.origin_track_id == keep.origin_track_id { continue }
+        let gone = for track in removed {
+            if entry.origin_uuid == track.origin_uuid && entry.origin_track_id == track.origin_track_id { break true }
+        } else { false }
+        if !gone {
+            next.push(entry.clone())
+            continue
+        }
+        if explicit { continue }
+        if assigned.is_empty() && !selected.is_empty() && selected != entry.color {
+            fail merge_refused("color_merge_conflict", "the removed tracks have different colors; assign the survivor's color before merging")
+        }
+        if selected.is_empty() { selected = entry.color.clone() }
+    }
+    if !selected.is_empty() {
+        next.push(ColorAssignment { origin_uuid: keep.origin_uuid.clone(), origin_track_id: keep.origin_track_id, color: move selected })
+    }
+    next.sort_by_key(|entry| (entry.origin_uuid.clone(), entry.origin_track_id))
+    move next
+}
+
+/// The colours a review offers, the one that results and, when they cannot be
+/// reconciled, why.
+priv fn preview_colors(assignments: Vec<ColorAssignment>, keep: ColorTrackOrigin, removed: Vec<ColorTrackOrigin>,
+        chosen: str) -> (Vec<str>, str, str) {
+    let available = Vec<str>.new()
+    let tracks = [keep.clone()].to_vec()
+    for track in removed { tracks.push(track.clone()) }
+    for track in tracks {
+        let color = assigned_color(assignments, track)
+        if !color.is_empty() && !available.contains(color) { available.push(move color) }
+    }
+    if !chosen.trim().is_empty() {
+        let resolved = try { Result<str, str>.Ok(chosen_merge_color(chosen)?) } catch { OperationError { message } => .Err(message.clone()) }
+        return match resolved {
+            .Ok(color) => (move available, color.clone(), ""),
+            .Err(problem) => (move available, "", problem.clone()),
+        }
+    }
+    if available.len() > 1 {
+        return (move available, "", "color_merge_conflict: copies have different colors; choose the color to keep before merging")
+    }
+    let merged = try { Result<Vec<ColorAssignment>, str>.Ok(merged_colors(assignments, keep, removed, "")?) } catch { OperationError { message } => .Err(message.clone()) }
+    match merged {
+        .Ok(next) => (move available, assigned_color(next, keep), ""),
+        .Err(problem) => (move available, "", problem.clone()),
+    }
+}
+
+priv fn merge_seconds(track: DuplicateTrack) -> Option<f64> {
+    let seconds = track_seconds(track)
+    if seconds > 0.0 { .Some(seconds) } else { .None }
+}
+
+priv fn merge_same_length(a: DuplicateTrack, b: DuplicateTrack) -> bool {
+    let first = track_seconds(a)
+    let second = track_seconds(b)
+    if first <= 0.0 || second <= 0.0 { return a.length == b.length }
+    (first - second).abs() <= SAME_LENGTH_SECONDS
+}
+
+/// The review of one group. A problem blocks the group and leaves the others.
+priv fn planned_group(library: str, found: MergeLibrary, request: MergeRequest, problem: str, number: u64,
+        colors: Vec<ColorAssignment>, excluded: Set<str>, used: Set<i64>) -> MergePlanGroup
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let key = request.group_key.trim().clone()
+    if key.is_empty() {
+        let ids = Vec<i64>.new()
+        if request.keep > 0 { ids.push(request.keep) }
+        for id in request.remove { ids.push(id) }
+        ids.sort()
+        let listed = Vec<str>.new()
+        for id in ids { listed.push("$id") }
+        key = if listed.is_empty() { "group-${number + 1}" } else { std.text.join(listed, ",") }
+    }
+    let group = MergePlanGroup { group_key: key.clone(), excluded: excluded.contains(key), removed: .Some(Vec<DuplicateTrack>.new()) }
+    if !problem.is_empty() { return blocked_group(move group, "merge_track_missing", problem) }
+    let .Some(keep) = merge_track(found, request.keep) else {
+        return blocked_group(move group, "merge_keeper_missing", "keeper track ${request.keep} is no longer in the collection")
+    }
+    group.kept = .Some(keep.clone())
+    group.keeper_cue_count = keep.cue_count
+    group.keeper_loop_count = keep.loop_count
+    group.keeper_has_grid = keep.has_grid
+    group.keeper_duration_seconds = merge_seconds(keep)
+    if request.remove.is_empty() {
+        return blocked_group(move group, "merge_nothing_selected", "select at least one duplicate track to remove")
+    }
+    if !group.excluded && used.contains(keep.id) {
+        return blocked_group(move group, "merge_track_repeated", "track ${keep.id} is included in more than one merge group")
+    }
+    let blocker: Option<(str, str)> = .None
+    let seen = Set<i64>.new()
+    let _ = seen.insert(keep.id)
+    let removed = Vec<DuplicateTrack>.new()
+    for id in request.remove {
+        if !seen.insert(id) {
+            if blocker.is_none() { blocker = .Some(("merge_track_repeated", "track $id is selected more than once or is the keeper")) }
+            continue
+        }
+        let .Some(track) = merge_track(found, id) else {
+            if blocker.is_none() { blocker = .Some(("merge_track_missing", "track $id is no longer in the collection")) }
+            continue
+        }
+        removed.push(track.clone())
+        if !group.excluded && used.contains(id) && blocker.is_none() {
+            blocker = .Some(("merge_track_repeated", "track $id is included in more than one merge group"))
+        }
+        if blocker.is_none() && !mergeable(library, found, keep, track)? {
+            blocker = .Some(("merge_not_duplicate", "track $id is not a duplicate candidate of track ${keep.id}; scan audio before merging recordings with different metadata"))
+        }
+        if blocker.is_none() && !has_identity(found, id) {
+            blocker = .Some(("merge_identity_missing", "track $id has no persistent Engine identity"))
+        }
+    }
+    if blocker.is_none() && !has_identity(found, keep.id) {
+        blocker = .Some(("merge_identity_missing", "keeper has no persistent Engine identity"))
+    }
+    let held = Set<str>.new()
+    for name in keep.playlists { let _ = held.insert(name.clone()) }
+    for track in removed {
+        for name in track.playlists { if held.insert(name.clone()) { group.playlists_gained.push(name.clone()) } }
+    }
+    group.playlists_gained.sort()
+    let source_id = if request.performance_from == 0 { keep.id } else { request.performance_from }
+    group.performance_from = .Some(source_id)
+    group.keeper_timing_replaced = source_id != keep.id
+    if !seen.contains(source_id) {
+        if blocker.is_none() { blocker = .Some(("merge_timing_outside_group", "performance source must be one of the selected tracks")) }
+    } else {
+        let source = merge_track(found, source_id) ?? keep.clone()
+        group.source_cue_count = source.cue_count
+        group.source_loop_count = source.loop_count
+        group.source_has_grid = source.has_grid
+        group.source_duration_seconds = merge_seconds(source)
+        group.same_length = merge_same_length(keep, source)
+        if source_id != keep.id && blocker.is_none() && !(merge_timed(found, keep.id) && merge_timed(found, source_id)) {
+            let missing = if merge_timed(found, keep.id) { source_id } else { keep.id }
+            blocker = .Some(("merge_timing_missing", "track $missing has no performance data to transfer; repair it before merging"))
+        }
+    }
+    if !removed.is_empty() {
+        let gone = Vec<ColorTrackOrigin>.new()
+        for track in removed { gone.push(color_origin(found, track.id)) }
+        let (available, resulting, refusal) = preview_colors(colors, color_origin(found, keep.id), gone, request.color)
+        group.available_colors = move available
+        group.resulting_color = move resulting
+        if !refusal.is_empty() && blocker.is_none() {
+            let reason = command_failure(refusal)
+            blocker = .Some((reason.code.clone(), reason.message.clone()))
+        }
+    }
+    group.removed = if removed.is_empty() { .None } else { .Some(move removed) }
+    if blocker is .Some((code, message)) { return blocked_group(move group, code, message) }
+    group.can_apply = true
+    move group
+}
+
+priv fn blocked_group(move group: MergePlanGroup, code: str, message: str) -> MergePlanGroup {
+    group.can_apply = false
+    group.blocker_code = code.clone()
+    group.blocker_message = message.clone()
+    move group
+}
+
+/// What a reviewed group would be applied to. Any change to it makes the review stale.
+priv fn merge_digest(found: MergeLibrary, group: MergePlanGroup, request: MergeRequest) -> str {
+    let states = Vec<str>.new()
+    let tracks = Vec<DuplicateTrack>.new()
+    if group.kept is .Some(keep) { tracks.push(keep.clone()) }
+    for track in group.removed ?? Vec<DuplicateTrack>.new() { tracks.push(track.clone()) }
+    for track in tracks {
+        let row = found.rows.get_cloned(track.id) ?? MergeRow { id: track.id, origin_id: 0, origin_uuid: "", timed: 0, timing: "" }
+        states.push(std.json.encode([std.json.encode(track), row.origin_uuid.clone(), sha256_hex(row.timing)].to_vec()))
+    }
+    std.json.encode([group.group_key.clone(), "${request.keep}", std.json.encode(request.remove), "${group.performance_from ?? 0}",
+        request.color.clone(), group.resulting_color.clone(), std.json.encode(group.playlists_gained), "${group.excluded}",
+        "${group.can_apply}", group.blocker_code.clone(), std.json.encode(states)].to_vec())
+}
+
+priv fn plan_merge(db: Database, library: str, bound: BoundOperation) -> PlannedMerge
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let requests = merge_requests(bound)?
+    let known = merge_references(db, library, requests)?
+    let problems = Vec<str>.new()
+    for request in mut requests {
+        let problem = try { resolve_merge(known, mut request)?; "" } catch {
+            OperationError { message } if !message.starts_with("choose references") => message.clone(),
+            error => fail error,
+        }
+        problems.push(move problem)
+    }
+    let found = merge_library(db, library)?
+    let colors = read_color_store(library)?.assignments
+    let excluded = Set<str>.new()
+    for key in text_parameters(bound, "exclude") { if !key.trim().is_empty() { let _ = excluded.insert(key.trim().clone()) } }
+    let used = Set<i64>.new()
+    let plan = MergePlan { total_groups: requests.len() }
+    let chosen = Vec<str>.new()
+    let digests = Vec<str>.new()
+    for number in 0..requests.len() {
+        stop_when_cancelled()?
+        let request = requests[number].clone()
+        let group = planned_group(library, found, request, problems[number], number, colors, excluded, used)?
+        if group.excluded { plan.excluded_groups += 1 } else {
+            plan.included_groups += 1
+            if !group.can_apply { plan.blocked_groups += 1 } else {
+                let gone = group.removed ?? Vec<DuplicateTrack>.new()
+                plan.tracks_removed += gone.len()
+                if group.kept is .Some(keep) { let _ = used.insert(keep.id) }
+                for track in gone { let _ = used.insert(track.id) }
+            }
+        }
+        digests.push(merge_digest(found, group, request))
+        chosen.push(request.color.trim().clone())
+        plan.groups.push(move group)
+    }
+    plan.can_apply = plan.included_groups > 0 && plan.blocked_groups == 0
+    plan.plan_token = sha256_hex(std.json.encode(digests))
+    PlannedMerge { plan: move plan, colors: move chosen }
+}
+
+/// Refuses a plan that is stale, empty or blocked.
+priv fn require_ready_merge(library: str, bound: BoundOperation, plan: MergePlan)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let token = text_parameter(bound, "plan_token")
+    if !token.is_empty() && plan.plan_token != token {
+        if undo_status(library, token)?.contains("\"state\":\"applied\"") {
+            fail merge_refused("duplicate_merge_plan_applied", "this merge review was already applied")
+        }
+        fail merge_refused("duplicate_merge_plan_stale", "tracks changed since this merge was reviewed")
+    }
+    if plan.included_groups == 0 { fail merge_refused("merge_nothing_selected", "select at least one duplicate group to merge") }
+    for group in plan.groups {
+        if group.excluded || group.can_apply { continue }
+        fail merge_refused(if group.blocker_code.is_empty() { "operation_failed" } else { group.blocker_code }, group.blocker_message)
+    }
+}
+
+/// The selection of a single merge, checked in the order its problems are reported.
+priv fn single_selection(db: Database, library: str, bound: BoundOperation) -> (MergeLibrary, MergeRequest)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let request = top_request(bound)
+    let known = merge_references(db, library, [request.clone()].to_vec())?
+    resolve_merge(known, mut request)?
+    let found = merge_library(db, library)?
+    let .Some(keep) = merge_track(found, request.keep) else {
+        fail merge_refused("merge_keeper_missing", "keeper track ${request.keep} is no longer in the collection")
+    }
+    if request.remove.is_empty() { fail merge_refused("merge_nothing_selected", "select at least one duplicate track to remove") }
+    let seen = Set<i64>.new()
+    let _ = seen.insert(keep.id)
+    let gone = Vec<ColorTrackOrigin>.new()
+    for id in request.remove {
+        if !seen.insert(id) { fail merge_refused("merge_track_repeated", "track $id is selected more than once or is the keeper") }
+        let .Some(track) = merge_track(found, id) else {
+            fail merge_refused("merge_track_missing", "track $id is no longer in the collection")
+        }
+        if !mergeable(library, found, keep, track)? {
+            fail merge_refused("merge_not_duplicate", "track $id is not a duplicate candidate of track ${keep.id}; scan audio before merging recordings with different metadata")
+        }
+        if !has_identity(found, id) { fail merge_refused("merge_identity_missing", "track $id has no persistent Engine identity") }
+        gone.push(color_origin(found, id))
+    }
+    if !has_identity(found, keep.id) { fail merge_refused("merge_identity_missing", "keeper has no persistent Engine identity") }
+    if request.performance_from != 0 && !seen.contains(request.performance_from) {
+        fail merge_refused("merge_timing_outside_group", "performance source must be one of the selected tracks")
+    }
+    let _ = merged_colors(read_color_store(library)?.assignments, color_origin(found, keep.id), gone, request.color)?
+    (move found, move request)
+}
+
+priv fn require_merge_timing(found: MergeLibrary, keep: i64, source: i64) fails { OperationError } {
+    for id in [keep, source].to_vec() {
+        if !merge_timed(found, id) {
+            fail merge_refused("merge_timing_missing", "track $id has no performance data to transfer; repair it before merging")
+        }
+    }
+}
+
+/// Refuses a merge before anything is saved for it.
+priv fn check_merge(db: Database, library: str, bound: BoundOperation)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if batch_merge(bound) {
+        require_ready_merge(library, bound, plan_merge(db, library, bound)?.plan)?
+        return
+    }
+    let _ = single_selection(db, library, bound)?
+}
+
+/// The statements that give the kept track a removed one's places and delete it.
+/// `held` is the playlists that already hold the kept track.
+priv fn merge_statements(db: Database, found: MergeLibrary, keep: i64, removed: Vec<DuplicateTrack>, source_id: i64,
+        mut held: Set<i64>) -> str
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let sql = std.text.Builder.new()
+    let kept = color_origin(found, keep)
+    let uuid = engine_library.sql_text(kept.origin_uuid)
+    if source_id != 0 && source_id != keep {
+        let columns = "trackData,overviewWaveFormData,beatData,quickCues,loops,thirdPartySourceId,activeOnLoadLoops"
+        sql.push_str("UPDATE PerformanceData SET ($columns)=(SELECT $columns FROM PerformanceData WHERE trackId=$source_id) WHERE trackId=$keep;\n")
+        sql.push_str("UPDATE Track SET isAnalyzed=(SELECT isAnalyzed FROM Track WHERE id=$source_id),isBeatGridLocked=(SELECT isBeatGridLocked FROM Track WHERE id=$source_id) WHERE id=$keep;\n")
+    }
+    for track in removed {
+        let origin = color_origin(found, track.id)
+        for member in std.json.decode<Vec<MergeMember>>(query_json(db, "SELECT id,listId AS list FROM PlaylistEntity
+            WHERE trackId=${origin.origin_track_id} AND databaseUuid=${engine_library.sql_text(origin.origin_uuid)} ORDER BY id;")?)? {
+            if held.insert(member.list) {
+                sql.push_str("UPDATE PlaylistEntity SET trackId=${kept.origin_track_id},databaseUuid=$uuid WHERE id=${member.id};\n")
+            } else {
+                sql.push_str("UPDATE PlaylistEntity SET nextEntityId=(SELECT nextEntityId FROM PlaylistEntity WHERE id=${member.id}) WHERE listId=${member.list} AND nextEntityId=${member.id};\n")
+                sql.push_str("DELETE FROM PlaylistEntity WHERE id=${member.id};\n")
+            }
+        }
+        sql.push_str("DELETE FROM PreparelistEntity WHERE trackId=${track.id} AND EXISTS(SELECT 1 FROM PreparelistEntity WHERE trackId=$keep);\n")
+        sql.push_str("UPDATE PreparelistEntity SET trackId=$keep WHERE trackId=${track.id};\n")
+        sql.push_str("UPDATE Track SET timeLastPlayed=max(COALESCE(timeLastPlayed,0),${track.time_last_played}),isPlayed=COALESCE(isPlayed,0) OR ${if track.is_played { "1" } else { "0" }} WHERE id=$keep;\n")
+        sql.push_str("DELETE FROM PerformanceData WHERE trackId=${track.id};\nDELETE FROM Track WHERE id=${track.id};\n")
+    }
+    sql.finish()
+}
+
+@derive(Copy, std.Json)
+priv struct MergeMember { id: i64, list: i64 }
+
+priv fn held_playlists(db: Database, found: MergeLibrary, keep: i64) -> Set<i64>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let origin = color_origin(found, keep)
+    let held = Set<i64>.new()
+    for member in std.json.decode<Vec<MergeMember>>(query_json(db, "SELECT id,listId AS list FROM PlaylistEntity
+        WHERE trackId=${origin.origin_track_id} AND databaseUuid=${engine_library.sql_text(origin.origin_uuid)};")?)? {
+        let _ = held.insert(member.list)
+    }
+    move held
+}
+
+/// A track as the collection stores it, without what a comparison adds.
+priv fn stored_track(move track: DuplicateTrack) -> DuplicateTrack {
+    track.ref = ""
+    track.color = ""
+    track.folder = ""
+    track.play_count = .None
+    track.last_played = .None
+    track.duration_seconds = if track.length > 0 { .Some(track.length.to_f64()) } else { .None }
+    track.playlists = Vec<str>.new()
+    move track
+}
+
+/// What one group's merge moves in the sidecar stores.
+priv struct SidecarMerge { keep: ColorTrackOrigin, removed: Vec<ColorTrackOrigin>, color: str }
+
+priv fn merge_sidecars(library: str, merges: Vec<SidecarMerge>)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let tags = read_tag_store(library)?
+    if tags.present && !tags.state.assignments.is_empty() {
+        let sql = std.text.Builder.new()
+        for merge in merges {
+            let uuid = engine_library.sql_text(merge.keep.origin_uuid)
+            for track in merge.removed {
+                let gone = "originUUID=${engine_library.sql_text(track.origin_uuid)} AND originTrackId=${track.origin_track_id}"
+                let touched = for row in tags.state.assignments {
+                    if row.origin_uuid == track.origin_uuid && row.origin_track_id == track.origin_track_id { break true }
+                } else { false }
+                if !touched { continue }
+                sql.push_str("UPDATE OR IGNORE Assignment SET originUUID=$uuid,originTrackId=${merge.keep.origin_track_id} WHERE $gone;\n")
+                sql.push_str("DELETE FROM Assignment WHERE $gone;\n")
+            }
+        }
+        let statements = sql.finish()
+        if !statements.is_empty() { write_tag_store(library, tags, statements)? }
+    }
+    let before = read_color_store(library)?
+    let next = before.assignments.clone()
+    for merge in merges { next = merged_colors(next, merge.keep, merge.removed, merge.color)? }
+    if color_revision(next) == color_revision(before.assignments) { return }
+    replace_colors(library, before, ColorState { present: before.present || !next.is_empty(), assignments: move next }, edit_id()?)?
+}
+
+/// `track.duplicate.merge`: a review, or the merge itself.
+priv fn merge_duplicates(library: str, bound: BoundOperation) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, !bound.preview)?
+    if bound.preview {
+        let planned = plan_merge(db, library, bound)?.plan
+        let reach = planned.included_groups - planned.blocked_groups
+        let coverage = undo_effects([("restores_removed", planned.tracks_removed.to_i64(), "track"), ("restores_values", reach.to_i64(), "track")])
+        let beside = extended_object(coverage, "\"automatic_backup\":true,\"single_undo_record\":true,\"files_remain_on_disk\":true,\"group_count\":$reach")
+        return extended_object(escape_go_json(std.json.encode(planned)), "\"undo_coverage\":$beside")
+    }
+    let statements = std.text.Builder.new()
+    let sidecars = Vec<SidecarMerge>.new()
+    let merged = Vec<MergedGroup>.new()
+    let deleted = Vec<i64>.new()
+    let token = ""
+    let batch = batch_merge(bound)
+    if batch {
+        let planned = plan_merge(db, library, bound)?
+        require_ready_merge(library, bound, planned.plan)?
+        token = planned.plan.plan_token.clone()
+        let found = merge_library(db, library)?
+        for number in 0..planned.plan.groups.len() {
+            let group = planned.plan.groups[number].clone()
+            if group.excluded { continue }
+            let .Some(keep) = group.kept else { continue }
+            let source = group.performance_from ?? keep.id
+            if source != keep.id { require_merge_timing(found, keep.id, source)? }
+            let held = held_playlists(db, found, keep.id)?
+            let removed = group.removed ?? Vec<DuplicateTrack>.new()
+            statements.push_str(merge_statements(db, found, keep.id, removed, source, mut held)?)
+            let gone = Vec<ColorTrackOrigin>.new()
+            for track in removed {
+                gone.push(color_origin(found, track.id))
+                deleted.push(track.id)
+            }
+            sidecars.push(SidecarMerge { keep: color_origin(found, keep.id), removed: move gone, color: planned.colors[number].clone() })
+            merged.push(MergedGroup { group_key: group.group_key.clone(), kept: keep.clone(), removed: move removed,
+                playlists_gained: group.playlists_gained.clone(), resulting_color: group.resulting_color.clone(),
+                performance_from: .Some(source) })
+        }
+    } else {
+        let (found, request) = single_selection(db, library, bound)?
+        let source = request.performance_from
+        if source != 0 { require_merge_timing(found, request.keep, source)? }
+        let removed = Vec<DuplicateTrack>.new()
+        let gone = Vec<ColorTrackOrigin>.new()
+        for id in request.remove {
+            if merge_track(found, id) is .Some(track) { removed.push(stored_track(track.clone())) }
+            gone.push(color_origin(found, id))
+            deleted.push(id)
+        }
+        let held = held_playlists(db, found, request.keep)?
+        statements.push_str(merge_statements(db, found, request.keep, removed, source, mut held)?)
+        sidecars.push(SidecarMerge { keep: color_origin(found, request.keep), removed: move gone, color: request.color.clone() })
+        if merge_track(found, request.keep) is .Some(keep) {
+            merged.push(MergedGroup { kept: keep.clone(), removed: move removed })
+        }
+    }
+    let ids = std.json.encode(deleted)
+    checked_transaction(library, "(SELECT count(*) FROM Track WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(ids)})))=${deleted.len()}",
+        statements.finish(), OperationError { message: "duplicate_merge_plan_stale: tracks changed since this merge was reviewed" })?
+    try { merge_sidecars(library, sidecars)? } catch {
+        OperationError { message } => fail OperationError { message: "history_recovery_required: $message" },
+        _ => ?,
+    }
+    if batch {
+        let removed_count = deleted.len()
+        return escape_go_json(std.json.encode(MergeBatch { merged_count: merged.len(), groups: move merged, removed_count, plan_token: move token }))
+    }
+    // The kept track is answered as it now is.
+    let after = open_collection(library, false)?
+    for track in compared_tracks(after, library)? {
+        if track.id == merged[0].kept.id { merged[0].kept = stored_track(track.clone()) }
+    }
+    escape_go_json(std.json.encode(merged[0]))
+}

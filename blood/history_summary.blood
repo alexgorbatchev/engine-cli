@@ -15,6 +15,7 @@ priv struct ChangeTally {
     added_playlists: u64 = 0
     removed_playlists: u64 = 0
     memberships: u64 = 0
+    merged_groups: u64 = 0
     fields: Map<str, SummaryValue> = Map<str, SummaryValue>.new()
     imported: str = ""
     /// The Smartlist a Smartlist operation was asked about.
@@ -96,6 +97,7 @@ priv fn tally_summary(tally: ChangeTally, sqlite: str, images: Vec<str>, files: 
     push_count(mut parts, "added_playlists", tally.added_playlists)
     push_count(mut parts, "removed_playlists", tally.removed_playlists)
     push_count(mut parts, "memberships", tally.memberships)
+    push_count(mut parts, "merged_groups", tally.merged_groups)
     if !tracks.is_empty() { parts.push("\"track_ids\":${std.json.encode(tracks)}") }
     let track_names = first_names(tracks, row_titles(sqlite, "Track", tracks, images)?)
     push_texts(mut parts, "track_names", track_names)
