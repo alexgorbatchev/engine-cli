@@ -18,6 +18,7 @@ priv struct StagedMatch {
     bitrate: Option<i64> = .None
     duration: f64
     same_length: bool
+    @std.Json(omit_empty)
     kind: str = ""
 }
 

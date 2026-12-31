@@ -1,0 +1,9 @@
+namespace engine_cli
+
+test "list markers are removed without eating numbers that belong to the artist" {
+    for pair in [("1. Band", "Band"), ("10) Band", "Band"), ("#2: Band", "Band"), ("#3 Band", "Band"),
+            ("- Band", "Band"), ("• Band", "Band"), ("2Pac", "2Pac"), ("#1Crush", "#1Crush"),
+            ("22-20s", "22-20s"), ("1979 Band", "1979 Band")] {
+        assert without_list_marker(pair.0) == pair.1
+    }
+}

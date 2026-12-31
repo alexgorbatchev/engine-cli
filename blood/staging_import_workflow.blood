@@ -117,7 +117,7 @@ priv fn remove_imported_staging(library: str, root: str, id: str, files: Vec<str
 }
 
 priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, no_backup: bool,
-        signals: std.sys.SignalWatcher, origin: WriteOrigin, analyze: |Vec<i64>| -> ImportAnalysis) -> (StagedImportReport, str, ImportAnalysis)
+        signals: std.sys.SignalWatcher, origin: WriteOrigin, created: Vec<str>, analyze: |Vec<i64>| -> ImportAnalysis) -> (StagedImportReport, str, ImportAnalysis)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
     for id in ids {
@@ -227,7 +227,7 @@ priv fn stage_import(library: str, ids: Vec<str>, playlist_selector_text: str, n
             remove_imported_staging(library, root, id, files, directories, entry, signals)?
         }
     }
-    finish_staging_import_history(library, history, mut entry, signals)?
+    finish_staging_import_history(library, history, mut entry, created, signals)?
     release_publication_lock(mut stage_lock)?
     // The publisher stays held, so no other write lands between the import and its analysis.
     let tracks = Vec<i64>.new()
@@ -246,7 +246,7 @@ priv fn staging_import_command(matches: cli.Matches, command: cli.CmdId) -> cli_
     defer std.sys.Signals.close(move signals)?
     let (report, receipt, _) = stage_import(library, cli.texts(matches, command, "ids"),
         value(matches, command, "to-playlist"), enabled(matches, cli.ROOT_CMD, "no-backup"), signals,
-        WriteOrigin { operation: "staging.import" }) { _ => ImportAnalysis {} }?
+        WriteOrigin { operation: "staging.import" }, []) { _ => ImportAnalysis {} }?
     let payload = escape_go_json(std.json.encode(report))
     if enabled(matches, command, "json") {
         std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")?

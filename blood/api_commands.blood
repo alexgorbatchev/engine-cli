@@ -302,6 +302,9 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "track.artwork.write" => return review_cover_write(library, bound)?,
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,
         "track.tags.lookup" => return lookup_file_tags(library, bound)?,
+        "track.candidates" | "mix.candidates" => return found_candidates(library, bound, cli_command_kit.Mode.Agent)?,
+        "mix.inspect" => return inspected_mix(library, bound, cli_command_kit.Mode.Agent)?,
+        "track.fetch" => return fetched_track(library, bound, no_backup, origin)?,
         "track.verify" => return verify_tracks(library, bound, cli_command_kit.Mode.Agent)?,
         "track.metadata.lookup" => return lookup_metadata(library, bound)?,
         "smartlist.catalog" | "smartlist.get" | "smartlist.tracks" | "smartlist.create" | "smartlist.update" | "smartlist.rename"
@@ -320,7 +323,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "staging.import" => {
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer std.sys.Signals.close(move signals)?
-            let (report, history, analysis) = stage_import(library, text_parameters(bound, "ids"), text_parameter(bound, "to_playlist"), no_backup, signals, origin) { tracks =>
+            let (report, history, analysis) = stage_import(library, text_parameters(bound, "ids"), text_parameter(bound, "to_playlist"), no_backup, signals, origin, []) { tracks =>
                 imported_analysis(library, bound, tracks, no_backup)
             }?
             return import_report_json(move report, history, analysis)?

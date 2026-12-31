@@ -78,20 +78,14 @@ priv struct TrackLookup {
 }
 
 @derive(std.Json)
-priv struct CandidateReply {
-    @std.Json(raw)
-    parameters: str
-    @std.Json(raw)
-    result: str
-    selection_token: str
-}
-
-@derive(std.Json)
 priv struct CandidateSelection {
     kind: str
     @std.Json(raw)
     request: str
     urls: Option<Vec<str>>
+    /// The reviewed tracklist of a mix plan.
+    @std.Json(raw, omit_empty)
+    plan: str = ""
 }
 
 priv fn validate_lookup_sources(sources: str) fails { OperationError } {
@@ -229,103 +223,25 @@ priv fn acquisition_request_json(kind: str, query: str, encoded_options: str, ca
     escape_go_json("{\"query\":${std.json.encode(query)},\"options\":{$prefix$fields}}")
 }
 
-priv fn save_candidate_selection(library: str, operation: str, record: CandidateSelection, signals: std.sys.SignalWatcher)
-    -> (str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
-    check_publication_signal(signals)?
-    create_state_directory(library)?
-    let .Some(history) = storage(library, "history", true)? else {
-        fail OperationError { message: "Cannot open the library history directory." }
-    }
-    let publisher = hold_publication_lock(history, signals, false)?
-    defer std.sys.IoChild.abort(move publisher)
-    require_repair_clear(library)?
-    let operations = history_entries(history)?
-    for entry in operations {
-        if staging_write_interrupted(entry) {
-            fail OperationError { message: "Operation ${entry.id} was interrupted. Recover it with library undo --force before selecting more candidates." }
-        }
-    }
-    let .Some(root) = storage(library, "acquisition-selections", true)? else {
-        fail OperationError { message: "Cannot open the library acquisition selections directory." }
-    }
-    let random = try { std.sys.Random.bytes(32)? } catch {
-        _ => fail OperationError { message: "Could not allocate a candidate selection token." },
-    }
-    let token = std.enc.hex_str(random[..])
-    let path = std.path.join(root, "$token.json")
-    if stat_if_present(path)?.is_some() { fail std.sys.io(.Exists, path) }
-    let relative = ".engine-cli/acquisition-selections/$token.json"
-    let entry = new_history_entry(operations, operation, "")?
-    entry.before.files.insert(relative.clone(), SavedFile {})
-    let receipt = std.path.join(history, "${entry.id}.json")
-    let content = escape_go_json(std.json.encode(record))
-    check_publication_signal(signals)?
-    write_history_file(receipt, "${std.json.encode(entry)}\n")?
-    write_history_file(path, content)?
-    let after = HistorySnapshot {}
-    after.files.insert(relative.clone(), SavedFile {
-        hash: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)[..])), mode: 0o600,
-    })
-    entry.summary = files_summary(changed_files(entry.before, after).len())
-    entry.after = .Some(move after)
-    entry.state = "complete"
-    write_edit_status(receipt, "${std.json.encode(entry)}\n")?
-    release_publication_lock(mut publisher)?
-    (move token, move entry.id)
-}
-
-priv fn candidate_lookup(library: str, matches: cli.Matches, cmd: cli.CmdId, kind: str, mode: cli_command_kit.Mode,
-        signals: std.sys.SignalWatcher) -> (CandidateReply, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
-    fails { MediaCancelled, OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
-    let query = value(matches, cmd, "query")
-    let urls = Vec<str>.new()
-    let (encoded_options, result) = if kind == "track" {
-        let options = track_lookup_options(matches, cmd)?
-        let args = track_lookup_args(query, options)
-        let report = run_track_lookup(move args, options.auto_install, mode, signals)?
-        if report.candidates is .Some(candidates) {
-            for item in candidates { urls.push(item.webpage_url.clone()) }
-        }
-        (std.json.encode(options), if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) })
-    } else {
-        let options = mix_lookup_options(matches, cmd)
-        let args = mix_inspection_args(query, options, true)?
-        let (report, diagnostic) = run_mix_inspection(move args, options.auto_install, mode, signals)?
-        if !diagnostic.is_empty() { fail OperationError { message: move diagnostic } }
-        if report.candidates is .Some(candidates) {
-            for item in candidates { urls.push(item.url.clone()) }
-        }
-        (std.json.encode(options), if enabled(matches, cmd, "json") { std.json.encode(report) } else { std.json.encode_pretty(report) })
-    }
-    // The token is consumed by a byte-for-byte comparison against Go's serialized request.
-    let fields = encoded_options[1..encoded_options.len() - 1]
-    let quoted_query = std.json.encode(query)
-    let record = CandidateSelection {
-        kind: kind.clone(), request: acquisition_request_json(kind, query, encoded_options),
-        urls: if urls.is_empty() { .None } else { .Some(move urls) },
-    }
-    let (token, receipt) = save_candidate_selection(library, "$kind.candidates", record, signals)?
-    (CandidateReply { parameters: "{\"query\":$quoted_query,$fields}", result: move result, selection_token: move token }, move receipt)
-}
-
 priv fn candidates_command(matches: cli.Matches, cmd: cli.CmdId, kind: str, mode: cli_command_kit.Mode)
     -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let library = library_path(matches)?
     let operation = "$kind.candidates"
     if kind == "track" { media_phase(mode, operation, "phase_start")? }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let (result, receipt) = try { candidate_lookup(library, matches, cmd, kind, mode, signals)? } catch {
-        MediaCancelled {} | PublicationWaitCancelled {} => {
+    let result = try {
+        let wanted: CandidateQuery = if kind == "track" { .Track { options: track_lookup_options(matches, cmd)? } }
+            else { .Mix { options: mix_lookup_options(matches, cmd) } }
+        candidate_search(library, value(matches, cmd, "query"), wanted, mode, signals)?
+    } catch {
+        MediaCancelled {} => {
             if kind == "track" { media_phase(mode, operation, "cancelled")? }
             return tool_failure(mode, "context canceled")
         },
-        OperationError { message } => {
+        OperationError { message } | StoppedOperation { reason: message, .. } => {
             if kind == "track" { media_phase(mode, operation, "error")? }
             return tool_failure(mode, message)
         },
@@ -334,9 +250,8 @@ priv fn candidates_command(matches: cli.Matches, cmd: cli.CmdId, kind: str, mode
             fail error
         },
     }
-    let output = if enabled(matches, cmd, "json") { std.json.encode(result) } else { std.json.encode_pretty(result) }
+    let output = if enabled(matches, cmd, "json") { result } else { std.json.format_pretty(result)? }
     if kind == "track" { media_phase(mode, operation, "complete")? }
-    std.sys.Stdio.write_err_bytes_no_sigpipe("operation_id: $receipt\n")?
-    std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
+    std.sys.Stdio.write_out_no_sigpipe("$output\n")?
     cli_command_kit.success("")
 }

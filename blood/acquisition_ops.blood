@@ -1,0 +1,447 @@
+namespace engine_cli
+
+// Finding and downloading tracks and mixes over HTTP, with what the collection
+// already holds beside each answer.
+
+/// The collection to compare search answers with. A folder without a collection
+/// holds nothing to match.
+priv fn acquisition_collection(library: str) -> CollectionFiles needs { Store, std.sys.Fs } {
+    (try collection_files(library)).ok() ?? CollectionFiles { library: library.clone(), rows: [] }
+}
+
+/// The collection tracks with this artist and title, versions in parentheses
+/// or brackets aside, in track order.
+priv fn titled_tracks(collection: CollectionFiles, artist: str, title: str, duration: f64) -> Vec<StagedMatch> {
+    let found = Vec<StagedMatch>.new()
+    let artist_key = match_key(artist)
+    let title_key = base_title(title)
+    if artist_key.is_empty() || title_key.is_empty() { return move found }
+    for row in collection.rows {
+        if match_key(row.artist) == artist_key && base_title(row.title) == title_key {
+            found.push(staged_match(row, duration, ""))
+        }
+    }
+    move found
+}
+
+/// The collection tracks a free-text search names.
+priv fn searched_tracks(collection: CollectionFiles, query: str) -> Vec<StagedMatch> {
+    let found = Vec<StagedMatch>.new()
+    let query_key = match_key(query)
+    if query_key.is_empty() { return move found }
+    let parts = split_artist_title(query.trim())
+    let base = base_title(query)
+    for row in collection.rows {
+        let title = base_title(row.title)
+        let by_parts = if parts is .Some((artist, named)) { match_key(row.artist) == match_key(artist) && title == base_title(named) }
+            else { false }
+        let whole = !title.is_empty() && (title == base || match_key("${row.artist} ${row.title}") == query_key ||
+            "${match_key(row.artist)} $title" == base)
+        if by_parts || whole { found.push(staged_match(row, 0.0, "")) }
+    }
+    move found
+}
+
+/// The collection tracks a finished download already is.
+priv fn owned_copies(collection: CollectionFiles, report: TrackFetchReport) -> Vec<StagedMatch> {
+    let artist = report.item.artist.clone()
+    let title = report.item.title.clone()
+    if report.result.metadata is .Some(metadata) {
+        if !metadata.artist.is_empty() { artist = metadata.artist.clone() }
+        if !metadata.title.is_empty() { title = metadata.title.clone() }
+    }
+    let duration = if report.result.verification is .Some(verdict) { verdict.duration_seconds.value } else { 0.0 }
+    let owned = Vec<StagedMatch>.new()
+    for found in titled_tracks(collection, artist, title, duration) { if found.same_length { owned.push(found.clone()) } }
+    move owned
+}
+
+priv fn request_track_options(bound: BoundOperation) -> TrackLookupOptions fails { OperationError } {
+    let minimum = try { std.num.parse_f64(raw_parameter(bound, "min_bandwidth_khz"))? } catch { std.Malformed {} => 0.0 }
+    let confirm: Option<bool> = match raw_parameter(bound, "confirm_fingerprint") {
+        "true" => .Some(true), "false" => .Some(false), _ => .None,
+    }
+    let options = TrackLookupOptions {
+        sources: text_parameter(bound, "sources"), skip_verify: flag_parameter(bound, "skip_verify"),
+        skip_metadata: flag_parameter(bound, "skip_metadata"), no_cache: flag_parameter(bound, "no_cache"),
+        auto_install: flag_parameter(bound, "auto_install"), min_bandwidth_khz: VerificationNumber { value: minimum },
+        confirm_fingerprint: confirm, js_runtime: text_parameter(bound, "js_runtime"),
+    }
+    validate_track_lookup_options(minimum, options.js_runtime, options.sources)?
+    move options
+}
+
+priv fn request_mix_options(bound: BoundOperation) -> MixLookupOptions fails { OperationError } {
+    let options = MixLookupOptions {
+        extractor: text_parameter(bound, "extractor"), llm_provider: text_parameter(bound, "llm_provider"),
+        llm_model: text_parameter(bound, "llm_model"), sources: text_parameter(bound, "sources"),
+        no_cache: flag_parameter(bound, "no_cache"), auto_install: flag_parameter(bound, "auto_install"),
+        skip_verify: flag_parameter(bound, "skip_verify"), skip_metadata: flag_parameter(bound, "skip_metadata"),
+    }
+    validate_mix_lookup_options(options)?
+    move options
+}
+
+priv const SELECTION_RETENTION_NS: i64 = 86_400_000_000_000
+priv const SELECTIONS_KEPT: u64 = 200
+
+/// Keeps what a search or review showed, so a later download can name it, and
+/// drops selections that are too old or too many. It is not a library change.
+priv fn keep_selection(library: str, record: CandidateSelection) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { OperationError, std.sys.IoError } {
+    create_state_directory(library)?
+    let .Some(root) = storage(library, "acquisition-selections", true)? else {
+        fail OperationError { message: "Cannot open the library acquisition selections directory." }
+    }
+    let random = try { std.sys.Random.bytes(32)? } catch {
+        _ => fail OperationError { message: "Could not allocate a candidate selection token." },
+    }
+    let token = std.enc.hex_str(random[..])
+    write_history_file(std.path.join(root, "$token.json"), escape_go_json(std.json.encode(record)))?
+    prune_selections(root, "$token.json")
+    move token
+}
+
+priv fn prune_selections(root: str, keep: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let kept = Vec<(i64, str)>.new()
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if entry.name == keep || !entry.name.ends_with(".json") { continue }
+        let path = std.path.join(root, entry.name)
+        let modified = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => continue }
+        kept.push((modified, move path))
+    }
+    kept.sort_by(|a, b| { if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } })
+    for index in 0..kept.len() {
+        let (modified, path) = kept[index].clone()
+        if index + 1 < SELECTIONS_KEPT && now - modified < SELECTION_RETENTION_NS { continue }
+        // An old selection that cannot be removed does no harm.
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Refuses a token that no longer names what was shown, with the reason.
+priv fn require_selection(library: str, selection: AcquisitionSelection, kind: str, request: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let token = selection.token
+    if token.is_empty() && selection.url.is_empty() { return () }
+    if !valid_staging_hex(std.text.ascii_lower_str(token), 64) { fail OperationError { message: "invalid_selection_token: invalid selection_token" } }
+    let path = std.path.join(library, ".engine-cli/acquisition-selections/$token.json")
+    let modified = try { std.sys.Fs.stat(path)?.modified.ns } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail OperationError { message: "selection_expired: selection_token not found; search again" },
+        error => fail error,
+    }
+    if std.sys.Clock.wall().ns - modified >= SELECTION_RETENTION_NS {
+        fail OperationError { message: "selection_expired: selection_token expired; search again" }
+    }
+    try { validate_acquisition_selection(library, selection, kind, request)? } catch {
+        OperationError { message } => fail OperationError { message: coded_selection(message) },
+        _ => ?,
+    }
+}
+
+/// What is wrong with a request before anything runs.
+priv fn acquisition_problem(bound: BoundOperation) -> Option<str> {
+    try {
+        match bound.name {
+            "track.candidates" => { let _ = request_track_options(bound)? },
+            "track.fetch" => {
+                let importing = flag_parameter(bound, "import")
+                if !importing && !text_parameter(bound, "to_playlist").is_empty() { return .Some("to_playlist requires import") }
+                if !importing && flag_parameter(bound, "analyze") { return .Some("analyze requires import") }
+                if !flag_parameter(bound, "analyze") {
+                    if !text_parameter(bound, "bpm_range").is_empty() { return .Some("choose analyze to use a BPM range") }
+                } else if analysis_minimum(text_parameter(bound, "bpm_range")).is_none() { return .Some(ANALYSIS_RANGES) }
+                if !(text_parameter(bound, "if_owned") is "" | "stage" | "import") { return .Some("if_owned must be stage or import") }
+                let _ = request_track_options(bound)?
+            },
+            "mix.inspect" => {
+                let token = text_parameter(bound, "selection_token")
+                let url = text_parameter(bound, "candidate_url")
+                let planned = flag_parameter(bound, "with_plan")
+                if token.is_empty() != url.is_empty() || (!planned && !token.is_empty()) {
+                    return .Some("source selection requires with_plan, selection_token and candidate_url")
+                }
+                if planned && flag_parameter(bound, "auto_install") { return .Some("auto_install is unavailable during a mix plan review") }
+                let _ = request_mix_options(bound)?
+            },
+            _ => { let _ = request_mix_options(bound)? },
+        }
+        .None
+    } catch { OperationError { message } => .Some(message.clone()) }
+}
+
+/// The reason code of a refused candidate selection.
+priv fn coded_selection(message: str) -> str {
+    let code = match message {
+        "selection_token does not match the original request" => "selection_mismatch",
+        "candidate_url is not present in the selected candidate set" => "candidate_not_listed",
+        _ => return message.clone(),
+    }
+    "$code: $message"
+}
+
+priv fn candidate_parameters(query: str, encoded_options: str) -> str {
+    "{\"query\":${std.json.encode(query)},${encoded_options[1..encoded_options.len() - 1]}}"
+}
+
+priv fn lookup_failure(message: str) -> str {
+    let code = verification_failure_code(message)
+    coded_message(if code.is_empty() { "tool_failed" } else { move code }, message)
+}
+
+priv fn mix_report(library: str, query: str, options: MixLookupOptions, candidates: bool, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> MixInspection
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock }
+    fails { MediaCancelled, OperationError, StoppedOperation } {
+    let args = mix_inspection_args(query, options, candidates)?
+    let (report, diagnostic) = run_mix_inspection(move args, options.auto_install, mode, signals)?
+    if !diagnostic.is_empty() { fail StoppedOperation { result: "", reason: lookup_failure(diagnostic) } }
+    move report
+}
+
+/// `track.candidates` and `mix.candidates`: a search whose answers can then be
+/// picked by the returned token.
+priv fn found_candidates(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { StoppedOperation, std.sys.IoError } {
+    let query = text_parameter(bound, "query")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    try {
+        let wanted: CandidateQuery = if bound.name == "track.candidates" { .Track { options: request_track_options(bound)? } }
+            else { .Mix { options: request_mix_options(bound)? } }
+        candidate_search(library, query, wanted, mode, signals)?
+    } catch {
+        MediaCancelled {} => fail StoppedOperation { result: "", reason: "" },
+        OperationError { message } => fail StoppedOperation { result: "", reason: lookup_failure(message) },
+        error => fail error,
+    }
+}
+
+priv enum CandidateQuery { Track { options: TrackLookupOptions }, Mix { options: MixLookupOptions } }
+
+/// The search itself, shared by the command line and the API. It changes nothing
+/// but the saved selection, so it records no undo history.
+priv fn candidate_search(library: str, query: str, wanted: CandidateQuery, mode: cli_command_kit.Mode,
+        signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { MediaCancelled, OperationError, StoppedOperation, std.sys.IoError } {
+    let urls = Vec<str>.new()
+    let matches = ""
+    let (kind, encoded_options, result) = match wanted {
+        .Track { options } => {
+            let report = run_track_lookup(track_lookup_args(query, options), options.auto_install, mode, signals)?
+            let collection = acquisition_collection(library)
+            let by_candidate = Vec<str>.new()
+            if report.candidates is .Some(candidates) {
+                for item in candidates {
+                    urls.push(item.webpage_url.clone())
+                    let artist = ""
+                    let title = item.title.trim().clone()
+                    if split_artist_title(title) is .Some(parts) {
+                        artist = parts.0.clone()
+                        title = parts.1.clone()
+                    } else {
+                        let named = if item.channel.is_empty() { item.uploader.clone() } else { item.channel.clone() }
+                        artist = if named.ends_with(" - Topic") { named[0..named.len() - 8].clone() } else { move named }
+                    }
+                    let found = titled_tracks(collection, artist, title, item.duration.value)
+                    if !found.is_empty() && !item.webpage_url.is_empty() {
+                        by_candidate.push("${std.json.encode(item.webpage_url)}:${std.json.encode(found)}")
+                    }
+                }
+            }
+            matches = "\"candidate_matches\":{${std.text.join(by_candidate, ",")}},\"collection_matches\":${std.json.encode(searched_tracks(collection, query))},"
+            ("track", std.json.encode(options), std.json.encode(report))
+        },
+        .Mix { options } => {
+            let report = mix_report(library, query, options, true, mode, signals)?
+            if report.candidates is .Some(candidates) {
+                for item in candidates { urls.push(item.url.clone()) }
+            }
+            ("mix", std.json.encode(options), std.json.encode(report))
+        },
+    }
+    let record = CandidateSelection { kind: kind.clone(), request: acquisition_request_json(kind, query, encoded_options),
+        urls: if urls.is_empty() { .None } else { .Some(move urls) } }
+    let token = keep_selection(library, record)?
+    escape_go_json("{$matches\"parameters\":${candidate_parameters(query, encoded_options)},\"result\":$result,\"selection_token\":\"$token\"}")
+}
+
+/// A track number or bullet a tracklist puts before the artist.
+priv fn without_list_marker(text: str) -> str {
+    let rest = text.trim().clone()
+    let bytes = std.bytes.of_str(rest)
+    let at = 0u64
+    let hash = bytes.len() > 0 && bytes[0] == '#'
+    if hash {
+        at = 1
+        while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+    }
+    let digits = at
+    while at < bytes.len() && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+    let punctuated = at < bytes.len() && (bytes[at] == '.' || bytes[at] == ')' || bytes[at] == ':')
+    if at > digits {
+        if punctuated { at += 1 } else if !hash { return move rest }
+    } else if !hash {
+        if rest.starts_with("•") { at = "•".len() }
+        else if rest.starts_with("-") || rest.starts_with("*") { at = 1 }
+        else { return move rest }
+    }
+    let after = rest[at..]
+    // A marker is set apart by a space; "#1 Crush" is followed by one too.
+    let spaced = after.starts_with(" ") || after.starts_with("\t") || (hash && at > 1 && digits == at)
+    if spaced { after.trim().clone() } else { move rest }
+}
+
+priv fn unidentified_title(text: str) -> bool {
+    let name = text.trim().clone()
+    for mark in ["?", "–", "—", "-", " "] {
+        while name.starts_with(mark) { name = name[mark.len()..].clone() }
+        while name.ends_with(mark) { name = name[0..name.len() - mark.len()].clone() }
+    }
+    std.text.lower(name) is "" | "id" | "unknown" | "unidentified" | "untitled"
+}
+
+priv fn site_name(url: str) -> str {
+    let at = url.find("://") catch { std.NotFound {} => return "" }
+    let rest = url[at + 3..]
+    let end = rest.len()
+    for mark in ["/", "?", "#"] {
+        let found = rest.find(mark) catch { std.NotFound {} => continue }
+        end = std.num.min(end, found)
+    }
+    let authority = rest[0..end].clone()
+    let host = authority.split("@")
+    let name = host[host.len() - 1].split(":")[0].clone()
+    if name.starts_with("www.") { name[4..].clone() } else { move name }
+}
+
+priv fn planned_track_json(track: MixInspectionTrack, collection: CollectionFiles) -> str {
+    let unidentified = unidentified_title(track.title)
+    let matches = Vec<str>.new()
+    if !unidentified {
+        for found in titled_tracks(collection, track.artist, track.title, 0.0) {
+            let exact = found.same_length && std.text.lower(found.title) == std.text.lower(track.title)
+            let shown = found.clone()
+            shown.kind = if exact { "exact" } else { "possible" }
+            matches.push(std.json.encode(shown))
+        }
+    }
+    let shown = std.json.encode(track)
+    "${shown[0..shown.len() - 1]},\"unidentified\":$unidentified,\"matches\":[${std.text.join(matches, ",")}]}"
+}
+
+/// `mix.inspect`, and with `with_plan` the numbered tracklist kept for a later
+/// download.
+priv fn inspected_mix(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, StoppedOperation, std.sys.IoError, std.json.Bad } {
+    let query = text_parameter(bound, "query")
+    let options = request_mix_options(bound)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let planned = flag_parameter(bound, "with_plan")
+    let chosen = text_parameter(bound, "candidate_url")
+    let request = acquisition_request_json("mix", query, std.json.encode(options))
+    if planned && !chosen.is_empty() {
+        require_selection(library, AcquisitionSelection { token: text_parameter(bound, "selection_token"), url: chosen.clone() }, "mix", request)?
+    }
+    let args = mix_inspection_args(query, options, false)?
+    if !chosen.is_empty() { args = mix_lookup_args(query, options, false, "", chosen) }
+    let (report, diagnostic) = try { run_mix_inspection(move args, options.auto_install, mode, signals)? } catch {
+        MediaCancelled {} => fail StoppedOperation { result: "", reason: "" },
+    }
+    // A tool that says why it failed is still shown.
+    if !diagnostic.is_empty() {
+        let result = if !planned && !report.status.is_empty() { escape_go_json(std.json.encode(report)) } else { "" }
+        fail StoppedOperation { result, reason: lookup_failure(diagnostic) }
+    }
+    if !planned { return escape_go_json(std.json.encode(report)) }
+    let collection = acquisition_collection(library)
+    let empty = (report.tracks is .None || report.tracks is .Some(listed) && listed.is_empty()) &&
+        (report.skipped is .None || report.skipped is .Some(passed) && passed.is_empty())
+    if empty { fail OperationError { message: "mix_tracklist_unavailable: No tracklist found for this mix" } }
+    let tracks = report.tracks.take() ?? []
+    if report.title.trim().is_empty() { report.title = query.clone() } else { report.title = report.title.trim().clone() }
+    let seen = Vec<i64>.new()
+    for index in 0..tracks.len() {
+        if tracks[index].index < 1 || seen.contains(tracks[index].index) {
+            fail OperationError { message: "mix_tracklist_unavailable: The mix did not return unique track positions" }
+        }
+        seen.push(tracks[index].index)
+        tracks[index].artist = without_list_marker(tracks[index].artist)
+        tracks[index].title = tracks[index].title.trim().clone()
+        tracks[index].output_file = ""
+    }
+    tracks.sort_by(|a, b| { if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal } })
+    report.tracks = .Some(move tracks)
+    let record = CandidateSelection { kind: "mix.plan", request, urls: .None, plan: escape_go_json(std.json.encode(report)) }
+    let token = keep_selection(library, record)?
+    let rows = Vec<str>.new()
+    if report.tracks.take() is .Some(listed) {
+        for track in listed { rows.push(planned_track_json(track, collection)) }
+    }
+    report.tracks = .None
+    let source = Vec<str>.new()
+    if !report.source_url.is_empty() { source.push("\"url\":${std.json.encode(report.source_url)}") }
+    source.push("\"title\":${std.json.encode(report.title)}")
+    let site = site_name(report.source_url)
+    if !site.is_empty() { source.push("\"site\":${std.json.encode(site)}") }
+    let shown = std.json.encode(report)
+    let body = std.text.replace(shown, "\"tracks\":null", "\"tracks\":[${std.text.join(rows, ",")}]")
+    escape_go_json("${body[0..body.len() - 1]},\"source\":{${std.text.join(source, ",")}},\"plan_token\":\"$token\"}")
+}
+
+/// `track.fetch`: downloads into staging, and imports when asked unless the
+/// collection already has the recording.
+priv fn fetched_files(library: str, receipt: str) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let files = Vec<str>.new()
+    if receipt.is_empty() { return move files }
+    if storage(library, "history", false)? is .Some(history) {
+        let entry = read_history_entry(std.path.join(history, "$receipt.json"))?
+        for file in entry.before.files.keys() { files.push(file.clone()) }
+    }
+    move files
+}
+
+priv fn forget_fetch_entry(library: str, receipt: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if receipt.is_empty() { return }
+    if storage(library, "history", false)? is .Some(history) { discard_entry(history, receipt)? }
+}
+
+priv fn fetched_track(library: str, bound: BoundOperation, no_backup: bool, origin: WriteOrigin) -> str
+    needs { Store, AnalysisReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let request = TrackFetchRequest { query: text_parameter(bound, "query"), options: request_track_options(bound)?,
+        selection: AcquisitionSelection { token: text_parameter(bound, "selection_token"), url: text_parameter(bound, "candidate_url") } }
+    require_selection(library, request.selection, "track",
+        acquisition_request_json("track", request.query, std.json.encode(request.options)))?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let (report, receipt) = stage_track_fetch(library, request, cli_command_kit.Mode.Agent, signals)?
+    let shown = escape_go_json(std.json.encode(report))
+    if report.item.status != "ready" {
+        fail StoppedOperation { result: shown, reason: coded_message(report.item.error_code, report.item.error) }
+    }
+    let published = if receipt.is_empty() { shown.clone() } else { "${shown[0..shown.len() - 1]},\"undo_id\":${api_string(receipt)}}" }
+    if !flag_parameter(bound, "import") { return move published }
+    if text_parameter(bound, "if_owned") != "import" {
+        let owned = owned_copies(acquisition_collection(library), report)
+        if !owned.is_empty() {
+            return escape_go_json("{\"acquisition\":$shown,\"import_withheld\":{\"reason\":\"in_collection\",\"matches\":${std.json.encode(owned)}},\"undo_id\":${api_string(receipt)}}")
+        }
+    }
+    // Downloading and importing are one change: the import's undo entry takes
+    // over the downloaded files.
+    let fetched = fetched_files(library, receipt)?
+    let (imported, history, analysis) = stage_import(library, [report.item.id.clone()].to_vec(), text_parameter(bound, "to_playlist"), no_backup, signals, origin, fetched) { tracks =>
+        imported_analysis(library, bound, tracks, no_backup)
+    }?
+    forget_fetch_entry(library, receipt)?
+    let summary = import_report_json(move imported, "", analysis)?
+    "{\"acquisition\":$shown,\"import\":$summary,\"undo_id\":${api_string(history)}}"
+}

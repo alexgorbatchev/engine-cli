@@ -127,13 +127,15 @@ priv fn install_staging_import_media(library: str, history: str, entry: HistoryE
 }
 
 priv fn finish_staging_import_history(library: str, history: str, mut entry: HistoryEntry,
-        signals: std.sys.SignalWatcher)
+        created: Vec<str>, signals: std.sys.SignalWatcher)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let objects = std.path.join(history, "objects")
     let scratch = std.path.join(objects, "pending-${entry.id}")
     let after = HistorySnapshot {}
     let changed_before = std.Map<str, SavedFile>.new()
+    // Files the same operation downloaded before importing did not exist before it.
+    for relative in created { entry.before.files.insert(relative.clone(), SavedFile {}) }
     for relative in entry.before.files.keys() {
         let previous = entry.before.files.get_cloned(relative) ?? SavedFile {}
         let path = staged_file_path(library, relative, false, true)?

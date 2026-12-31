@@ -108,9 +108,12 @@ priv fn mix_lookup_args(query: str, options: MixLookupOptions, candidates: bool,
 priv fn decode_mix_inspection(text: str) -> MixInspection fails { std.json.Bad } {
     let result = std.json.decode<Option<MixInspection>>(text)? ?? MixInspection {}
     result.error_code = if result.error.is_empty() { "" } else { "tool_failed" }
+    if result.error.contains("could not extract any tracks from the tracklist page") ||
+        result.error.contains("no comments found that look like a tracklist") ||
+        result.error.contains("AI could not identify a valid tracklist") { result.error_code = "mix_tracklist_unavailable" }
     if result.tracks.take() is .Some(tracks) {
         for index in 0..tracks.len() {
-            tracks[index].error_code = if tracks[index].error.is_empty() { "" } else { "tool_failed" }
+            tracks[index].error_code = fetch_failure_code(tracks[index].error)
         }
         result.tracks = .Some(move tracks)
     }

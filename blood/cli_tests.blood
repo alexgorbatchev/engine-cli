@@ -1655,7 +1655,7 @@ test "staging database undo reverses native Engine import and keeps later collec
             file_type: .Some("wav"), file_bytes: bytes.len, title: .Some("Imported"), bpm: .Some(124.5) }
         write_staged_import_track(db, reviewed.uuid, import, .None, .Some(state.clone()))?
         std.sys.Fs.remove(source)?
-        finish_staging_import_history(root, history, mut entry, signals)?
+        finish_staging_import_history(root, history, mut entry, [], signals)?
         let .Some(imported) = staged_import_existing_row(db, media)? else { assert false; return }
         let before_states = entry.before.databases
         let .Some(after_snapshot) = entry.after else { assert false; return }
@@ -1745,7 +1745,7 @@ test "staging import receipts persist both preimages and retain pending evidence
 
         undo_test_sql(sqlite, live, "INSERT INTO Track VALUES(1,'Imported');")?
         std.sys.Fs.create_dir_mode(destination, 0o700)?
-        assert try { finish_staging_import_history(root, history, mut entry, signals)?; false }
+        assert try { finish_staging_import_history(root, history, mut entry, [], signals)?; false }
             catch { OperationError { message } => message.contains("non-regular file"), error => fail error }
         let .Some(interrupted) = history_entries(history)?.get_cloned(0) else { assert false; return }
         assert std.json.encode(interrupted) == std.json.encode(pending)
@@ -1761,7 +1761,7 @@ test "staging import receipts persist both preimages and retain pending evidence
         assert replaced.mode == previous.mode && replaced.hash != previous.hash
         assert replaced.hash == file_state(replaced_in, signals)?.hash
         std.sys.Fs.remove(source)?
-        finish_staging_import_history(root, history, mut entry, signals)?
+        finish_staging_import_history(root, history, mut entry, [], signals)?
         let .Some(complete) = history_entries(history)?.get_cloned(0) else { assert false; return }
         assert complete.id == pending.id && complete.state == "complete"
         assert !staging_write_interrupted(complete) && stat_if_present(fence)?.is_none()

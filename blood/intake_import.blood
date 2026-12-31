@@ -351,7 +351,7 @@ priv fn apply_intake_import(library: str, request: IntakeImportRequest, no_backu
             remove_imported_staging(library, root, planned.item.id, files, directories, entry, signals)?
         }
     }
-    finish_staging_import_history(library, history, mut entry, signals)?
+    finish_staging_import_history(library, history, mut entry, [], signals)?
     if !receipts.is_empty() {
         let entries = history_entries(history)?
         let state = lock_intake_state(library, signals)?

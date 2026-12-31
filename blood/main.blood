@@ -795,7 +795,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 } else if matches.spec.command_name(domain) == "mix" && matches.spec.command_name(command) == "fetch" {
                     mix_fetch_command(matches, command, mode)?
                 } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "candidates" {
-                    candidates_command(matches, command, matches.spec.command_name(domain), mode)?
+                    provide { std.os.Libc, LiveStore(sqlite_program()) } { candidates_command(matches, command, matches.spec.command_name(domain), mode)? }
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "fetch" {
                     track_fetch_command(matches, command, mode)?
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
