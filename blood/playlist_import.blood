@@ -192,7 +192,7 @@ priv fn review_import(db: Database, library: str, request: ImportRequest) -> Imp
         if exists && candidate.is_none() {
             if by_file.is_none() { by_file = .Some(import_physical_paths(library, rows)) }
             if by_file is .Some(files) {
-                try { candidate = files.get_cloned(std.sys.Fs.resolve(media)?) } catch { std.sys.IoError { .. } => () }
+                candidate = try { files.get_cloned(std.sys.Fs.resolve(media)?) } catch { std.sys.IoError { .. } => .None }
             }
         }
         let id: Option<i64> = .None

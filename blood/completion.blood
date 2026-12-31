@@ -137,22 +137,18 @@ priv fn offered_flags(path: str) -> Vec<OfferedFlag> {
             let spelled: str = entry[0..gap].clone()
             let description: str = entry[gap..entry.len()].trim().clone()
             if description.ends_with(")") {
-                try {
-                    let at = description.find(" (default ")?
-                    description = description[0..at].clone()
-                } catch { std.NotFound {} => () }
+                let at = description.find(" (default ") catch { std.NotFound {} => description.len() }
+                description = description[0..at].clone()
             }
             let kind = ""
             let name: str = spelled.clone()
-            try {
-                let at = spelled.find(" ")?
-                name = spelled[0..at].clone()
-                kind = spelled[at + 1..spelled.len()].clone()
-            } catch { std.NotFound {} => () }
-            try {
-                let at = name.find("[")?
-                name = name[0..at].clone()
-            } catch { std.NotFound {} => () }
+            let space = spelled.find(" ") catch { std.NotFound {} => spelled.len() }
+            if space < spelled.len() {
+                name = spelled[0..space].clone()
+                kind = spelled[space + 1..spelled.len()].clone()
+            }
+            let bracket = name.find("[") catch { std.NotFound {} => name.len() }
+            name = name[0..bracket].clone()
             flags.push(OfferedFlag { name, short, description, takes_value: !kind.is_empty(),
                 repeats: kind.ends_with("s") || kind.ends_with("Array") || kind.ends_with("Slice") })
         }

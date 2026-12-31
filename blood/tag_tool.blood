@@ -104,7 +104,7 @@ priv fn report_tag_update(args: Vec<str>, mode: cli_command_kit.Mode) -> TagTool
         // A started write is never cut short, so no signal stops the child.
         let signals = std.sys.Signals.open([])?
         defer std.sys.Signals.close(move signals)?
-        capture_companion("tag-track", command.program.clone(), args.clone(), TAG_WRITE_NS, signals, .Acquire)?
+        capture_companion("tag-track", command.program, args.clone(), TAG_WRITE_NS, signals, .Acquire)?
     } catch {
         std.sys.IoError { kind, .. } => return failed_tag_run("Could not run tag-track: ${kind.message()}", "tool_failed"),
         MediaCancelled {} => return failed_tag_run("tag-track stopped before it answered", "tool_failed"),

@@ -1856,11 +1856,11 @@ test "a folder that is not a library is named before anything is written" {
         let root = std.sys.Fs.resolve(temp.path())?
         let gone = std.path.join(root, "gone")
         assert try { require_library(gone)?; false }
-            catch { OperationError { message } => message == "stat $gone: no such file or directory", _ => false }
+            catch { OperationError { message } => message == "stat $gone: no such file or directory", error => fail error }
         assert try { let _ = library_history(gone)?; false }
-            catch { OperationError { message } => message.starts_with("stat "), _ => false }
+            catch { OperationError { message } => message.starts_with("stat "), error => fail error }
         assert try { require_readable_playlists(root, "playlist.list")?; false }
-            catch { OperationError { message } => message.starts_with("pinging database "), _ => false }
+            catch { OperationError { message } => message.starts_with("pinging database "), error => fail error }
         let refused = command_failure("sqlite: open \"x\": unable to open database file")
         assert refused.message == "sqlite: open \"x\": unable to open database file"
         let write = provide { QuietProgress } {

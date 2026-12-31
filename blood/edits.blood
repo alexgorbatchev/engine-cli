@@ -273,7 +273,7 @@ priv fn edit_refused(message: str) -> bool { message.contains("CHECK constraint 
 // A rename of a saved Smartlist's path carries its own rewrite. Without one,
 // the write applies only while no Smartlist exists.
 priv fn smartlist_guard(db: Database, playlist: bool) -> str
-    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     if !playlist { return "1" }
     let absent = "NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='smartlist')"
     if query_json(db, "SELECT 1 AS present WHERE $absent;")? != "[]" { return absent }
@@ -354,7 +354,7 @@ priv fn rename_playlist(db: Database, library: str, id: i64, raw_title: str, no_
         fail OperationError { message: "playlist not found; refresh the collection and try again" }
     }
     if query_json(db, "SELECT 1 AS taken FROM Playlist WHERE id<>$id AND parentListId=${playlist.parentId}
-        AND title=${engine_library.sql_text(title.clone())};")? != "[]" {
+        AND title=${engine_library.sql_text(title)};")? != "[]" {
         fail OperationError { message: "renaming playlist: $TITLE_TAKEN" }
     }
     let token = apply_edit(db, library, true, id, [Field { name: "title", encoded: std.json.encode(title) }], no_backup)?

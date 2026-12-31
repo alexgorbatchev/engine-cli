@@ -84,7 +84,7 @@ test "a refused command line exits as the pinned command does" {
 test "every registered command has help for people and for agents" {
     let tree = commands()
     for route in tree.routes.keys_view() {
-        let .Some(found) = tree.routes.get_view(route) else { continue }
+        let assert .Some(found) = tree.routes.get_view(route)
         // Companion access is not ported and has no command here.
         let path: str = std.text.replace(found.path, ";", " ")
         let words = std.text.join(path.split(" ")[1..].to_vec(), " ")

@@ -91,7 +91,7 @@ priv fn find_unused(db: Database, library: str) -> UnusedCovers
     move found
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct LeftoverRow { row: i64, track: i64, size: u64 }
 
 /// Rows left behind for tracks that no longer exist: the table, the column that
