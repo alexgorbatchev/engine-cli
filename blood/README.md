@@ -1,6 +1,6 @@
 # Engine CLI in Blood
 
-This review build targets Engine CLI at `f59c2020bd528b5cea2885256f9fb9c45c9c6a25`, the revision Engine UI uses. The HTTP API was compared with `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, and the later changes up to the target were compared with it. Track removal, relocation between overlapping folders and parallel cover uploads were also compared with `4e34717`. Separators for a bare relocation destination and batch playlist removal were compared with `01153c0`. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
+This review build targets Engine CLI at `c94473291cf44cf7129c1269c521eb5813742716`, the revision Engine UI uses, and was compared with it on synthetic libraries. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
 
 ## Build
 
@@ -17,7 +17,7 @@ just build
 
 ## Commands
 
-| Command | Supported behavior and differences from v2.12.2 |
+| Command | Behavior |
 | --- | --- |
 | `tool inspect TOOL` | Reports the detected version, required version and native JSON availability for a managed tool. |
 | `tool dependencies inspect TOOL` | Reports the tool's dependency checks in its own managed executable context. |
@@ -54,6 +54,9 @@ just build
 | `track inspect ID...` | Reads up to 500 positive numeric IDs in request order. Inline art can be returned. Artwork-cache lookup and play history are unavailable. |
 | `track duplicate list` | Lists possible duplicates by artist and title, filename and duration, or both. Select a rule with `--type metadata` or `--type filename-len`. Overlapping matches share one group. Use `--json` for structured results. |
 | `track duplicate inspect ID\|REF...` | Compares track format, bitrate, duration, file size, saved cues, loops, play status and direct playlist memberships in request order. Stable references require a registered collection. |
+| `track duplicate scan` | Fingerprints the audio of the collection, or of `--ids` or `--refs`, and groups tracks that look or sound like duplicates. Needs FFmpeg. |
+| `track duplicate merge ID... --keep ID` | Merges duplicates into the kept track and keeps the audio files. `--performance-from ID` copies cues, loops and beat grid from one of them. |
+| `track upgrade ID` | Downloads better audio for a track through Blood `fetch-track` and keeps its information and playlists. `--keep-timing` or `--clear-timing` decides what happens to cues and grids. |
 | `track analyze ID\|REF\|PATH...` | Analyzes BPM, musical key, and beat grids with Blood using FFmpeg and FFprobe on PATH. Accepts `--bpm`, `--key`, `--grid`, `--bpm-range`, `--missing-only`, and `--json`. Analyzes up to four tracks concurrently and reports results in request order. Completed writes survive cancellation and share one operation ID. |
 | `track tags inspect SELECTOR...` | Reads embedded media metadata through managed `tag-track`. Accepts local files, collection IDs and stable references, or `--staging-id`. Batch options retain order and report individual failures. |
 | `track tags edit --edits JSON` | Writes per-file values into audio files after a review with `--dry-run`, and copies file values into track info. Apply with `--plan-token TOKEN`. See [Embedded track tags](#embedded-track-tags). |
@@ -95,6 +98,10 @@ just build
 | `track cue set ID\|REF\|PATH --slot A --position SECONDS --color '#RRGGBB' --revision HASH` | Sets one hot cue at an exact source position. Add `--name TEXT` to set its name. Preview the same edit with `--dry-run`. |
 | `track cue clear ID\|REF\|PATH --slot A --revision HASH` | Clears one slot. Preview the same edit with `--dry-run`. |
 | `track grid update ID\|REF\|PATH` | Edits native saved beat timing and updates the track BPM. Use `--dry-run --json` to preview the edited grid. |
+| `library sync --from PATH --to PATH` | Copies chosen playlists, or the whole library with `--root`, into another library. Review with `--dry-run`, then apply with `--plan-token`. `--mirror` also removes what the source no longer has. `library sync recent` lists earlier pairs. |
+| `migrate export --source PATH --target FOLDER` | Copies audio and writes Rekordbox XML. Review with `--dry-run`, then apply with `--plan-token`. |
+| `migrate import XML` | Imports a Rekordbox XML playlist tree. Options decide what happens to missing, existing and ambiguous audio. Review with `--dry-run`, then apply with `--plan-token`. |
+| `library fixture capture --before FOLDER --after FOLDER --out-dir FOLDER` | Archives and describes what changed between two offline copies of a library. |
 | `library verify` | Read-only check of the whole collection. Names tracks whose audio is missing, on a volume that is not mounted, unreadable or of another size, missing album art records, unresolved playlist members and empty playlists. `--json` adds counts of external audio, unused artwork, artwork that is not square, fingerprinted tracks and damaged Smartlists. If a table or a playlist cannot be read, the command fails without a report. |
 | `library discover [PATH...]` | Finds libraries at the supplied roots and their `Engine Library` and `Music/Engine Library` paths. With no roots, checks Music and the attached local drives on macOS and Windows. Elsewhere, pass paths to check attached drives. Reads database headers and registration metadata. Remembers found paths in the local state database, selectable with `--state-db`. Supports `--json`. |
 | `library preferences list` | Lists known paths, sidebar names, visibility, retirement, and registration status. Supports `--json` and `--state-db`. |
@@ -263,11 +270,8 @@ Collection writes run one at a time across all open libraries, in the order they
 
 Differences from the target revision:
 
-- The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
-- Some commands have no operation yet. Most acquisition commands have no operation yet; `track.verify` and `staging.retry` do. Downloads started here report no live progress from the companion, unlike the target revision.
-- `track.batch.update` reads `report_id` from the cleanup reports another build saved; this build saves none.
-- `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
-- `track.artwork.normalize` applies only a reviewed plan, or one with exclusions. It refuses the unreviewed request, which the target revision runs by reading every audio file again.
+- There is no companion access for remote devices: `api companion` and its routes are not ported, and those routes answer 404 as unknown operations do.
+- `library.restore` checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.tags.edit`, `track.tags.update` and `track.artwork.embed` accept `auto_install: true`, which installs `tag-track` first when it is missing or outdated. They do not pass on the progress steps of `tag-track`.
 - `track.tags.update` also tags a track whose path is a link, by writing the file the link names. The target revision refuses it.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
@@ -286,11 +290,11 @@ Differences from the target revision:
 - `track.analyze` and `library.verify` report the progress of each track or playlist. Other jobs report only `queued`, `phase_start` and their final event. A write also reports the steps of its safety copy.
 - A request for several byte ranges gets the whole file, and `bytes=-0` gets 416. A range over 4 MiB and a file over 256 MiB are sent without `Content-Length`. Media types come from a fixed list instead of the system's.
 - A waveform or a PCM page that a client stops waiting for is still finished. The target revision measures one waveform at a time, in the order of the requests. `HEAD` on a waveform reports a length of zero.
+- A command that is given unknown words or lacks a required option or argument exits 1 with the target revision's wording. Unknown options of `completion` and `skill` are worded differently.
 - At most 16 jobs run at the same time. Others wait in the queue.
 - Messages for malformed JSON, wrong parameter types and file system errors use different words with the same error codes. Parameter names are case-sensitive.
-- `quality` in track records is always null because this build has no quality cache.
 - The first cue of a track without beat data takes the track's length from its saved header, or decodes the audio with FFmpeg, and saves it as an unprepared beat grid.
-- Staged items name collection tracks with the same bytes or the same artist and title. They are not compared by acoustic fingerprint. Length, bitrate, genre and year that a manifest leaves out are read with FFprobe when it is on PATH.
+- Staged items name collection tracks with the same bytes or the same artist and title, or that sound alike by acoustic fingerprint. Length, bitrate, genre and year that a manifest leaves out are read with FFprobe when it is on PATH.
 - `/v1/libraries/{key}` without a further path answers 404 without a redirect.
 - A malformed `Host` header, oversized headers and a chunked body over 2 MiB are refused before the API adds its own headers and error body.
 
@@ -421,23 +425,11 @@ The default parent for `library backup` is `<lib-dir>/.engine-cli/backups`. A ba
 
 A restore requires Desktop to be closed and an explicit `--lib-dir`. It checks every database copy for damage before it changes the first file, takes an automatic backup unless `--no-backup` is set, and records one history entry. `library undo ID` reverses it. A restore that has started runs to its end, also when it is cancelled. If the process dies halfway, further edits are refused until `library undo ID --force` recovers the library.
 
-This build does not read the Go build's intake and watched-folder stores. It backs them up, but refuses to restore a library or a backup that holds them. Use the Go build for that restore.
-
 Runtime checks exercised the actual released Go executable and the Blood build on synthetic SQLite data. Guarded native tests cover playlist order and origin resolution, stale reviews, Desktop refusal, atomic membership writes, backups, conflict-checked undo, reviewed and interrupted restores and DJTools-backed cue reads. Compiled macOS fixtures also exercised committed WAL, backups and restores in both directions between the builds, and the undo of each other's restores. The native Blood 0.0.26 runner provides no statement coverage report. The released Go baseline host collector reported 39.27% aggregate coverage against the existing 90% gate. That result does not certify this preview. Opening modified libraries in Engine DJ Desktop remains unverified.
 
 ## Released commands still missing
 
-The following are v2.12.2 command paths outside the Blood command tree. They require additional standalone library operations or application workflows.
-
-| Area | Command paths relative to the area |
-| --- | --- |
-| `api` | `companion` commands and the browsing options of `serve` |
-| `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
-| `library` | `fixture capture`, `sync` |
-| `migrate` | `export`, `import` |
-| `tool` | `dependencies install`, `dependencies update`, `upgrade` |
-| `tools` | `dependencies install`, `dependencies update` |
-| `track` | `add`, `artwork embed`, `artwork normalize`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `suggest`, `upgrade` |
+`api companion`, `api companion remote` and `api companion version`, which give remote devices access to the server.
 
 ## Commands that submit an API operation
 
