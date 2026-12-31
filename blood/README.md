@@ -132,7 +132,7 @@ A tag playlist query is a JSON object with any of `tags_any`, `tags_all`, `tags_
 
 Track colors live in the library's companion SQLite database. Ordinary reads and edits retain assignments for unavailable origins. Apply and undo require Desktop to be closed. Changed edits return an undo ID and take a safety snapshot by default, including the existing color database when present. Use `library undo` with that ID to restore the previous assignments.
 
-Over HTTP, `track.add` puts audio files into the collection one at a time, optionally moving them into the library's `Music` folder, adding them to a playlist and analyzing them. A file that cannot be added stops the batch and the files before it stay added. `track add` is the command for it and prints what it added; when a later file fails, the command prints only the error.
+Over HTTP, `track.add` puts audio files into the collection one at a time, optionally moving them into the library's `Music` folder, adding them to a playlist and analyzing them. A file that cannot be added stops the batch and the files before it stay added. `track add` is the command for it and prints what it added, also when a later file fails.
 
 Over HTTP, `tool.upgrade` installs a helper program's latest GitHub release into `$XDG_DATA_HOME/engine-cli/bin` after checking it against the release's `checksums.txt`; it needs `curl` on `PATH`. Releases are kept in a versioned folder that the Go build does not read. `tool.dependencies.install`/`update` ask one helper to change the programs it depends on, and `tools.dependencies.install`/`update` do so everywhere a named dependency is needed. `tool upgrade`, `tool dependencies install`/`update` and `tools dependencies install`/`update` are the commands.
 

@@ -115,7 +115,12 @@ priv fn require_staged_import_audio(path: str, filename: str, signals: std.sys.S
         let stream = for value in audio.streams { if value.codec_type == "audio" { break true } } else { false }
         if stream { for frame in audio.frames { if frame.media_type == "audio" { return } } }
     }
-    fail AcquisitionError { message: "${std.json.encode(filename)} has no readable audio", code: "track_not_audio" }
+    // A probe that failed says why on a second line.
+    let reason = if !frames.truncated && !frames.timed_out && frames.status is .Code { code } && code != 0 {
+        let said = std.text.from_utf8_lossy(frames.stderr.view_of()).trim()
+        if said.is_empty() { "\nexit status $code" } else { "\nexit status $code: $said" }
+    } else { "" }
+    fail AcquisitionError { message: "${std.json.encode(filename)} has no readable audio$reason", code: "track_not_audio" }
 }
 
 priv fn review_staged_import_track(root: str, item: StagedMedia, signals: std.sys.SignalWatcher) -> StagedImportTrack

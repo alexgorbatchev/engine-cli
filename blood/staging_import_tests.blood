@@ -53,6 +53,23 @@ test "staging import derives collection metadata from FFprobe tags and filename"
     assert track.bitrate == .Some(705)
 }
 
+test "a file the probe cannot read is refused with the probe's reason" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-import-audio")?
+        defer std.r#test.TempDir.close(move temp)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        let path = temp.join("bad.wav")?
+        std.sys.write_text(path, "nonsense")?
+        let said = try { require_staged_import_audio(path, "bad.wav", signals)?; "" } catch {
+            AcquisitionError { message } => message,
+            error => fail error,
+        }
+        assert said.starts_with("\"bad.wav\" has no readable audio\nexit status 1: ")
+        assert said.contains("Invalid data found when processing input")
+    }
+}
+
 test "staging database fingerprint matches Go for logical SQLite state" {
     provide { std.sys.Host, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-fingerprint")?
