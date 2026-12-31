@@ -1,0 +1,78 @@
+namespace engine_cli
+
+/// Four tracks: one with every value, one without an artist, one whose file is
+/// gone and one that is missing its album only.
+priv fn lookup_library(root: str) -> Database
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+    let db = created(std.path.join(root, "Database2/m.db"))?
+    for name in ["full", "unnamed", "gone", "short"] {
+        let _ = engine_library.insert_track(native(db)?, "$name.mp3", "$name.mp3", .Some(name.clone()))?
+    }
+    transaction(db, "UPDATE Track SET artist='Band',album='Night',genre='House',year=1999;
+        UPDATE Track SET artist='',genre=NULL WHERE id=2;
+        UPDATE Track SET album=NULL WHERE id IN (3,4);")?
+    db
+}
+
+priv fn lookup_values(db: Database) -> str needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    query_json(db, "SELECT id,album,genre,year FROM Track ORDER BY id;")?
+}
+
+test "a lookup answers why each track was not looked up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-lookup")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let _ = lookup_library(root)?
+        let (report, record) = test_run(root, "track.metadata.lookup", "{\"track_ids\":[1,2,3,9]}")?
+        assert record.is_empty()
+        assert report.contains("\"track_id\":1,\"title\":\"full\",\"artist\":\"Band\",\"status\":\"already_filled\"")
+        assert report.contains("\"track_id\":2,\"title\":\"unnamed\",\"artist\":\"\",\"status\":\"no_match\"")
+        assert report.contains("\"status\":\"file_unavailable\"")
+        assert report.contains("\"track_id\":9,\"title\":\"\",\"artist\":\"\",\"status\":\"track_missing\",\"changes\":[]")
+        assert test_run(root, "track.metadata.lookup", "{\"playlist_id\":42}")?.0 == "not_found"
+    }
+}
+
+test "picked values fill empty fields, replace filled ones only when asked, and undo restores them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-lookup-apply")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = lookup_library(root)?
+        let before = lookup_values(db)?
+        let picks = "\"picks\":[{\"track_id\":4,\"album\":\"Day\",\"genre\":\"Techno\",\"year\":2001}]"
+
+        let (filling, _) = test_run(root, "track.metadata.lookup-apply", "{$picks,\"dry_run\":true}")?
+        assert filling.contains("\"selected_tracks\":1,\"changed_tracks\":1,\"changed_fields\":1")
+        let (replacing, _) = test_run(root, "track.metadata.lookup-apply", "{$picks,\"replace_existing\":true,\"dry_run\":true}")?
+        assert replacing.contains("\"changed_fields\":3")
+        assert lookup_values(db)? == before
+
+        assert test_run(root, "track.metadata.lookup-apply", "{$picks,\"plan_token\":\"stale\"}")?.0 == "metadata_edit_stale"
+        let token = json_text(json_member(filling, "plan_token")) ?? ""
+        let (made, record) = test_run(root, "track.metadata.lookup-apply", "{$picks,\"plan_token\":\"$token\"}")?
+        assert made.starts_with("{\"track_ids\":[4],\"changed_fields\":1,") && !record.is_empty()
+        assert query_json(db, "SELECT album,genre,year FROM Track WHERE id=4;")? == "[{\"album\":\"Day\",\"genre\":\"House\",\"year\":1999}]"
+        let _ = test_run(root, "library.undo", "{\"id\":\"$record\"}")?
+        assert lookup_values(db)? == before
+
+        let (missing, _) = test_run(root, "track.metadata.lookup-apply", "{\"picks\":[{\"track_id\":9,\"album\":\"x\"}],\"dry_run\":true}")?
+        assert missing.contains("\"selected_tracks\":1") && missing.contains("\"identifier\":\"9\",\"error_code\":\"not_found\"")
+    }
+}
+
+test "lookups and picks are refused before a job starts" {
+    assert refusal("track.metadata.lookup", "{\"track_ids\":[1]}") == ""
+    assert refusal("track.metadata.lookup", "{}") == "invalid_parameters"
+    assert refusal("track.metadata.lookup", "{\"track_ids\":[1,1]}") == "invalid_parameters"
+    assert refusal("track.metadata.lookup", "{\"track_ids\":[1],\"playlist_id\":2}") == "invalid_parameters"
+    let pick = "{\"picks\":[{\"track_id\":1,\"album\":\"x\"}],\"dry_run\":true}"
+    assert refusal("track.metadata.lookup-apply", pick) == ""
+    assert refusal("track.metadata.lookup-apply", std.text.replace(pick, ",\"dry_run\":true", "")) == "invalid_parameters"
+    assert refusal("track.metadata.lookup-apply", std.text.replace(pick, "\"x\"", "\" \"")) == "invalid_parameters"
+    assert refusal("track.metadata.lookup-apply", std.text.replace(pick, "album", "title")) == "invalid_parameters"
+    assert refusal("track.tags.lookup", "{\"identifier\":\"1\",\"auto_install\":true}") == "tool_install_failed"
+    assert refusal("track.tags.lookup", "{}") == "invalid_parameters"
+}

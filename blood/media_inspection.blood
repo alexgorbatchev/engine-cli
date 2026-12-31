@@ -281,14 +281,14 @@ priv fn resolve_media_item(library: str, source: MediaSource, item: str) -> (Tag
 
 /// Reads the tags of each selected file. A file named by its path also says
 /// which collection track plays it.
-priv fn inspect_media(library: str, selected: MediaSelection, mode: cli_command_kit.Mode) -> Vec<TagInspectionEntry>
+priv fn inspect_media(library: str, selected: MediaSelection, mode: cli_command_kit.Mode, lookup: Option<TagValues> = .None) -> Vec<TagInspectionEntry>
     needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { PublicationWaitCancelled } {
     let owners = if selected.source is .Path { known_owners(library) } else { AudioOwners {} }
     let entries = Vec<TagInspectionEntry>.new()
     for index in 0..selected.items.len() {
         stop_when_cancelled()?
-        entries.push(inspect_media_item(library, selected.source, selected.items[index], owners, mode))
-        if selected.batch { progress_item("track.tags.inspect", index + 1, selected.items.len()) }
+        entries.push(inspect_media_item(library, selected.source, selected.items[index], owners, mode, lookup))
+        if selected.batch { progress_item(if lookup.is_some() { "track.tags.lookup" } else { "track.tags.inspect" }, index + 1, selected.items.len()) }
     }
     move entries
 }
@@ -299,7 +299,7 @@ priv fn known_owners(library: str) -> AudioOwners needs { Store, std.sys.Fs } {
     owners ?? AudioOwners {}
 }
 
-priv fn inspect_media_item(library: str, source: MediaSource, item: str, owners: AudioOwners, mode: cli_command_kit.Mode) -> TagInspectionEntry
+priv fn inspect_media_item(library: str, source: MediaSource, item: str, owners: AudioOwners, mode: cli_command_kit.Mode, lookup: Option<TagValues>) -> TagInspectionEntry
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let (entry, resolved) = resolve_media_item(library, source, item)
     let .Some(path) = resolved else { return move entry }
@@ -314,10 +314,10 @@ priv fn inspect_media_item(library: str, source: MediaSource, item: str, owners:
             return move entry
         }
     }
-    let run = inspect_tags(path, mode)
+    let run = if lookup is .Some(values) { suggested_tags(path, values, mode) } else { inspect_tags(path, mode) }
     entry.error = run.message.clone()
     entry.error_code = run.code.clone()
-    if source is .Path && run.result.results is .Some(files) && files.len() == 1 && audio_key(path) is .Some(key) {
+    if lookup.is_none() && source is .Path && run.result.results is .Some(files) && files.len() == 1 && audio_key(path) is .Some(key) {
         let file = files[0].clone()
         if file.inspection is .Some(found) && owners.tracks.get_cloned(key) is .Some(track) {
             let inspection = found.clone()
@@ -346,12 +346,48 @@ priv fn all_failed(count: u64) -> str { "batch_failed: all $count files failed; 
 /// A failure as an operation reports it: with its code unless it has none.
 priv fn coded_message(code: str, message: str) -> str { if code is "" | "operation_failed" { message.clone() } else { "$code: $message" } }
 
+/// What a lookup would write into a file. A file it did not identify keeps only
+/// how the lookup ended: the other values would come from the file name.
+priv fn suggested_tags(path: str, values: TagValues, mode: cli_command_kit.Mode) -> TagToolRun
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let run = copy_with_tags(path, "", values, true, mode)
+    if !run.message.is_empty() || run.result.results.is_none() { return move run }
+    let files = Vec<InspectedTagFile>.new()
+    for file in run.result.results ?? [] {
+        let row = file.clone()
+        if row.metadata is .Some(found) {
+            let read: Result<LookupMetadata, std.json.Bad> = try std.json.decode<LookupMetadata>(std.json.encode(found))
+            if read is .Ok(metadata) && (metadata.lookup is "no_match" | "failed") {
+                let empty: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>("{\"title\":\"\",\"artist\":\"\",\"album\":\"\",\"genre\":\"\",\"releaseYear\":\"\",\"source\":\"\",\"fetchedAt\":\"0001-01-01T00:00:00Z\",\"lookup\":${std.json.encode(metadata.lookup)}}")
+                row.metadata = empty.ok()
+            }
+        }
+        files.push(move row)
+    }
+    run.result.results = .Some(move files)
+    move run
+}
+
+/// `track.tags.lookup` over HTTP.
+priv fn lookup_file_tags(library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled } {
+    let values = TagValues { lookup: true, refresh: flag_parameter(bound, "refresh"), no_cache: flag_parameter(bound, "no_cache") }
+    inspected_files(library, bound, .Some(move values))?
+}
+
 /// `track.tags.inspect` over HTTP.
 priv fn inspect_file_tags(library: str, bound: BoundOperation) -> str
     needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled } {
+    inspected_files(library, bound, .None)?
+}
+
+priv fn inspected_files(library: str, bound: BoundOperation, lookup: Option<TagValues>) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled } {
     let selected = requested_media(bound)?
-    let entries = inspect_media(library, selected, .Agent)?
+    let entries = inspect_media(library, selected, .Agent, lookup)?
     if !selected.batch {
         let result = if entries[0].result is .Some(found) { escape_go_json(std.json.encode(found)) } else { "" }
         if !entries[0].error.is_empty() { fail StoppedOperation { result, reason: coded_message(entries[0].error_code, entries[0].error) } }

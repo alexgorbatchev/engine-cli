@@ -130,6 +130,7 @@ priv fn parameter_members(kind: str) -> Vec<(str, str)> {
             for name in FILE_TAG_FIELDS { members.push((name.clone(), "*string")) }
             move members
         },
+        "track.LookupTagPick" => [("track_id", "int64"), ("album", "*string"), ("genre", "*string"), ("year", "*int64")].to_vec(),
         "track.BatchTrackEdit" => [("identifier", "string"), ("fields", "track.MetadataFields"), ("baseline", "*track.MetadataFields")].to_vec(),
         _ => [],
     }

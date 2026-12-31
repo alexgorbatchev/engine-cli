@@ -28,7 +28,7 @@ priv fn check_operation(library: str, state: str, bound: BoundOperation)
             let _ = reviewed_relocation(db, library, bound)?
             return
         },
-        "track.update" | "track.batch.update" => {
+        "track.update" | "track.batch.update" | "track.metadata.lookup-apply" => {
             let _ = reviewed_metadata_plan(db, library, bound)?
             return
         },

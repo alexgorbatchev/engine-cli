@@ -1,0 +1,227 @@
+namespace engine_cli
+
+// Looks up the album, genre and year of collection tracks online, and applies
+// the values a reader picked.
+
+/// How one lookup ended for a track, and what it proposes.
+priv struct LookupRow {
+    id: i64
+    title: str = ""
+    artist: str = ""
+    status: str = "track_missing"
+    source: str = ""
+    changes: Vec<FieldChange> = []
+}
+
+/// The columns a lookup reads.
+@derive(std.Json)
+priv struct LookupTrack {
+    id: i64, title: Option<str>, artist: Option<str>, album: Option<str>, genre: Option<str>, year: Option<i64>,
+    path: Option<str>, filename: Option<str>,
+}
+
+/// What tag-track found about a file.
+@derive(std.Json)
+priv struct LookupMetadata {
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    genre: str = ""
+    releaseYear: str = ""
+    source: str = ""
+    lookup: str = ""
+}
+
+priv fn tag_lookup_problem(bound: BoundOperation) -> Option<str> {
+    let ids = integer_parameters(bound, "track_ids")
+    let playlist = integer_parameter(bound, "playlist_id")
+    if playlist < 0 || ((playlist > 0) == !ids.is_empty()) { return .Some("choose track IDs or one playlist") }
+    if ids.len() > 500 { return .Some("choose between 1 and 500 tracks") }
+    let seen = Set<i64>.new()
+    for id in ids { if id <= 0 || !seen.insert(id) { return .Some("choose each track once using a positive track ID") } }
+    .None
+}
+
+/// The tracks a request names, or those of its playlist, each once.
+priv fn lookup_targets(library: str, bound: BoundOperation) -> (Vec<i64>, Map<i64, LookupTrack>)
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_collection(library, false)?
+    let ids = integer_parameters(bound, "track_ids")
+    let playlist = integer_parameter(bound, "playlist_id")
+    if playlist > 0 {
+        if playlist_title(db, playlist)?.is_none() { fail OperationError { message: "not_found: playlist $playlist is missing" } }
+        let seen = Set<i64>.new()
+        for member in playlist_memberships(db, playlist)? {
+            let .Some(id) = member.local_track_id else { continue }
+            if seen.insert(id) { ids.push(id) }
+        }
+        if ids.len() > 500 { fail OperationError { message: "batch_limit_exceeded: select at most 500 playlist tracks at a time" } }
+    }
+    let named = Vec<str>.new()
+    for id in ids { named.push("$id") }
+    let tracks = Map<i64, LookupTrack>.new()
+    if !named.is_empty() {
+        for track in std.json.decode<Vec<LookupTrack>>(query_json(db, "SELECT id,CAST(title AS TEXT) AS title,CAST(artist AS TEXT) AS artist,
+            CAST(album AS TEXT) AS album,CAST(genre AS TEXT) AS genre,CAST(year AS INTEGER) AS year,CAST(path AS TEXT) AS path,
+            CAST(filename AS TEXT) AS filename FROM Track WHERE id IN (${std.text.join(named, ",")});")?)? {
+            tracks.insert(track.id, track.clone())
+        }
+    }
+    (move ids, move tracks)
+}
+
+/// A name as two spellings of it compare.
+priv fn lookup_name(value: str) -> str {
+    let words = Vec<str>.new()
+    for word in value.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    std.text.lower(std.text.join(words, " "))
+}
+
+priv fn blank_text(value: Option<str>) -> bool { if value is .Some(text) { text.trim().is_empty() } else { true } }
+
+priv fn lookup_row(library: str, id: i64, track: Option<LookupTrack>, replace: bool) -> LookupRow
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let row = LookupRow { id }
+    let .Some(found) = track else { return move row }
+    let title = found.title.clone() ?? ""
+    let artist = found.artist.clone() ?? ""
+    row.title = if title.is_empty() { found.filename.clone() ?? "" } else { title.clone() }
+    row.artist = artist.clone()
+    if !replace && !blank_text(found.album) && !blank_text(found.genre) && (found.year ?? 0) != 0 {
+        row.status = "already_filled"
+        return move row
+    }
+    row.status = "no_match"
+    if lookup_name(title).is_empty() || lookup_name(artist).is_empty() { return move row }
+    let path = located_path(library, found.path.clone() ?? "")
+    if !(followed_file(path) is .Some(file) && file.kind == .File) {
+        row.status = "file_unavailable"
+        return move row
+    }
+    let run = copy_with_tags(path, "", TagValues { lookup: true }, true, .Agent)
+    let answer: Option<std.json.Value> = if run.result.results is .Some(files) && files.len() == 1 { files[0].metadata.clone() } else { .None }
+    if !run.message.is_empty() {
+        row.status = "lookup_failed"
+        return move row
+    }
+    let .Some(value) = answer else { return move row }
+    let read: Result<LookupMetadata, std.json.Bad> = try std.json.decode<LookupMetadata>(std.json.encode(value))
+    let .Ok(metadata) = read else {
+        row.status = "lookup_failed"
+        return move row
+    }
+    if metadata.lookup == "failed" {
+        row.status = "lookup_failed"
+        return move row
+    }
+    if metadata.lookup == "no_match" || metadata.source.trim().is_empty() || lookup_name(metadata.title) != lookup_name(title)
+        || lookup_name(metadata.artist) != lookup_name(artist) { return move row }
+    row.source = metadata.source.clone()
+    for (field, before, given) in [("album", found.album.clone() ?? "", metadata.album.clone()), ("genre", found.genre.clone() ?? "", metadata.genre.clone())] {
+        let proposed = given.trim().clone()
+        if proposed.is_empty() || before == proposed || (!before.trim().is_empty() && !replace) { continue }
+        row.changes.push(FieldChange { field: field.clone(), before: if before.is_empty() { "null" } else { api_string(before) }, after: api_string(proposed) })
+    }
+    let year: i64 = std.num.parse_i64(metadata.releaseYear.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let before = found.year ?? 0
+    if year > 0 && year <= 9999 && before != year && (before == 0 || replace) {
+        row.changes.push(FieldChange { field: "year", before: if before == 0 { "null" } else { "$before" }, after: "$year" })
+    }
+    row.status = if row.changes.is_empty() { "no_new_values" } else { "matched" }
+    move row
+}
+
+priv fn lookup_row_json(row: LookupRow) -> str {
+    let source = if row.source.is_empty() { "" } else { "\"source\":${api_string(row.source)}," }
+    "{\"track_id\":${row.id},\"title\":${api_string(row.title)},\"artist\":${api_string(row.artist)},\"status\":\"${row.status}\",$source\"changes\":${field_changes_json(row.changes)}}"
+}
+
+/// `track.metadata.lookup`. It reads the collection first, so that no lookup
+/// runs while the collection is open.
+priv fn lookup_metadata(library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let (ids, tracks) = lookup_targets(library, bound)?
+    let replace = flag_parameter(bound, "replace_existing")
+    let rows = Vec<str>.new()
+    for index in 0..ids.len() {
+        stop_when_cancelled()?
+        rows.push(lookup_row_json(lookup_row(library, ids[index], tracks.get_cloned(ids[index]), replace)))
+        progress_item("track.metadata.lookup", index + 1, ids.len(), "", 0.0, 100.0)
+    }
+    "{\"tracks\":[${std.text.join(rows, ",")}]}"
+}
+
+/// The values one pick writes.
+priv fn pick_values(pick: str) -> Vec<MetadataValue> {
+    let given = object_fields(pick) ?? Map<str, str>.new()
+    let _ = given.remove("track_id")
+    metadata_values(given)
+}
+
+/// Why the picked values of a lookup are not accepted.
+priv fn lookup_pick_problem(bound: BoundOperation) -> Option<str> {
+    let picks = json_items(raw_parameter(bound, "picks")) ?? []
+    if picks.is_empty() || picks.len() > 500 { return .Some("choose between 1 and 500 tracks") }
+    if bound.preview != text_parameter(bound, "plan_token").is_empty() { return .Some("preview without a plan token, then apply with it") }
+    let seen = Set<i64>.new()
+    for pick in picks {
+        let id = json_integer(json_member(pick, "track_id")) ?? 0
+        if id <= 0 || !seen.insert(id) { return .Some("choose each track once using a positive track ID") }
+        let given = object_fields(pick) ?? Map<str, str>.new()
+        if metadata_problem(given) is .Some(problem) { return .Some(problem) }
+        let values = pick_values(pick)
+        if values.is_empty() { return .Some("choose at least one proposed tag per track") }
+        for value in values {
+            if value.after == "null" || (value.field != "year" && (json_text(value.after) ?? "").trim().is_empty()) {
+                return .Some("looked-up tags must be nonempty")
+            }
+        }
+    }
+    .None
+}
+
+/// A value that a lookup keeps unless it was asked to replace values.
+priv fn filled_value(shown: str) -> bool { shown != "null" && (json_text(shown) is .None || !(json_text(shown) ?? "").trim().is_empty()) }
+
+/// Works out what the picked values change. It writes nothing.
+priv fn plan_lookup_edit(db: Database, library: str, bound: BoundOperation) -> MetadataPlan
+    needs { Store } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let picks = json_items(raw_parameter(bound, "picks")) ?? []
+    let replace = flag_parameter(bound, "replace_existing")
+    let ids = Vec<i64>.new()
+    for pick in picks { ids.push(json_integer(json_member(pick, "track_id")) ?? 0) }
+    let rows = text_rows_sql(text_scope_sql(TextScope.Named([]), ids), METADATA_MEMBERS)
+    let read = std.json.decode<Vec<MetadataRead>>(query_json(db, "SELECT (SELECT uuid FROM Information WHERE id=1) AS uuid,$rows AS rows;")?)?
+    if read.len() != 1 { fail OperationError { message: "the library has no identity" } }
+    let found = read[0].clone()
+    let present = Map<i64, MetadataRow>.new()
+    for row in std.json.decode<Vec<MetadataRow>>(found.rows)? { present.insert(row.id, row.clone()) }
+    let plan = MetadataPlan { listed_unresolved: true }
+    let evidence = ["lookup.v1", library.clone(), found.uuid.clone(), "$replace", raw_parameter(bound, "picks"), found.rows.clone()].to_vec()
+    for index in 0..picks.len() {
+        let id = ids[index]
+        let .Some(row) = present.get_cloned(id) else {
+            plan.unresolved.push("$id")
+            continue
+        }
+        let track = MetadataTrack { id,
+            title: review_title(TrackLabel { id, title: row.values[0].clone() ?? "", artist: "", filename: row.filename.clone() ?? "" }) }
+        for value in pick_values(picks[index]) {
+            let before = current_value(row, value.field)
+            if before == value.after || (filled_value(before) && !replace) { continue }
+            track.changes.push(FieldChange { field: value.field.clone(), before: move before, after: value.after.clone() })
+            track.writes.push(value.clone())
+        }
+        if !track.changes.is_empty() {
+            plan.changed_tracks += 1
+            plan.changed_fields += track.changes.len().to_i64()
+        }
+        plan.tracks.push(move track)
+    }
+    plan.guard = "(SELECT uuid FROM Information WHERE id=1) IS ${engine_library.sql_text(found.uuid)} AND $rows IS ${engine_library.sql_text(found.rows)}"
+    plan.token = sha256_hex(std.json.encode(evidence))
+    move plan
+}

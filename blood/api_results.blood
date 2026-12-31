@@ -201,6 +201,8 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if integer_parameter(bound, "session") <= 0 { .Some("session must be a positive history session ID") } else { .None },
         "track.update" => metadata_edit_problem(bound),
         "track.batch.update" => metadata_batch_problem(bound),
+        "track.metadata.lookup" => tag_lookup_problem(bound),
+        "track.metadata.lookup-apply" => lookup_pick_problem(bound),
         "track.artwork.apply-album" => {
             if integer_parameter(bound, "source_id") <= 0 { return .Some("choose a source track") }
             if bound.preview == reviewed { .Some("review without a plan token, then apply with it") } else { .None }
@@ -211,7 +213,7 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         "track.artwork.write" => cover_write_problem(bound),
         "track.batch.find-replace" | "track.batch.capitalize" | "track.batch.transform" | "track.genre.merge" =>
             try { let _ = text_edit(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) },
-        "track.tags.inspect" => media_problem(bound),
+        "track.tags.inspect" | "track.tags.lookup" => media_problem(bound),
         "track.tags.edit" => file_tag_problem(bound),
         "track.tags.update" => tag_update_problem(bound),
         "track.artwork.embed" => media_problem(bound),

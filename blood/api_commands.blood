@@ -134,6 +134,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "track.artwork.probe" => return probe_cover(bound)?,
         "track.artwork.write" => return review_cover_write(library, bound)?,
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,
+        "track.tags.lookup" => return lookup_file_tags(library, bound)?,
+        "track.metadata.lookup" => return lookup_metadata(library, bound)?,
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
         "library.preferences.update" => {
             let hidden = raw_parameter(bound, "hidden")
