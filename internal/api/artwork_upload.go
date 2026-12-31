@@ -53,9 +53,16 @@ func (s *Server) editTrackUploadKeyed(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) bindTrackUpload(w http.ResponseWriter, r *http.Request) *boundOperation {
+	// The lookup shares the read barrier so that it cannot collide with a
+	// running write. Release it before the body, which a client may send slowly.
+	release, ok := s.beginCollectionRead(w, r.Context())
+	if !ok {
+		return nil
+	}
 	id, err := readRequestTrack(s, r, func(_ context.Context, _ *sql.DB, track *db.Track) (int64, error) {
 		return track.ID, nil
 	})
+	release()
 	if err != nil {
 		writeCollectionReadError(w, err)
 		return nil
