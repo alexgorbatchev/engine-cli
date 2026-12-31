@@ -7,6 +7,9 @@ namespace engine_cli
 priv fn command_operation_name(command: str) -> str {
     match command {
         "library.tag-copies.repair" => "library.tag-copies.repair",
+        "library.delete" => "library.delete",
+        "library.move" => "library.move",
+        "library.media.aggregate" => "library.media.aggregate",
         _ => "",
     }
 }
@@ -18,6 +21,19 @@ priv fn command_parameters(matches: cli.Matches, leaf: cli.CmdId, operation: str
         "library.tag-copies.repair" => {
             if enabled(matches, leaf, "dry-run") { members.push("\"dry_run\":true") }
             push_text(mut members, "plan_token", value(matches, leaf, "plan-token"))
+        },
+        "library.delete" | "library.move" | "library.media.aggregate" => {
+            push_text(mut members, "path", value(matches, leaf, "path"))
+            for flag in ["dry-run", "delete-media", "keep-shared"] {
+                if (operation == "library.delete" || flag == "dry-run") && enabled(matches, leaf, flag) { members.push("\"${std.text.replace(flag, "-", "_")}\":true") }
+            }
+            push_text(mut members, "plan_token", value(matches, leaf, "plan-token"))
+            push_text(mut members, "confirm_path", value(matches, leaf, "confirm-path"))
+            if operation == "library.move" { push_text(mut members, "destination", value(matches, leaf, "destination")) }
+            if operation == "library.media.aggregate" {
+                push_text(mut members, "mode", value(matches, leaf, "mode"))
+                push_text(mut members, "shared_mode", value(matches, leaf, "shared-mode"))
+            }
         },
         _ => {},
     }

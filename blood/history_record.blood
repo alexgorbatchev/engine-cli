@@ -17,6 +17,8 @@ priv struct WriteOrigin {
     scope: str = "collection"
     /// Whether the write can change staged items.
     stages: bool = false
+    /// Where the write moves the whole library, its history included.
+    relocates_to: str = ""
 }
 
 /// A write's own outcome and the entry that can undo it. The ID is empty when
@@ -119,12 +121,16 @@ priv fn record_holding_locks(folder: str, library: str, history: str, origin: Wr
     // The write is over. Record what it did even if it was told to stop.
     let quiet = std.sys.Signals.open([])?
     defer std.sys.Signals.close(move quiet)?
+    let moved = !origin.relocates_to.is_empty() && stat_if_present(std.path.join(library, COLLECTION_DATABASE))?.is_none()
+        && stat_if_present(std.path.join(origin.relocates_to, ".engine-cli/history/${entry.id}.json"))?.is_some()
+    let place = if moved { origin.relocates_to.clone() } else { library.clone() }
+    let records = if moved { std.path.join(place, ".engine-cli/history") } else { history.clone() }
     // The entry of a write that stopped halfway stays open for its recovery.
     let halfway = outcome is .Err(reason) && reason.code == HALFWAY
     // The write may have named files it moved or removed.
-    entry = read_history_entry(std.path.join(history, "${entry.id}.json"))?
-    let kept = halfway || finish_entry(library, history, mut entry, outcome, quiet)?
-    let receipt = remove_writer_receipts(library, receipts)?
+    entry = read_history_entry(std.path.join(records, "${entry.id}.json"))?
+    let kept = halfway || finish_entry(place, records, mut entry, outcome, quiet)?
+    let receipt = remove_writer_receipts(place, receipts)?
     RecordedWrite { outcome: move outcome, history_id: if kept { entry.id.clone() } else { "" }, receipt: move receipt, backup: move backup, repaired: move repaired }
 }
 

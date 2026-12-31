@@ -362,10 +362,13 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let target = named_library(library, bound)?
             let request = undo_request(bound)
             if dry { return review_json(review_undo(target, request, .Some(state.clone()))?) }
-            let undone = entry_json(target, apply_undo(target, request, origin, no_backup, .Some(state.clone()))?)
+            let entry = apply_undo(target, request, origin, no_backup, .Some(state.clone()))?
+            let place = if entry.library.starts_with("/") { entry.library.clone() } else { target.clone() }
+            record_undo_state(state, place, entry)?
+            let undone = entry_json(place, entry)
             // An undone import leaves the queue's receipt to catch up.
             // The queue keeps its own record when it cannot.
-            let _ = settle_intake(target)
+            let _ = settle_intake(place)
             return move undone
         },
         "staging.list" => return escape_go_json(read_staging(library)?),
@@ -392,6 +395,10 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
     let db = open_collection(library, false)?
     match bound.name {
         "library.entity.list" => list_entities(db, library, true)?,
+        "library.delete" | "library.move" | "library.media.aggregate" => {
+            require_state_outside(text_parameter(bound, "path"), state)?
+            return library_plan_json(plan_library(bound, state)?)
+        },
         "library.register" => {
             let (registry, history) = save_registration(db, library, flag_parameter(bound, "new_copy"), no_backup)?
             extended_object(std.json.encode(registry), "\"undo_id\":${std.json.encode(history)}")
@@ -501,7 +508,9 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
     let covering = !bound.preview && bound.name == "track.artwork.write"
     let recorded = restoring || covering || (!bound.preview && (tagging || records_collection(bound.name)))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
+    let managing = !bound.preview && is_library_lifecycle(bound.name)
     let write = if creating { create_library(bound) }
+        else if managing { run_lifecycle(config.state_path, bound, origin) }
         else if restoring { attempt_restore(library, bound, origin) }
         else if tagging { run_file_tags(library, bound, origin, .Agent) }
         else if covering { run_cover_write(library, bound, origin) }
@@ -530,7 +539,7 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
                 return ApiExecution { result: move result, history_id: move history, failure: .None }
             }
             let (text, own) = published_result(result)
-            ApiExecution { result: move text, history_id: if recorded || creating { write.history_id.clone() } else { move own }, failure: .None }
+            ApiExecution { result: move text, history_id: if recorded || creating || managing { write.history_id.clone() } else { move own }, failure: .None }
         },
     }
 }

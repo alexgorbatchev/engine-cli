@@ -1,0 +1,732 @@
+namespace engine_cli
+
+// Deleting a library, moving it to another folder, and gathering the audio it
+// uses from elsewhere. Each is reviewed first: the review names every file, the
+// other libraries that use it, and a token that only the same situation gives.
+
+priv struct LibraryRef { path: str, name: str }
+
+priv struct LibraryFile {
+    path: str
+    destination: str = ""
+    action: str = "keep"
+    size: i64 = 0
+    title: str
+    artist: str
+    libraries: Vec<LibraryRef> = []
+    missing: bool = false
+    hash: str = ""
+    ids: Vec<i64> = []
+    /// The destination already holds the same audio.
+    present: bool = false
+    /// The path as the collection stores it.
+    stored: str = ""
+}
+
+priv struct LibraryPlan {
+    action: str
+    path: str
+    destination: str = ""
+    applicable: bool = true
+    required_bytes: i64 = 0
+    free: Option<u64> = .None
+    files: Vec<LibraryFile> = []
+    affected: Vec<LibraryRef> = []
+    unavailable: Vec<LibraryRef> = []
+    warnings: Vec<str> = []
+    token: str = ""
+}
+
+priv fn is_library_lifecycle(operation: str) -> bool {
+    operation is "library.delete" | "library.move" | "library.media.aggregate"
+}
+
+@derive(std.Json)
+priv struct LifecycleTrack { id: i64, path: str, title: str, artist: str, stored: str }
+
+priv fn lifecycle_tracks(db: Database) -> Vec<LifecycleTrack> needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.json.decode<Vec<LifecycleTrack>>(query_json(db, "SELECT id,path,path AS stored,COALESCE(title,'') AS title,COALESCE(artist,'') AS artist
+        FROM Track WHERE COALESCE(path,'')<>'' ORDER BY id;")?)?
+}
+
+/// One collection as a review saw it: a private copy of its database, so that
+/// what is read and what is fingerprinted are the same.
+priv struct LibraryScan { tracks: Vec<LifecycleTrack>, fingerprint: str }
+
+priv fn scan_library(library: str, work: str, name: str, signals: std.sys.SignalWatcher) -> LibraryScan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let image = std.path.join(work, name)
+    snapshot_database(std.path.join(library, COLLECTION_DATABASE), image)?
+    let db = open_database(image, false)?
+    defer Store.release(db.path)
+    let tracks = lifecycle_tracks(db)?
+    for index in 0..tracks.len() {
+        let path = settled_path(stored_audio(library, tracks[index].path))
+        tracks[index].path = path
+    }
+    LibraryScan { tracks: move tracks, fingerprint: database_fingerprint(image, sqlite_program(), signals)? }
+}
+
+/// Every spelling of one file gets the path seen first: a drive that ignores
+/// letter case opens a file by several names, and moving it takes all of them.
+priv fn canonical_audio(mut seen: Map<str, Vec<str>>, path: str) -> str needs { std.sys.Fs } {
+    let .Some(key) = audio_key(path) else { return path.clone() }
+    let known = seen.get_cloned(key) ?? []
+    for name in known { if name == path || same_entry(name, path) { return name.clone() } }
+    known.push(path.clone())
+    seen.insert(move key, move known)
+    path.clone()
+}
+
+/// Every library this machine remembers, hidden ones included, except deleted
+/// and moved ones.
+priv fn remembered_libraries(state: str) -> Vec<LibraryRef>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let rows = local_state_transaction(state, ["SELECT json_group_array(json_object('path',path,'name',name))
+        FROM (SELECT path,name FROM libraries WHERE retired=0 ORDER BY path);"].to_vec())?
+    let known = Vec<LibraryRef>.new()
+    for row in json_items(rows.trim()) ?? [] {
+        known.push(LibraryRef { path: json_text(json_member(row, "path")) ?? "", name: json_text(json_member(row, "name")) ?? "" })
+    }
+    move known
+}
+
+/// A collection that a review can manage.
+priv fn lifecycle_library(path: str) -> str needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if path.trim().is_empty() { fail OperationError { message: "library path must not be empty" } }
+    let library = std.sys.Fs.resolve(absolute_path(path)?)?
+    if discovery_stat(std.path.join(library, COLLECTION_DATABASE))?.kind != .File {
+        fail OperationError { message: "library database must be a regular file" }
+    }
+    let db = open_collection(library, false)?
+    defer Store.release(db.path)
+    let _ = query_json(db, "SELECT id FROM Track LIMIT 0; SELECT id FROM Playlist LIMIT 0;")?
+    move library
+}
+
+priv fn move_destination(source: str, destination: str) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if destination.is_empty() { fail OperationError { message: "destination is required" } }
+    let path = absolute_path(destination)?
+    let above = std.path.parent(path) ?? "/"
+    if stat_if_present(above)?.is_none() { fail std.sys.io(.NotFound, above) }
+    let parent = std.sys.Fs.resolve(above)?
+    let target = std.path.join(parent, discovery_name(path))
+    if folder_holds(source, target) || folder_holds(target, source) { fail OperationError { message: "library locations must not overlap" } }
+    if linked_stat(target)?.is_some() { fail OperationError { message: "destination must not exist" } }
+    move target
+}
+
+priv fn folder_holds(folder: str, path: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+priv fn linked_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+}
+
+/// The content hash and size of a regular file, or nothing when it is gone.
+priv fn media_state(path: str, signals: std.sys.SignalWatcher) -> Option<(str, i64)>
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    if stat_if_present(path)?.is_none() { return .None }
+    let info = discovery_stat(path)?
+    if info.kind != .File { fail OperationError { message: "hash regular file $path: invalid argument" } }
+    let saved = file_state(std.sys.Fs.resolve(path)?, signals)?
+    .Some((saved.hash.clone(), info.len.to_i64()))
+}
+
+/// Where gathered audio goes: always the same place for the same source.
+priv fn gathered_path(library: str, media: str, key: str) -> str {
+    std.path.join(library, "Media/${sha256_hex(key)}/${discovery_name(media)}")
+}
+
+/// Refuses an unsafe destination, and tells whether it holds the same audio.
+priv fn gathered_present(library: str, file: LibraryFile, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let target = file.destination.clone()
+    while target != library && target != "/" {
+        if linked_stat(target)? is .Some(info) && info.kind == .Symlink {
+            fail OperationError { message: "media destination must not contain symbolic links" }
+        }
+        target = std.path.parent(target) ?? "/"
+    }
+    let .Some(found) = media_state(file.destination, signals)? else { return false }
+    if found.0 != file.hash { fail OperationError { message: "destination contains different media" } }
+    true
+}
+
+priv fn warn_library(mut plan: LibraryPlan, warning: str) {
+    if !plan.warnings.contains(warning) { plan.warnings.push(warning.clone()) }
+    plan.applicable = false
+}
+
+/// Every file below a folder.
+priv fn folder_files(folder: str, mut found: Vec<str>) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(folder)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        error => fail error,
+    }
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        if entry.kind == .Dir { folder_files(path, mut found)? }
+        else if entry.kind == .Symlink { fail OperationError { message: "artwork symlinks must be resolved before deleting a library" } }
+        else { found.push(move path) }
+    }
+}
+
+priv fn database_file(path: str, signals: std.sys.SignalWatcher, work: str) -> LibraryFile
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let image = std.path.join(work, "delete-${sha256_hex(path)}.db")
+    snapshot_database(path, image)?
+    LibraryFile { path: path.clone(), action: "database", title: "", artist: "", hash: database_fingerprint(image, sqlite_program(), signals)? }
+}
+
+/// A deletion also removes the library's databases and artwork.
+priv fn plan_deletion(mut plan: LibraryPlan, work: str, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    for name in ["tags.db", "imports.db", "colors.db", "intake.db", "watch.db"] {
+        let path = std.path.join(plan.path, ".engine-cli/$name")
+        let .Some(info) = linked_stat(path)? else { continue }
+        if info.kind != .File || std.sys.Fs.lstat(std.path.join(plan.path, ".engine-cli"))?.kind != .Dir {
+            fail OperationError { message: "CLI companion storage requires a regular database in a directory" }
+        }
+        plan.files.push(database_file(path, signals, work)?)
+    }
+    for folder in [plan.path.clone(), std.path.join(plan.path, "Database2")] {
+        let entries = std.sys.Fs.list(folder)?
+        let names = Vec<str>.new()
+        for entry in entries {
+            if entry.kind == .Dir || !entry.name.ends_with(".db") { continue }
+            if entry.kind == .Symlink { fail OperationError { message: "database symlinks must be resolved before deleting a library" } }
+            names.push(entry.name.clone())
+        }
+        names.sort()
+        for name in names { plan.files.push(database_file(std.path.join(folder, name), signals, work)?) }
+    }
+    let artwork = Vec<str>.new()
+    folder_files(std.path.join(plan.path, "Artwork"), mut artwork)?
+    artwork.sort()
+    for path in artwork {
+        let .Some(found) = media_state(path, signals)? else { continue }
+        plan.files.push(LibraryFile { path: path.clone(), action: "artwork", title: "", artist: "", hash: found.0.clone() })
+    }
+    let seen = Set<str>.new()
+    for file in plan.files {
+        if !seen.insert(file.path.clone()) { fail OperationError { message: "media overlaps library databases or artwork" } }
+    }
+}
+
+/// Works out what one of the operations does. It writes nothing to any library.
+priv fn plan_library(bound: BoundOperation, state: str) -> LibraryPlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, NativeDiscovery }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let work = private_workspace("library-preview")?
+    defer std.sys.Fs.remove_tree(work)?
+    let action = match bound.name { "library.delete" => "delete", "library.move" => "move", _ => "aggregate" }
+    let requested_mode = text_parameter(bound, "mode")
+    let requested_shared = text_parameter(bound, "shared_mode")
+    let mode = if requested_mode.is_empty() { "copy" } else { requested_mode }
+    let shared_mode = if requested_shared.is_empty() { "copy" } else { requested_shared }
+    let destination = text_parameter(bound, "destination")
+    if text_parameter(bound, "path").is_empty() { fail OperationError { message: "library path is required" } }
+    if action == "move" && destination.is_empty() { fail OperationError { message: "destination is required" } }
+    if action == "aggregate" {
+        if !(mode is "copy" | "move") { fail OperationError { message: "mode must be copy or move" } }
+        if !(shared_mode is "copy" | "move") { fail OperationError { message: "shared_mode must be copy or move" } }
+    }
+    let library = lifecycle_library(text_parameter(bound, "path"))?
+    let directory = std.path.join(library, "Database2")
+    if std.sys.Fs.lstat(directory)?.kind == .Symlink { fail OperationError { message: "managed database directory must not be a symbolic link" } }
+    let database = std.path.join(library, COLLECTION_DATABASE)
+    let database_info = std.sys.Fs.lstat(database)?
+    if database_info.kind == .Symlink { fail OperationError { message: "managed library database must not be a symbolic link" } }
+
+    let scan = scan_library(library, work, "own.db", signals)?
+    let plan = LibraryPlan { action: action.clone(), path: library.clone() }
+    let databases = ["$library\0${scan.fingerprint}"].to_vec()
+    if action == "move" { plan.destination = move_destination(library, destination)? }
+    let spellings = Map<str, Vec<str>>.new()
+    let resolved = Set<str>.new()
+    let tracks = scan.tracks.clone()
+    for index in 0..tracks.len() {
+        // A move stores each file's resolved path, which may appear only once.
+        if !resolved.insert(tracks[index].path.clone()) && action == "move" { warn_library(mut plan, "duplicate_track_files") }
+        let path = canonical_audio(mut spellings, tracks[index].path)
+        tracks[index].path = move path
+    }
+
+    // Which other libraries use each file.
+    let shared = Map<str, Vec<LibraryRef>>.new()
+    let seen = Set<str>.new()
+    let _ = seen.insert(library.clone())
+    let known = remembered_libraries(state)?
+    for index in 0..known.len() {
+        let other = LibraryRef { path: settled_path(known[index].path), name: known[index].name.clone() }
+        if !seen.insert(other.path.clone()) { continue }
+        if action != "delete" && followed_file(std.path.join(other.path, COLLECTION_DATABASE)) is .Some(info) && same_file(database_info, info) {
+            warn_library(mut plan, "shared_database")
+        }
+        if folder_holds(library, other.path) || folder_holds(other.path, library) { warn_library(mut plan, "overlapping_library") }
+        let read: Option<LibraryScan> = try { .Some(scan_library(other.path, work, "peer-$index.db", signals)?) } catch {
+            PublicationWaitCancelled {} => fail PublicationWaitCancelled {},
+            OperationError { .. } | std.sys.IoError { .. } | engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+                | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } | std.json.Bad { .. } => .None,
+        }
+        let .Some(found) = read else {
+            plan.unavailable.push(move other)
+            continue
+        }
+        databases.push("${other.path}\0${found.fingerprint}")
+        let referenced = Set<str>.new()
+        for track in found.tracks {
+            let media = canonical_audio(mut spellings, track.path)
+            if referenced.insert(media.clone()) {
+                let users = shared.get_cloned(media) ?? []
+                users.push(LibraryRef { path: other.path.clone(), name: other.name.clone() })
+                shared.insert(move media, move users)
+            }
+        }
+    }
+
+    // One row for each file, and one more for each other way its path is stored
+    // when gathering: each of those tracks needs a path of its own.
+    let places = Map<str, u64>.new()
+    let extras = Map<str, u64>.new()
+    for track in tracks {
+        if places.get_cloned(track.path) is .Some(place) {
+            if track.stored.clone() == plan.files[place].stored || action != "aggregate" || plan.files[place].action == "keep" {
+                plan.files[place].ids.push(track.id)
+                continue
+            }
+            let key = "${track.path}\0${track.stored.clone()}"
+            if extras.get_cloned(key) is .Some(extra) {
+                plan.files[extra].ids.push(track.id)
+                continue
+            }
+            let own = plan.files[place].clone()
+            own.ids = [track.id].to_vec()
+            own.title = track.title.clone()
+            own.artist = track.artist.clone()
+            own.stored = track.stored.clone()
+            own.action = "copy"
+            own.destination = gathered_path(library, track.path, key)
+            own.present = gathered_present(library, own, signals)?
+            extras.insert(move key, plan.files.len())
+            plan.files.push(move own)
+            continue
+        }
+        let file = LibraryFile { path: track.path.clone(), title: track.title.clone(), artist: track.artist.clone(),
+            libraries: shared.get_cloned(track.path) ?? [], ids: [track.id].to_vec(), stored: track.stored.clone() }
+        let used = !file.libraries.is_empty() || !plan.unavailable.is_empty()
+        match action {
+            "delete" => {
+                if flag_parameter(bound, "delete_media") && !(flag_parameter(bound, "keep_shared") && used) { file.action = "delete" }
+            },
+            "aggregate" => {
+                if !folder_holds(library, file.path) {
+                    file.destination = gathered_path(library, file.path, file.path)
+                    file.action = if mode == "move" && shared_mode == "copy" && used { "copy" } else { mode.clone() }
+                }
+            },
+            _ => {
+                if folder_holds(library, file.path) {
+                    file.action = "move"
+                    file.destination = std.path.join(plan.destination, file.path[library.len() + 1..file.path.len()].clone())
+                }
+            },
+        }
+        if media_state(file.path, signals)? is .Some(found) {
+            file.hash = found.0.clone()
+            file.size = found.1
+        } else {
+            file.missing = true
+            file.action = "keep"
+            if action == "aggregate" { warn_library(mut plan, "missing_media") }
+        }
+        if !file.destination.is_empty() && action == "aggregate" { file.present = gathered_present(library, file, signals)? }
+        places.insert(track.path.clone(), plan.files.len())
+        plan.files.push(move file)
+    }
+
+    let affected = Map<str, LibraryRef>.new()
+    for file in plan.files {
+        if file.action is "copy" | "move" { plan.required_bytes += file.size }
+        let inside = folder_holds(library, file.path)
+        if (action == "delete" && flag_parameter(bound, "delete_media")) || (action == "aggregate" && !inside) || (action == "move" && inside) {
+            for other in file.libraries { affected.insert(other.path.clone(), other.clone()) }
+        }
+    }
+    let names = affected.keys()
+    names.sort()
+    for name in names { if affected.get_cloned(name) is .Some(other) { plan.affected.push(move other) } }
+    if !plan.unavailable.is_empty() {
+        if !plan.warnings.contains("unavailable_libraries") { plan.warnings.push("unavailable_libraries") }
+        if (action == "delete" && flag_parameter(bound, "delete_media") && !flag_parameter(bound, "keep_shared"))
+            || (action == "aggregate" && mode == "move" && shared_mode == "move") || action == "move" {
+            plan.applicable = false
+        }
+    }
+    if action == "delete" { plan_deletion(mut plan, work, signals)? }
+    plan.files.sort_by_key(|file| (file.path.clone(), file.destination.clone()))
+    plan.unavailable.sort_by_key(|other| other.path.clone())
+    // Free space drifts on its own, so it is no part of what was reviewed.
+    let options = "$action\0${plan.destination}\0$mode\0$shared_mode\0${flag_parameter(bound, "delete_media")}\0${flag_parameter(bound, "keep_shared")}"
+    databases.sort()
+    plan.token = sha256_hex(std.json.encode([options, library_plan_json(plan), std.json.encode(databases)].to_vec()))
+    if action != "delete" {
+        plan.free = free_bytes(if action == "move" { std.path.parent(plan.destination) ?? "/" } else { library.clone() })
+    }
+    move plan
+}
+
+priv fn library_refs_json(refs: Vec<LibraryRef>) -> str {
+    let shown = Vec<str>.new()
+    for other in refs { shown.push("{\"path\":${api_string(other.path)},\"name\":${api_string(other.name)}}") }
+    "[${std.text.join(shown, ",")}]"
+}
+
+priv fn library_undo_coverage(plan: LibraryPlan) -> str {
+    let (created, moved, deleted, paths) = (0i64, 0i64, 0i64, 0i64)
+    for file in plan.files {
+        match plan.action {
+            "aggregate" => {
+                if file.action == "keep" { continue }
+                paths += file.ids.len().to_i64()
+                if file.action == "copy" && !file.present { created += 1 }
+                else if file.action == "move" && !file.present { moved += 1 }
+                else if file.action == "move" { deleted += 1 }
+            },
+            "move" => { if file.action == "move" { paths += file.ids.len().to_i64() } },
+            _ => { if !(file.action is "keep" | "database") { deleted += 1 } },
+        }
+    }
+    match plan.action {
+        "move" => undo_effects([("moves_files_back", 1, "library"), ("restores_values", paths, "path")]),
+        "delete" => undo_effects([("restores_removed", 1, "library"), ("restores_deleted_files", deleted, "file")]),
+        _ => undo_effects([("deletes_created_files", created, "file"), ("moves_files_back", moved, "file"),
+            ("restores_deleted_files", deleted, "file"), ("restores_values", paths, "path")]),
+    }
+}
+
+priv fn library_plan_json(plan: LibraryPlan) -> str {
+    let files = Vec<str>.new()
+    for file in plan.files {
+        let members = ["\"path\":${api_string(file.path)}"].to_vec()
+        push_text(mut members, "destination", file.destination)
+        members.push("\"action\":\"${file.action}\"")
+        members.push("\"size\":${file.size}")
+        push_text(mut members, "title", file.title)
+        push_text(mut members, "artist", file.artist)
+        members.push("\"libraries\":${library_refs_json(file.libraries)}")
+        members.push("\"missing\":${file.missing}")
+        members.push("\"hash\":\"${file.hash}\"")
+        files.push("{${std.text.join(members, ",")}}")
+    }
+    let members = ["\"action\":\"${plan.action}\"", "\"path\":${api_string(plan.path)}"].to_vec()
+    push_text(mut members, "destination", plan.destination)
+    members.push("\"applicable\":${plan.applicable}")
+    members.push("\"required_bytes\":${plan.required_bytes}")
+    if plan.free is .Some(free) { members.push("\"destination_free_bytes\":$free") }
+    members.push("\"files\":[${std.text.join(files, ",")}]")
+    members.push("\"affected_libraries\":${library_refs_json(plan.affected)}")
+    members.push("\"unavailable_libraries\":${library_refs_json(plan.unavailable)}")
+    members.push("\"warnings\":${api_string_list(plan.warnings)}")
+    members.push("\"plan_token\":\"${plan.token}\"")
+    members.push("\"undo_coverage\":${library_undo_coverage(plan)}")
+    "{${std.text.join(members, ",")}}"
+}
+
+/// The plan of a write, which must be applicable, reviewed and, to delete,
+/// confirmed by naming the library.
+priv fn reviewed_library_plan(bound: BoundOperation, state: str) -> LibraryPlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, NativeDiscovery }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let plan = plan_library(bound, state)?
+    if !plan.applicable { fail OperationError { message: "library_plan_blocked: library changes require resolving the preview warnings" } }
+    let token = text_parameter(bound, "plan_token")
+    if token.is_empty() || token != plan.token { fail OperationError { message: "stale_library_plan: preview the current library and confirm its plan token" } }
+    if bound.name == "library.delete" && text_parameter(bound, "confirm_path") != plan.path {
+        fail OperationError { message: "library_confirmation_mismatch: type the complete library path exactly" }
+    }
+    move plan
+}
+
+/// The database of known libraries must survive what happens to the library.
+priv fn require_state_outside(path: str, state: str) needs { std.sys.Env, std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let library = std.sys.Fs.resolve(absolute_path(path)?)?
+    let named = local_state_path(state)?
+    let settled = std.path.join(settled_path(std.path.parent(named) ?? "/"), discovery_name(named))
+    if folder_holds(library, named) || folder_holds(library, settled_path(settled)) {
+        fail OperationError { message: "state_database_inside_library: state database must be outside the managed library" }
+    }
+}
+
+priv fn delete_library_files(plan: LibraryPlan) needs { std.sys.Fs, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(plan.path)?
+    for file in plan.files {
+        if file.action == "keep" { continue }
+        if file.action != "database" { let _ = preserve_file(mut open, recorded_name(open.library, resolved_entry(file.path)?), signals)? }
+        let _ = remove_copy(file.path)
+        if linked_stat(file.path)?.is_some() { std.sys.Fs.remove(file.path)? }
+        if file.action == "database" {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                if linked_stat("${file.path}$suffix")?.is_some() { std.sys.Fs.remove("${file.path}$suffix")? }
+            }
+        }
+    }
+    // Only emptied managed folders go. Music, unrelated files and the history
+    // stay where they are.
+    for name in ["Database2", "Artwork"] {
+        let _ = try { std.sys.Fs.remove(std.path.join(plan.path, name))?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Copies or moves the audio into the library and stores the new paths.
+priv fn gather_library_media(plan: LibraryPlan)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe, Progress }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(plan.path)?
+    let installed = 0u64
+    // Copies come first: a move can take away the file another track copies.
+    for moving in [false, true] {
+        for file in plan.files {
+            if (file.action == "move") != moving { continue }
+            if file.action != "keep" { install_media(mut open, file, signals)? }
+            installed += 1
+            Progress.emit(ProgressStep { kind: "progress", phase: "library.media.aggregate", percent: 100.0 * installed.to_f64() / plan.files.len().to_f64(),
+                processed: .Some(installed), total: plan.files.len(), result: "" })
+        }
+    }
+    let statements = ["CREATE TEMP TABLE blood_gather_check(ok INTEGER NOT NULL CHECK(ok=1));"].to_vec()
+    for file in plan.files {
+        if file.action == "keep" { continue }
+        let relative = stored_name(plan.path, file.destination)
+        for id in file.ids {
+            statements.push("UPDATE Track SET path=${engine_library.sql_text(relative)},filename=${engine_library.sql_text(discovery_name(file.destination))} WHERE id=$id;
+                INSERT INTO temp.blood_gather_check VALUES (changes()=1);")
+        }
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    transaction(open_collection(plan.path, true)?, std.text.join(statements, "\n"))?
+}
+
+priv fn install_media(mut open: Recording, file: LibraryFile, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let parent = std.path.parent(file.destination) ?? "/"
+    std.sys.Fs.make_dir_all(parent)?
+    let source = recorded_name(open.library, resolved_entry(file.path)?)
+    let target = recorded_name(open.library, resolved_entry(file.destination)?)
+    if media_state(file.destination, signals)? is .Some(found) {
+        if found.0 != file.hash { fail OperationError { message: "destination media changed" } }
+        if file.action == "move" {
+            let _ = preserve_file(mut open, source, signals)?
+            std.sys.Fs.remove(file.path)?
+        }
+        return
+    }
+    if file.action == "move" { return move_recorded(mut open, source, target, signals)? }
+    let _ = preserve_file(mut open, target, signals)?
+    let scratch = std.path.join(parent, "$MOVE_COPY${open.entry.id}")
+    let _ = std.sys.Fs.copy_file_with(file.path, scratch, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    defer {
+        if stat_if_present(scratch)?.is_some() { std.sys.Fs.remove(scratch)? }
+    }
+    if file_state(scratch, signals)?.hash != file.hash { fail OperationError { message: "File changed while copying it: ${file.path}" } }
+    // A gathered copy is private to its owner.
+    let copied = std.sys.Fs.open(scratch, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move copied)
+    std.sys.set_file_mode(copied, 0o600)?
+    std.sys.Fs.rename(scratch, file.destination)?
+    sync_directory(parent)?
+}
+
+/// Stores each path below the library relative to it, then moves the folder.
+priv fn move_library(plan: LibraryPlan)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let open = open_recording(plan.path)?
+    let statements = Vec<str>.new()
+    let db = open_collection(plan.path, false)?
+    let tracks = lifecycle_tracks(db)?
+    Store.release(db.path)
+    for track in tracks {
+        let resolved = settled_path(stored_audio(plan.path, track.path))
+        let stored = stored_name(plan.path, resolved)
+        statements.push("UPDATE Track SET path=${engine_library.sql_text(stored)} WHERE id=${track.id};")
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    transaction(open_collection(plan.path, true)?, std.text.join(statements, "\n"))?
+    relocate_library(plan.path, plan.destination, open.entry.id, signals)?
+}
+
+/// Moves a whole library folder with its history, and records in the running
+/// entry where it came from, so that undo moves it back.
+priv fn relocate_library(from: str, to: str, entry_id: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+    if linked_stat(to)?.is_some() { fail std.sys.io(.Exists, to) }
+    let copied = try { std.sys.Fs.rename(from, to)?; false } catch {
+        std.sys.IoError { kind: .Other { code }, path } => {
+            if code != OTHER_DRIVE { fail std.sys.io(.Other { code }, path) }
+            true
+        },
+        std.sys.IoError { kind: .Denied, .. } => true,
+        error => fail error,
+    }
+    if copied {
+        std.sys.Fs.create_dir_mode(to, 0o700)?
+        let complete = false
+        defer {
+            if !complete { std.sys.Fs.remove_tree(to)? }
+        }
+        copy_library_tree(from, to, "", signals)?
+        complete = true
+    }
+    let path = std.path.join(to, ".engine-cli/history/$entry_id.json")
+    let entry = read_history_entry(path)?
+    entry.relocation_from = from.clone()
+    write_history_entry(std.path.join(to, ".engine-cli/history"), entry)?
+    // Every file is verified at its new place before its source goes.
+    if copied { remove_copied_tree(from, to, "", signals)? }
+}
+
+priv fn database_sidecar(name: str) -> bool { name.ends_with(".db-wal") || name.ends_with(".db-shm") || name.ends_with(".db-journal") }
+
+priv fn copy_library_tree(from: str, to: str, below: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    for entry in std.sys.Fs.list(std.path.join(from, below))? {
+        let name = if below.is_empty() { entry.name.clone() } else { "$below/${entry.name}" }
+        let (source, target) = (std.path.join(from, name), std.path.join(to, name))
+        if entry.kind == .Dir {
+            std.sys.Fs.create_dir_mode(target, 0o700)?
+            copy_library_tree(from, to, name, signals)?
+        } else if entry.kind == .Symlink {
+            std.sys.Fs.symlink(std.sys.Fs.read_link(source)?, target)?
+        } else if entry.kind != .File {
+            fail OperationError { message: "library contains an unsupported special file" }
+        } else if database_sidecar(entry.name) {
+            continue
+        } else {
+            // A database is copied with what its journal still holds.
+            let _ = std.sys.Fs.copy_file_with(source, target, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        }
+    }
+}
+
+priv fn remove_copied_tree(from: str, to: str, below: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    for entry in std.sys.Fs.list(std.path.join(from, below))? {
+        let name = if below.is_empty() { entry.name.clone() } else { "$below/${entry.name}" }
+        let source = std.path.join(from, name)
+        if entry.kind == .Dir {
+            remove_copied_tree(from, to, name, signals)?
+            // Only emptied folders of the source go.
+            let _ = try { std.sys.Fs.remove(source)?; true } catch { std.sys.IoError { .. } => false }
+            continue
+        }
+        // The open history entry and its lock differ by design.
+        if entry.kind == .File && !database_sidecar(entry.name) && !name.starts_with(".engine-cli/history/") {
+            if file_state(source, signals)?.hash != file_state(std.path.join(to, name), signals)?.hash {
+                fail OperationError { message: "library file changed while moving" }
+            }
+        }
+        std.sys.Fs.remove(source)?
+    }
+    if below.is_empty() { let _ = try { std.sys.Fs.remove(from)?; true } catch { std.sys.IoError { .. } => false } }
+}
+
+/// Forgets a deleted or moved library, and remembers the new place with the
+/// name the old one had.
+priv fn retire_library(plan: LibraryPlan, state: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError } {
+    let name = ""
+    for other in remembered_libraries(state)? { if other.path == plan.path && !other.name.is_empty() { name = other.name.clone() } }
+    let statements = ["UPDATE libraries SET hidden=1,retired=1 WHERE path=${engine_library.sql_text(plan.path)};"].to_vec()
+    if plan.action == "move" {
+        let kept = if name.is_empty() { "name" } else { engine_library.sql_text(name) }
+        statements.push("INSERT INTO libraries(path,name) VALUES(${engine_library.sql_text(plan.destination)},${engine_library.sql_text(name)})
+            ON CONFLICT(path) DO UPDATE SET name=$kept,hidden=0,retired=0;")
+    }
+    let _ = local_state_transaction(state, statements)?
+}
+
+/// Applies a reviewed plan inside the library's history entry.
+priv fn apply_library(bound: BoundOperation, state: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe, NativeDiscovery, Progress }
+    fails { OperationError, PublicationWaitCancelled, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let plan = reviewed_library_plan(bound, state)?
+    match plan.action {
+        "delete" => delete_library_files(plan)?,
+        "aggregate" => gather_library_media(plan)?,
+        _ => move_library(plan)?,
+    }
+    if plan.action != "aggregate" { retire_library(plan, state)? }
+    library_plan_json(plan)
+}
+
+/// Runs a reviewed deletion, move or gathering inside the history of the
+/// library it manages. A refusal leaves no entry.
+priv fn run_lifecycle(state: str, bound: BoundOperation, origin: WriteOrigin) -> RecordedWrite
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe, NativeDiscovery, Progress } {
+    let reason = try {
+        require_state_outside(text_parameter(bound, "path"), state)?
+        let plan = reviewed_library_plan(bound, state)?
+        let recorded = origin.clone()
+        if bound.name == "library.move" { recorded.relocates_to = plan.destination.clone() }
+        return record_write(plan.path, recorded) {
+            try { return .Ok(apply_library(bound, state)?) } catch {
+                OperationError { message } => return .Err(command_failure(message)),
+                PublicationWaitCancelled {} => return .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
+                std.sys.IoError { kind, path } => return .Err(file_failure(kind, path)),
+                std.json.Bad { .. } => return .Err(command_failure("saved library data could not be read")),
+                engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => return .Err(command_failure(message)),
+                engine_library.Error.Collision { path } => return .Err(command_failure("$path already exists")),
+                engine_library.Error.Cleanup { operation, .. } => return .Err(command_failure(operation)),
+            }
+        }
+    } catch {
+        OperationError { message } => command_failure(message),
+        PublicationWaitCancelled {} => ApiFailure { code: "cancelled", message: "context canceled" },
+        std.sys.IoError { kind, path } => file_failure(kind, path),
+        std.json.Bad { .. } => command_failure("saved library data could not be read"),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => command_failure(message),
+        engine_library.Error.Collision { path } => command_failure("$path already exists"),
+        engine_library.Error.Cleanup { operation, .. } => command_failure(operation),
+    }
+    RecordedWrite { outcome: .Err(move reason), history_id: "" }
+}
+
+/// Undoing a deletion, a move or a creation changes which libraries exist:
+/// one that is back is listed again, and one that is gone is retired.
+priv fn record_undo_state(state: str, library: str, entry: HistoryEntry)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let lifecycle = !entry.relocation_from.is_empty()
+    if storage(library, "history", false)? is .Some(history) {
+        for target in history_entries(history)? {
+            if target.id == entry.undo_of && target.operation is "library.delete" | "library.move" | "library.create" { lifecycle = true }
+        }
+    }
+    if !lifecycle { return }
+    let path = engine_library.sql_text(std.sys.Fs.resolve(library)?)
+    let statement = if stat_if_present(std.path.join(library, COLLECTION_DATABASE))?.is_some() {
+        "INSERT INTO libraries(path) VALUES($path) ON CONFLICT(path) DO UPDATE SET hidden=0,retired=0;"
+    } else { "UPDATE libraries SET hidden=1,retired=1 WHERE path=$path;" }
+    let statements = [move statement].to_vec()
+    // Undoing a move leaves nothing where the library was moved to.
+    if !entry.relocation_from.is_empty() {
+        statements.push("UPDATE libraries SET hidden=1,retired=1 WHERE path=${engine_library.sql_text(entry.relocation_from)};")
+    }
+    let _ = local_state_transaction(state, statements)?
+}

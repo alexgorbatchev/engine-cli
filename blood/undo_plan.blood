@@ -112,11 +112,6 @@ priv fn select_undo_entry(entries: Vec<HistoryEntry>, id: str) -> HistoryEntry f
     move entry
 }
 
-/// Refuses records that hold more than this build can put back.
-priv fn require_supported_undo(entry: HistoryEntry) fails { OperationError } {
-    if !entry.relocation_from.is_empty() { fail OperationError { message: "operation ${entry.id} moved the library; undo it with the released Engine CLI" } }
-}
-
 /// Rows can be left out of the collection only.
 priv fn database_exclusions(exclusions: Vec<Exclusion>, database: str) -> Vec<Exclusion> {
     if database == COLLECTION_DATABASE { exclusions.clone() } else { [] }
@@ -147,7 +142,6 @@ priv fn open_undo_session(library: str, history: str, work: str, entries: Vec<Hi
     let targets = Vec<UndoTarget>.new()
     for original in selected {
         let entry = original.clone()
-        require_supported_undo(entry)?
         let after = entry.after.clone() ?? HistorySnapshot {}
         if entry.after.is_none() {
             let paths = entry.before.databases.keys()

@@ -24,6 +24,9 @@ just build
 | `tools inspect` | Reports all four tools and their shared requirements, retaining each tool's observed copy and version. |
 | `library refresh` | Copies the tags and size of every audio file over its track and lists audio below the library folder that no track names. The API also reviews the changes first and applies chosen ones. |
 | `library tag-copies repair` | Folds `-upgraded-` tag-edit copies back into their original files. Review with `--dry-run`, then apply with `--plan-token`. |
+| `library delete PATH` | Deletes a library's databases and artwork, and with `--delete-media` the audio it uses. `--keep-shared` keeps files that another known library uses. Review with `--dry-run`, then apply with `--plan-token` and `--confirm-path`. |
+| `library move PATH --destination FOLDER` | Moves a whole library, its history included. Undo moves it back. Review first, then apply with `--plan-token`. |
+| `library media aggregate PATH` | Copies or moves audio from outside the library folder into it and updates the track paths. `--mode` and `--shared-mode` take `copy` or `move`. Review first, then apply with `--plan-token`. |
 | `playlist list` | Lists the saved hierarchy in sibling order. Agent mode gives an indented plain-text list. |
 | `playlist inspect ID...` | Reads up to 500 positive numeric IDs in request order. JSON preserves unresolved membership entries and saved member order. |
 | `playlist create NAME [--parent ID\|REF] [--folder] [--tracks ID\|REF\|PATH]...` | Creates a playlist at the root or appends it under an existing parent. `--tracks` starts it with up to 500 tracks in the given order. The playlist and its tracks are saved together or not at all. Engine stores folders and playlists in the same native table. |
@@ -220,7 +223,7 @@ Operations take the parameter names that the target revision documents. Review o
 
 | Area | Operations |
 | --- | --- |
-| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.files`, `library.folders`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.refresh`, `library.register`, `library.restore`, `library.tag-copies.repair`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
+| Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.files`, `library.folders`, `library.delete`, `library.history`, `library.media.aggregate`, `library.move`, `library.preferences.list`, `library.preferences.update`, `library.refresh`, `library.register`, `library.restore`, `library.tag-copies.repair`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
 | Smartlists | `smartlist.catalog`, `smartlist.get`, `smartlist.tracks`, `smartlist.create`, `smartlist.update`, `smartlist.rename`, `smartlist.move`, `smartlist.rm`, `smartlist.convert.preview`, `smartlist.convert` |
 | Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.tags.inspect`, `track.tags.lookup`, `track.tags.edit`, `track.tags.update`, `track.metadata.lookup`, `track.metadata.lookup-apply`, `track.rm`, `track.move`, `track.relocate`, `track.duplicate.list` |
@@ -419,7 +422,7 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | --- | --- |
 | `api` | `companion` commands and the browsing options of `serve` |
 | `intake` | `cancel`, `enqueue`, `import`, `import-review`, `list`, `pause`, `process`, `resume`, `retry`, `watch activate`, `watch add`, `watch disable`, `watch enable`, `watch list`, `watch reconcile`, `watch remove` |
-| `library` | `create`, `delete`, `fixture capture`, `media aggregate`, `move`, `prune`, `smartlist-repair apply`, `smartlist-repair preview`, `smartlist-repair recover`, `sync` |
+| `library` | `fixture capture`, `sync` |
 | `migrate` | `export`, `import` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |

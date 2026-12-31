@@ -72,5 +72,7 @@ priv fn undo_command(library: str, matches: cli.Matches, command: cli.CmdId, no_
         return if json { review_json(review) } else { review_text(review) }
     }
     let entry = apply_undo(library, request, WriteOrigin { operation: "library.undo" }, no_backup, .Some(""))?
-    if json { entry_json(library, entry) } else { "operation_id: ${entry.id}\ndry_run: false" }
+    let place = if entry.library.starts_with("/") { entry.library.clone() } else { library.clone() }
+    record_undo_state(value(matches, command, "state-db"), place, entry)?
+    if json { entry_json(place, entry) } else { "operation_id: ${entry.id}\ndry_run: false" }
 }

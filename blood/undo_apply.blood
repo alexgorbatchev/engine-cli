@@ -110,11 +110,22 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
     require_same_aliases(plan)?
     if !plan.tagged_audio.is_empty() { entry.tagged_audio = std.json.encode(plan.tagged_audio) }
     write_history_entry(session.history, entry)?
+    // Undoing a move puts the values back first, then the folder.
+    let back = ""
+    for target in session.targets { if !target.entry.relocation_from.is_empty() { back = target.entry.relocation_from.clone() } }
+    let library = session.library.clone()
+    let history = session.history.clone()
     let outcome: Result<str, ApiFailure> = try {
         restore_files(session, plan, mut entry, signals)?
         if plan.images.keys().any({ path => queue_database(path) }) {
             restore_queue_databases(session, plan, signals)?
         } else { restore_databases(session, plan)? }
+        if !back.is_empty() {
+            relocate_library(session.library, back, entry.id, signals)?
+            entry.relocation_from = session.library.clone()
+            library = back.clone()
+            history = std.path.join(back, ".engine-cli/history")
+        }
         .Ok("")
     } catch {
         OperationError { message } => .Err(command_failure(message)),
@@ -127,7 +138,9 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
     }
     let quiet = std.sys.Signals.open([])?
     defer std.sys.Signals.close(move quiet)?
-    let _ = finish_entry(session.library, session.history, mut entry, outcome, quiet)?
+    let _ = finish_entry(library, history, mut entry, outcome, quiet)?
+    // The caller reads the library where the undo left it.
+    if !back.is_empty() && stat_if_present(std.path.join(back, COLLECTION_DATABASE))?.is_some() { entry.library = back.clone() }
     if outcome is .Err(reason) {
         if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
         fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } }
@@ -193,6 +206,8 @@ priv fn restore_databases(session: UndoSession, plan: UndoPlan)
         let live = (session.live.get_cloned(path) ?? SavedDatabase {}).snapshot.clone()
         let database = std.path.join(session.library, path)
         require_desktop_closed(DesktopProbe.status())?
+        // A deleted library has no database folder left to restore into.
+        if !image.is_empty() { std.sys.Fs.make_dir_all(std.path.parent(database) catch { std.NotFound {} => "/" })? }
         if image.is_empty() {
             remove_database(database)?
         } else if live.is_empty() {

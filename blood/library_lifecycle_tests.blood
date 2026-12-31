@@ -1,0 +1,57 @@
+namespace engine_cli
+
+priv fn lifecycle_run(library: str, config: ApiConfig, operation: str, body: str) -> (str, str)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    fails { ApiFailure, std.NotFound } {
+    let ended = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } { run_operation(library, config, test_bound(operation, body)?) }
+    if ended.failure is .Some(reason) { return (reason.code.clone(), "") }
+    (ended.result.clone(), ended.history_id.clone())
+}
+
+test "a reviewed move and deletion of a library are each taken back by one undo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-lifecycle")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let root = std.path.join(base, "lib")
+        let moved = std.path.join(base, "moved")
+        std.sys.Fs.make_dir_all(std.path.join(root, "Database2"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "Music"))?
+        std.sys.Fs.write(std.path.join(root, "Music/in.wav"), std.bytes.of_str("inside"))?
+        std.sys.Fs.write(std.path.join(base, "out.wav"), std.bytes.of_str("outside"))?
+        let db = created(std.path.join(root, "Database2/m.db"))?
+        let _ = engine_library.insert_track(native(db)?, "Music/in.wav", "in.wav", .Some("In"))?
+        let _ = engine_library.insert_track(native(db)?, "../out.wav", "out.wav", .Some("Out"))?
+        let paths = "SELECT path FROM Track ORDER BY id;"
+        let original = query_json(db, paths)?
+        // The state database lies outside the library.
+        let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(base, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
+        let gather = "\"path\":\"$root\",\"mode\":\"copy\""
+        let review = lifecycle_run(root, config, "library.media.aggregate", "{$gather,\"dry_run\":true}")?.0
+        assert review.contains("\"action\":\"copy\"") && review.contains("\"required_bytes\":7")
+        assert lifecycle_run(root, config, "library.media.aggregate", "{$gather,\"plan_token\":\"stale\"}")?.0 == "stale_library_plan"
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+        let (_, gathered) = lifecycle_run(root, config, "library.media.aggregate", "{$gather,\"plan_token\":\"$token\"}")?
+        assert query_json(db, paths)?.contains("\"Media/")
+        let _ = lifecycle_run(root, config, "library.undo", "{\"id\":\"$gathered\"}")?
+        assert query_json(db, paths)? == original
+
+        let removal = "\"path\":\"$root\",\"delete_media\":true"
+        let planned = lifecycle_run(root, config, "library.delete", "{$removal,\"dry_run\":true}")?.0
+        let confirmed = json_text(json_member(planned, "plan_token")) ?? ""
+        assert lifecycle_run(root, config, "library.delete", "{$removal,\"plan_token\":\"$confirmed\"}")?.0 == "library_confirmation_mismatch"
+        let (_, deleted) = lifecycle_run(root, config, "library.delete", "{$removal,\"plan_token\":\"$confirmed\",\"confirm_path\":\"$root\"}")?
+        assert stat_if_present(std.path.join(root, "Database2"))?.is_none() && stat_if_present(std.path.join(base, "out.wav"))?.is_none()
+        let _ = lifecycle_run(root, config, "library.undo", "{\"id\":\"$deleted\"}")?
+        assert query_json(db, paths)? == original && stat_if_present(std.path.join(base, "out.wav"))?.is_some()
+
+        let relocation = "\"path\":\"$root\",\"destination\":\"$moved\""
+        let proposed = lifecycle_run(root, config, "library.move", "{$relocation,\"dry_run\":true}")?.0
+        let accepted = json_text(json_member(proposed, "plan_token")) ?? ""
+        let (_, record) = lifecycle_run(root, config, "library.move", "{$relocation,\"plan_token\":\"$accepted\"}")?
+        assert stat_if_present(root)?.is_none() && stat_if_present(std.path.join(moved, "Database2/m.db"))?.is_some()
+        let back = lifecycle_run(moved, config, "library.undo", "{\"id\":\"$record\"}")?
+        assert !back.1.is_empty()
+        assert stat_if_present(moved)?.is_none() && stat_if_present(std.path.join(root, "Database2/m.db"))?.is_some()
+    }
+}

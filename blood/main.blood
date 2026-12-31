@@ -299,6 +299,26 @@ priv fn commands() -> Commands {
     option(mut tree, repair_copies, "plan-token", "", "Apply the exact reviewed plan")
     option(mut tree, repair_copies, "state-db", "", "Library preferences database (default: XDG state directory)")
     flag(mut tree, repair_copies, "json", "Print compact structured results")
+    let delete_library = subcommand(mut tree, library, "delete", "Delete Engine databases and artwork, retaining recovery data and optionally media")
+    operands(mut tree, delete_library, "path", "path", .One)
+    flag(mut tree, delete_library, "delete-media", "Also delete referenced audio files")
+    flag(mut tree, delete_library, "keep-shared", "Keep files used by other known or unavailable libraries")
+    let move_folder = subcommand(mut tree, library, "move", "Move a complete library and preserve its identity and undo history")
+    operands(mut tree, move_folder, "path", "path", .One)
+    option(mut tree, move_folder, "destination", "", "New library folder; must not already exist")
+    let media = subcommand(mut tree, library, "media", "Gather collection audio inside its library folder")
+    let _ = cli.default_sub(mut tree.spec, media, "")
+    let gather = subcommand(mut tree, media, "aggregate", "Copy or move external audio into the library and update its track paths")
+    operands(mut tree, gather, "path", "path", .One)
+    option(mut tree, gather, "mode", "", "Copy or move audio into the library: copy or move")
+    option(mut tree, gather, "shared-mode", "", "When moving, copy shared audio or move it too: copy or move")
+    for leaf in [delete_library, move_folder, gather] {
+        flag(mut tree, leaf, "dry-run", "Preview files and known libraries without changing them")
+        option(mut tree, leaf, "plan-token", "", "Apply the exact reviewed preview")
+        option(mut tree, leaf, "confirm-path", "", "Confirm deletion by repeating the complete library path")
+        option(mut tree, leaf, "state-db", "", "Persistent known-library and sidebar preferences database")
+        flag(mut tree, leaf, "json", "Print compact structured results")
+    }
     let _ = subcommand(mut tree, library, "refresh", "Update track info from the audio files on disk")
     let verify = subcommand(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
     let backup = subcommand(mut tree, library, "backup", "Save Engine databases and artwork to a snapshot")
@@ -319,6 +339,7 @@ priv fn commands() -> Commands {
     flag(mut tree, undo, "keep-later", "Keep records that later edits changed as they are and undo the rest")
     option(mut tree, undo, "plan-token", "", "Apply only if the library still matches the dry run that returned this token")
     repeat_option(mut tree, undo, "exclude", "Reviewed entity to keep as it is now, as printed by --dry-run (repeatable)")
+    option(mut tree, undo, "state-db", "", "Persistent library preferences database")
     let system = subcommand(mut tree, cli.ROOT_CMD, "system", "Inspect runtime status")
     let check = subcommand(mut tree, system, "check", "Check whether Engine DJ Desktop is running")
     option(mut tree, check, "checks", "", "Runtime check to run (engine_desktop)")
@@ -735,6 +756,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "preferences" &&
                     matches.spec.command_name(cli.chosen(matches, command)).is_empty()
             } => cli_command_kit.parse(app, ["library", "preferences", "--help"].to_vec(), mode, help),
+            .Domain { matches } if {
+                let group = cli.chosen(matches, cli.ROOT_CMD)
+                let command = cli.chosen(matches, group)
+                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "media" &&
+                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
+            } => cli_command_kit.parse(app, ["library", "media", "--help"].to_vec(), mode, help),
             other => move other,
         }
         match move routed {
