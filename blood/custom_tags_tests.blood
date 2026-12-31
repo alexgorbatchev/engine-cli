@@ -196,6 +196,30 @@ test "a tag playlist follows tags, ratings and colors, and undo restores both da
     }
 }
 
+test "merging a tag value moves tag playlist queries to the surviving value, and undo moves them back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-merged-query")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = tag_library(root, 3)?
+        let (made, _) = test_run(root, "tag.playlist.create", "{\"name\":\"Deep\",\"query\":{\"tags_any\":[\"deep\",\"warm\"],\"tags_none\":[\"late\"]}}")?
+        let playlist = json_integer(json_member(made, "playlist_id")) ?? 0
+        assert local_ids(db, playlist)? == [1]
+        let before = stored_tag_playlists(root)?[0].query.clone()
+
+        let revision = tag_state_now(root)?.1
+        let request = "\"id\":\"deep\",\"into\":\"warm\",\"revision\":\"$revision\""
+        let token = json_text(json_member(test_run(root, "tag.value.merge", "{$request,\"dry_run\":true}")?.0, "plan_token")) ?? ""
+        assert stored_tag_playlists(root)?[0].query == before
+        let (_, merged) = test_run(root, "tag.value.merge", "{$request,\"plan_token\":\"$token\"}")?
+        assert stored_tag_playlists(root)?[0].query == "{\"tags_any\":[\"warm\"],\"tags_none\":[\"late\"]}"
+        assert local_ids(db, playlist)? == [1]
+
+        let _ = test_run(root, "library.undo", "{\"id\":\"$merged\"}")?
+        assert stored_tag_playlists(root)?[0].query == before && local_ids(db, playlist)? == [1]
+    }
+}
+
 test "removing a tag playlist from the command line forgets its query, and a preview keeps it" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
         let temp = std.r#test.TempDir.with_prefix("engine-cli-tags-removal")?

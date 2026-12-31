@@ -53,6 +53,29 @@ priv fn stored_tag_playlists(library: str) -> Vec<StoredTagPlaylist>
     move found
 }
 
+/// Statements that move saved queries from a merged value to the one that
+/// replaces it, so that their playlists keep following the same tracks.
+priv fn retargeted_tag_queries(playlists: Vec<StoredTagPlaylist>, from: str, into: str) -> str {
+    let sql = ""
+    for row in playlists {
+        let .Some(query) = tag_query(row.query, false) else { continue }
+        if !(query.any.contains(from) || query.all.contains(from) || query.none.contains(from)) { continue }
+        query.any = retargeted_values(query.any.clone(), from, into)
+        query.all = retargeted_values(query.all.clone(), from, into)
+        query.none = retargeted_values(query.none.clone(), from, into)
+        sql.push("UPDATE TagPlaylist SET queryJson=${engine_library.sql_text(tag_query_json(query))} WHERE id=${engine_library.sql_text(row.id)};")
+    }
+    move sql
+}
+
+/// A list that does not name the merged value stays as it was saved.
+priv fn retargeted_values(move values: Vec<str>, from: str, into: str) -> Vec<str> {
+    if !values.contains(from) { return move values }
+    let moved = Vec<str>.new()
+    for value in values { moved.push(if value == from { into.clone() } else { value.clone() }) }
+    trimmed_values(moved)
+}
+
 /// Playlists that tag queries keep, with the tag playlist that owns each one.
 priv fn managed_playlists(library: str) -> Map<i64, str>
     needs { Store, std.sys.Fs } fails { OperationError } {

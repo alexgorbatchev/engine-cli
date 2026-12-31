@@ -1,6 +1,6 @@
 # Engine CLI in Blood
 
-This review build targets Engine CLI at `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, the revision Engine UI uses. The HTTP API was compared with that revision. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
+This review build targets Engine CLI at `f59c2020bd528b5cea2885256f9fb9c45c9c6a25`, the revision Engine UI uses. The HTTP API was compared with `9d69a8c7b8fd928a9fe7d81dcdae4d462e1ac0de`, and the later changes up to the target were compared with it. The commands were ported earlier and compared with v2.12.2 at `31c6d99d854b71c5579e3e08445eea9aceb98c74`, so they may lack behavior added since. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
 
 ## Build
 
@@ -75,7 +75,7 @@ just build
 | `tag category move ID [--before ID]`, `tag value move ID [--before ID]` | Moves a category or value before a sibling, or to the end without `--before`. |
 | `tag category mode ID --mode multiple\|single` | Lets a track hold several values of a category, or only one. `single` is refused while a track holds more than one. |
 | `tag category delete ID`, `tag value delete ID` | Deletes a category or value with its assignments, after a review. |
-| `tag value merge ID --into ID` | Moves a value's tracks to another value of the same category and deletes it, after a review. |
+| `tag value merge ID --into ID` | Moves a value's tracks and tag playlist queries to another value of the same category and deletes it, after a review. |
 | `tag reconcile` | Removes the assignments of tracks the collection no longer has, after a review. |
 | `tag playlist list` | Lists the playlists that follow tag, color and rating queries, with their queries and track counts. |
 | `tag playlist create NAME --query JSON` | Creates a playlist in the `Tags` folder that holds every track the query selects. `--dry-run` shows the final name and the number of tracks. |

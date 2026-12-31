@@ -63,7 +63,7 @@ priv fn plan_tag_edit(library: str, bound: BoundOperation, fresh: str = "") -> T
         },
         "tag.value.merge" => {
             let store = expected_tag_store(library, bound)?
-            plan_tag_merge(store, text_parameter(bound, "id"), text_parameter(bound, "into"), present_tag_origins(tag_collection_tracks(library)?))?
+            plan_tag_merge(store, text_parameter(bound, "id"), text_parameter(bound, "into"), present_tag_origins(tag_collection_tracks(library)?), stored_tag_playlists(library)?)?
         },
         "tag.reconcile" => plan_tag_reconcile(expected_tag_store(library, bound)?, present_tag_origins(tag_collection_tracks(library)?)),
         "track.custom-tags.update" => {
@@ -277,7 +277,8 @@ priv fn plan_tag_delete(move store: TagStore, id: str, category: bool, present: 
         review: "review the current custom-tag deletion before applying it" }
 }
 
-priv fn plan_tag_merge(move store: TagStore, id: str, into: str, present: Set<str>) -> TagPlan fails { OperationError } {
+priv fn plan_tag_merge(move store: TagStore, id: str, into: str, present: Set<str>, playlists: Vec<StoredTagPlaylist>) -> TagPlan
+    fails { OperationError } {
     let owners = Map<str, str>.new()
     for category in store.state.categories { for row in category.values { owners.insert(row.id.clone(), category.id.clone()) } }
     if !owners.contains(id) || !owners.contains(into) { fail read_refusal("tag_not_found", "the custom-tag value no longer exists") }
@@ -300,7 +301,7 @@ priv fn plan_tag_merge(move store: TagStore, id: str, into: str, present: Set<st
         ("applied", "false"), ("undo_coverage", move coverage)].to_vec()
     let from = engine_library.sql_text(id)
     let sql = "INSERT OR IGNORE INTO Assignment SELECT originUUID,originTrackId,${engine_library.sql_text(into)} FROM Assignment WHERE valueId=$from;
-        DELETE FROM Assignment WHERE valueId=$from; DELETE FROM Value WHERE id=$from;"
+        DELETE FROM Assignment WHERE valueId=$from; DELETE FROM Value WHERE id=$from;${retargeted_tag_queries(playlists, id, into)}"
     TagPlan { store: move store, sql: move sql, answer: move answer, token: move token,
         review: "review the current custom-tag merge before applying it" }
 }
