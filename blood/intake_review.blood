@@ -1,0 +1,428 @@
+namespace engine_cli
+
+// The review of a queue import: what each chosen file would become, and a token
+// for exactly that plan.
+
+priv const INTAKE_IMPORT_LIMIT: u64 = 500
+
+/// Metadata the person importing chose instead of the file's own.
+@derive(std.Json)
+priv struct TagOverrides {
+    @std.Json(omit_empty)
+    title: Option<str> = .None
+    @std.Json(omit_empty)
+    artist: Option<str> = .None
+    @std.Json(omit_empty)
+    album: Option<str> = .None
+    @std.Json(omit_empty)
+    genre: Option<str> = .None
+    @std.Json(omit_empty)
+    year: Option<i64> = .None
+}
+
+/// One chosen file: a queue item, or an item acquired into Staging.
+@derive(std.Json)
+priv struct ImportChoice {
+    id: i64 = 0
+    @std.Json(omit_empty)
+    staging_id: str = ""
+    @std.Json(omit_empty)
+    decision: str = ""
+    @std.Json(omit_empty)
+    to_playlist: str = ""
+    @std.Json(omit_empty)
+    new_playlist: str = ""
+    @std.Json(omit_empty)
+    tags: Option<TagOverrides> = .None
+}
+
+/// `id` imports one item, `ids` a batch, and `items` a mixed selection.
+@derive(std.Show, std.Eq, Copy)
+priv enum ImportShape { One, Batch, Mixed }
+
+priv struct IntakeImportRequest {
+    shape: ImportShape
+    choices: Vec<ImportChoice>
+    to_playlist: str
+    new_playlist: str
+    plan_token: str
+}
+
+priv fn invalid_selection(message: str) -> OperationError { intake_refusal("intake_selection_invalid", message) }
+
+priv const PLAYLIST_CHOICE: str = "choose either an existing playlist or a name for a new playlist"
+
+priv fn playlist_choice_valid(existing: str, fresh: str) -> bool {
+    fresh.is_empty() || (!trim_metadata_space(fresh).is_empty() && existing.is_empty())
+}
+
+priv fn require_mixed_choices(choices: Vec<ImportChoice>) fails { OperationError } {
+    if choices.is_empty() || choices.len() > INTAKE_IMPORT_LIMIT {
+        fail invalid_selection("choose between 1 and $INTAKE_IMPORT_LIMIT items")
+    }
+    let queued = Set<i64>.new()
+    let acquired = Set<str>.new()
+    for choice in choices {
+        if (choice.id > 0) != choice.staging_id.is_empty() { fail invalid_selection("each item must specify either id or staging_id") }
+        if choice.id > 0 {
+            if !queued.insert(choice.id) { fail invalid_selection("incoming item IDs must be unique") }
+        } else if !acquired.insert(choice.staging_id.clone()) {
+            fail invalid_selection("staging item IDs must be unique")
+        }
+        if !(choice.decision is "" | "import" | "leave") { fail invalid_selection("decision must be import or leave") }
+        if !playlist_choice_valid(choice.to_playlist, choice.new_playlist) { fail invalid_selection(PLAYLIST_CHOICE) }
+    }
+}
+
+/// Why a selection is refused before any job starts.
+priv fn intake_choice_problem(bound: BoundOperation) -> Option<str> {
+    try {
+        let _ = intake_import_request(bound)?
+        .None
+    } catch {
+        OperationError { message } => .Some(coded_failure(message).map({ move reason => reason.message.clone() }) ?? message.clone()),
+        std.json.Bad { .. } => .Some("invalid items"),
+    }
+}
+
+priv fn intake_import_request(bound: BoundOperation) -> IntakeImportRequest fails { OperationError, std.json.Bad } {
+    let single = integer_parameter(bound, "id")
+    let batch = raw_parameter(bound, "ids")
+    let mixed = raw_parameter(bound, "items")
+    let given: i64 = (if single != 0 { 1 } else { 0 }) + (if batch != "null" { 1 } else { 0 }) + (if mixed != "null" { 1 } else { 0 })
+    if given == 0 { fail OperationError { message: "id, ids, or items is required" } }
+    if given > 1 { fail OperationError { message: "choose only one of id, ids, or items" } }
+    let request = IntakeImportRequest { shape: .One, choices: [], to_playlist: text_parameter(bound, "to_playlist"),
+        new_playlist: text_parameter(bound, "new_playlist"), plan_token: text_parameter(bound, "plan_token") }
+    if mixed != "null" {
+        request.shape = .Mixed
+        request.choices = std.json.decode<Vec<ImportChoice>>(mixed)?
+        require_mixed_choices(request.choices)?
+        if !playlist_choice_valid(request.to_playlist, request.new_playlist) { fail invalid_selection(PLAYLIST_CHOICE) }
+    } else if batch != "null" {
+        request.shape = .Batch
+        let ids = integer_parameters(bound, "ids")
+        if ids.is_empty() || ids.len() > INTAKE_IMPORT_LIMIT {
+            fail invalid_selection("choose between 1 and $INTAKE_IMPORT_LIMIT incoming tracks")
+        }
+        let seen = Set<i64>.new()
+        for id in ids {
+            if id <= 0 || !seen.insert(id) { fail invalid_selection("incoming track IDs must be positive and unique") }
+            request.choices.push(ImportChoice { id })
+        }
+        if !playlist_choice_valid(request.to_playlist, request.new_playlist) { fail invalid_selection(PLAYLIST_CHOICE) }
+    } else {
+        if single <= 0 { fail OperationError { message: "id or ids is required" } }
+        if !request.new_playlist.is_empty() { fail OperationError { message: "use ids to create a destination playlist" } }
+        request.choices.push(ImportChoice { id: single })
+    }
+    move request
+}
+
+@derive(std.Json)
+priv struct IntakeReviewItem {
+    id: str
+    @std.Json(omit_empty)
+    intake_id: Option<i64> = .None
+    title: str = ""
+    @std.Json(omit_empty)
+    artist: str = ""
+    @std.Json(omit_empty)
+    album: str = ""
+    @std.Json(omit_empty)
+    genre: str = ""
+    @std.Json(omit_empty)
+    year: Option<i64> = .None
+    @std.Json(omit_empty)
+    duration: Option<f64> = .None
+    @std.Json(omit_empty)
+    format: str = ""
+    @std.Json(omit_empty)
+    bitrate: Option<i64> = .None
+    status: str = ""
+    @std.Json(omit_empty)
+    decision: str = ""
+    @std.Json(omit_empty)
+    to_playlist: str = ""
+    @std.Json(omit_empty)
+    new_playlist: str = ""
+    @std.Json(omit_empty)
+    tags: Option<TagOverrides> = .None
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    destination: str = ""
+    @std.Json(omit_empty)
+    content_hash: str = ""
+    @std.Json(omit_empty)
+    matches: Vec<StagedMatch> = Vec<StagedMatch>.new()
+}
+
+/// What an import does with one chosen file.
+priv struct PlannedImport {
+    item: StagedMedia
+    /// The queue item, for a queue file that is imported or left.
+    queued: Option<IntakeRow>
+    status: str
+    error_code: str
+    to_playlist: str
+    new_playlist: str
+    content_hash: str
+    destination_hash: str
+    tags: Option<TagOverrides>
+    track: Option<StagedImportTrack>
+}
+
+priv struct IntakeImportPlan {
+    items: Vec<IntakeReviewItem>
+    planned: Vec<PlannedImport>
+    to_playlist: str
+    new_playlist: str
+    ready: i64
+    skipped: i64
+    token: str
+}
+
+/// A queue item that can be reviewed: staged and not cancelled.
+priv fn require_staged_row(db: Database, id: i64) -> IntakeRow
+    needs { Store } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let .Some(row) = intake_row(db, id)? else { fail intake_state_changed() }
+    if row.status != "staged" || row.cancel_requested != 0 || row.content_hash.is_empty() || row.stage_id.is_empty() {
+        fail intake_state_changed()
+    }
+    move row
+}
+
+priv fn import_destination(item: StagedMedia) -> str { "Music/staging/${item.id}/${discovery_name(item.audio_path)}" }
+
+priv fn found_staged_item(root: str, id: str) -> Option<StagedMedia>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    try { .Some(read_staged_item(root, id)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+}
+
+priv fn import_playlist_exists(db: Database, title: str) -> bool
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    query_json(db, "SELECT 1 AS taken FROM Playlist WHERE parentListId=0 AND title=${engine_library.sql_text(title)};")? != "[]"
+}
+
+/// The playlist a selector names, refused like the released import refuses it.
+priv fn import_target(db: Database, library: str, selector: str) -> MembershipState
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    let found = try { staging_import_playlist(db, library, selector.trim())? } catch {
+        AcquisitionError { message, code: _ } => fail OperationError {
+            message: if message.starts_with("playlist ID ") { "import playlist does not exist" } else { message.clone() },
+        },
+        error => fail error,
+    }
+    let .Some(state) = move found else { fail OperationError { message: "import playlist does not exist" } }
+    move state
+}
+
+/// The tags, sizes and collection matches of a ready file, as a mixed review
+/// shows them.
+priv fn describe_mixed_item(mut entry: IntakeReviewItem, item: StagedMedia, audio: str, collection: Option<CollectionFiles>)
+    needs { std.sys.Fs, std.sys.Process } {
+    let file_size = try { std.sys.Fs.stat(audio)?.len.to_i64() } catch { std.sys.IoError { .. } => 0 }
+    let facts = StagedMediaFacts {}
+    let tagged = StagedMedia { artist: item.artist.clone(), album: item.album.clone() }
+    entry.format = std.text.ascii_lower_str(std.path.extension(audio) ?? "")
+    if probe_staged_media(audio) is .Some(probe) {
+        let _ = apply_staged_probe(mut tagged, mut facts, probe)
+        if item.owner == "intake" {
+            let title = probed_title(probe)
+            if !title.is_empty() { entry.title = move title }
+        }
+    }
+    entry.artist = tagged.artist.clone()
+    entry.album = tagged.album.clone()
+    entry.genre = facts.genre.clone()
+    if facts.year != 0 { entry.year = .Some(facts.year) }
+    if facts.duration != 0.0 { entry.duration = .Some(facts.duration) }
+    if facts.bitrate != 0 { entry.bitrate = .Some(facts.bitrate) }
+    if collection is .Some(files) {
+        let subject = StagedMedia { title: entry.title.clone(), artist: entry.artist.clone(), content_hash: item.content_hash.clone() }
+        entry.matches = staged_matches(files, audio, subject, file_size, facts.duration)
+    }
+}
+
+/// Reviews one chosen file. A file that cannot be imported stays in a mixed
+/// review as failed; the other shapes refuse the whole request.
+priv fn plan_import(library: str, root: str, db: Database, shape: ImportShape, choice: ImportChoice,
+        mut plan: IntakeImportPlan, queued: Option<IntakeRow>, collection: Option<CollectionFiles>,
+        signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let mixed = shape == .Mixed
+    let stage = match queued { .Some(row) => row.stage_id.clone(), .None => choice.staging_id.clone() }
+    let decision = if choice.decision.is_empty() { "import" } else { choice.decision.clone() }
+    let intake_id: Option<i64> = if mixed && choice.id > 0 { .Some(choice.id) } else { .None }
+    let found = found_staged_item(root, stage)?
+    let .Some(item) = move found else {
+        if !mixed { fail std.sys.io(.NotFound, std.path.join(root, stage)) }
+        plan.items.push(IntakeReviewItem { id: stage.clone(), intake_id, status: "failed", decision: move decision,
+            error_code: "staging_item_not_ready" })
+        plan.planned.push(PlannedImport { item: StagedMedia { id: move stage }, queued: queued.clone(), status: "failed",
+            error_code: "staging_item_not_ready", to_playlist: "", new_playlist: "", content_hash: "",
+            destination_hash: "", tags: choice.tags.clone(), track: .None })
+        plan.skipped += 1
+        return
+    }
+    if item.kind == "mix" {
+        if mixed { fail OperationError { message: "select individual tracks for mixed batch import" } }
+        fail OperationError { message: "retained intake import requires ready staged tracks" }
+    }
+    if choice.id <= 0 && item.owner == "intake" {
+        fail OperationError { message: "staged item ${item.id} $STAGED_IN_QUEUE" }
+    }
+    let to_playlist = choice.to_playlist.clone()
+    let new_playlist = trim_metadata_space(choice.new_playlist)
+    if to_playlist.is_empty() && new_playlist.is_empty() {
+        to_playlist = plan.to_playlist.clone()
+        new_playlist = plan.new_playlist.clone()
+    }
+    if !to_playlist.is_empty() && !new_playlist.is_empty() { fail OperationError { message: PLAYLIST_CHOICE } }
+    if mixed && !new_playlist.is_empty() && import_playlist_exists(db, new_playlist)? {
+        fail intake_refusal("intake_playlist_exists", "a top-level playlist already has that name")
+    }
+    let entry = IntakeReviewItem { id: item.id.clone(), intake_id, title: item.title.clone(),
+        status: item.status.clone() }
+    if mixed {
+        entry.decision = decision.clone()
+        entry.to_playlist = to_playlist.clone()
+        entry.new_playlist = new_playlist.clone()
+        entry.tags = choice.tags.clone()
+    }
+    let audio = if item.status == "ready" && !item.audio_path.is_empty() { std.path.join(root, item.audio_path) } else { "" }
+    let present = !audio.is_empty() && stat_if_present(audio)? is .Some(info) && info.kind == .File
+    if mixed && present { describe_mixed_item(mut entry, item, audio, collection) }
+
+    let status = "ready"
+    let error_code = ""
+    let content_hash = ""
+    let destination_hash = ""
+    let track: Option<StagedImportTrack> = .None
+    if mixed && decision == "leave" {
+        status = "left"
+    } else if item.status != "ready" {
+        status = if mixed { "failed" } else { item.status.clone() }
+        if mixed { error_code = if item.error_code.is_empty() { "staging_item_not_ready" } else { item.error_code.clone() } }
+    } else if !present {
+        if !mixed { fail std.sys.io(.NotFound, audio) }
+        status = "failed"
+        error_code = "intake_staged_changed"
+    } else {
+        content_hash = file_sha256(audio)?
+        stop_when_cancelled()?
+        entry.content_hash = content_hash.clone()
+        if !item.content_hash.is_empty() && item.content_hash != content_hash {
+            if !mixed { fail intake_refusal("intake_staged_changed", "staged content differs from its durable receipt") }
+            status = "failed"
+            error_code = "intake_staged_changed"
+        } else {
+            let refusal: Option<(str, str)> = try {
+                track = .Some(review_staged_import_track(root, item, signals)?)
+                .None
+            } catch {
+                AcquisitionError { message, code } => .Some((move message, move code)),
+                MediaCancelled {} => fail PublicationWaitCancelled {},
+                error => fail error,
+            }
+            if refusal is .Some((message, code)) {
+                if !mixed { fail intake_refusal(code, message) }
+                status = "failed"
+                error_code = code.clone()
+            } else {
+                entry.destination = import_destination(item)
+                let destination = std.path.join(library, entry.destination)
+                if stat_if_present(destination)?.is_some() { destination_hash = file_sha256(destination)? }
+                if mixed && item.owner == "intake" && !destination_hash.is_empty() {
+                    status = "failed"
+                    error_code = "intake_destination_exists"
+                }
+            }
+        }
+    }
+    if mixed {
+        entry.status = status.clone()
+        entry.error_code = error_code.clone()
+    }
+    if status == "ready" { plan.ready += 1 } else { plan.skipped += 1 }
+    plan.items.push(move entry)
+    plan.planned.push(PlannedImport { item: move item, queued: queued.clone(), status: move status,
+        error_code: move error_code, to_playlist: move to_playlist, new_playlist: move new_playlist,
+        content_hash: move content_hash, destination_hash: move destination_hash, tags: choice.tags.clone(),
+        track: move track })
+}
+
+/// Everything a token stands for, spelled out so that any difference changes it.
+priv fn import_token(library: str, collection: str, plan: IntakeImportPlan, shape: ImportShape, targets: Vec<str>) -> str {
+    let parts = [std.json.encode(library), std.json.encode(collection), "$shape", std.json.encode(plan.to_playlist),
+        std.json.encode(plan.new_playlist), std.json.encode(targets)].to_vec()
+    for planned in plan.planned {
+        let tags = match planned.tags { .Some(tags) => std.json.encode(tags), .None => "null" }
+        let queued = match planned.queued { .Some(row) => std.json.encode(row), .None => "null" }
+        parts.push("[${std.json.encode(planned.item)},$queued,${std.json.encode([planned.status.clone(),
+            planned.error_code.clone(), planned.to_playlist.clone(), planned.new_playlist.clone(),
+            planned.content_hash.clone(), planned.destination_hash.clone()].to_vec())},$tags]")
+    }
+    let digest = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut digest, std.bytes.of_str(std.text.join(parts, "\n"))[..])
+    std.enc.hex_32(std.crypto.Sha256.finish(mut digest))
+}
+
+/// Reviews a request. The caller holds the staging lock, and the queue rows in
+/// `rows` are the ones it names, read under the queue's state.
+priv fn plan_intake_import(library: str, root: str, request: IntakeImportRequest, rows: Map<i64, IntakeRow>,
+        signals: std.sys.SignalWatcher) -> IntakeImportPlan
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    let db = open_collection(library, false)?
+    let new_playlist = trim_metadata_space(request.new_playlist)
+    let plan = IntakeImportPlan { items: [], planned: [], to_playlist: request.to_playlist.clone(),
+        new_playlist: move new_playlist, ready: 0, skipped: 0, token: "" }
+    if request.shape != .Mixed && !plan.new_playlist.is_empty() && import_playlist_exists(db, plan.new_playlist)? {
+        fail intake_refusal("intake_playlist_exists", "a top-level playlist already has that name")
+    }
+    let collection: Option<CollectionFiles> = if request.shape == .Mixed { staged_collection(library) } else { .None }
+    for choice in request.choices {
+        stop_when_cancelled()?
+        plan_import(library, root, db, request.shape, choice, mut plan, rows.get_cloned(choice.id), collection, signals)?
+    }
+    if request.shape == .Batch && plan.ready != plan.items.len().to_i64() { fail intake_state_changed() }
+    let targets = Vec<str>.new()
+    let selectors = Set<str>.new()
+    let named = [plan.to_playlist.clone()].to_vec()
+    for planned in plan.planned { named.push(planned.to_playlist.clone()) }
+    for selector in named {
+        if selector.is_empty() || !selectors.insert(selector.clone()) { continue }
+        targets.push(std.json.encode(import_target(db, library, selector)?))
+    }
+    let fingerprint = database_fingerprint(std.path.join(library, "Database2/m.db"), sqlite_program(), signals)?
+    plan.token = import_token(library, fingerprint, plan, request.shape, targets)
+    move plan
+}
+
+/// What one Undo of the reviewed import does.
+priv fn intake_undo_coverage(plan: IntakeImportPlan) -> str {
+    let playlists = Set<str>.new()
+    let per_item = false
+    for planned in plan.planned {
+        if !planned.new_playlist.is_empty() {
+            per_item = true
+            if planned.status == "ready" { let _ = playlists.insert(planned.new_playlist.clone()) }
+        }
+    }
+    if !per_item && plan.ready > 0 && !plan.new_playlist.is_empty() { let _ = playlists.insert(plan.new_playlist.clone()) }
+    undo_effects([("removes_added", plan.ready, "track"), ("removes_added", playlists.len().to_i64(), "playlist"),
+        ("deletes_created_files", plan.ready, "file"), ("restores_deleted_files", plan.ready, "file")])
+}
+
+priv fn intake_review_json(plan: IntakeImportPlan) -> str {
+    let fresh = if plan.new_playlist.is_empty() { "" } else { ",\"new_playlist\":${std.json.encode(plan.new_playlist)}" }
+    "{\"items\":${std.json.encode(plan.items)},\"to_playlist\":${std.json.encode(plan.to_playlist)}$fresh,\"ready\":${plan.ready},\"skipped\":${plan.skipped},\"plan_token\":\"${plan.token}\",\"undo_coverage\":${intake_undo_coverage(plan)}}"
+}

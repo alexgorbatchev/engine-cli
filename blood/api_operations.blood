@@ -116,6 +116,10 @@ priv fn json_number(raw: str) -> Option<f64> {
 /// before the operation reads them.
 priv fn parameter_members(kind: str) -> Vec<(str, str)> {
     match kind {
+        "intake.MixedImportItemSpec" => [("id", "int64"), ("staging_id", "string"), ("decision", "string"),
+            ("to_playlist", "string"), ("new_playlist", "string"), ("tags", "*track.TagOverrides")].to_vec(),
+        "track.TagOverrides" => [("title", "*string"), ("artist", "*string"), ("album", "*string"), ("genre", "*string"),
+            ("year", "*int")].to_vec(),
         "track.TransformExclusion" => [("track_id", "int64"), ("field", "string")].to_vec(),
         "track.TransformStep" => [("kind", "string"), ("fields", "[]string"), ("find", "string"), ("replacement", "*string"), ("mode", "string"),
             ("match_case", "bool"), ("trim_spaces", "bool"), ("recipe", "string"), ("language", "string"), ("separator", "string"), ("only_empty_artist", "*bool")].to_vec(),

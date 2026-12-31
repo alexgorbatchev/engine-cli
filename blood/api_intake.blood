@@ -57,6 +57,21 @@ priv fn utc_second(nanos: i64) -> str {
     std.time.format_rfc3339(std.time.Timestamp { ns: nanos - nanos % 1_000_000_000 })
 }
 
+/// The title a file's own tags give it.
+priv fn probed_title(probe: StagedProbe) -> str {
+    let title = ""
+    for stream in probe.streams {
+        if stream.codec_type != "audio" { continue }
+        for (key, value) in stream.tags.entries() {
+            if std.text.ascii_lower_str(key) == "title" && !value.is_empty() { title = value.trim().clone() }
+        }
+    }
+    for (key, value) in probe.format.tags.entries() {
+        if std.text.ascii_lower_str(key) == "title" && !value.is_empty() { title = value.trim().clone() }
+    }
+    move title
+}
+
 /// Adds what the source, its staged copy and the collection say about an item.
 /// Anything that cannot be read is left out.
 priv fn enrich_intake_item(library: str, root: Option<str>, collection: Option<CollectionFiles>, mut view: IntakeViewItem)
@@ -87,16 +102,8 @@ priv fn enrich_intake_item(library: str, root: Option<str>, collection: Option<C
     let tagged = StagedMedia {}
     if probe_staged_media(audio) is .Some(probe) {
         if apply_staged_probe(mut tagged, mut facts, probe) { view.has_artwork = .Some(true) }
-        for stream in probe.streams {
-            if stream.codec_type == "audio" {
-                for (key, value) in stream.tags.entries() {
-                    if std.text.ascii_lower_str(key) == "title" && !value.is_empty() { view.title = value.trim().clone() }
-                }
-            }
-        }
-        for (key, value) in probe.format.tags.entries() {
-            if std.text.ascii_lower_str(key) == "title" && !value.is_empty() { view.title = value.trim().clone() }
-        }
+        let title = probed_title(probe)
+        if !title.is_empty() { view.title = move title }
     }
     view.artist = tagged.artist.clone()
     view.album = tagged.album.clone()
@@ -216,6 +223,16 @@ priv fn intake_suspend(library: str, resume: bool, signals: std.sys.SignalWatche
     let state = lock_intake_state(library, signals)?
     defer std.sys.IoChild.abort(move state)
     let db = enroll_intake(library)?
+    // Resuming needs every earlier import accounted for.
+    if resume {
+        release_publication_lock(mut state)?
+        release_publication_lock(mut worker)?
+        reconcile_intake(library, signals)?
+        let next_worker = lock_intake_worker(library, signals)?
+        std.sys.IoChild.abort(std.mem.replace(mut worker, move next_worker))
+        let next_state = lock_intake_state(library, signals)?
+        std.sys.IoChild.abort(std.mem.replace(mut state, move next_state))
+    }
     set_intake_control(db, if resume { "" } else { "manual" })?
     let control = intake_control(db)?
     release_publication_lock(mut state)?
@@ -226,8 +243,29 @@ priv fn intake_suspend(library: str, resume: bool, signals: std.sys.SignalWatche
 priv fn intake_process(library: str, signals: std.sys.SignalWatcher) -> str
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    reconcile_intake(library, signals)?
     while prepare_next_intake(library, signals)?.is_some() { stop_when_cancelled()? }
     intake_view_json(library, "", signals)?
+}
+
+/// Lets a queue catch up with history after a write that changed it, and
+/// answers why it could not. The write has already happened either way.
+priv fn settle_intake(library: str) -> Option<str>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        reconcile_intake(library, signals)?
+        .None
+    } catch {
+        OperationError { message } => .Some(message.clone()),
+        PublicationWaitCancelled {} => .Some("context canceled"),
+        std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Some(message.clone()),
+        engine_library.Error.Collision { path } => .Some(path.clone()),
+        engine_library.Error.Cleanup { operation, .. } => .Some(operation.clone()),
+        std.json.Bad { .. } => .Some("saved library data could not be read"),
+    }
 }
 
 /// Whether preparation has anything to do, without taking any queue lock.
@@ -239,13 +277,17 @@ priv fn intake_work_waiting(library: str) -> bool
 }
 
 /// One look at a library's queue by the server.
-priv fn intake_round(library: str)
+priv fn intake_round(library: str, opening: bool)
     needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let environment = ApiState.config().environment.clone()
     provide { std.sys.Env.Fixed(environment.clone()), LiveStore(sqlite_in(environment)), std.sys.Signals.Test, JobSignals(.Some("")), JobProgress("") } {
         let failure = ""
+        // A newly opened queue first accounts for imports made before it.
+        if opening && settle_intake(library) is .Some(message) {
+            failure = coded_failure(message).map({ move reason => reason.code.clone() }) ?? "operation_failed"
+        }
         try {
-            if intake_work_waiting(library)? {
+            if failure.is_empty() && intake_work_waiting(library)? {
                 let signals = std.sys.Signals.open([.Int, .Term])?
                 defer std.sys.Signals.close(move signals)?
                 while prepare_next_intake(library, signals)?.is_some() { stop_when_cancelled()? }
@@ -270,12 +312,13 @@ priv fn intake_round(library: str)
 priv fn intake_task()
     needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let config = ApiState.config()
+    let opened = Set<str>.new()
     while !ApiState.cancelled("") {
         let libraries = [config.library.clone()].to_vec()
         for library in ApiState.libraries() { if !library.is_default { libraries.push(library.path.clone()) } }
         for library in libraries {
             if ApiState.cancelled("") { break }
-            intake_round(library)
+            intake_round(library, opened.insert(library.clone()))
         }
         std.sys.Clock.sleep(std.time.millis(250))
     }

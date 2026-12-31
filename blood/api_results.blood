@@ -302,12 +302,14 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             if bound.preview && reviewed { return .Some("plan_token applies a reviewed undo; a dry run returns a new one") }
             exclusion_problem(text_parameters(bound, "exclude"))
         },
-        "staging.import" => {
+        "staging.import" | "intake.import" => {
+            if bound.name == "intake.import" && intake_choice_problem(bound) is .Some(message) { return .Some(message) }
             if !flag_parameter(bound, "analyze") {
                 return if text_parameter(bound, "bpm_range").is_empty() { .None } else { .Some("choose analyze to use a BPM range") }
             }
             if analysis_minimum(text_parameter(bound, "bpm_range")).is_none() { .Some(ANALYSIS_RANGES) } else { .None }
         },
+        "intake.import.review" => intake_choice_problem(bound),
         "library.backup" => label_problem(text_parameter(bound, "label")),
         "library.restore" => if bound.preview && reviewed { .Some("plan_token applies a reviewed restore; a dry run returns a new one") } else { .None },
         "library.preferences.update" => {

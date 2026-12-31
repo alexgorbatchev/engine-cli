@@ -1,7 +1,7 @@
 namespace engine_cli
 
 priv fn staging_collection_operation(entry: HistoryEntry) -> bool {
-    entry.scope == "collection" && (entry.operation is "staging.import" | "library.undo")
+    entry.scope == "collection" && (entry.operation is "staging.import" | "intake.import" | "library.undo")
 }
 
 priv fn staging_write_interrupted(entry: HistoryEntry) -> bool {

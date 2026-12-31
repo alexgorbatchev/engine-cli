@@ -3,6 +3,8 @@ namespace engine_cli
 /// Operations of the pinned server that this build can run, with the parameters it supports.
 priv const API_CATALOG: str = r#"[{"name":"intake.cancel","mutates":true,"effect":"system","parameters":{"id":"int64","ids":"[]int64","reprepare":"bool"},"required":null},
 {"name":"intake.enqueue","mutates":true,"effect":"system","parameters":{"paths":"[]string"},"required":["paths"]},
+{"name":"intake.import","mutates":true,"effect":"collection","parameters":{"analyze":"bool","bpm_range":"string","id":"int64","ids":"[]int64","items":"[]intake.MixedImportItemSpec","new_playlist":"string","plan_token":"string","to_playlist":"string"},"required":["plan_token"],"limits":{"ids":500,"items":500},"history_parameters":["group_id","history_source"]},
+{"name":"intake.import.review","mutates":false,"effect":"read","parameters":{"id":"int64","ids":"[]int64","items":"[]intake.MixedImportItemSpec","new_playlist":"string","plan_token":"string","to_playlist":"string"},"required":null,"limits":{"ids":500,"items":500}},
 {"name":"intake.list","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"intake.pause","mutates":true,"effect":"system","parameters":{},"required":null},
 {"name":"intake.process","mutates":true,"effect":"system","parameters":{},"required":null},

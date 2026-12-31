@@ -160,11 +160,29 @@ priv fn import_analysis(library: str, bound: BoundOperation, move report: Staged
     if !flag_parameter(bound, "analyze") || report.imported.is_empty() {
         return extended_object(escape_go_json(std.json.encode(report)), undo)
     }
+    let tracks = Vec<i64>.new()
+    for imported in report.imported { tracks.push(imported.track_id) }
+    let (by_track, stopped) = analyze_imported(library, bound, tracks, no_backup)?
+    for index in 0..report.imported.len() {
+        let imported = report.imported[index].clone()
+        imported.analysis = by_track.get_cloned(imported.track_id)
+        report.imported[index] = move imported
+    }
+    let result = extended_object(escape_go_json(std.json.encode(report)), undo)
+    if !stopped.is_empty() { fail StoppedOperation { result: move result, reason: move stopped } }
+    move result
+}
+
+/// Analyzes newly imported tracks. A stopped analysis keeps what it finished
+/// and says why.
+priv fn analyze_imported(library: str, bound: BoundOperation, tracks: Vec<i64>, no_backup: bool) -> (Map<i64, TrackAnalysisReport>, str)
+    needs { Store, std.sys.Env, AnalysisReviews, Progress, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let targets = Vec<CueTarget>.new()
     let identifiers = Vec<str>.new()
-    for imported in report.imported {
-        targets.push(CueTarget { id: imported.track_id, guard: "1" })
-        identifiers.push("${imported.track_id}")
+    for id in tracks {
+        targets.push(CueTarget { id, guard: "1" })
+        identifiers.push("$id")
     }
     let request = TrackAnalysisRequest { identifiers: move identifiers,
         selection: TrackAnalysisSelection { bpm: true, key: true, grid: true, missing_only: false,
@@ -183,13 +201,46 @@ priv fn import_analysis(library: str, bound: BoundOperation, move report: Staged
     }
     let by_track = Map<i64, TrackAnalysisReport>.new()
     for found in reports { by_track.insert(found.track_id, found.clone()) }
-    for index in 0..report.imported.len() {
-        let imported = report.imported[index].clone()
-        imported.analysis = by_track.get_cloned(imported.track_id)
-        report.imported[index] = move imported
+    (move by_track, move stopped)
+}
+
+/// Imports from the queue and answers in the shape the request chose.
+priv fn import_from_intake(library: str, bound: BoundOperation, origin: WriteOrigin, no_backup: bool,
+        signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, AnalysisReviews, Progress, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, DesktopProbe, std.tasks.Tasks }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
+    let request = intake_import_request(bound)?
+    let done = apply_intake_import(library, request, no_backup, origin, signals)?
+    let by_track = Map<i64, TrackAnalysisReport>.new()
+    let stopped = ""
+    if flag_parameter(bound, "analyze") && !done.imported.is_empty() {
+        let tracks = Vec<i64>.new()
+        for imported in done.imported { tracks.push(imported.track_id) }
+        let (found, reason) = analyze_imported(library, bound, tracks, no_backup)?
+        by_track = move found
+        stopped = move reason
     }
-    let result = extended_object(escape_go_json(std.json.encode(report)), undo)
-    if !stopped.is_empty() { fail StoppedOperation { result: move result, reason: move stopped } }
+    let receipts = Vec<IntakeReceipt>.new()
+    for imported in done.imported {
+        receipts.push(IntakeReceipt { item_id: imported.intake_id ?? 0, history_id: done.history_id.clone(),
+            track_id: imported.track_id, analysis: by_track.get_cloned(imported.track_id) })
+    }
+    let payload = match request.shape {
+        .One => std.json.encode(receipts[0]),
+        .Batch => std.json.encode(IntakeBatchReceipt { history_id: done.history_id.clone(), items: move receipts }),
+        .Mixed => {
+            let imported = Vec<MixedImported>.new()
+            for found in done.imported {
+                let described = found.clone()
+                described.analysis = by_track.get_cloned(found.track_id)
+                imported.push(move described)
+            }
+            std.json.encode(MixedResult { history_id: done.history_id.clone(), imported: move imported, left: done.left.clone() })
+        },
+    }
+    let result = extended_object(escape_go_json(payload), "\"undo_id\":\"${done.history_id}\"")
+    // The import is recorded; only its analysis stopped.
+    if !stopped.is_empty() { fail StoppedOperation { result: move result, reason: "analysis_failed: $stopped" } }
     move result
 }
 
@@ -271,6 +322,12 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
                 _ => intake_change_items(library, bound, signals)?,
             }
         },
+        "intake.import.review" | "intake.import" => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            if bound.name == "intake.import.review" { return review_intake_import(library, bound, signals)? }
+            return import_from_intake(library, bound, origin, no_backup, signals)?
+        },
         "library.history" => return history_listing(named_library(library, bound)?, true)?,
         "library.backup" => {
             let signals = std.sys.Signals.open([.Int, .Term])?
@@ -285,7 +342,11 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let target = named_library(library, bound)?
             let request = undo_request(bound)
             if dry { return review_json(review_undo(target, request, .Some(state.clone()))?) }
-            return entry_json(target, apply_undo(target, request, origin, no_backup, .Some(state.clone()))?)
+            let undone = entry_json(target, apply_undo(target, request, origin, no_backup, .Some(state.clone()))?)
+            // An undone import leaves the queue's receipt to catch up.
+            // The queue keeps its own record when it cannot.
+            let _ = settle_intake(target)
+            return move undone
         },
         "staging.list" => return escape_go_json(read_staging(library)?),
         "staging.inspect" => return escape_go_json(read_staged_item_json(library, text_parameter(bound, "id"))?),

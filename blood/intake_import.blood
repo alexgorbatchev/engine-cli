@@ -1,0 +1,421 @@
+namespace engine_cli
+
+// A reviewed queue import: one history entry and one collection transaction for
+// every chosen file, with a durable receipt for each queue item.
+
+@derive(std.Json)
+priv struct IntakeReceipt {
+    item_id: i64
+    history_id: str
+    track_id: i64
+    @std.Json(omit_empty)
+    analysis: Option<TrackAnalysisReport> = .None
+}
+
+@derive(std.Json)
+priv struct IntakeBatchReceipt { history_id: str, items: Vec<IntakeReceipt> }
+
+@derive(std.Json)
+priv struct MixedImported {
+    id: str
+    @std.Json(omit_empty)
+    intake_id: Option<i64> = .None
+    track_id: i64
+    @std.Json(omit_empty)
+    analysis: Option<TrackAnalysisReport> = .None
+}
+
+@derive(std.Json)
+priv struct MixedResult { history_id: str, imported: Vec<MixedImported>, left: Vec<str> }
+
+priv struct IntakeImported {
+    history_id: str
+    imported: Vec<MixedImported>
+    left: Vec<str>
+}
+
+@derive(std.Json)
+priv struct IntakeIntent { item_id: i64, history_id: str, track_id: Option<i64> }
+
+/// The queue rows a request names, checked while the state is held.
+priv fn named_intake_rows(library: str, request: IntakeImportRequest, signals: std.sys.SignalWatcher) -> Map<i64, IntakeRow>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let rows = Map<i64, IntakeRow>.new()
+    if !request.choices.any({ choice => choice.id > 0 }) { return move rows }
+    let state = lock_intake_state(library, signals)?
+    defer std.sys.IoChild.abort(move state)
+    let db = enroll_intake(library)?
+    require_intake_active(db)?
+    let stages = Set<str>.new()
+    for choice in request.choices {
+        if choice.id <= 0 { continue }
+        let row = require_staged_row(db, choice.id)?
+        if !stages.insert(row.stage_id.clone()) { fail intake_state_changed() }
+        rows.insert(choice.id, move row)
+    }
+    release_publication_lock(mut state)?
+    move rows
+}
+
+priv fn review_intake_import(library: str, bound: BoundOperation, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    let request = intake_import_request(bound)?
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let rows = named_intake_rows(library, request, signals)?
+    let root = staging_root(library)?
+    let lock = lock_staging(root, signals)?
+    defer std.sys.IoChild.abort(move lock)
+    intake_review_json(plan_intake_import(library, root, request, rows, signals)?)
+}
+
+/// Refuses a plan that cannot be applied whole.
+priv fn require_applicable(request: IntakeImportRequest, plan: IntakeImportPlan) fails { OperationError } {
+    if request.shape == .Mixed {
+        for planned in plan.planned {
+            if planned.status == "failed" {
+                fail intake_refusal(planned.error_code, "staged item ${planned.item.id} cannot be imported (${planned.error_code})")
+            }
+        }
+        return
+    }
+    if plan.planned.is_empty() || plan.ready != plan.planned.len().to_i64() {
+        fail OperationError { message: "retained intake import requires ready staged tracks" }
+    }
+    for planned in plan.planned {
+        if !planned.destination_hash.is_empty() {
+            fail intake_refusal("intake_destination_exists",
+                "intake installation destination already exists; reconcile its import receipt first")
+        }
+    }
+}
+
+/// Marks the chosen queue items as importing under one history entry. The
+/// caller holds the state.
+priv fn begin_intake_intents(db: Database, history_id: str, plan: IntakeImportPlan, request: IntakeImportRequest)
+    needs { Store, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let statements = Vec<str>.new()
+    let token = engine_library.sql_text(request.plan_token)
+    let destination = engine_library.sql_text(request.to_playlist)
+    let history = engine_library.sql_text(history_id)
+    for planned in plan.planned {
+        let .Some(row) = planned.queued else { continue }
+        if planned.status != "ready" { continue }
+        let current = require_staged_row(db, row.id)?
+        if current.stage_id != row.stage_id || current.content_hash != row.content_hash { fail intake_state_changed() }
+        statements.push("UPDATE Item SET status='importing',history_id=$history WHERE id=${row.id};
+            INSERT INTO ImportIntent(item_id,history_id,plan_token,to_playlist) VALUES(${row.id},$history,$token,$destination);")
+    }
+    if !statements.is_empty() { transaction(db, std.text.join(statements, "\n"))? }
+}
+
+/// Returns items to the queue when nothing of their import reached the
+/// collection.
+priv fn abort_intake_intents(db: Database, history_id: str)
+    needs { Store, std.sys.Process } fails { std.sys.IoError, engine_library.Error } {
+    let history = engine_library.sql_text(history_id)
+    transaction(db, "DELETE FROM ImportIntent WHERE history_id=$history AND track_id IS NULL;
+        UPDATE Item SET status='staged',history_id='' WHERE history_id=$history AND status='importing';")?
+}
+
+priv fn playlist_expression(planned: PlannedImport, targets: Map<str, MembershipState>) -> str {
+    if !planned.new_playlist.is_empty() {
+        return "(SELECT id FROM Playlist WHERE parentListId=0 AND title=${engine_library.sql_text(planned.new_playlist)})"
+    }
+    match targets.get_view(planned.to_playlist) { .Some(state) => "${state.id}", .None => "" }
+}
+
+/// Appends the track just written to a playlist, after whichever entry is its
+/// tail at that point of the transaction.
+priv fn append_to_playlist_sql(playlist: str) -> str {
+    "INSERT INTO blood_stage_import_check
+        SELECT EXISTS(SELECT 1 FROM Track WHERE id=track_id AND originTrackId>0 AND originDatabaseUuid<>'')
+        FROM blood_stage_import;
+    INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference)
+        SELECT $playlist,originTrackId,originDatabaseUuid,0,0
+        FROM Track WHERE id=(SELECT track_id FROM blood_stage_import)
+        AND NOT EXISTS(SELECT 1 FROM PlaylistEntity
+            WHERE listId=$playlist AND trackId=Track.originTrackId AND databaseUuid=Track.originDatabaseUuid);
+    UPDATE blood_stage_import SET member_id=CASE WHEN changes()=1 THEN last_insert_rowid() ELSE 0 END;
+    UPDATE PlaylistEntity SET nextEntityId=(SELECT member_id FROM blood_stage_import)
+        WHERE listId=$playlist AND nextEntityId=0 AND (SELECT member_id FROM blood_stage_import)>0
+        AND id<>(SELECT member_id FROM blood_stage_import);
+    INSERT INTO blood_stage_import_check SELECT EXISTS(SELECT 1 FROM PlaylistEntity e JOIN Track t
+        ON e.trackId=t.originTrackId AND e.databaseUuid=t.originDatabaseUuid
+        WHERE t.id=track_id AND e.listId=$playlist) FROM blood_stage_import;"
+}
+
+priv fn chosen_text(given: Option<str>, mut current: Option<str>) {
+    if given is .Some(value) { current = if value.is_empty() { .None } else { .Some(value.clone()) } }
+}
+
+priv fn overridden_track(track: StagedImportTrack, tags: Option<TagOverrides>) -> StagedImportTrack {
+    let changed = track.clone()
+    let .Some(chosen) = tags else { return move changed }
+    chosen_text(chosen.title, mut changed.title)
+    chosen_text(chosen.artist, mut changed.artist)
+    chosen_text(chosen.album, mut changed.album)
+    chosen_text(chosen.genre, mut changed.genre)
+    if chosen.year is .Some(year) { changed.year = if year > 0 { .Some(year) } else { .None } }
+    move changed
+}
+
+/// One transaction's statements for every ready file: the new playlists, then
+/// each track and its membership.
+priv fn intake_collection_sql(db: Database, library: str, uuid: str, plan: IntakeImportPlan) -> str
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    let targets = Map<str, MembershipState>.new()
+    let states = Vec<MembershipState>.new()
+    let fresh = Vec<str>.new()
+    let guards = Vec<str>.new()
+    for planned in plan.planned {
+        if planned.status != "ready" { continue }
+        if !planned.new_playlist.is_empty() {
+            if !fresh.contains(planned.new_playlist) { fresh.push(planned.new_playlist.clone()) }
+        } else if !planned.to_playlist.is_empty() && !targets.contains(planned.to_playlist) {
+            let state = import_target(db, library, planned.to_playlist)?
+            if !states.any({ known => known.id == state.id }) { states.push(state.clone()) }
+            targets.insert(planned.to_playlist.clone(), move state)
+        }
+        let .Some(track) = planned.track else { continue }
+        guards.push(staged_import_track_guard(track.path, staged_import_existing_row(db, track.path)?))
+    }
+    guards.push(membership_condition(uuid, states))
+    for title in fresh {
+        guards.push("NOT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=0 AND title=${engine_library.sql_text(title)})")
+    }
+    let statements = [
+        "CREATE TEMP TABLE blood_stage_import_check(ok INT NOT NULL CHECK(ok=1));",
+        "CREATE TEMP TABLE blood_stage_import(previous INTEGER, expected INTEGER, track_id INTEGER, member_id INTEGER);",
+        "INSERT INTO blood_stage_import VALUES(0,0,0,0);",
+    ].to_vec()
+    for guard in guards { statements.push("INSERT INTO blood_stage_import_check VALUES ($guard);") }
+    for title in fresh {
+        statements.push("INSERT INTO Playlist(title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+            VALUES(${engine_library.sql_text(title)},0,1,0,strftime('%Y-%m-%dT%H:%M:%fZ','now'),1);")
+    }
+    for planned in plan.planned {
+        if planned.status != "ready" { continue }
+        let .Some(track) = planned.track else { continue }
+        let changed = overridden_track(track, planned.tags)
+        statements.push(staged_import_track_sql(changed, staged_import_existing_row(db, changed.path)?))
+        let playlist = playlist_expression(planned, targets)
+        if !playlist.is_empty() { statements.push(append_to_playlist_sql(playlist)) }
+    }
+    std.text.join(statements, "\n")
+}
+
+/// Withdraws an entry whose collection transaction was refused: nothing but the
+/// installed copies changed.
+priv fn abandon_intake_entry(library: str, history: str, entry: HistoryEntry, plan: IntakeImportPlan)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    for planned in plan.planned {
+        let .Some(track) = planned.track else { continue }
+        if planned.status != "ready" || !planned.destination_hash.is_empty() { continue }
+        let path = staged_file_path(library, track.path, false, true)?
+        if stat_if_present(path)?.is_some() { std.sys.Fs.remove(path)? }
+    }
+    std.sys.Fs.remove(staging_import_receipt_path(history, entry))?
+    sync_directory(history)?
+    if storage(library, "blood-history", false)? is .Some(writer_history) {
+        std.sys.Fs.remove(staging_import_fence(writer_history, entry.id))?
+        sync_directory(writer_history)?
+    }
+}
+
+/// Applies exactly what a review showed. The caller checks that nothing else
+/// writes; this holds the writer, publisher, queue and staging locks.
+priv fn apply_intake_import(library: str, request: IntakeImportRequest, no_backup: bool, origin: WriteOrigin,
+        signals: std.sys.SignalWatcher) -> IntakeImported
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error, std.Malformed } {
+    let .Some(writer_history) = storage(library, "blood-history", true)? else {
+        fail OperationError { message: "Cannot open the collection writer directory." }
+    }
+    let writer = lock_edits(writer_history)?
+    defer std.sys.Fs.Lock.release(move writer)
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let publisher = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move publisher)
+    require_repair_clear(library)?
+    require_desktop_closed(DesktopProbe.status())?
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let worker = lock_intake_worker(library, signals)?
+    defer std.sys.IoChild.abort(move worker)
+    let rows = named_intake_rows(library, request, signals)?
+    let root = staging_root(library)?
+    let stage_lock = lock_staging(root, signals)?
+    defer std.sys.IoChild.abort(move stage_lock)
+
+    let plan = plan_intake_import(library, root, request, rows, signals)?
+    if request.plan_token.is_empty() || request.plan_token != plan.token {
+        fail intake_refusal("staging_import_stale", "staging import no longer matches the reviewed plan")
+    }
+    require_applicable(request, plan)?
+
+    let paths = Vec<str>.new()
+    let inventories = Map<str, (Vec<str>, Vec<str>)>.new()
+    let left = Vec<str>.new()
+    for planned in plan.planned {
+        if planned.status == "left" { left.push(planned.item.id.clone()) }
+        if planned.status != "ready" { continue }
+        let .Some(track) = planned.track else { continue }
+        paths.push(track.path.clone())
+        if planned.item.owner == "intake" {
+            paths.push(".engine-cli/staging/${planned.item.audio_path}")
+        } else {
+            let files = Vec<str>.new()
+            let directories = Vec<str>.new()
+            staging_inventory(library, ".engine-cli/staging/${planned.item.id}", mut files, mut directories)?
+            for relative in files { paths.push(relative.clone()) }
+            inventories.insert(planned.item.id.clone(), (move files, move directories))
+        }
+    }
+    let operations = history_entries(history)?
+    let db = open_collection(library, true)?
+    let uuid = database_identity(db)?
+    let entry = begin_staging_import_history(library, history, operations, origin, paths, no_backup, signals)?
+
+    if !rows.is_empty() {
+        let state = lock_intake_state(library, signals)?
+        defer std.sys.IoChild.abort(move state)
+        begin_intake_intents(enroll_intake(library)?, entry.id, plan, request)?
+        release_publication_lock(mut state)?
+    }
+    for planned in plan.planned {
+        if planned.status != "ready" { continue }
+        let .Some(track) = planned.track else { continue }
+        install_staging_import_media(library, history, entry, ".engine-cli/staging/${planned.item.audio_path}", track.path, signals)?
+    }
+    let ready = plan.ready
+    if ready > 0 {
+        let sql = intake_collection_sql(db, library, uuid, plan)?
+        // The SQLite writer must own both locks while it can still commit,
+        // even if this process dies after it starts.
+        release_publication_lock(mut stage_lock)?
+        release_publication_lock(mut publisher)?
+        try { publish_staged_import_track(db, history, root, entry, sql, signals)? } catch {
+            engine_library.Error.Sqlite { message } => {
+                if !edit_refused(message) { fail engine_library.Error.Sqlite { message } }
+                abandon_intake_entry(library, history, entry, plan)?
+                if !rows.is_empty() {
+                    let state = lock_intake_state(library, signals)?
+                    defer std.sys.IoChild.abort(move state)
+                    abort_intake_intents(enroll_intake(library)?, entry.id)?
+                    release_publication_lock(mut state)?
+                }
+                fail intake_refusal("staging_import_stale", "staging import no longer matches the reviewed plan")
+            },
+            error => fail error,
+        }
+        let next_publisher = hold_publication_lock(history, signals)?
+        std.sys.IoChild.abort(std.mem.replace(mut publisher, move next_publisher))
+        let next_stage_lock = hold_publication_lock(root, signals, true, "lock.db")?
+        std.sys.IoChild.abort(std.mem.replace(mut stage_lock, move next_stage_lock))
+        require_pending_staging_import(history, entry)?
+    }
+
+    let imported = Vec<MixedImported>.new()
+    let receipts = Vec<str>.new()
+    for planned in plan.planned {
+        if planned.status != "ready" { continue }
+        let .Some(track) = planned.track else { continue }
+        let .Some(saved) = staged_import_existing_row(db, track.path)? else {
+            fail OperationError { message: "Cannot verify the imported track in the collection." }
+        }
+        let intake_id: Option<i64> = match planned.queued { .Some(row) => .Some(row.id), .None => .None }
+        if intake_id is .Some(id) {
+            receipts.push("UPDATE ImportIntent SET track_id=${saved.id}
+                WHERE item_id=$id AND history_id=${engine_library.sql_text(entry.id)} AND track_id IS NULL;")
+        }
+        imported.push(MixedImported { id: planned.item.id.clone(), intake_id, track_id: saved.id })
+    }
+    if !receipts.is_empty() {
+        let state = lock_intake_state(library, signals)?
+        defer std.sys.IoChild.abort(move state)
+        transaction(enroll_intake(library)?, std.text.join(receipts, "\n"))?
+        release_publication_lock(mut state)?
+    }
+    // Acquired items leave Staging, as they do on a plain import; Undo puts them
+    // back. Queue copies stay with their item.
+    for planned in plan.planned {
+        if planned.status != "ready" { continue }
+        if inventories.get_cloned(planned.item.id) is .Some((files, directories)) {
+            remove_imported_staging(library, root, planned.item.id, files, directories, entry, signals)?
+        }
+    }
+    finish_staging_import_history(library, history, mut entry, signals)?
+    if !receipts.is_empty() {
+        let entries = history_entries(history)?
+        let state = lock_intake_state(library, signals)?
+        defer std.sys.IoChild.abort(move state)
+        reconcile_intake_receipts(enroll_intake(library)?, entries)?
+        release_publication_lock(mut state)?
+    }
+    release_publication_lock(mut stage_lock)?
+    release_publication_lock(mut publisher)?
+    IntakeImported { history_id: entry.id.clone(), imported: move imported, left: move left }
+}
+
+/// Matches each receipt with its history entry: an import that completed is
+/// imported, one that was undone is cancelled, and anything else suspends the
+/// queue. Nothing is ever imported again here. The caller holds the state.
+priv fn reconcile_intake_receipts(db: Database, entries: Vec<HistoryEntry>)
+    needs { Store, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let intents = std.json.decode<Vec<IntakeIntent>>(query_json(db,
+        "SELECT item_id,history_id,track_id FROM ImportIntent ORDER BY item_id;")?)?
+    if intents.is_empty() { return }
+    let completed = Set<str>.new()
+    let undone = Set<str>.new()
+    // Newest first, so an undo that was itself undone no longer counts.
+    for entry in entries {
+        if entry.state != "complete" { continue }
+        let _ = completed.insert(entry.id.clone())
+        if undone.contains(entry.id) { continue }
+        if !entry.undo_of.is_empty() { let _ = undone.insert(entry.undo_of.clone()) }
+        for id in entry.undo_of_ids { let _ = undone.insert(id.clone()) }
+    }
+    for intent in intents {
+        if !undone.contains(intent.history_id) && (!completed.contains(intent.history_id) || (intent.track_id ?? 0) <= 0) {
+            set_intake_control(db, "history_unavailable")?
+            fail intake_refusal("intake_import_recovery_required", "intake import has no completed matching collection receipt")
+        }
+    }
+    let statements = Vec<str>.new()
+    for intent in intents {
+        let state = if undone.contains(intent.history_id) { "cancelled" } else { "imported" }
+        statements.push("UPDATE Item SET status='$state' WHERE id=${intent.item_id}
+            AND history_id=${engine_library.sql_text(intent.history_id)} AND status IN ('importing','imported','cancelled')
+            AND status<>'$state';")
+    }
+    transaction(db, std.text.join(statements, "\n"))?
+}
+
+/// Brings a queue's receipts up to date with the library's history.
+priv fn reconcile_intake(library: str, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if !intake_enrolled(library)? { return }
+    if query_json(intake_database(library)?, "SELECT 1 AS present FROM ImportIntent LIMIT 1;")? == "[]" { return }
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let entries = Vec<HistoryEntry>.new()
+    if storage(library, "history", false)? is .Some(history) {
+        let publisher = hold_publication_lock(history, signals)?
+        defer std.sys.IoChild.abort(move publisher)
+        entries = history_entries(history)?
+        release_publication_lock(mut publisher)?
+    }
+    let worker = lock_intake_worker(library, signals)?
+    defer std.sys.IoChild.abort(move worker)
+    let state = lock_intake_state(library, signals)?
+    defer std.sys.IoChild.abort(move state)
+    reconcile_intake_receipts(enroll_intake(library)?, entries)?
+    release_publication_lock(mut state)?
+}
