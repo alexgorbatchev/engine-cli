@@ -47,7 +47,11 @@ priv struct DuplicateTrack {
 priv struct DuplicateGroup {
     group_key: str,
     match_method: str,
+    @std.Json(omit_empty)
+    audio_verified: Option<bool> = .None,
     same_length: bool,
+    @std.Json(omit_empty)
+    alignment_offsets: Vec<AlignmentOffset> = [],
     @std.Json(omit_empty)
     recommended_keep_id: Option<i64> = .None,
     @std.Json(omit_empty)
@@ -270,6 +274,7 @@ priv fn duplicate_list(library: str, kind: str, mode: cli_command_kit.Mode, json
     }
     let memberships = duplicate_memberships(db, ids)?
     let output = Vec<DuplicateGroup>.new()
+    let index = usable_fingerprints(library)
     for group in groups {
         let enriched = Vec<DuplicateTrack>.new()
         for index in group {
@@ -277,7 +282,7 @@ priv fn duplicate_list(library: str, kind: str, mode: cli_command_kit.Mode, json
             track.playlists = memberships.get_cloned(track.id) ?? Vec<str>.new()
             enriched.push(move track)
         }
-        output.push(compared_group(move enriched))
+        output.push(enriched_group(library, move enriched, index, false, Vec<AlignmentOffset>.new()))
     }
     if json { return "${escape_go_json(std.json.encode(output))}\n" }
     let text = std.text.Builder.new()

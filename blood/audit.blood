@@ -82,26 +82,13 @@ priv struct Audit {
     isHealthy: bool = false
 }
 
-priv const FINGERPRINT_PROFILE: str = "chromaprint-test2-mono-11025-s16le-v1"
-
-@derive(std.Json)
-priv struct StoredFingerprint { profile: str = "" }
-
-@derive(std.Json)
-priv struct StoredFingerprints { version: i64 = 0, items: Option<Map<str, StoredFingerprint>> = .None }
-
 /// Content hashes with a stored fingerprint of the current kind. A missing or
 /// damaged index counts as empty.
 priv fn fingerprinted_hashes(library: str) -> Set<str> needs { std.sys.Fs } {
     let found = Set<str>.new()
-    let stored = try { std.json.decode<StoredFingerprints>(std.sys.Fs.read_text(std.path.join(library, ".engine-cli/fingerprints/index.json"))?)? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return move found,
-    }
-    if stored.version != 1 { return move found }
-    if stored.items is .Some(items) {
-        for hash in items.keys_view() {
-            if items.get_view(hash) is .Some(entry) && entry.profile == FINGERPRINT_PROFILE { let _ = found.insert(hash.clone()) }
-        }
+    let stored = usable_fingerprints(library)
+    for hash in stored.keys() {
+        if stored.get_view(hash) is .Some(entry) && entry.profile == FINGERPRINT_PROFILE { let _ = found.insert(hash.clone()) }
     }
     move found
 }

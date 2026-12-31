@@ -1,0 +1,299 @@
+namespace engine_cli
+
+// Copies found by how the recordings sound. A scan fingerprints what is not yet
+// indexed; a listing only reads what a scan stored.
+
+@derive(std.Json)
+priv struct AlignmentOffset { ids: Vec<i64>, offset_seconds: f64 }
+
+@derive(std.Json)
+priv struct AudioItemError { code: str, message: str }
+
+@derive(std.Json)
+priv struct AudioItem {
+    id: i64,
+    @std.Json(omit_empty)
+    sha256: str = "",
+    cached: bool = false,
+    @std.Json(omit_empty)
+    duration_seconds: Option<f64> = .None,
+    @std.Json(omit_empty)
+    error: Option<AudioItemError> = .None,
+}
+
+@derive(std.Json)
+priv struct AudioReport {
+    profile: str,
+    total_tracks: u64,
+    fingerprinted_count: u64,
+    unfingerprinted_count: u64,
+    items: Vec<AudioItem>,
+    groups: Vec<DuplicateGroup>,
+    matches: Vec<FingerprintMatch>,
+    @std.Json(omit_empty)
+    pairs: Vec<FingerprintMatch> = [],
+}
+
+/// What the request asked a scan or an audio listing to cover.
+priv struct AudioSelection {
+    ids: Vec<i64> = [],
+    refs: Vec<str> = [],
+    playlist: str = "",
+    unscanned_only: bool = false,
+}
+
+priv fn track_file(library: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(library, path) }
+}
+
+priv fn audio_problem(code: str, message: str) -> Option<AudioItemError> {
+    .Some(AudioItemError { code: code.clone(), message: public_message(message) })
+}
+
+/// The stored or, when `generate`, the newly made fingerprint of one track.
+priv fn audio_item(library: str, track: DuplicateTrack, mut index: Map<str, FingerprintAudio>, generate: bool,
+        mut decoder_checked: bool) -> (AudioItem, Option<FingerprintAudio>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, Progress } fails { OperationError, PublicationWaitCancelled } {
+    let item = AudioItem { id: track.id }
+    let path = track_file(library, track.path)
+    let hashed: Result<str, str> = try { .Ok(fingerprint_hash_file(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("open $path: ${kind.message()}"),
+        OperationError { message } => .Err(message.clone()),
+    }
+    if hashed is .Err(reason) {
+        item.error = audio_problem("audio_unavailable", reason)
+        return (move item, .None)
+    }
+    let .Ok(hash) = hashed else { return (move item, .None) }
+    item.sha256 = hash.clone()
+    if index.get_cloned(hash) is .Some(found) && found.profile == FINGERPRINT_PROFILE {
+        item.cached = true
+        return (move item, .Some(found.clone()))
+    }
+    if !generate {
+        item.error = audio_problem("fingerprint_missing", "Run track duplicate scan to fingerprint this audio.")
+        return (move item, .None)
+    }
+    if !decoder_checked {
+        require_fingerprint_decoder()?
+        decoder_checked = true
+    }
+    let decoded: Result<FingerprintAudio, str> = try { .Ok(decode_fingerprint(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("starting audio decoder; install FFmpeg and retry: ${kind.message()}"),
+        OperationError { message } => .Err(message.clone()),
+        _ => ?,
+    }
+    if decoded is .Err(reason) {
+        item.error = audio_problem("fingerprint_failed", reason)
+        return (move item, .None)
+    }
+    let .Ok(audio) = decoded else { return (move item, .None) }
+    // A file edited while it was read must not be stored under its earlier content.
+    let unchanged = try { fingerprint_hash_file(path)? == hash } catch { std.sys.IoError { .. } | OperationError { .. } => false }
+    if !unchanged { fail OperationError { message: "audio changed during fingerprint scan" } }
+    index.insert(hash.clone(), audio.clone())
+    (move item, .Some(audio.clone()))
+}
+
+/// Adds what the index knows to a group, then judges which copy to keep.
+priv fn enriched_group(library: str, move tracks: Vec<DuplicateTrack>, index: Map<str, FingerprintAudio>,
+        from_audio: bool, offsets: Vec<AlignmentOffset>) -> DuplicateGroup
+    needs { std.sys.Fs } {
+    let verified: Option<bool> = if from_audio { .Some(true) } else { .None }
+    let aligned = offsets.clone()
+    if index.len() != 0 {
+        let found = Vec<FingerprintAudio>.new()
+        for track in mut tracks {
+            if track.sha256.is_empty() {
+                track.sha256 = provide { QuietProgress } { audio_hash(track_file(library, track.path)) }
+            }
+            if index.get_cloned(track.sha256) is .Some(audio) && audio.profile == FINGERPRINT_PROFILE {
+                if audio.duration_seconds > 0.0 { track.duration_seconds = .Some(audio.duration_seconds) }
+                found.push(audio.clone())
+            }
+        }
+        if found.len() == tracks.len() && tracks.len() >= 2 {
+            let agree = true
+            aligned = Vec<AlignmentOffset>.new()
+            for first in 0..tracks.len() {
+                for second in first + 1..tracks.len() {
+                    let compared: Option<FingerprintMatch> = try { .Some(compare_fingerprints(found[first], found[second])?) } catch {
+                        OperationError { .. } => .None,
+                    }
+                    if compared is .Some(pair) && pair.duplicate_candidate {
+                        aligned.push(AlignmentOffset { ids: [tracks[first].id, tracks[second].id].to_vec(), offset_seconds: pair.offset_seconds })
+                    } else { agree = false }
+                }
+            }
+            verified = .Some(agree)
+        }
+    }
+    let group = compared_group(move tracks)
+    if from_audio || verified == .Some(true) { group.match_method = "audio" }
+    group.audio_verified = verified
+    group.alignment_offsets = move aligned
+    let audio_agrees = verified != .Some(false)
+    group.clear_cut = group.recommended_keep_id.is_some() && audio_agrees && (verified == .Some(true) || group.same_length)
+    move group
+}
+
+/// The tracks a request names, in the order their fingerprints are made.
+priv fn audio_scope(db: Database, library: str, selection: AudioSelection, all: Vec<DuplicateTrack>) -> (Vec<i64>, Vec<i64>)
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let requested = selection.ids.clone()
+    if !selection.refs.is_empty() {
+        if !requested.is_empty() { fail OperationError { message: "choose refs or ids" } }
+        if selection_problem(Vec<i64>.new(), selection.refs) is .Some(problem) { fail OperationError { message: problem.clone() } }
+        let known = reference_index(db, library, "track")?
+        for reference in selection.refs { requested.push(reference_id(known, reference)?) }
+    }
+    if !requested.is_empty() && selection_problem(requested, Vec<str>.new()) is .Some(problem) {
+        fail OperationError { message: problem.clone() }
+    }
+    let ids = requested.clone()
+    if ids.is_empty() && !selection.playlist.is_empty() {
+        let found: Option<i64> = try { playlist_selector(db, library, selection.playlist)? }
+        let known = if found is .Some(id) { playlist_title(db, id)?.is_some() } else { false }
+        if !known {
+            fail OperationError { message: "playlist ${std.json.encode(selection.playlist)} not found" }
+        }
+        if found is .Some(id) { ids = local_ids(db, id)? }
+    } else if ids.is_empty() {
+        for track in all { ids.push(track.id) }
+    }
+    (move ids, move requested)
+}
+
+/// Fingerprint evidence over the chosen tracks. Every matching pair is listed,
+/// and a group needs all of its members to match each other.
+priv fn audio_report(library: str, selection: AudioSelection, generate: bool) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let tracks = compared_tracks(db, library)?
+    let all_ids = Vec<i64>.new()
+    for track in tracks { all_ids.push(track.id) }
+    let memberships = duplicate_memberships(db, all_ids)?
+    let positions = Map<i64, u64>.new()
+    for position in 0..tracks.len() {
+        tracks[position].playlists = memberships.get_cloned(tracks[position].id) ?? Vec<str>.new()
+        positions.insert(tracks[position].id, position)
+    }
+    let (ids, requested) = audio_scope(db, library, selection, tracks)?
+    let index = load_fingerprints(library)?
+    if selection.unscanned_only {
+        let pending = Vec<i64>.new()
+        for id in ids {
+            let .Some(position) = positions.get_cloned(id) else { continue }
+            let hash = audio_hash(track_file(library, tracks[position].path))
+            if index.get_view(hash) is .Some(found) && found.profile == FINGERPRINT_PROFILE { continue }
+            pending.push(id)
+        }
+        ids = move pending
+    }
+
+    let stored = Set<str>.new()
+    for hash in index.keys() { let _ = stored.insert(hash.clone()) }
+    let added = Set<str>.new()
+    let replaced = Set<str>.new()
+    let available = Map<i64, FingerprintAudio>.new()
+    let hashes = Map<i64, str>.new()
+    let items = Vec<AudioItem>.new()
+    let dirty = false
+    let decoder_checked = false
+    for number in 0..ids.len() {
+        stop_when_cancelled()?
+        let id = ids[number]
+        let item = AudioItem { id, error: audio_problem("not_found", "Track is not in this library.") }
+        if positions.get_cloned(id) is .Some(position) {
+            let (made, audio) = audio_item(library, tracks[position], mut index, generate, mut decoder_checked)?
+            item = move made
+            if audio is .Some(found) {
+                if found.duration_seconds > 0.0 { item.duration_seconds = .Some(found.duration_seconds) }
+                if !item.cached {
+                    dirty = true
+                    if stored.contains(item.sha256) { let _ = replaced.insert(item.sha256.clone()) }
+                    else { let _ = added.insert(item.sha256.clone()) }
+                }
+                available.insert(id, found.clone())
+            }
+        }
+        hashes.insert(id, item.sha256.clone())
+        items.push(move item)
+        progress_item("fingerprint", number + 1, ids.len(), "", 10.0, 78.0)
+    }
+
+    let matches = Vec<FingerprintMatch>.new()
+    let pairs = Vec<FingerprintMatch>.new()
+    let matched = Set<str>.new()
+    let offsets = Map<str, f64>.new()
+    let with_pairs = !requested.is_empty() && requested.len() <= 50
+    for first in 0..tracks.len() {
+        let a = tracks[first].id
+        if available.get_cloned(a) is .Some(mine) {
+            for second in first + 1..tracks.len() {
+                stop_when_cancelled()?
+                let b = tracks[second].id
+                let .Some(theirs) = available.get_cloned(b) else { continue }
+                let found = compare_fingerprints(mine, theirs)?
+                found.ids = [a, b].to_vec()
+                if with_pairs { pairs.push(found.clone()) }
+                if found.duplicate_candidate {
+                    let _ = matched.insert("$a,$b")
+                    offsets.insert("$a,$b", found.offset_seconds)
+                    matches.push(move found)
+                }
+            }
+            progress_item("duplicate.compare", first + 1, tracks.len(), "", 78.0, 94.0)
+        }
+    }
+
+    let clusters = Vec<Vec<u64>>.new()
+    for position in 0..tracks.len() {
+        let id = tracks[position].id
+        if !available.contains(id) { continue }
+        let placed = for cluster in 0..clusters.len() {
+            let fits = true
+            for other in clusters[cluster] { if !matched.contains("${tracks[other].id},$id") { fits = false } }
+            if fits {
+                clusters[cluster].push(position)
+                break true
+            }
+        } else { false }
+        if !placed { clusters.push([position].to_vec()) }
+    }
+    let groups = Vec<DuplicateGroup>.new()
+    for cluster in clusters {
+        if cluster.len() < 2 { continue }
+        let members = Vec<DuplicateTrack>.new()
+        for position in cluster {
+            let track = tracks[position].clone()
+            track.sha256 = hashes.get_cloned(track.id) ?? ""
+            if available.get_view(track.id) is .Some(audio) && audio.duration_seconds > 0.0 {
+                track.duration_seconds = .Some(audio.duration_seconds)
+            }
+            members.push(move track)
+        }
+        let aligned = Vec<AlignmentOffset>.new()
+        for left in 0..members.len() {
+            for right in left + 1..members.len() {
+                let key = "${members[left].id},${members[right].id}"
+                if offsets.get_cloned(key) is .Some(offset) {
+                    aligned.push(AlignmentOffset { ids: [members[left].id, members[right].id].to_vec(), offset_seconds: offset })
+                }
+            }
+        }
+        groups.push(enriched_group(library, move members, index, true, aligned))
+    }
+
+    if dirty { save_fingerprints(library, index)? }
+    let report = AudioReport {
+        profile: FINGERPRINT_PROFILE.clone(), total_tracks: tracks.len(), fingerprinted_count: available.len(),
+        unfingerprinted_count: ids.len() - std.num.min(ids.len(), available.len()),
+        items: move items, groups: move groups, matches: move matches, pairs: move pairs,
+    }
+    let result = escape_go_json(std.json.encode(report))
+    if !generate { return move result }
+    extended_object(result, "\"undo_coverage\":${undo_effects([("removes_added", added.len().to_i64(), "fingerprint"), ("restores_values", replaced.len().to_i64(), "fingerprint")])}")
+}

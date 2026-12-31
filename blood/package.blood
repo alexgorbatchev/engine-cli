@@ -10,6 +10,7 @@ Package {
         windows: Link { libs: ["shell32", "ole32"] }
     }
     deps: [
+        Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "fa99155eb2f1df484bcca81f4faa8295c7d8b451" } }
         Dep { name: "engine_library", source: .Git {
             url: "https://github.com/alexgorbatchev/engine-library-blood.git",
             rev: "6b24436f5f8e564babbf42a37f40be626beaf914",

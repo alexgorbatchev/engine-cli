@@ -1,0 +1,240 @@
+namespace engine_cli
+
+// Acoustic evidence about a recording, kept per content hash. Fingerprinting
+// never changes audio.
+
+priv const FINGERPRINT_PROFILE: str = "chromaprint-test2-mono-11025-s16le-v1"
+priv const FINGERPRINT_STORE: str = ".engine-cli/fingerprints/index.json"
+priv const FINGERPRINT_RATE: u64 = 11025
+priv const FINGERPRINT_RESAMPLER: str = "aresample=11025:resampler=swr:filter_size=16:phase_shift=8:linear_interp=1:cutoff=0.8"
+
+// Thresholds filter evidence; they are not probabilities.
+priv const MATCH_COVERAGE: f64 = 0.98
+priv const MATCH_MEAN_BIT_ERRORS: f64 = 2.0
+priv const MATCH_ITEM_BIT_ERRORS: u32 = 5
+priv const MATCH_DISTINCT_WORDS: u64 = 16
+
+@derive(std.Json)
+priv struct FingerprintAudio {
+    profile: str = "",
+    duration_seconds: f64 = 0.0,
+    raw: Vec<u32> = [],
+}
+
+@derive(std.Json)
+priv struct FingerprintFile {
+    version: i64 = 0,
+    @std.Json(omit_empty)
+    items: Option<std.Map<str, FingerprintAudio>> = .None,
+}
+
+@derive(std.Json)
+priv struct FingerprintMatch {
+    ids: Vec<i64> = [],
+    duplicate_candidate: bool = false,
+    coverage_a: f64 = 0.0,
+    coverage_b: f64 = 0.0,
+    agreement_coverage_a: f64 = 0.0,
+    agreement_coverage_b: f64 = 0.0,
+    mean_bit_errors: f64 = 0.0,
+    offset_seconds: f64 = 0.0,
+    reason: str = "",
+}
+
+priv fn load_fingerprints(library: str) -> Map<str, FingerprintAudio>
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let text = try { std.sys.Fs.read_text(std.path.join(library, FINGERPRINT_STORE))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Map<str, FingerprintAudio>.new(),
+        std.Malformed { .. } => fail OperationError { message: "reading fingerprint index: the file is not text" },
+        error => fail error,
+    }
+    let stored = try { std.json.decode<FingerprintFile>(text)? } catch {
+        std.json.Bad { .. } => fail OperationError { message: "reading fingerprint index: the file is not valid JSON" },
+    }
+    if stored.version != 1 || stored.items.is_none() {
+        fail OperationError { message: "unsupported or damaged fingerprint index" }
+    }
+    let items = Map<str, FingerprintAudio>.new()
+    if stored.items is .Some(found) {
+        for hash in found.keys() { items.insert(hash.clone(), found.get_cloned(hash) ?? FingerprintAudio {}) }
+    }
+    move items
+}
+
+/// The index for a read that goes on without it when it cannot be read.
+priv fn usable_fingerprints(library: str) -> Map<str, FingerprintAudio> needs { std.sys.Fs } {
+    try { load_fingerprints(library)? } catch {
+        OperationError { .. } | std.sys.IoError { .. } => Map<str, FingerprintAudio>.new(),
+    }
+}
+
+priv fn save_fingerprints(library: str, items: Map<str, FingerprintAudio>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hashes = Vec<str>.new()
+    for hash in items.keys() { hashes.push(hash.clone()) }
+    hashes.sort()
+    let ordered = Map<str, FingerprintAudio>.new()
+    for hash in hashes { ordered.insert(hash.clone(), items.get_cloned(hash) ?? FingerprintAudio {}) }
+    let path = std.path.join(library, FINGERPRINT_STORE)
+    std.sys.Fs.make_dir_all(std.path.join(library, ".engine-cli/fingerprints"))?
+    write_edit_status(path, std.json.encode(FingerprintFile { version: 1, items: .Some(move ordered) }))?
+}
+
+/// Identifies audio by its bytes, apart from its path and timestamps.
+priv fn fingerprint_hash_file(path: str) -> str needs { std.sys.Fs, Progress } fails { OperationError, std.sys.IoError } {
+    try { let _ = audio_size(path)? } catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail OperationError { message: "audio is not a regular file" },
+        error => fail error,
+    }
+    file_sha256(path)?
+}
+
+priv fn require_fingerprint_decoder() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let observed = probe_ffmpeg()
+    if observed.satisfied { return }
+    let message = if !observed.installed {
+        "tool_unavailable: ffmpeg is unavailable; install FFmpeg $FFMPEG_MINIMUM or newer"
+    } else if observed.detected_version.is_empty() {
+        "tool_outdated: ffmpeg reports an unrecognized version; requires $FFMPEG_MINIMUM or newer"
+    } else {
+        "tool_outdated: ffmpeg reports version ${observed.detected_version} but requires $FFMPEG_MINIMUM or newer"
+    }
+    fail OperationError { message: move message }
+}
+
+/// Decodes a file's first audio stream and fingerprints it while it arrives.
+priv fn decode_fingerprint(path: str) -> FingerprintAudio
+    needs { std.sys.Process, Progress } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let command = std.sys.command("ffmpeg")
+    command.args = ["-v", "error", "-nostdin", "-i", path.clone(), "-map", "0:a:0", "-ac", "1",
+        "-af", FINGERPRINT_RESAMPLER.clone(), "-ar", "11025", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"].to_vec()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+    let context = chromaprint.Context.new(chromaprint.DEFAULT_ALGORITHM)
+    try { context.start(std.u64.to_u32(FINGERPRINT_RATE), 1)? } catch {
+        _ => fail OperationError { message: "could not start the fingerprint" },
+    }
+    let chunk = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let spill = std.bytes.Bytes.new()
+    let samples = Vec<i16>.new()
+    let held: Option<u8> = .None
+    let total = 0u64
+    let output_done = false
+    let errors_done = false
+    while !output_done || !errors_done {
+        stop_when_cancelled()?
+        if !output_done {
+            chunk.clear()
+            let ready = try { Option<bool>.Some(child.read_stdout_within(mut chunk, 25_000_000)? == 0) } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None,
+                error => fail error,
+            }
+            if ready is .Some(ended) {
+                output_done = ended
+                samples.clear()
+                for byte in chunk.view_of() {
+                    if held is .Some(low) {
+                        samples.push(little_sample(low, byte))
+                        held = .None
+                    } else { held = .Some(byte) }
+                }
+                total += samples.len()
+                try { context.feed(samples[..])? } catch {
+                    _ => fail OperationError { message: "could not fingerprint the decoded audio" },
+                }
+            }
+        }
+        if !errors_done {
+            spill.clear()
+            let ready = try { Option<bool>.Some(child.read_stderr_within(mut spill, if output_done { 25_000_000 } else { 0 })? == 0) } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None,
+                error => fail error,
+            }
+            if ready is .Some(ended) {
+                errors_done = ended
+                for byte in spill.view_of() { if errors.len() < 1024 { errors.push_byte(byte) } }
+            }
+        }
+    }
+    let status = loop {
+        stop_when_cancelled()?
+        if child.wait_within(25_000_000)? is .Some(exit) { break exit }
+    }
+    if !(status is .Code { code: 0 }) {
+        let detail = public_message(std.text.from_utf8_lossy(errors.view_of()).trim())
+        fail OperationError { message: "decoding audio: $detail: ${analysis_process_status(status)}" }
+    }
+    if held.is_some() { fail OperationError { message: "decoded audio ends with an incomplete sample" } }
+    try { context.finish()? } catch {
+        _ => fail OperationError { message: "could not finish the fingerprint" },
+    }
+    let raw = context.raw_fingerprint().to_vec()
+    if raw.is_empty() { fail OperationError { message: "audio is too short to fingerprint" } }
+    FingerprintAudio { profile: FINGERPRINT_PROFILE.clone(), duration_seconds: total.to_f64() / FINGERPRINT_RATE.to_f64(), raw: move raw }
+}
+
+priv fn little_sample(low: u8, high: u8) -> i16 {
+    let value = low.to_i64() + 256 * high.to_i64()
+    (if value >= 32768 { value - 65536 } else { value }).to_i16()
+}
+
+/// Whether a fingerprint says enough to be compared: silence repeats one word.
+priv fn informative(audio: FingerprintAudio) -> bool {
+    if !(audio.duration_seconds > 0.0) { return false }
+    let words = Set<u32>.new()
+    for word in audio.raw {
+        let _ = words.insert(word)
+        if words.len() >= MATCH_DISTINCT_WORDS { return true }
+    }
+    false
+}
+
+/// Aligns two fingerprints and then checks the whole overlap, since a matching
+/// stretch alone does not show that two recordings are the same.
+priv fn compare_fingerprints(a: FingerprintAudio, b: FingerprintAudio) -> FingerprintMatch fails { OperationError } {
+    if a.profile != FINGERPRINT_PROFILE || b.profile != FINGERPRINT_PROFILE {
+        fail OperationError { message: "incompatible fingerprint profiles" }
+    }
+    let result = FingerprintMatch {}
+    if !informative(a) || !informative(b) {
+        result.reason = "insufficient_audio_evidence"
+        return move result
+    }
+    if std.num.min(a.duration_seconds, b.duration_seconds) / std.num.max(a.duration_seconds, b.duration_seconds) < MATCH_COVERAGE {
+        result.reason = "different_duration"
+        return move result
+    }
+    let matcher = chromaprint.Matcher.new(chromaprint.DEFAULT_ALGORITHM)
+    let segments = try { matcher.match_fingerprints(a.raw[..], b.raw[..])? } catch {
+        _ => fail OperationError { message: "fingerprint too long" },
+    }
+    if segments.is_empty() {
+        result.reason = "no_alignment"
+        return move result
+    }
+    let first = segments[0]
+    let x = if first.pos1 > first.pos2 { first.pos1 - first.pos2 } else { 0 }
+    let y = if first.pos2 > first.pos1 { first.pos2 - first.pos1 } else { 0 }
+    let n = std.num.min(a.raw.len() - x, b.raw.len() - y)
+    let agree = 0u64
+    let wrong = 0u64
+    for index in 0..n {
+        let differing = chromaprint.hamming_distance(a.raw[x + index], b.raw[y + index])
+        wrong += differing.to_u64()
+        if differing <= MATCH_ITEM_BIT_ERRORS { agree += 1 }
+    }
+    result.coverage_a = n.to_f64() / a.raw.len().to_f64()
+    result.coverage_b = n.to_f64() / b.raw.len().to_f64()
+    result.agreement_coverage_a = agree.to_f64() / a.raw.len().to_f64()
+    result.agreement_coverage_b = agree.to_f64() / b.raw.len().to_f64()
+    result.mean_bit_errors = wrong.to_f64() / n.to_f64()
+    result.offset_seconds = if y > 0 { -matcher.hash_time(y) } else { matcher.hash_time(x) }
+    result.duplicate_candidate = result.agreement_coverage_a >= MATCH_COVERAGE &&
+        result.agreement_coverage_b >= MATCH_COVERAGE && result.mean_bit_errors <= MATCH_MEAN_BIT_ERRORS
+    result.reason = if result.duplicate_candidate { "near_full_audio_match" } else { "different_audio" }
+    move result
+}

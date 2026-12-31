@@ -296,6 +296,11 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
         "ai.harness.inspect" => return harnesses_report(),
+        "track.duplicate.scan" => return audio_report(library, AudioSelection {
+            ids: integer_parameters(bound, "ids"), refs: text_parameters(bound, "refs"),
+            playlist: text_parameter(bound, "playlist"), unscanned_only: flag_parameter(bound, "unscanned_only"),
+        }, true)?,
+        "track.duplicate.list" if text_parameter(bound, "type") == "audio" => return audio_report(library, AudioSelection {}, false)?,
         "track.duplicate.inspect" => return inspect_copies(library, integer_parameters(bound, "ids"), text_parameters(bound, "refs"))?,
         "tools.inspect" | "tool.inspect" | "tool.dependencies.inspect" | "ai.list" | "ai.inspect" => return tool_operation(bound)?,
         "tool.upgrade" => return tool_upgrade_operation(bound)?,

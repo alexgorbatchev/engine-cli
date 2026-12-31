@@ -1,0 +1,50 @@
+namespace engine_cli
+
+priv fn melody(path: str, step: i64) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let make = std.sys.command("ffmpeg")
+    make.args = ["-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*(220+$step*floor(mod(t*3\\,7)))*t)+0.2*sin(2*PI*(330+70*floor(mod(t*2\\,11)))*t):d=20:s=11025",
+        path.clone()].to_vec()
+    let _ = std.sys.Process.run(make)?
+}
+
+test "a scan groups two encodings of one recording, a listing reads what it stored and Undo removes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-duplicate-audio")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.path.join(std.sys.Fs.resolve(temp.path())?, "library")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+        let db = created(std.path.join(root, "Database2/m.db"))?
+        let steps = Map<str, i64>.new()
+        steps.insert("one.wav", 110)
+        steps.insert("two.flac", 110)
+        steps.insert("other.wav", 165)
+        for name in ["one.wav", "two.flac", "other.wav"] {
+            let step = steps.get_cloned(name) ?? 0
+            melody(std.path.join(root, "../$name"), step)?
+            let _ = engine_library.insert_track(native(db)?, "../$name", name, .Some(name.clone()))?
+        }
+        transaction(db, "DELETE FROM PerformanceData;")?
+        let store = std.path.join(root, FINGERPRINT_STORE)
+
+        provide { KeptUpgradeReviews } {
+            let (unscanned, _) = upgrade_run(root, "track.duplicate.list", "{\"type\":\"audio\"}")?
+            assert unscanned.contains("\"code\":\"fingerprint_missing\"") && unscanned.contains("\"groups\":[]")
+            assert !std.sys.Fs.exists(store)?
+
+            let (scanned, entry) = upgrade_run(root, "track.duplicate.scan", "{}")?
+            assert scanned.contains("\"fingerprinted_count\":3") && scanned.contains("\"reason\":\"near_full_audio_match\"")
+            assert scanned.contains("\"group_key\":\"1,2\",\"match_method\":\"audio\",\"audio_verified\":true")
+            assert scanned.contains("{\"kind\":\"removes_added\",\"count\":3,\"unit\":\"fingerprint\"}")
+            assert std.sys.Fs.exists(store)?
+
+            let (listed, _) = upgrade_run(root, "track.duplicate.list", "{\"type\":\"audio\"}")?
+            assert listed.contains("\"cached\":true") && listed.contains("\"group_key\":\"1,2\"")
+            let (again, unchanged) = upgrade_run(root, "track.duplicate.scan", "{}")?
+            assert again.contains("\"undo_coverage\":{\"scope\":\"none\"") && unchanged.is_empty()
+
+            let _ = upgrade_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+            assert !std.sys.Fs.exists(store)?
+        }
+    }
+}

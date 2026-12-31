@@ -190,6 +190,7 @@ priv fn inspect_copies(library: str, ids: Vec<i64>, refs: Vec<str>) -> str
     let tracks = compared_tracks(db, library)?
     let memberships = duplicate_memberships(db, wanted)?
     let shown = Vec<DuplicateTrack>.new()
+    let fingerprints = usable_fingerprints(library)
     for index in 0..wanted.len() {
         let id = wanted[index]
         let chosen: Option<DuplicateTrack> = .None
@@ -200,6 +201,10 @@ priv fn inspect_copies(library: str, ids: Vec<i64>, refs: Vec<str>) -> str
         track.playlists = memberships.get_cloned(id) ?? Vec<str>.new()
         let file = if track.path.starts_with("/") { track.path.clone() } else { std.path.join(library, track.path) }
         track.sha256 = audio_hash(file)
+        if fingerprints.get_view(track.sha256) is .Some(audio) && audio.profile == FINGERPRINT_PROFILE &&
+                audio.duration_seconds > 0.0 {
+            track.duration_seconds = .Some(audio.duration_seconds)
+        }
         shown.push(move track)
         progress_item("track.duplicate.inspect", index + 1, wanted.len())
     }
