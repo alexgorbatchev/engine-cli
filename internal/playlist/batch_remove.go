@@ -155,6 +155,13 @@ func ApplyBatchDelete(ctx context.Context, database *sql.DB, opts BatchDeleteOpt
 			Cause: fmt.Errorf("playlists changed since removal was reviewed"),
 		}
 	}
+	// Removing a folder removes what it holds, so a chosen playlist inside
+	// another chosen folder is already gone once that folder is deleted.
+	all, err := db.GetAllPlaylists(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+	covered := coveredByChosenFolder(plan.Items, all)
 	deleted := make([]BatchDeleteItem, 0, plan.IncludedCount)
 	for i, item := range plan.Items {
 		progress.Item(progress.Range(ctx, 10, 95), "playlist.rm", i+1, len(plan.Items))
@@ -164,8 +171,10 @@ func ApplyBatchDelete(ctx context.Context, database *sql.DB, opts BatchDeleteOpt
 		if item.Excluded {
 			continue
 		}
-		if err := db.DeletePlaylist(ctx, database, item.ID, opts.Force); err != nil {
-			return nil, err
+		if !covered[item.ID] {
+			if err := db.DeletePlaylist(ctx, database, item.ID, opts.Force); err != nil {
+				return nil, err
+			}
 		}
 		deleted = append(deleted, item)
 	}
@@ -189,6 +198,31 @@ func parentPath(byID map[int64]db.Playlist, parentID int64) string {
 		parentID = p.ParentListID
 	}
 	return strings.Join(parts, " / ")
+}
+
+// coveredByChosenFolder reports the playlists that sit inside another included
+// playlist, at any depth.
+func coveredByChosenFolder(items []BatchDeleteItem, all []db.Playlist) map[int64]bool {
+	parents := make(map[int64]int64, len(all))
+	for _, p := range all {
+		parents[p.ID] = p.ParentListID
+	}
+	included := make(map[int64]bool, len(items))
+	for _, item := range items {
+		included[item.ID] = !item.Excluded
+	}
+	covered := map[int64]bool{}
+	for _, item := range items {
+		seen := map[int64]bool{item.ID: true}
+		for id := parents[item.ID]; id > 0 && !seen[id]; id = parents[id] {
+			seen[id] = true
+			if included[id] {
+				covered[item.ID] = true
+				break
+			}
+		}
+	}
+	return covered
 }
 
 // removedWithDescendants counts the playlists a batch removal deletes: every included
