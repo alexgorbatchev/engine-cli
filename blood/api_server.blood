@@ -52,6 +52,7 @@ priv const ROUTE_INTAKE: u32 = 38
 priv const ROUTE_INTAKE_WATCH: u32 = 39
 priv const ROUTE_UPGRADE_AUDIO: u32 = 40
 priv const ROUTE_UPGRADE_PCM: u32 = 41
+priv const ROUTE_SYSTEM_BROWSE: u32 = 42
 
 priv struct ApiRoute { method: http.Method, pattern: str, id: u32, worker: bool }
 
@@ -67,6 +68,7 @@ priv fn api_routes() -> Vec<ApiRoute> {
         ApiRoute { method: .Post, pattern: "/v1/requests/{id}/operations/{operation}", id: ROUTE_REQUEST_SUBMIT, worker: true },
         ApiRoute { method: .Post, pattern: "/v1/requests/{id}/close", id: ROUTE_REQUEST_CLOSE, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/system/check", id: ROUTE_SYSTEM_CHECK, worker: true },
+        ApiRoute { method: .Get, pattern: "/v1/system/browse", id: ROUTE_SYSTEM_BROWSE, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/library-preferences", id: ROUTE_PREFERENCES, worker: true },
         ApiRoute { method: .Patch, pattern: "/v1/library-preferences", id: ROUTE_PREFERENCES_UPDATE, worker: true },
         ApiRoute { method: .Get, pattern: "/v1/tracks", id: ROUTE_TRACKS, worker: true },

@@ -199,6 +199,8 @@ With `--folder`, export writes files into an existing folder. They are M3U8 file
 | `--allow-origin ORIGIN` | Permits a browser origin. Repeat it or separate origins with commas. |
 | `--library PATH` | Opens another library at startup. Repeat it for several. `ENGINE_LIBRARY_PATHS` holds a semicolon-separated default. |
 | `--state-db PATH` | Selects the database that keeps library preferences and write request IDs. |
+| `--browse-music-folder PATH` | Lets `GET /v1/system/browse` list this music folder. Repeat it for several. `ENGINE_BROWSE_MUSIC_FOLDERS` holds a default in `PATH` list syntax. |
+| `--approve-browse-volume PATH` | Lets the same route list a mounted removable drive, on macOS and Linux. Repeat it for several. `ENGINE_APPROVED_BROWSE_VOLUMES` holds a default in `PATH` list syntax. |
 
 The global `--lib-dir` and `--no-backup` options apply to the server's default library and writes. Every request needs a loopback `Host`, and a browser request needs an allowed `Origin`. Request bodies are limited to 1 MiB, except that `track.batch.update` accepts up to 11 MiB and cover uploads up to 9 MiB because they carry an image.
 
@@ -213,6 +215,7 @@ The global `--lib-dir` and `--no-backup` options apply to the server's default l
 | `GET /v1/libraries`, `POST /v1/libraries` | Lists or opens libraries. Each open library repeats the routes in this table under `/v1/libraries/{key}`. |
 | `GET /v1/library-preferences`, `PATCH /v1/library-preferences` | Reads or changes sidebar names and visibility. |
 | `GET /v1/system/check` | Reports whether Engine DJ Desktop is running. |
+| `GET /v1/system/browse?kind=import\|export&root=&path=&q=&after=` | Lists the approved locations, or 100 entries of one folder in them, for a browser on this machine. Hidden, system and linked entries are left out. |
 | `GET /v1/tracks?ids=\|refs=`, `GET /v1/playlists?ids=\|refs=` | Reads up to 500 tracks or playlists in request order. |
 | `GET /v1/tracks/{id}` | Reads one track by numeric ID or registered reference. |
 | `PUT /v1/tracks/{id}`, `PUT /v1/requests/{request}/tracks/{id}` | Edits a track from a `multipart/form-data` body with one `artwork` image and an optional `metadata` JSON object of `track.update` fields. |

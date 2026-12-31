@@ -1,0 +1,473 @@
+namespace engine_cli
+
+priv const BROWSE_PAGE: u64 = 100
+priv const BROWSE_VALUE_LIMIT: u64 = 4096
+
+priv shareable extern service NativeBrowse {
+    fn open(path: [u8]) -> i64 = "engine_browse_open"
+    fn child(folder: i64, name: [u8]) -> i64 = "engine_browse_child"
+    fn stat(folder: i64, name: [u8], mut out: [u64]) -> i64 = "engine_browse_stat"
+    fn list(folder: i64) -> i64 = "engine_browse_list"
+    fn next(listing: i64, mut name: [u8]) -> i64 = "engine_browse_next"
+    fn end(listing: i64) -> () = "engine_browse_end"
+    fn close(folder: i64) -> () = "engine_browse_close"
+    fn device(folder: i64, path: [u8], mut device: [u8]) -> i64 = "engine_browse_device"
+}
+
+@derive(std.Json, Show, Eq)
+priv struct BrowsePlace { path: str, name: str }
+
+@derive(std.Json, Show, Eq)
+priv struct BrowseEntry { path: str, name: str, directory: bool }
+
+@derive(std.Json)
+priv struct BrowseListing {
+    roots: Vec<BrowsePlace>
+    @std.Json(omit_empty)
+    path: str
+    @std.Json(omit_empty)
+    parent: str
+    entries: Vec<BrowseEntry>
+    @std.Json(omit_empty)
+    next: str
+}
+
+/// What the file system says about one entry, without following a link.
+@derive(Copy, std.Eq)
+priv struct BrowseStat { directory: bool, regular: bool, hidden: bool, device: u64, file: u64, mount: u64 }
+
+/// A configured folder or drive, remembered by identity: a replaced or detached
+/// one has to be approved again by restarting.
+priv struct ApprovedRoot { place: BrowsePlace, device: u64, file: u64, mount: u64 }
+
+priv struct BrowseRequest { kind: str, root: str, path: str, after: str, search: str }
+
+@derive(Copy)
+priv enum BrowseError { Outside, Unavailable }
+
+priv fn c_text(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    move bytes
+}
+
+priv fn browse_stat(folder: i64, name: str) -> Option<BrowseStat> needs { NativeBrowse } {
+    let out = [0u64; 5].to_vec()
+    if NativeBrowse.stat(folder, c_text(name)[..], mut out[..]) != 0 { return .None }
+    .Some(BrowseStat { directory: out[0] == 1, regular: out[0] == 2, hidden: out[1] != 0, device: out[2], file: out[3], mount: out[4] })
+}
+
+/// Names that are never listed or entered: hidden, unportable or system ones.
+priv fn excluded_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.ends_with(".") || name.ends_with(" ") { return true }
+    for (_, char) in std.text.char_indices(name) {
+        let code: u32 = char
+        if code < 32 || (code >= 127 && code < 160) { return true }
+    }
+    match std.text.ascii_lower_str(name) {
+        "database2" | "lost+found" | "$$recycle.bin" | "system volume information" | "recycler"
+        | "windows" | "program files" | "program files (x86)" | "programdata" => true,
+        _ => false,
+    }
+}
+
+/// Unix system hierarchies do not consistently mark their directories hidden.
+priv fn protected_system_path(path: str) -> bool {
+    let platform = std.os.target()
+    let (compared, protected): (str, Vec<str>) = if platform == .MacOs {
+        (std.text.ascii_lower_str(path), ["/system", "/bin", "/dev", "/private/etc", "/sbin", "/usr"].to_vec())
+    } else if platform == .Linux {
+        // Desktop automounters put removable volumes under /run/media.
+        if path.starts_with("/run/media/") { return false }
+        (path.clone(), ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr"].to_vec())
+    } else {
+        return false
+    }
+    for root in protected {
+        if compared == root || compared.starts_with("$root/") { return true }
+    }
+    false
+}
+
+/// Whether the path is its own physical spelling: absolute, clean and reached
+/// through no link.
+priv fn physical_path(path: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if !std.path.OsPath.from_str(path).is_absolute_in(flavor) || std.path.normalize_in(flavor, path) != path { return false }
+    let prefix = path.clone()
+    loop {
+        let found = try { Option<std.sys.FileKind>.Some(std.sys.Fs.stat(prefix)?.kind) } catch { std.sys.IoError { .. } => .None }
+        let .Some(kind) = found else { return false }
+        if kind == .Symlink { return false }
+        let parent = std.path.parent_in(flavor, prefix) ?? prefix
+        if parent == prefix || parent.is_empty() { return true }
+        prefix = parent.clone()
+    }
+}
+
+priv fn parent_folder(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    std.path.parent_in(flavor, path) ?? path
+}
+
+priv fn folder_name(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+}
+
+priv fn browsable_root(path: str) -> Option<ApprovedRoot> needs { NativeBrowse, std.sys.Fs } {
+    if !physical_path(path) || protected_system_path(path) { return .None }
+    let part = path.clone()
+    while parent_folder(part) != part && !folder_name(part).is_empty() {
+        if excluded_name(folder_name(part)) { return .None }
+        part = parent_folder(part).clone()
+    }
+    let folder = NativeBrowse.open(c_text(path)[..])
+    if folder < 0 { return .None }
+    let found = browse_stat(folder, ".")
+    NativeBrowse.close(folder)
+    let .Some(stat) = found else { return .None }
+    if !stat.directory || stat.hidden { return .None }
+    let name = folder_name(path)
+    .Some(ApprovedRoot { place: BrowsePlace { path: path.clone(), name: name.clone() }, device: stat.device, file: stat.file, mount: stat.mount })
+}
+
+/// The values of a macOS property list's top dictionary, booleans by element name.
+priv fn plist_values(text: str) -> Map<str, str> {
+    let values = Map<str, str>.new()
+    let key = ""
+    let depth = 0u64
+    let at = 0u64
+    loop {
+        let open = try { Option<u64>.Some(text.find_from("<", at)?) } catch { NotFound => .None }
+        let .Some(start) = open else { break }
+        let close = try { Option<u64>.Some(text.find_from(">", start)?) } catch { NotFound => .None }
+        let .Some(end) = close else { break }
+        let tag = text[start + 1..end].trim().clone()
+        at = end + 1
+        if tag == "dict" || tag == "array" { depth += 1; continue }
+        if tag == "/dict" || tag == "/array" { if depth > 0 { depth -= 1 } ; continue }
+        if depth != 1 || tag.starts_with("/") || tag.starts_with("?") || tag.starts_with("!") { continue }
+        if tag == "true/" || tag == "false/" {
+            values.insert(key.clone(), tag[0..tag.len() - 1].clone())
+            continue
+        }
+        if tag.ends_with("/") { continue }
+        let found = try { Option<u64>.Some(text.find_from("</$tag>", at)?) } catch { NotFound => .None }
+        let .Some(stop) = found else { break }
+        let value = text[at..stop].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+        at = stop + tag.len() + 3
+        if tag == "key" { key = value.clone() } else { values.insert(key.clone(), value.clone()) }
+    }
+    move values
+}
+
+/// What `diskutil info -plist` says about an exact macOS disk and mount point.
+priv fn removable_disk(info: str, path: str, device: str) -> bool {
+    let values = plist_values(info)
+    if (values.lookup("MountPoint") ?? "") != path || (values.lookup("DeviceNode") ?? "") != device { return false }
+    if (values.lookup("Internal") ?? "") != "false" || (values.lookup("VirtualOrPhysical") ?? "") == "Virtual" { return false }
+    match values.lookup("BusProtocol") ?? "" {
+        "USB" | "Secure Digital" | "Thunderbolt" | "FireWire" => true,
+        _ => (values.lookup("VirtualOrPhysical") ?? "") == "Physical" && (values.lookup("RemovableMedia") ?? "") == "true",
+    }
+}
+
+priv fn mount_path_text(path: str) -> str {
+    path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+/// The device number of a Linux mount that exposes a whole volume at the path.
+priv fn mounted_device(mounts: str, mount: u64, path: str) -> Option<str> {
+    let wanted = std.text.show(mount)
+    for line in mounts.lines() {
+        let fields = Vec<str>.new()
+        for field in line.replace("\t", " ").split(" ") { if !field.is_empty() { fields.push(field.clone()) } }
+        if fields.len() < 10 || fields[0] != wanted { continue }
+        // A bound subtree is not the volume.
+        if fields[3] != "/" || mount_path_text(fields[4]) != path { return .None }
+        return .Some(fields[2].clone())
+    }
+    .None
+}
+
+/// Whether sysfs puts the block device on removable media or an external bus.
+priv fn removable_block_device(devices: str, link: str) -> bool needs { std.sys.Fs } {
+    let device = try { Option<str>.Some(std.sys.Fs.resolve(link)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(found) = device else { return false }
+    if !found.starts_with("$devices/") || found.starts_with("$devices/virtual/") { return false }
+    let node = found.clone()
+    while node != devices {
+        if (sysfs_text("$node/removable") ?? "") == "1" { return true }
+        let bus = try { Option<str>.Some(std.sys.Fs.read_link("$node/subsystem")?) } catch { std.sys.IoError { .. } => .None }
+        if bus is .Some(target) {
+            match folder_name(target) {
+                "usb" | "thunderbolt" => return true,
+                "mmc" => return (sysfs_text("$node/type") ?? "") == "SD",
+                _ => {}
+            }
+        }
+        node = parent_folder(node).clone()
+    }
+    false
+}
+
+/// A trimmed system file, or nothing when this machine does not offer it.
+priv fn sysfs_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option<str>.Some(std.sys.Fs.read_text(path)?.trim().clone()) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn removable_volume(root: ApprovedRoot) -> bool needs { NativeBrowse, std.sys.Fs, std.sys.Process } {
+    let path = root.place.path.clone()
+    if std.os.target() == .Linux {
+        let mounts = sysfs_text("/proc/self/mountinfo") ?? ""
+        let .Some(number) = mounted_device(mounts, root.mount, path) else { return false }
+        return removable_block_device("/sys/devices", "/sys/dev/block/$number")
+    }
+    let folder = NativeBrowse.open(c_text(path)[..])
+    if folder < 0 { return false }
+    let buffer = [0u8; 1024].to_vec()
+    let size = NativeBrowse.device(folder, c_text(path)[..], mut buffer[..])
+    NativeBrowse.close(folder)
+    if size <= 0 { return false }
+    let device = std.text.from_utf8_lossy(buffer[0..size.to_u64()])
+    let info = try {
+        let command = std.sys.command("/usr/sbin/diskutil")
+        command.args = ["info", "-plist", device.clone()]
+        command.timeout_ns = 3000000000
+        let made = std.sys.run_bytes(command, 1048576)?
+        if made.status is .Code { code: 0 } { Option<str>.Some(std.text.from_utf8_lossy(made.stdout.view_of())) } else { Option<str>.None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(report) = info else { return false }
+    removable_disk(report, path, device)
+}
+
+/// The locations the operator approved, in the order they were given.
+priv fn approved_locations(music: Vec<str>, volumes: Vec<str>) -> Vec<ApprovedRoot>
+    needs { NativeBrowse, std.sys.Fs, std.sys.Process } {
+    let roots = Vec<ApprovedRoot>.new()
+    for (paths, drive) in [(music.clone(), false), (volumes.clone(), true)] {
+        for path in paths {
+            if (roots.any { root => root.place.path == path }) { continue }
+            // A drive root cannot be approved as a music folder.
+            if !drive && parent_folder(path) == path { continue }
+            let .Some(root) = browsable_root(path) else { continue }
+            if drive && !removable_volume(root) { continue }
+            roots.push(move root)
+        }
+    }
+    move roots
+}
+
+/// Opens the requested folder, one checked step at a time from its root.
+priv fn open_browse_folder(root: ApprovedRoot, parts: Vec<str>) -> i64 needs { NativeBrowse } fails { BrowseError } {
+    let folder = NativeBrowse.open(c_text(root.place.path)[..])
+    if folder < 0 { fail .Unavailable }
+    errdefer NativeBrowse.close(folder)
+    let .Some(top) = browse_stat(folder, ".") else { fail .Unavailable }
+    if top.device != root.device || top.file != root.file || top.mount != root.mount || top.hidden { fail .Unavailable }
+    for part in parts {
+        if excluded_name(part) { fail .Outside }
+        let .Some(before) = browse_stat(folder, part) else { fail .Unavailable }
+        if !before.directory || before.hidden { fail .Outside }
+        let child = NativeBrowse.child(folder, c_text(part)[..])
+        if child < 0 { fail .Unavailable }
+        let same = if browse_stat(child, ".") is .Some(after) {
+            after.device == before.device && after.file == before.file && after.mount == root.mount && !after.hidden
+        } else { false }
+        if !same {
+            NativeBrowse.close(child)
+            fail .Outside
+        }
+        NativeBrowse.close(folder)
+        folder = child
+    }
+    folder
+}
+
+priv fn lower_name(text: str) -> str {
+    let out = std.text.Builder.new()
+    for (_, char) in std.text.char_indices(text) { out.push_char(std.text.lower_char(char)) }
+    out.finish()
+}
+
+priv fn import_file(name: str) -> bool {
+    let lowered = std.text.ascii_lower_str(name)
+    lowered.ends_with(".xml") || lowered.ends_with(".m3u") || lowered.ends_with(".m3u8")
+}
+
+/// The first page of names after `after`, holding only one page in memory.
+priv fn browse_page(folder: i64, mount: u64, request: BrowseRequest) -> (Vec<BrowseEntry>, str)
+    needs { NativeBrowse } fails { BrowseError } {
+    let listing = NativeBrowse.list(folder)
+    if listing < 0 { fail .Unavailable }
+    defer NativeBrowse.end(listing)
+    let flavor = std.path.host_flavor()
+    let search = lower_name(request.search)
+    let entries = Vec<BrowseEntry>.new()
+    let buffer = [0u8; 1024].to_vec()
+    loop {
+        let size = NativeBrowse.next(listing, mut buffer[..])
+        if size < 0 { fail .Unavailable }
+        if size == 0 { break }
+        let decoded = try { Option<str>.Some(std.text.from_utf8_slice(buffer[0..size.to_u64()])?) } catch { std.Malformed { .. } => .None }
+        let .Some(name) = decoded else { continue }
+        if name <= request.after || excluded_name(name) || !lower_name(name).contains(search) { continue }
+        if entries.len() > BROWSE_PAGE && name >= entries[BROWSE_PAGE].name { continue }
+        let .Some(stat) = browse_stat(folder, name) else { continue }
+        if stat.hidden || !(stat.directory || (request.kind == "import" && stat.regular && import_file(name))) || stat.mount != mount { continue }
+        let at = 0u64
+        while at < entries.len() && entries[at].name < name { at += 1 }
+        if entries.len() > BROWSE_PAGE { let _ = entries.pop() ?? BrowseEntry { path: "", name: "", directory: false } }
+        entries.insert(at, BrowseEntry { path: std.path.join_in(flavor, request.path, name), name: name.clone(), directory: stat.directory }) ?? ()
+    }
+    if entries.len() <= BROWSE_PAGE { return (move entries, "") }
+    let next = entries[BROWSE_PAGE - 1].name.clone()
+    (entries.slice(0, BROWSE_PAGE), move next)
+}
+
+priv fn browse_listing(roots: Vec<ApprovedRoot>, request: BrowseRequest) -> BrowseListing
+    needs { NativeBrowse } fails { BrowseError } {
+    let listing = BrowseListing { roots: Vec<BrowsePlace>.new(), path: "", parent: "", entries: Vec<BrowseEntry>.new(), next: "" }
+    for root in roots { listing.roots.push(BrowsePlace { path: root.place.path.clone(), name: root.place.name.clone() }) }
+    if request.root.is_empty() && request.path.is_empty() && request.after.is_empty() { return move listing }
+    let flavor = std.path.host_flavor()
+    for root in roots {
+        if root.place.path != request.root { continue }
+        let top = root.place.path.clone()
+        let inside = request.path == top || request.path.starts_with(if top.ends_with("/") { top.clone() } else { "$top/" })
+        if request.path.is_empty() || !inside || std.path.normalize_in(flavor, request.path) != request.path { fail .Outside }
+        let parts = Vec<str>.new()
+        if request.path != top {
+            let below = request.path[top.len()..request.path.len()].clone()
+            for part in below.split("/") { if !part.is_empty() { parts.push(part.clone()) } }
+        }
+        let folder = open_browse_folder(root, parts)?
+        defer NativeBrowse.close(folder)
+        listing.path = request.path.clone()
+        if request.path != top { listing.parent = parent_folder(request.path).clone() }
+        let (entries, next) = browse_page(folder, root.mount, request)?
+        listing.entries = move entries
+        listing.next = move next
+        return move listing
+    }
+    fail .Outside
+}
+
+/// Every value of a header, read from the raw header lines.
+priv fn header_values(block: [u8], name: str) -> Vec<str> {
+    let values = Vec<str>.new()
+    for line in std.text.from_utf8_lossy(block).split("\n") {
+        let colon = try { Option<u64>.Some(line.find(":")?) } catch { NotFound => .None }
+        let .Some(at) = colon else { continue }
+        if std.text.eq_ignore_ascii_case(line[0..at], name) { values.push(line[at + 1..line.len()].trim().clone()) }
+    }
+    move values
+}
+
+priv fn loopback_browse_host(host: str) -> bool {
+    !host.contains(" ") && !host.contains(",") && !host.contains("/") && !host.contains("\\") && is_loopback_host(host)
+}
+
+/// The host of an origin URL, or nothing for one without an authority.
+priv fn origin_authority(origin: str) -> str {
+    let scheme = try { Option<u64>.Some(origin.find("://")?) } catch { NotFound => .None }
+    let .Some(at) = scheme else { return "" }
+    let rest = origin[at + 3..origin.len()]
+    let end = rest.len()
+    for index in 0..rest.len() {
+        let byte = rest.byte(index)
+        if byte == '/' || byte == '?' || byte == '#' { end = index; break }
+    }
+    rest[0..end].clone()
+}
+
+/// Whether the raw headers prove a wholly local request. The server only listens
+/// on loopback, so this is about browsers and proxies in front of it: a translated
+/// origin alone grants nothing.
+priv fn local_browse_request(block: [u8]) -> bool {
+    let host = header_values(block, "Host")
+    if host.len() != 1 || !loopback_browse_host(host[0]) { return false }
+    let origins = header_values(block, "Origin")
+    if origins.len() > 1 || (origins.len() == 1 && !loopback_browse_host(origin_authority(origins[0]))) { return false }
+    if !header_values(block, "Forwarded").is_empty() { return false }
+    let forwarded_host = header_values(block, "X-Forwarded-Host")
+    let forwarded_for = header_values(block, "X-Forwarded-For")
+    if forwarded_host.is_empty() && forwarded_for.is_empty() { return header_values(block, "X-Forwarded-Proto").is_empty() }
+    if forwarded_host.len() != 1 || forwarded_for.len() != 1 || !loopback_browse_host(forwarded_host[0]) { return false }
+    let address = forwarded_for[0].clone()
+    loopback_address(address)
+}
+
+/// Whether the text is a loopback IP address, IPv4-mapped spellings included.
+priv fn loopback_address(address: str) -> bool {
+    let lowered = std.text.ascii_lower_str(address)
+    let plain = if lowered.starts_with("::ffff:") { lowered[7..lowered.len()].clone() } else { lowered.clone() }
+    plain != "localhost" && !plain.ends_with(".localhost") && !plain.contains("[") && is_loopback_host(plain)
+}
+
+/// Whether a query string decodes: whole percent escapes and no semicolons.
+priv fn readable_query(query: str) -> bool {
+    if query.contains(";") { return false }
+    let at = 0u64
+    while at < query.len() {
+        if query.byte(at) == '%' {
+            if at + 2 >= query.len() || !hex_digit(query.byte(at + 1)) || !hex_digit(query.byte(at + 2)) { return false }
+            at += 3
+        } else {
+            at += 1
+        }
+    }
+    true
+}
+
+priv fn hex_digit(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+/// The request a browse query asks for, or the refusal it gets.
+priv fn browse_request(query: str) -> Result<BrowseRequest, str> {
+    if !readable_query(query) { return .Err("invalid browse query") }
+    let parsed = try { Option<Vec<(str, str)>>.Some(http.parse_query_pairs(query)?) } catch {
+        http.QueryError.MalformedQuery { .. } | http.QueryError.MissingField { .. }
+        | http.QueryError.DuplicateField { .. } | http.QueryError.InvalidField { .. } => .None,
+    }
+    let .Some(pairs) = parsed else { return .Err("invalid browse query") }
+    let values = Map<str, str>.new()
+    for (key, value) in pairs {
+        if key.is_empty() && value.is_empty() { continue }
+        let known = match key { "kind" | "root" | "path" | "after" | "q" => true, _ => false }
+        if !known || values.contains(key) || value.len() > BROWSE_VALUE_LIMIT { return .Err("invalid browse parameter") }
+        values.insert(key.clone(), value.clone())
+    }
+    let kind = values.lookup("kind") ?? ""
+    if kind != "import" && kind != "export" { return .Err("choose import or export browsing") }
+    .Ok(BrowseRequest {
+        kind: move kind, root: values.lookup("root") ?? "", path: values.lookup("path") ?? "",
+        after: values.lookup("after") ?? "", search: values.lookup("q") ?? "",
+    })
+}
+
+/// `GET /v1/system/browse`: one page of an approved folder.
+priv fn browse_response(req: http.Request) -> http.Response needs { ApiState, NativeBrowse } {
+    let head = req.head()
+    let start = head.headers.off.to_u64()
+    if !local_browse_request(req.rx.view_of()[start..start + head.headers.len.to_u64()]) {
+        return api_error(403, "browse_grant_required", "browse access requires a verified local session or browse grant")
+    }
+    let request = match browse_request(std.text.from_utf8_lossy(req.query())) {
+        .Ok(found) => found.clone(),
+        .Err(message) => return api_error(400, "invalid_request", message),
+    }
+    let roots = ApiState.config().browse.clone()
+    try {
+        let listing = browse_listing(roots, request)?
+        api_json(200, escape_go_json(std.json.encode(listing)))
+    } catch {
+        BrowseError.Outside => api_error(403, "browse_outside_roots", "folder is outside the approved locations"),
+        BrowseError.Unavailable => api_error(503, "browse_unavailable", "approved folder is unavailable"),
+    }
+}

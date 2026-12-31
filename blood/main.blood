@@ -19,6 +19,8 @@ priv fn commands() -> Commands {
     option(mut tree, serve, "state-db", "", "Persistent library preferences database (default: XDG state directory)")
     repeat_option(mut tree, serve, "library", "Open an existing library; repeat for multiple paths (overrides semicolon-separated ENGINE_LIBRARY_PATHS)")
     repeat_option(mut tree, serve, "allow-origin", "Exact browser origins permitted to access the API, such as http://localhost:3000")
+    repeat_option(mut tree, serve, "browse-music-folder", "Allow Import & export to browse this music folder; repeat for multiple folders")
+    repeat_option(mut tree, serve, "approve-browse-volume", "Approve browsing this mounted removable volume; repeat for multiple drives")
     let ai = subcommand(mut tree, cli.ROOT_CMD, "ai", "Inspect tracklist AI providers")
     let _ = cli.default_sub(mut tree.spec, ai, "")
     let inspect_provider = subcommand(mut tree, ai, "inspect", "Inspect an AI provider")
@@ -660,7 +662,7 @@ priv fn help_width(columns: str) -> u64 needs { std.sys.Tty } {
 
 /// Runs the parsed command.
 priv fn domain_response(app: cli_command_kit.App, matches: cli.Matches, routes: Map<cli.CmdId, CompletionRoute>, completion: cli.CmdId, mode: cli_command_kit.Mode, help: cli_command_kit.HelpOptions) -> cli_command_kit.Response
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, NativeDiscovery, NativeProcesses, Progress }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, NativeDiscovery, NativeBrowse, NativeProcesses, Progress }
     fails { PublicationWaitCancelled, OperationError, std.sys.IoError, engine_library.Error, djtools.Error, std.json.Bad, std.Malformed } {
     let domain = cli.chosen(matches, cli.ROOT_CMD)
     let command = cli.chosen(matches, domain)
@@ -669,7 +671,7 @@ priv fn domain_response(app: cli_command_kit.App, matches: cli.Matches, routes: 
     } else if matches.spec.command_name(domain) == "ai" {
         provider_command(matches, command, mode)?
     } else if matches.spec.command_name(domain) == "api" {
-        provide { NativeDiscovery, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
+        provide { NativeDiscovery, NativeBrowse, std.os.Libc, NativeProcesses } { api_serve_command(matches, command)? }
     } else if (matches.spec.command_name(domain) is "mix" | "track") && matches.spec.command_name(command) == "fetch" && enabled(matches, command, "import") {
         let operation = if matches.spec.command_name(domain) == "mix" { "mix.fetch" } else { "track.fetch" }
         let result = provide { NativeDiscovery, std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
@@ -836,7 +838,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 provide { CliProgress(format, new_job_id() ?? "") } {
                     if !phase.is_empty() { progress_mark("phase_start", phase) }
                     let answered = try {
-                        provide { std.tasks.PoolTasks, NativeDiscovery, NativeProcesses } { domain_response(app, matches, tree.routes, completion, mode, help)? }
+                        provide { std.tasks.PoolTasks, NativeDiscovery, NativeBrowse, NativeProcesses } { domain_response(app, matches, tree.routes, completion, mode, help)? }
                         } catch {
                             PublicationWaitCancelled {} => cli_command_kit.Response {
                                 text: if mode == .Agent { "ERR: context canceled\n" } else { "[ERROR] context canceled\n" },

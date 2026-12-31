@@ -2,7 +2,7 @@ namespace engine_cli
 
 /// Blocking routes: file, database and process work runs here, off the reactor.
 priv layer ApiWork: http.WorkerHandler
-    needs { ApiState, PcmAudio, MediaStreams, UpgradeReviews, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NativeDiscovery, std.os.Libc, NativeProcesses } {
+    needs { ApiState, PcmAudio, MediaStreams, UpgradeReviews, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NativeDiscovery, NativeBrowse, std.os.Libc, NativeProcesses } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         match api_target(req, meta.route_id) {
             .Err(refusal) => .Reply(finish_response(req, refusal)),
@@ -17,9 +17,10 @@ priv layer ApiWork: http.WorkerHandler
 }
 
 priv fn answer_blocking(req: http.Request, target: ApiTarget) -> http.Response
-    needs { Store, ApiState, PcmAudio, UpgradeReviews, DesktopProbe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, NativeDiscovery } {
+    needs { Store, ApiState, PcmAudio, UpgradeReviews, DesktopProbe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, NativeDiscovery, NativeBrowse } {
     match target.route {
         ROUTE_SYSTEM_CHECK => system_check_response(req),
+        ROUTE_SYSTEM_BROWSE => browse_response(req),
         ROUTE_REQUESTS => capability_response(),
         ROUTE_REQUEST_SUBMIT => keyed_submission(req, target),
         ROUTE_UPLOAD => upload_response(req, target),
@@ -139,7 +140,7 @@ priv struct ApiOptions { config: ApiConfig, port: u16, libraries: Vec<str> }
 
 /// Serves until SIGINT or SIGTERM, then cancels jobs and joins every task.
 priv fn serve_api(options: ApiOptions)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, NativeDiscovery, std.os.Libc, NativeProcesses }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, NativeDiscovery, NativeBrowse, std.os.Libc, NativeProcesses }
     fails { OperationError, std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
@@ -217,9 +218,20 @@ priv fn physical_library(path: str) -> str needs { std.sys.Fs } fails { std.sys.
     }
 }
 
+/// A repeatable path option, or else its path-list variable.
+priv fn serve_paths(matches: cli.Matches, command: cli.CmdId, name: str, variable: str) -> Vec<str> needs { std.sys.Env } {
+    let paths = cli.texts(matches, command, name)
+    if !paths.is_empty() { return move paths }
+    let separator = if std.os.target() == .Windows { ";" } else { ":" }
+    let listed = std.sys.Env.var(variable) ?? ""
+    if listed.is_empty() { return move paths }
+    for path in listed.split(separator) { paths.push(path.clone()) }
+    move paths
+}
+
 /// `api serve`: runs until interrupted, printing only the server's address.
 priv fn api_serve_command(matches: cli.Matches, command: cli.CmdId) -> cli_command_kit.Response
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, NativeDiscovery, std.os.Libc, NativeProcesses }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Random, NativeDiscovery, NativeBrowse, std.os.Libc, NativeProcesses }
     fails { OperationError, std.sys.IoError } {
     let port = api_port(value(matches, command, "port"))?
     let libraries = cli.texts(matches, command, "library")
@@ -249,8 +261,11 @@ priv fn api_serve_command(matches: cli.Matches, command: cli.CmdId) -> cli_comma
     // name does. A link spelling would list it a second time once an Undo saved
     // it again. A directory that does not exist yet resolves through its parent.
     let library = physical_library(library)?
+    let music = serve_paths(matches, command, "browse-music-folder", "ENGINE_BROWSE_MUSIC_FOLDERS")
+    let volumes = serve_paths(matches, command, "approve-browse-volume", "ENGINE_APPROVED_BROWSE_VOLUMES")
+    let browse = approved_locations(music, volumes)
     let config = ApiConfig {
-        library: move library, origins: move origins, no_backup: enabled(matches, cli.ROOT_CMD, "no-backup"),
+        browse: move browse, library: move library, origins: move origins, no_backup: enabled(matches, cli.ROOT_CMD, "no-backup"),
         state_path: local_state_path(value(matches, command, "state-db"))?, environment: std.sys.Env.snapshot(),
     }
     serve_api(ApiOptions { config: move config, port, libraries: move libraries })?

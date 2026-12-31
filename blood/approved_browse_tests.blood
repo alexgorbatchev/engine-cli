@@ -1,0 +1,157 @@
+namespace engine_cli
+
+/// A new folder under /tmp. The test runner's own temporary folders are hidden,
+/// which browsing refuses.
+priv fn browse_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, OperationError } {
+    let folder = std.path.join(std.sys.Fs.resolve("/tmp")?, "engine-cli-browse-${edit_id()?}")
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    move folder
+}
+
+priv fn make_entries(folder: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names { std.sys.write_text(std.path.join(folder, name), "")? }
+}
+
+priv fn shown(listing: BrowseListing) -> str {
+    let names = Vec<str>.new()
+    for entry in listing.entries { names.push(if entry.directory { "${entry.name}/" } else { entry.name.clone() }) }
+    std.text.join(names, ",")
+}
+
+priv fn browsed(roots: Vec<ApprovedRoot>, kind: str, root: str, path: str, after: str, search: str) -> str
+    needs { NativeBrowse } {
+    try {
+        let listing = browse_listing(roots, BrowseRequest { kind: kind.clone(), root: root.clone(), path: path.clone(), after: after.clone(), search: search.clone() })?
+        "${shown(listing)}|${listing.parent}|${listing.next}"
+    } catch {
+        BrowseError.Outside => "outside",
+        BrowseError.Unavailable => "unavailable",
+    }
+}
+
+test "only approved folders are listed, without hidden, system or linked entries" {
+    provide { std.sys.Host, NativeBrowse } {
+        let base = browse_folder()?
+        defer { std.sys.Fs.remove_tree(base) ?? () }
+        let music = std.path.join(base, "Music")
+        for folder in ["Music/Playlists", "Music/.private", "Music/System Volume Information", "Music-other", "Plain"] {
+            std.sys.Fs.make_dir_all(std.path.join(base, folder))?
+        }
+        make_entries(music, ["Friday.XML", "Saturday.m3u", "Sunday.m3u8", "audio.mp3", ".hidden.xml"].to_vec())?
+        std.sys.Fs.symlink(std.path.join(base, "Music-other"), std.path.join(music, "Linked folder"))?
+        std.sys.Fs.symlink(std.path.join(music, "Friday.XML"), std.path.join(music, "Linked file.xml"))?
+        std.sys.Fs.symlink(music, std.path.join(base, "Alias"))?
+        // A hidden folder, an alias, a relative or unclean spelling and a system
+        // hierarchy are never approved, and an ordinary folder is not a drive.
+        let roots = approved_locations(
+            [music.clone(), std.path.join(music, ".private"), std.path.join(base, "Alias"), "relative", "$music/", "/usr", music.clone()].to_vec(),
+            [std.path.join(base, "Plain")].to_vec(),
+        )
+        assert roots.len() == 1 && roots[0].place == BrowsePlace { path: music.clone(), name: "Music" }
+        assert browsed(roots, "import", "", "", "", "") == "||"
+        assert browsed(roots, "import", music, music, "", "") == "Friday.XML,Playlists/,Saturday.m3u,Sunday.m3u8||"
+        assert browsed(roots, "export", music, music, "", "") == "Playlists/||"
+        assert browsed(roots, "export", music, std.path.join(music, "Playlists"), "", "") == "|$music|"
+        assert browsed(roots, "import", music, music, "", "DAY.m3") == "Saturday.m3u,Sunday.m3u8||"
+        assert browsed(roots, "import", music, music, "Playlists", "") == "Saturday.m3u,Sunday.m3u8||"
+        for path in [std.path.join(base, "Music-other"), "$music/..", std.path.join(music, ".private"),
+            std.path.join(music, "System Volume Information"), std.path.join(music, "Linked folder"), "relative", ""] {
+            assert browsed(roots, "import", music, path, "", "") == "outside"
+        }
+        assert browsed(roots, "import", std.path.join(base, "Plain"), std.path.join(base, "Plain"), "", "") == "outside"
+        assert browsed(roots, "import", music, std.path.join(music, "Missing"), "", "") == "unavailable"
+        // A folder that replaces an approved one needs a restart to be approved.
+        std.sys.Fs.rename(music, std.path.join(base, "Moved"))?
+        std.sys.Fs.make_dir_all(music)?
+        assert browsed(roots, "import", music, music, "", "") == "unavailable"
+    }
+}
+
+test "a long folder is listed a page at a time in name order" {
+    provide { std.sys.Host, NativeBrowse } {
+        let music = browse_folder()?
+        defer { std.sys.Fs.remove_tree(music) ?? () }
+        for index in 0..205u64 { std.sys.Fs.make_dir_all(std.path.join(music, "set ${1000 + index}"))? }
+        let roots = approved_locations([music.clone()].to_vec(), Vec<str>.new())
+        let after = ""
+        let seen = 0u64
+        for page in 0..3u64 {
+            let listing = browse_listing(roots, BrowseRequest { kind: "export", root: music.clone(), path: music.clone(), after: after.clone(), search: "" })?
+            assert listing.entries.len() == if page < 2 { 100u64 } else { 5 }
+            for entry in listing.entries {
+                assert entry.name == "set ${1000 + seen}"
+                seen += 1
+            }
+            assert listing.next == if page < 2 { "set ${999 + seen}" } else { "" }
+            after = listing.next.clone()
+        }
+    }
+}
+
+test "browsing needs a request that is local at every hop" {
+    let allowed = [
+        "Host: 127.0.0.1:8787\r\n",
+        "Host: engine.localhost\r\nOrigin: http://localhost:5173\r\n",
+        "Host: 127.0.0.1\r\nX-Forwarded-Host: localhost\r\nX-Forwarded-For: ::ffff:127.0.0.1\r\n",
+        "host: [::1]:8787\r\nX-Forwarded-Host: engine.localhost\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: https\r\n",
+    ]
+    for block in allowed { assert local_browse_request(std.bytes.of_str(block)[..]) }
+    let refused = [
+        "Host: example.com\r\n",
+        "Host: 127.0.0.1\r\nOrigin: https://app.example.com\r\n",
+        "Host: 127.0.0.1\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n",
+        "Host: 127.0.0.1\r\nForwarded: for=127.0.0.1\r\n",
+        "Host: 127.0.0.1\r\nX-Forwarded-Proto: https\r\n",
+        "Host: 127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\n",
+        "Host: 127.0.0.1\r\nX-Forwarded-Host: example.com\r\nX-Forwarded-For: 127.0.0.1\r\n",
+        "Host: 127.0.0.1\r\nX-Forwarded-Host: localhost\r\nX-Forwarded-For: 192.0.2.7\r\n",
+        "Host: 127.0.0.1\r\nX-Forwarded-Host: localhost\r\nX-Forwarded-For: 127.0.0.1, 127.0.0.1\r\n",
+    ]
+    for block in refused { assert !local_browse_request(std.bytes.of_str(block)[..]) }
+}
+
+test "a browse query names a kind once and nothing unknown" {
+    let request = match browse_request("kind=import&root=%2Fmusic&path=%2Fmusic%2Fa+b&q=x&after=y&") {
+        .Ok(found) => found.clone(),
+        .Err(message) => { assert false && message.is_empty(); return },
+    }
+    assert request.root == "/music" && request.path == "/music/a b" && request.search == "x" && request.after == "y"
+    for (query, message) in [
+        ("", "choose import or export browsing"), ("kind=move", "choose import or export browsing"),
+        ("kind=import&kind=import", "invalid browse parameter"), ("kind=import&depth=2", "invalid browse parameter"),
+        ("kind=import&q=%zz", "invalid browse query"), ("kind=import;q=a", "invalid browse query"),
+    ] {
+        assert browse_request(query) is .Err(refusal) && refusal == message
+    }
+}
+
+test "only an external removable disk at exactly the mount point is a drive" {
+    assert removable_disk(disk_report("USB", "false"), "/Volumes/A & B", "/dev/disk4s1")
+    assert !removable_disk(disk_report("USB", "true"), "/Volumes/A & B", "/dev/disk4s1")
+    assert !removable_disk(disk_report("SATA", "false"), "/Volumes/A & B", "/dev/disk4s1")
+    assert !removable_disk(disk_report("USB", "false"), "/Volumes/A", "/dev/disk4s1")
+    assert !removable_disk(disk_report("USB", "false"), "/Volumes/A & B", "/dev/disk5s1")
+}
+
+priv fn disk_report(bus: str, internal: str) -> str {
+    "<?xml version=\"1.0\"?><!DOCTYPE plist><plist version=\"1.0\"><dict><key>BusProtocol</key><string>$bus</string><key>DeviceNode</key><string>/dev/disk4s1</string><key>Internal</key><$internal/><key>MountPoint</key><string>/Volumes/A &amp; B</string><key>Sizes</key><dict><key>Internal</key><true/></dict></dict></plist>"
+}
+
+test "a Linux drive is a whole volume on a removable or external device" {
+    let mounts = "36 25 8:17 / /run/media/dj/My\\040Stick rw - vfat /dev/sdb1 rw\n37 25 8:1 /music /mnt/bound rw - ext4 /dev/sda1 rw\n"
+    assert mounted_device(mounts, 36, "/run/media/dj/My Stick") is .Some(number) && number == "8:17"
+    assert mounted_device(mounts, 36, "/run/media/dj").is_none()
+    assert mounted_device(mounts, 37, "/mnt/bound").is_none()
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-sysfs")?
+        defer std.r#test.TempDir.close(move temp)?
+        let devices = std.path.join(std.sys.Fs.resolve(temp.path())?, "devices")
+        for node in ["usb/stick", "sata/disk", "virtual/loop"] { std.sys.Fs.make_dir_all(std.path.join(devices, node))? }
+        std.sys.write_text(std.path.join(devices, "usb/stick/removable"), "1\n")?
+        std.sys.write_text(std.path.join(devices, "sata/disk/removable"), "0\n")?
+        std.sys.write_text(std.path.join(devices, "virtual/loop/removable"), "1\n")?
+        assert removable_block_device(devices, std.path.join(devices, "usb/stick"))
+        assert !removable_block_device(devices, std.path.join(devices, "sata/disk"))
+        assert !removable_block_device(devices, std.path.join(devices, "virtual/loop"))
+    }
+}

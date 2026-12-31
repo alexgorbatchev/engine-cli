@@ -7,6 +7,8 @@ priv struct ApiConfig {
     origins: Vec<str>
     state_path: str
     no_backup: bool
+    /// Folders and drives a browser may look through, checked at startup.
+    browse: Vec<ApprovedRoot> = []
     /// Taken at startup so request and job tasks can share it.
     environment: std.sys.EnvMap
 }
