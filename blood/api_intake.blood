@@ -283,21 +283,41 @@ priv fn intake_work_waiting(library: str) -> bool
     !intake_control(db)?.paused && !intake_rows(db, "status IN ('queued','preparing')")?.is_empty()
 }
 
-/// One look at a library's queue by the server.
-priv fn intake_round(library: str, opening: bool)
+/// Prepares at most one queued item while holding the library's intake turn.
+priv fn intake_step_held(library: str, signals: std.sys.SignalWatcher) -> bool
+    needs { ApiState, Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    defer ApiState.release_intake(library)
+    if !intake_work_waiting(library)? { return false }
+    prepare_next_intake(library, signals)?.is_some()
+}
+
+/// One look at a library's queue by the server. Answers whether an opening settle ran.
+priv fn intake_round(library: str, opening: bool) -> bool
     needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let environment = ApiState.config().environment.clone()
     provide { std.sys.Env.Fixed(environment.clone()), LiveStore(sqlite_in(environment)), std.sys.Signals.Test, JobSignals(.Some("")), JobProgress("") } {
         let failure = ""
+        let settled = false
         // A newly opened queue first accounts for imports made before it.
-        if opening && settle_intake(library) is .Some(message) {
-            failure = coded_failure(message).map({ move reason => reason.code.clone() }) ?? "operation_failed"
+        if opening {
+            if !ApiState.claim_intake(library) { return false }
+            let message = settle_intake(library)
+            ApiState.release_intake(library)
+            settled = true
+            if message is .Some(text) {
+                failure = coded_failure(text).map({ move reason => reason.code.clone() }) ?? "operation_failed"
+            }
         }
         try {
-            if failure.is_empty() && intake_work_waiting(library)? {
+            if failure.is_empty() {
                 let signals = std.sys.Signals.open([.Int, .Term])?
                 defer std.sys.Signals.close(move signals)?
-                while prepare_next_intake(library, signals)?.is_some() { stop_when_cancelled()? }
+                loop {
+                    if !ApiState.claim_intake(library) { break }
+                    if !intake_step_held(library, signals)? { break }
+                    stop_when_cancelled()?
+                }
             }
         } catch {
             // Another process is preparing; that is not this server's failure.
@@ -312,6 +332,7 @@ priv fn intake_round(library: str, opening: bool)
             std.json.Bad { .. } => failure = "operation_failed",
         }
         ApiState.record_intake(library, failure)
+        settled
     }
 }
 
@@ -327,11 +348,14 @@ priv fn intake_task()
         for library in ApiState.libraries() { if !library.is_default { libraries.push(library.path.clone()) } }
         for library in libraries {
             if ApiState.cancelled("") { break }
-            intake_round(library, opened.insert(library.clone()))
+            let opening = !opened.contains(library)
+            if intake_round(library, opening) { let _ = opened.insert(library.clone()) }
             let now = std.sys.Clock.wall().ns
-            if now >= (due.get_cloned(library) ?? 0) {
+            // A change to the folders is walked at once.
+            let changed = ApiState.take_watch_change(library)
+            if changed || now >= (due.get_cloned(library) ?? 0) {
                 let memory = watched.remove(library) ?? WatchMemory {}
-                let wait = watch_round(library, mut memory)
+                let wait = watch_round(library, mut memory, changed)
                 watched.insert(library.clone(), move memory)
                 due.insert(library.clone(), std.sys.Clock.wall().ns + wait * 1_000_000)
             }
@@ -366,9 +390,17 @@ priv fn intake_watch_operation(library: str, bound: BoundOperation, signals: std
 
 /// Adds what the server's own polling of a library is doing to a watch result.
 priv fn with_watch_status(result: str, phase: str, code: str) -> str {
-    if phase.is_empty() { return result.clone() }
-    let failed = if code.is_empty() { "" } else { ",\"error_code\":${std.json.encode(code)}" }
-    result.replace("\"manager\":\"inactive\"", "\"manager\":\"$phase\"$failed")
+    // Suspension is saved state, so it is read from the answer itself: what the
+    // last walk found may be older than a restore or an activation.
+    let suspended = result.contains("\"suspended\":true")
+    let enabled = result.contains("\"enabled\":true")
+    let shown: str = if suspended { "degraded" }
+        else if code == "watch_suspended" { if enabled { "running" } else { "inactive" } }
+        else { phase.clone() }
+    let problem: str = if suspended { "watch_suspended" } else if code == "watch_suspended" { "" } else { code.clone() }
+    if shown.is_empty() { return result.clone() }
+    let failed = if problem.is_empty() { "" } else { ",\"error_code\":${std.json.encode(problem)}" }
+    result.replace("\"manager\":\"inactive\"", "\"manager\":\"$shown\"$failed")
 }
 
 priv fn intake_watch_response(library: str) -> http.Response
@@ -392,10 +424,13 @@ priv fn intake_watch_response(library: str) -> http.Response
 /// Polls one library's watched folders: it walks often and writes when
 /// something changed, a file is still settling or half a minute has passed.
 /// Answers how long to wait before the next walk.
-priv fn watch_round(library: str, mut memory: WatchMemory) -> i64
+priv fn watch_round(library: str, mut memory: WatchMemory, changed: bool) -> i64
     needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     // A requested change is using the folders; look again shortly.
-    if !ApiState.claim_watch(library) { return 250 }
+    if !ApiState.claim_watch(library) {
+        if changed { ApiState.note_watch_change(library) }
+        return 250
+    }
     defer ApiState.release_watch(library)
     let environment = ApiState.config().environment.clone()
     provide { std.sys.Env.Fixed(environment.clone()), LiveStore(sqlite_in(environment)), std.sys.Signals.Test, JobSignals(.Some("")), JobProgress("") } {
@@ -413,7 +448,7 @@ priv fn watch_round(library: str, mut memory: WatchMemory) -> i64
                 } else if state.roots.any({ root => root.enabled }) {
                     phase = "running"
                     let signature = watch_signature(library, state)?
-                    if signature != memory.signature || memory.pending > 0 || started - memory.written_ns >= 30_000_000_000 {
+                    if changed || signature != memory.signature || memory.pending > 0 || started - memory.written_ns >= 30_000_000_000 {
                         let (scan, failure) = reconcile_watch(library, signals)?
                         memory.signature = move signature
                         memory.written_ns = started

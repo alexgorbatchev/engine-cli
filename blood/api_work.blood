@@ -102,6 +102,30 @@ priv fn operation_problem(bound: BoundOperation) -> Option<ApiFailure> {
 
 priv fn api_catalog() -> str { std.text.from_utf8_lossy(compact_json(std.bytes.of_str(API_CATALOG)[..])[..]) }
 
+/// The library whose background folder walk (and queue worker, when replacing
+/// storage) must pause while this operation runs.
+priv fn watch_claim_library(run: ApiRun, default_library: str) -> (str, bool) needs { std.sys.Fs } {
+    if run.operation.name.starts_with("intake.watch.") && run.operation.name != "intake.watch.list" {
+        return (run.library.clone(), false)
+    }
+    if run.operation.preview { return ("", false) }
+    let chosen: str = match run.operation.name {
+        "library.restore" => return (run.library.clone(), true),
+        "library.undo" => {
+            let named = text_parameter(run.operation, "library")
+            if named.is_empty() { return (run.library.clone(), true) }
+            move named
+        },
+        "library.sync" => text_parameter(run.operation, "destination"),
+        "library.move" | "library.delete" => text_parameter(run.operation, "path"),
+        _ => "",
+    }
+    if chosen.is_empty() { return ("", false) }
+    let resolved = std.sys.Fs.resolve(chosen) ?? chosen.clone()
+    let default_resolved = std.sys.Fs.resolve(default_library) ?? default_library.clone()
+    (if resolved == default_resolved { default_library.clone() } else { move resolved }, true)
+}
+
 priv fn run_job(run: ApiRun) -> ApiExecution
     needs { std.sys.Net, ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, NativeDiscovery, std.os.Libc, NativeProcesses, AnalysisReviews, CoverReviews, UpgradeReviews, std.tasks.Tasks } {
     let config = ApiState.config()
@@ -109,12 +133,15 @@ priv fn run_job(run: ApiRun) -> ApiExecution
     // receipt would block every later write until somebody recovers it.
     let observed: Option<str> = if run.operation.writes && run.operation.name != "track.suggest" { .None } else { .Some(run.id.clone()) }
     provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(config.environment)), std.sys.Signals.Test, JobSignals(observed), JobProgress(run.id) } {
-        // The server's own walk and a change to the folders take turns, so
-        // that neither is refused as if another process were watching.
-        let walks = run.operation.name.starts_with("intake.watch.") && run.operation.name != "intake.watch.list"
-        if walks { while !ApiState.claim_watch(run.library) { std.sys.Clock.sleep(std.time.millis(50)) } }
-        defer if walks { ApiState.release_watch(run.library) }
+        // The server's own workers and changes to watched folders or their storage
+        // take turns, so neither is refused as if another process were running.
+        let (claimed, include_intake) = watch_claim_library(run, config.library)
+        if !claimed.is_empty() {
+            while !ApiState.claim_job_watch(claimed, include_intake) { std.sys.Clock.sleep(std.time.millis(50)) }
+        }
+        defer if !claimed.is_empty() { ApiState.release_job_watch(claimed, include_intake) }
         let execution = run_operation(run.library, config, run.operation)
+        if !claimed.is_empty() && execution.failure.is_none() { ApiState.note_watch_change(claimed) }
         if run.operation.name.starts_with("intake.watch.") {
             let (phase, code) = ApiState.watch_status(run.library)
             execution.result = with_watch_status(execution.result, phase, code)

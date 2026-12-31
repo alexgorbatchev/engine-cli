@@ -55,9 +55,17 @@ priv shareable service ApiState {
     /// Keeps what the polling of a library's watched folders last found.
     fn record_watch(library: str, phase: str, code: str)
     fn watch_status(library: str) -> (str, str)
-    /// Takes the server's one turn at a library's watched folders, if it is free.
+    /// Takes the server's one turn at a library's queue or watched folders, if free.
+    fn claim_intake(library: str) -> bool
+    fn release_intake(library: str)
     fn claim_watch(library: str) -> bool
     fn release_watch(library: str)
+    /// Reserves a library's background workers for an API job, asking them to yield.
+    fn claim_job_watch(library: str, include_intake: bool) -> bool
+    fn release_job_watch(library: str, include_intake: bool)
+    /// Notes a change to the folders, and answers whether one is waiting to be walked.
+    fn note_watch_change(library: str)
+    fn take_watch_change(library: str) -> bool
 }
 
 priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiState needs { std.sys.Clock } {
@@ -205,10 +213,24 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
         (parts[0].clone(), parts[1].clone())
     }
 
+    fn claim_intake(library: str) -> bool {
+        std.sync.Mutex.with(preparation, { mut kept =>
+            let key = "intake\0$library"
+            if kept.contains(key) || kept.contains("want_bg\0$library") { false } else {
+                kept.insert(key, "")
+                true
+            }
+        })
+    }
+
+    fn release_intake(library: str) {
+        std.sync.Mutex.with(preparation, { mut kept => { let _ = kept.remove("intake\0$library") } })
+    }
+
     fn claim_watch(library: str) -> bool {
         std.sync.Mutex.with(preparation, { mut kept =>
             let key = "walk\0$library"
-            if kept.contains(key) { false } else {
+            if kept.contains(key) || kept.contains("want_bg\0$library") || kept.contains("want_walk\0$library") { false } else {
                 kept.insert(key, "")
                 true
             }
@@ -217,6 +239,50 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
 
     fn release_watch(library: str) {
         std.sync.Mutex.with(preparation, { mut kept => { let _ = kept.remove("walk\0$library") } })
+    }
+
+    fn claim_job_watch(library: str, include_intake: bool) -> bool {
+        std.sync.Mutex.with(preparation, { mut kept =>
+            let walk = "walk\0$library"
+            if include_intake {
+                let intake = "intake\0$library"
+                let want = "want_bg\0$library"
+                if kept.contains(intake) || kept.contains(walk) {
+                    kept.insert(want, "")
+                    false
+                } else {
+                    let _ = kept.remove(want)
+                    kept.insert(intake, "")
+                    kept.insert(walk, "")
+                    true
+                }
+            } else {
+                let want = "want_walk\0$library"
+                if kept.contains(walk) {
+                    kept.insert(want, "")
+                    false
+                } else {
+                    let _ = kept.remove(want)
+                    kept.insert(walk, "")
+                    true
+                }
+            }
+        })
+    }
+
+    fn release_job_watch(library: str, include_intake: bool) {
+        std.sync.Mutex.with(preparation, { mut kept =>
+            let _ = kept.remove("walk\0$library")
+            if include_intake { let _ = kept.remove("intake\0$library") }
+        })
+    }
+
+    fn note_watch_change(library: str) {
+        std.sync.Mutex.with(preparation, { mut kept => { kept.insert("changed\0$library", "") } })
+    }
+
+    fn take_watch_change(library: str) -> bool {
+        std.sync.Mutex.with(preparation, { mut kept => kept.remove("changed\0$library").is_some() })
     }
 
     fn owns_request(library: str, job: str, request: str) -> bool {

@@ -307,3 +307,17 @@ test "a restore brings back the queue paused and watching suspended, and undoes"
         assert test_run(root, "intake.watch.activate", "{\"revision\":$revision}")?.0.contains("\"suspended\":false")
     }
 }
+
+test "watch status reflects saved suspension immediately after restore or activation" {
+    let restored = "{\"revision\":4,\"suspended\":true,\"reason\":\"restored\",\"manager\":\"inactive\",\"roots\":[{\"id\":\"1\",\"enabled\":true}]}"
+    let shown = with_watch_status(restored, "running", "")
+    assert shown.contains("\"manager\":\"degraded\",\"error_code\":\"watch_suspended\"")
+
+    let activated = "{\"revision\":5,\"suspended\":false,\"reason\":\"\",\"manager\":\"inactive\",\"roots\":[{\"id\":\"1\",\"enabled\":true}]}"
+    let active = with_watch_status(activated, "degraded", "watch_suspended")
+    assert active.contains("\"manager\":\"running\"") && !active.contains("error_code")
+
+    let disabled = "{\"revision\":5,\"suspended\":false,\"reason\":\"\",\"manager\":\"inactive\",\"roots\":[{\"id\":\"1\",\"enabled\":false}]}"
+    let idle = with_watch_status(disabled, "degraded", "watch_suspended")
+    assert idle.contains("\"manager\":\"inactive\"") && !idle.contains("error_code")
+}
