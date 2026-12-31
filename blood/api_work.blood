@@ -58,6 +58,7 @@ priv fn answer_read(req: http.Request, target: ApiTarget) -> http.Response
         ROUTE_SESSIONS => sessions_response(req, target.library.path),
         ROUTE_SESSION => session_response(req, target),
         ROUTE_STAGING => staging_response(target.library.path),
+        ROUTE_INTAKE => intake_response(target.library.path),
         ROUTE_TRACK_ARTWORK => artwork_response(req, target),
         ROUTE_STAGED_ARTWORK => staged_artwork_response(req, target),
         _ => unmatched_response(req),
@@ -166,6 +167,7 @@ priv fn serve_api(options: ApiOptions)
                 let requests = fork { pool.run() }
                 let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 for _ in 0..API_JOB_TASKS { jobs.push_linear(fork { job_task() }) }
+                jobs.push_linear(fork { intake_task() })
                 provide { ApiEdge, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None } {
                     let served: Option<()> = try server.run_on_signals(signals)
                     healthy = served.is_some()

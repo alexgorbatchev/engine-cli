@@ -1,0 +1,299 @@
+namespace engine_cli
+
+// The queue's operations, its list as clients see it, and the server task that
+// prepares queued sources.
+
+@derive(std.Json)
+priv struct IntakeViewItem {
+    id: i64
+    source_path: str
+    source_size: i64
+    source_modified: i64
+    status: str
+    attempt: i64
+    cancel_requested: bool
+    @std.Json(omit_empty)
+    stage_id: str = ""
+    @std.Json(omit_empty)
+    content_hash: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    history_id: str = ""
+    @std.Json(omit_empty)
+    title: str = ""
+    @std.Json(omit_empty)
+    artist: str = ""
+    @std.Json(omit_empty)
+    album: str = ""
+    @std.Json(omit_empty)
+    genre: str = ""
+    @std.Json(omit_empty)
+    year: Option<i64> = .None
+    @std.Json(omit_empty)
+    duration: Option<f64> = .None
+    @std.Json(omit_empty)
+    format: str = ""
+    @std.Json(omit_empty)
+    bitrate: Option<i64> = .None
+    @std.Json(omit_empty)
+    has_artwork: Option<bool> = .None
+    @std.Json(omit_empty)
+    arrived_at: str = ""
+    @std.Json(omit_empty)
+    staged_changed: Option<bool> = .None
+    @std.Json(omit_empty)
+    matches: Vec<StagedMatch> = Vec<StagedMatch>.new()
+}
+
+priv fn intake_view_item(item: IntakeItem) -> IntakeViewItem {
+    IntakeViewItem { id: item.id, source_path: item.source_path.clone(), source_size: item.source_size,
+        source_modified: item.source_modified, status: item.status.clone(), attempt: item.attempt,
+        cancel_requested: item.cancel_requested, stage_id: item.stage_id.clone(), content_hash: item.content_hash.clone(),
+        error_code: item.error_code.clone(), history_id: item.history_id.clone() }
+}
+
+priv fn utc_second(nanos: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: nanos - nanos % 1_000_000_000 })
+}
+
+/// Adds what the source, its staged copy and the collection say about an item.
+/// Anything that cannot be read is left out.
+priv fn enrich_intake_item(library: str, root: Option<str>, collection: Option<CollectionFiles>, mut view: IntakeViewItem)
+    needs { std.sys.Fs, std.sys.Process } {
+    if view.source_modified > 0 { view.arrived_at = utc_second(view.source_modified) }
+    view.format = std.text.ascii_lower_str(std.path.extension(view.source_path) ?? "")
+    let .Some(staging) = root else { return }
+    if view.stage_id.is_empty() { return }
+    let found: Option<StagedMedia> = try { .Some(read_staged_item(staging, view.stage_id)?) } catch {
+        OperationError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let item = match move found { .Some(value) => move value, .None => StagedMedia {} }
+    if !item.id.is_empty() {
+        let created: Option<i64> = try { .Some(staged_timestamp(item.created_at)?.0) } catch { std.Malformed { .. } => .None }
+        if created is .Some(seconds) && seconds > 0 { view.arrived_at = utc_second(seconds * 1_000_000_000) }
+        if !item.artwork_path.is_empty() { view.has_artwork = .Some(true) }
+    }
+    let audio = if item.audio_path.is_empty() { "" } else { std.path.join(staging, item.audio_path) }
+    let digest: Option<str> = if audio.is_empty() { .None } else { readable_sha256(audio) }
+    if view.status == "staged" && !view.content_hash.is_empty() && digest != .Some(view.content_hash.clone()) {
+        view.staged_changed = .Some(true)
+    }
+    if digest.is_none() { return }
+    let file_size = try { std.sys.Fs.stat(audio)?.len.to_i64() } catch { std.sys.IoError { .. } => 0 }
+    let facts = StagedMediaFacts {}
+    let tagged = StagedMedia {}
+    if probe_staged_media(audio) is .Some(probe) {
+        if apply_staged_probe(mut tagged, mut facts, probe) { view.has_artwork = .Some(true) }
+        for stream in probe.streams {
+            if stream.codec_type == "audio" {
+                for (key, value) in stream.tags.entries() {
+                    if std.text.ascii_lower_str(key) == "title" && !value.is_empty() { view.title = value.trim().clone() }
+                }
+            }
+        }
+        for (key, value) in probe.format.tags.entries() {
+            if std.text.ascii_lower_str(key) == "title" && !value.is_empty() { view.title = value.trim().clone() }
+        }
+    }
+    view.artist = tagged.artist.clone()
+    view.album = tagged.album.clone()
+    view.genre = facts.genre.clone()
+    if facts.year != 0 { view.year = .Some(facts.year) }
+    if facts.duration != 0.0 { view.duration = .Some(facts.duration) }
+    if facts.bitrate != 0 { view.bitrate = .Some(facts.bitrate) }
+    if view.status is "staged" | "queued" | "preparing" {
+        if collection is .Some(files) {
+            let title = if view.title.is_empty() { discovery_name(view.source_path) } else { view.title.clone() }
+            let subject = StagedMedia { title: move title, artist: view.artist.clone(), content_hash: view.content_hash.clone() }
+            view.matches = staged_matches(files, audio, subject, file_size, facts.duration)
+        }
+    }
+}
+
+/// The queue and why it is suspended. Looking never creates the queue.
+priv fn intake_view_json(library: str, worker_error: str, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let items = Vec<IntakeViewItem>.new()
+    let control = IntakeControl { paused: false }
+    if intake_enrolled(library)? {
+        let state = lock_intake_state(library, signals)?
+        defer std.sys.IoChild.abort(move state)
+        let db = enroll_intake(library)?
+        let rows = intake_rows(db)?
+        control = intake_control(db)?
+        release_publication_lock(mut state)?
+        let root = storage(library, "staging", false)?
+        let collection: Option<CollectionFiles> = if rows.is_empty() { .None } else { staged_collection(library) }
+        for row in rows {
+            let view = intake_view_item(intake_public(row))
+            enrich_intake_item(library, root, collection, mut view)
+            items.push(move view)
+        }
+    }
+    let failure = if worker_error.is_empty() { "" } else { ",\"worker_error_code\":${std.json.encode(worker_error)}" }
+    "{\"items\":${std.json.encode(items)},\"control\":${std.json.encode(control)}$failure}"
+}
+
+priv fn intake_enqueue_path(library: str, path: str, signals: std.sys.SignalWatcher) -> IntakeItem
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let source = observe_source(discovery_absolute(path)?)?
+    let state = lock_intake_state(library, signals)?
+    defer std.sys.IoChild.abort(move state)
+    let db = enroll_intake(library)?
+    let (row, _) = intake_enqueue_version(db, source)?
+    release_publication_lock(mut state)?
+    intake_public(row)
+}
+
+priv fn intake_enqueue(library: str, paths: Vec<str>, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let items = Vec<IntakeItem>.new()
+    // Earlier items stay queued when a later source is refused, and the job
+    // still answers them.
+    for path in paths {
+        try { items.push(intake_enqueue_path(library, path, signals)?) } catch {
+            OperationError { message } => fail StoppedOperation {
+                result: if items.is_empty() { "null" } else { std.json.encode(items) }, reason: move message,
+            },
+            error => fail error,
+        }
+    }
+    if items.is_empty() { "null" } else { std.json.encode(items) }
+}
+
+/// Cancels, retries or prepares again the chosen items, in order.
+priv fn intake_change_items(library: str, bound: BoundOperation, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let single = integer_parameter(bound, "id")
+    let many = integer_parameters(bound, "ids")
+    let batch = !many.is_empty()
+    if batch && single != 0 { fail OperationError { message: "choose either id or ids" } }
+    if !batch && single <= 0 { fail OperationError { message: "id or ids is required" } }
+    let ids = if batch { move many } else { [single].to_vec() }
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let items = Vec<IntakeItem>.new()
+    for id in ids {
+        let state = lock_intake_state(library, signals)?
+        defer std.sys.IoChild.abort(move state)
+        let db = enroll_intake(library)?
+        let row = if bound.name == "intake.cancel" {
+            intake_cancel(db, id)?
+        } else if flag_parameter(bound, "reprepare") {
+            intake_transition(db, id, "history_id='' AND status IN ('staged','failed','cancelled')",
+                "cancel_requested=0,error_code='',content_hash='',status='queued'")?
+        } else {
+            intake_retry(db, id)?
+        }
+        release_publication_lock(mut state)?
+        if bound.name == "intake.retry" && flag_parameter(bound, "reprepare") && !row.stage_id.is_empty() {
+            reset_staged_copy(library, row.stage_id, signals)?
+        }
+        items.push(intake_public(row))
+    }
+    if !batch { return std.json.encode(items[0]) }
+    std.json.encode(items)
+}
+
+/// Suspends or resumes preparation and import. Waiting for the worker lets an
+/// item being prepared finish first.
+priv fn intake_suspend(library: str, resume: bool, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let worker = lock_intake_worker(library, signals)?
+    defer std.sys.IoChild.abort(move worker)
+    let state = lock_intake_state(library, signals)?
+    defer std.sys.IoChild.abort(move state)
+    let db = enroll_intake(library)?
+    set_intake_control(db, if resume { "" } else { "manual" })?
+    let control = intake_control(db)?
+    release_publication_lock(mut state)?
+    std.json.encode(control)
+}
+
+/// Prepares every queued item, then answers the queue.
+priv fn intake_process(library: str, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    while prepare_next_intake(library, signals)?.is_some() { stop_when_cancelled()? }
+    intake_view_json(library, "", signals)?
+}
+
+/// Whether preparation has anything to do, without taking any queue lock.
+priv fn intake_work_waiting(library: str) -> bool
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if !intake_enrolled(library)? { return false }
+    let db = intake_database(library)?
+    !intake_control(db)?.paused && !intake_rows(db, "status IN ('queued','preparing')")?.is_empty()
+}
+
+/// One look at a library's queue by the server.
+priv fn intake_round(library: str)
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let environment = ApiState.config().environment.clone()
+    provide { std.sys.Env.Fixed(environment.clone()), LiveStore(sqlite_in(environment)), std.sys.Signals.Test, JobSignals(.Some("")), JobProgress("") } {
+        let failure = ""
+        try {
+            if intake_work_waiting(library)? {
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                defer std.sys.Signals.close(move signals)?
+                while prepare_next_intake(library, signals)?.is_some() { stop_when_cancelled()? }
+            }
+        } catch {
+            // Another process is preparing; that is not this server's failure.
+            OperationError { message } => {
+                let code = coded_failure(message).map({ move reason => reason.code.clone() }) ?? "operation_failed"
+                if code != "intake_worker_busy" { failure = code }
+            },
+            PublicationWaitCancelled {} => failure = "cancelled",
+            std.sys.IoError { .. } => failure = "operation_failed",
+            engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+            | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => failure = "operation_failed",
+            std.json.Bad { .. } => failure = "operation_failed",
+        }
+        ApiState.record_intake(library, failure)
+    }
+}
+
+/// Prepares queued sources of every opened library until the server closes.
+priv fn intake_task()
+    needs { ApiState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let config = ApiState.config()
+    while !ApiState.cancelled("") {
+        let libraries = [config.library.clone()].to_vec()
+        for library in ApiState.libraries() { if !library.is_default { libraries.push(library.path.clone()) } }
+        for library in libraries {
+            if ApiState.cancelled("") { break }
+            intake_round(library)
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+priv fn intake_response(library: str) -> http.Response
+    needs { Store, ApiState, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        api_json(200, escape_go_json(intake_view_json(library, ApiState.intake_failure(library), signals)?))
+    } catch {
+        OperationError { .. } => api_error(503, "operation_failed", "The incoming queue could not be read."),
+        PublicationWaitCancelled {} => api_error(503, "cancelled", "The incoming queue could not be read."),
+        std.sys.IoError { .. } => api_error(503, "operation_failed", "The incoming queue could not be read."),
+        engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. }
+        | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } =>
+            api_error(503, "operation_failed", "The incoming queue could not be read."),
+        std.json.Bad { .. } => api_error(503, "operation_failed", "The incoming queue could not be read."),
+    }
+}

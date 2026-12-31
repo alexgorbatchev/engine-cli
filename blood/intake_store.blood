@@ -1,0 +1,311 @@
+namespace engine_cli
+
+// The incoming queue: `.engine-cli/intake.db` and its locks, shared with every
+// Engine CLI build.
+
+priv const INTAKE_APPLICATION: i64 = 0x454E4749
+priv const INTAKE_VERSION: i64 = 2
+priv const INTAKE_COLUMNS: str = "id,source_path,source_identity,source_size,source_modified,status,attempt,cancel_requested,stage_id,content_hash,error_code,history_id"
+priv const INTAKE_RECEIPTS: str = "CREATE TABLE ImportIntent (
+ item_id INTEGER PRIMARY KEY REFERENCES Item(id),
+ history_id TEXT NOT NULL,
+ plan_token TEXT NOT NULL,
+ to_playlist TEXT NOT NULL,
+ track_id INTEGER CHECK(track_id>0)
+) STRICT;"
+
+priv const INTAKE_SCHEMA: str = "CREATE TABLE Item (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ source_path TEXT NOT NULL,
+ source_identity TEXT NOT NULL,
+ source_size INTEGER NOT NULL CHECK(source_size>=0),
+ source_modified INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('queued','preparing','staged','failed','cancelled','importing','imported')),
+ attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt>=0),
+ cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+ stage_id TEXT NOT NULL DEFAULT '',
+ content_hash TEXT NOT NULL DEFAULT '',
+ error_code TEXT NOT NULL DEFAULT '',
+ history_id TEXT NOT NULL DEFAULT '',
+ UNIQUE(source_path,source_identity,source_size,source_modified)
+) STRICT;"
+
+@derive(std.Json)
+priv struct IntakeRow {
+    id: i64
+    source_path: str
+    source_identity: str
+    source_size: i64
+    source_modified: i64
+    status: str
+    attempt: i64
+    cancel_requested: i64
+    stage_id: str
+    content_hash: str
+    error_code: str
+    history_id: str
+}
+
+/// A queue item as clients see it.
+@derive(std.Json)
+priv struct IntakeItem {
+    id: i64
+    source_path: str
+    source_size: i64
+    source_modified: i64
+    status: str
+    attempt: i64
+    cancel_requested: bool
+    @std.Json(omit_empty)
+    stage_id: str = ""
+    @std.Json(omit_empty)
+    content_hash: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    @std.Json(omit_empty)
+    history_id: str = ""
+    @std.Json(omit_empty)
+    title: str = ""
+    @std.Json(omit_empty)
+    artist: str = ""
+    @std.Json(omit_empty)
+    album: str = ""
+    @std.Json(omit_empty)
+    genre: str = ""
+    @std.Json(omit_empty)
+    year: Option<i64> = .None
+    @std.Json(omit_empty)
+    duration: Option<f64> = .None
+    @std.Json(omit_empty)
+    format: str = ""
+    @std.Json(omit_empty)
+    bitrate: Option<i64> = .None
+    @std.Json(omit_empty)
+    has_artwork: Option<bool> = .None
+    @std.Json(omit_empty)
+    arrived_at: str = ""
+    @std.Json(omit_empty)
+    staged_changed: Option<bool> = .None
+}
+
+/// Why preparation and import are suspended, or an empty reason.
+@derive(std.Json)
+priv struct IntakeControl {
+    paused: bool
+    @std.Json(omit_empty)
+    reason: str = ""
+}
+
+@derive(std.Json, Copy)
+priv struct IntakeHeader { application: i64, version: i64, tables: i64 }
+
+@derive(std.Json)
+priv struct IntakeReason { reason: str }
+
+priv fn intake_refusal(code: str, message: str) -> OperationError { OperationError { message: "$code: $message" } }
+
+priv fn intake_state_changed() -> OperationError {
+    intake_refusal("intake_state_changed", "intake item is no longer in the expected state")
+}
+
+priv fn intake_public(row: IntakeRow) -> IntakeItem {
+    IntakeItem { id: row.id, source_path: row.source_path.clone(), source_size: row.source_size,
+        source_modified: row.source_modified, status: row.status.clone(), attempt: row.attempt,
+        cancel_requested: row.cancel_requested != 0, stage_id: row.stage_id.clone(), content_hash: row.content_hash.clone(),
+        error_code: row.error_code.clone(), history_id: row.history_id.clone() }
+}
+
+priv fn intake_directory(library: str) -> str { std.path.join(library, ".engine-cli") }
+priv fn intake_path(library: str) -> str { std.path.join(library, ".engine-cli/intake.db") }
+
+priv fn intake_enrolled(library: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    stat_if_present(intake_path(library))?.is_some()
+}
+
+/// Holds a queue's state for one short change, or for a consistent copy.
+priv fn lock_intake_state(library: str, signals: std.sys.SignalWatcher) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let directory = intake_directory(library)
+    let _ = real_directory(directory, true)?
+    hold_publication_lock(directory, signals, true, "intake-state.db")?
+}
+
+/// Admits one preparation or import at a time across processes.
+priv fn lock_intake_worker(library: str, signals: std.sys.SignalWatcher, wait: bool = true) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let directory = intake_directory(library)
+    let _ = real_directory(directory, true)?
+    try { hold_publication_lock(directory, signals, wait, "intake-owner.db")? } catch {
+        OperationError { message } if !wait => fail intake_refusal("intake_worker_busy", message),
+        error => fail error,
+    }
+}
+
+/// Shares a library's path with other queue owners. A replacement of the
+/// library takes it alone, so neither side sees the other halfway.
+priv fn lease_intake(library: str, exclusive: bool) -> std.os.Fd
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let resolved = std.sys.Fs.resolve(library) catch { std.sys.IoError { kind: .NotFound, .. } => library.clone(), error => fail error }
+    let parent = try { std.path.parent(resolved)? } catch {
+        std.NotFound {} => fail OperationError { message: "intake path coordination requires a library below a parent directory" },
+    }
+    let anchors = std.path.join(std.sys.Fs.resolve(parent)?, ".engine-cli-intake")
+    let _ = real_directory(anchors, true)?
+    let path = std.path.join(anchors, discovery_name(resolved))
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?,
+        error => fail error,
+    }
+    let mode: std.os.FlockMode = if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+    try { std.sys.Fs.lock(fd, mode)? } catch {
+        std.sys.IoError { kind: .WouldBlock, path: at } => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = at
+            fail intake_refusal("intake_replacing", "another process is replacing or using this library's incoming queue")
+        },
+        error => {
+            std.sys.Fs.close_quiet(move fd)
+            fail error
+        },
+    }
+    move fd
+}
+
+priv fn intake_database(library: str) -> Database
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, engine_library.Error } {
+    open_database(intake_path(library), true)?
+}
+
+/// Creates the queue on first use and checks an existing one. The caller holds
+/// the queue's state.
+priv fn enroll_intake(library: str) -> Database
+    needs { Store, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let path = intake_path(library)
+    let created = stat_if_present(path)?.is_none()
+    if created {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        std.sys.Fs.close_quiet(move file)
+    }
+    let db = intake_database(library)?
+    let header = std.json.decode<Vec<IntakeHeader>>(query_json(db, "SELECT application_id AS application,user_version AS version,
+        (SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%') AS tables FROM pragma_application_id,pragma_user_version;")?)?
+    let .Some(found) = header.get_view(0) else { fail OperationError { message: "not a supported Engine intake database" } }
+    if found.application == 0 && found.version == 0 && found.tables == 0 {
+        transaction(db, "$INTAKE_SCHEMA
+            $INTAKE_RECEIPTS
+            CREATE INDEX ImportIntentHistoryID ON ImportIntent(history_id);
+            CREATE TABLE QueueControl (
+             id INTEGER PRIMARY KEY CHECK(id=1),
+             reason TEXT NOT NULL CHECK(reason IN ('','manual','restored','history_unavailable'))
+            ) STRICT; INSERT INTO QueueControl(id,reason) VALUES(1,'');
+            PRAGMA application_id=$INTAKE_APPLICATION; PRAGMA user_version=$INTAKE_VERSION;")?
+    } else if found.application == INTAKE_APPLICATION && found.version == 1 {
+        transaction(db, "ALTER TABLE ImportIntent RENAME TO PreviousImportIntent;
+            $INTAKE_RECEIPTS
+            CREATE INDEX IF NOT EXISTS ImportIntentHistoryID ON ImportIntent(history_id);
+            INSERT INTO ImportIntent SELECT item_id,history_id,plan_token,to_playlist,track_id FROM PreviousImportIntent;
+            DROP TABLE PreviousImportIntent;
+            PRAGMA user_version=2;")?
+    } else if found.application != INTAKE_APPLICATION || found.version != INTAKE_VERSION {
+        fail OperationError { message: "not a supported Engine intake database" }
+    }
+    // A valid header must not turn a foreign schema into an empty queue.
+    let _ = query_json(db, "SELECT $INTAKE_COLUMNS FROM Item LIMIT 0;")?
+    let _ = query_json(db, "SELECT item_id,history_id,plan_token,to_playlist,track_id FROM ImportIntent LIMIT 0;")?
+    let _ = intake_control(db)?
+    move db
+}
+
+priv fn intake_control(db: Database) -> IntakeControl
+    needs { Store } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let rows = std.json.decode<Vec<IntakeReason>>(query_json(db, "SELECT reason FROM QueueControl WHERE id=1;")?)?
+    let .Some(row) = rows.get_cloned(0) else { fail OperationError { message: "intake suspension record is missing" } }
+    if !(row.reason is "" | "manual" | "restored" | "history_unavailable") {
+        fail OperationError { message: "invalid intake suspension reason" }
+    }
+    IntakeControl { paused: !row.reason.is_empty(), reason: row.reason.clone() }
+}
+
+priv fn require_intake_active(db: Database)
+    needs { Store } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if intake_control(db)?.paused { fail intake_refusal("intake_paused", "intake preparation and import are paused") }
+}
+
+priv fn set_intake_control(db: Database, reason: str)
+    needs { Store, std.sys.Process } fails { std.sys.IoError, engine_library.Error } {
+    transaction(db, "UPDATE QueueControl SET reason=${engine_library.sql_text(reason)} WHERE id=1;")?
+}
+
+priv fn intake_rows(db: Database, filter: str = "1") -> Vec<IntakeRow>
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    std.json.decode<Vec<IntakeRow>>(query_json(db, "SELECT $INTAKE_COLUMNS FROM Item WHERE $filter ORDER BY id;")?)?
+}
+
+priv fn intake_row(db: Database, id: i64) -> Option<IntakeRow>
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    intake_rows(db, "id=$id")?.get_cloned(0)
+}
+
+/// Applies one change to an item in an expected state. The caller holds the
+/// queue's state, so nothing moves between the check and the write.
+priv fn intake_transition(db: Database, id: i64, expected: str, change: str) -> IntakeRow
+    needs { Store, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if intake_rows(db, "id=$id AND ($expected)")?.is_empty() { fail intake_state_changed() }
+    transaction(db, "UPDATE Item SET $change WHERE id=$id;")?
+    let .Some(row) = intake_row(db, id)? else { fail intake_state_changed() }
+    move row
+}
+
+priv fn intake_cancel(db: Database, id: i64) -> IntakeRow
+    needs { Store, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    intake_transition(db, id, "status IN ('queued','preparing','staged','failed','cancelled')",
+        "cancel_requested=1,status=CASE WHEN status='preparing' THEN status ELSE 'cancelled' END")?
+}
+
+priv fn intake_retry(db: Database, id: i64) -> IntakeRow
+    needs { Store, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    intake_transition(db, id, "history_id='' AND status IN ('failed','cancelled')",
+        "cancel_requested=0,error_code='',status=CASE WHEN content_hash<>'' THEN 'staged' ELSE 'queued' END")?
+}
+
+/// Records one observed version of a source. The same version answers its
+/// existing item, whatever state it reached.
+priv fn intake_enqueue_version(db: Database, source: LocalSource) -> (IntakeRow, bool)
+    needs { Store, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let path = engine_library.sql_text(source.path)
+    let identity = engine_library.sql_text(source.identity)
+    let version = "source_path=$path AND source_identity=$identity AND source_size=${source.size} AND source_modified=${source.modified}"
+    let created = intake_rows(db, version)?.is_empty()
+    // The insert also runs for a known version, so that item numbers advance as
+    // they do for every build.
+    transaction(db, "INSERT INTO Item (source_path,source_identity,source_size,source_modified,status)
+        VALUES($path,$identity,${source.size},${source.modified},'queued')
+        ON CONFLICT(source_path,source_identity,source_size,source_modified) DO NOTHING;")?
+    let .Some(row) = intake_rows(db, version)?.get_cloned(0) else { fail intake_state_changed() }
+    (row.clone(), created)
+}
+
+/// The file behind a path as it is now. Only regular files are sources.
+priv fn observe_source(path: str) -> LocalSource needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let info = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail intake_refusal("resource_not_found", "open $path: no such file or directory"),
+        error => fail error,
+    }
+    if info.kind != .File { fail OperationError { message: "$path is not a regular file" } }
+    local_source(path, info)
+}
+
+priv fn local_source(path: str, info: std.sys.Stat) -> LocalSource {
+    LocalSource { path: path.clone(), identity: "${info.dev}:${info.inode}", size: info.len.to_i64(), modified: info.modified.ns }
+}
+
+/// The version of a local file that a queue item stands for.
+@derive(std.Json, std.Eq)
+priv struct LocalSource { path: str, identity: str, size: i64, modified: i64 }
+
+priv fn item_source(row: IntakeRow) -> LocalSource {
+    LocalSource { path: row.source_path.clone(), identity: row.source_identity.clone(), size: row.source_size, modified: row.source_modified }
+}

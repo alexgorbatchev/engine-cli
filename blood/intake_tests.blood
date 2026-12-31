@@ -1,0 +1,87 @@
+namespace engine_cli
+
+priv fn queue_rows(root: str) -> Vec<IntakeViewItem>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    fails { ApiFailure, std.NotFound, std.json.Bad } {
+    let (view, _) = test_run(root, "intake.list", "{}")?
+    std.json.decode<QueueView>(view)?.items
+}
+
+@derive(std.Json)
+priv struct QueueView { items: Vec<IntakeViewItem> = Vec<IntakeViewItem>.new() }
+
+test "the queue copies a source once and keeps its own record of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-intake")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.join("library")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+        let _ = created(std.path.join(root, "Database2/m.db"))?
+        let source = temp.join("Incoming One.wav")?
+        std.sys.write_text(source, "audio one")?
+
+        // Looking does not create the queue.
+        assert test_run(root, "intake.list", "{}")?.0 == "{\"items\":[],\"control\":{\"paused\":false}}"
+        assert !std.sys.Fs.exists(std.path.join(root, ".engine-cli/intake.db"))?
+
+        assert test_run(root, "intake.pause", "{}")?.0 == "{\"paused\":true,\"reason\":\"manual\"}"
+        let request = "{\"paths\":[${std.json.encode(source)}]}"
+        let (first, _) = test_run(root, "intake.enqueue", request)?
+        assert first.contains("\"id\":1,") && first.contains("\"status\":\"queued\",\"attempt\":0")
+        assert test_run(root, "intake.enqueue", request)?.0 == first
+        assert test_run(root, "intake.process", "{}")?.0.contains("\"status\":\"queued\"")
+        assert test_run(root, "intake.cancel", "{\"id\":1}")?.0.contains("\"status\":\"cancelled\",\"attempt\":0,\"cancel_requested\":true")
+        assert test_run(root, "intake.retry", "{\"ids\":[1]}")?.0.starts_with("[{\"id\":1,")
+        assert test_run(root, "intake.resume", "{}")?.0 == "{\"paused\":false}"
+
+        let (processed, _) = test_run(root, "intake.process", "{}")?
+        assert processed.contains("\"status\":\"staged\",\"attempt\":1")
+        let item = queue_rows(root)?.get_cloned(0).unwrap_or(intake_view_item(IntakeItem { id: 0, source_path: "",
+            source_size: 0, source_modified: 0, status: "", attempt: 0, cancel_requested: false }))
+        let staging = std.path.join(root, ".engine-cli/staging")
+        let staged = read_staged_item(staging, item.stage_id)?
+        assert staged.owner == "intake" && staged.status == "ready" && staged.content_hash == item.content_hash
+        assert std.sys.Fs.read_text(std.path.join(staging, staged.audio_path))? == "audio one"
+        assert staged.audio_path.ends_with("/Incoming One.wav")
+        assert std.sys.Fs.read_text(source)? == "audio one"
+        // The queue's copy is not an item people manage in Staging.
+        assert read_staging(root)? == "[]"
+
+        // A copy that changed is reported, and preparing again replaces it.
+        std.sys.write_text(std.path.join(staging, staged.audio_path), "altered")?
+        assert test_run(root, "intake.list", "{}")?.0.contains("\"staged_changed\":true")
+        assert test_run(root, "intake.retry", "{\"id\":1,\"reprepare\":true}")?.0.contains("\"status\":\"queued\"")
+        let (again, _) = test_run(root, "intake.process", "{}")?
+        assert again.contains("\"status\":\"staged\",\"attempt\":2") && !again.contains("staged_changed")
+
+        for (operation, body, code) in [("intake.retry", "{\"id\":1}", "intake_state_changed"),
+                ("intake.cancel", "{\"id\":9}", "intake_state_changed"),
+                ("intake.cancel", "{\"id\":1,\"ids\":[1]}", "operation_failed"), ("intake.cancel", "{}", "operation_failed"),
+                ("intake.enqueue", "{\"paths\":[${std.json.encode(temp.join("none.wav")?)}]}", "resource_not_found")] {
+            assert test_run(root, operation, body)?.0 == code
+        }
+
+        // Replacing the library takes the queue's path alone.
+        let replacing = lease_intake(root, true)?
+        defer std.sys.Fs.close_quiet(move replacing)
+        assert test_run(root, "intake.enqueue", request)?.0 == "intake_replacing"
+    }
+}
+
+test "a source that changed after it was queued is not copied" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-intake-changed")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.join("library")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let source = temp.join("Late.wav")?
+        std.sys.write_text(source, "first")?
+        let _ = test_run(root, "intake.pause", "{}")?
+        let _ = test_run(root, "intake.enqueue", "{\"paths\":[${std.json.encode(source)}]}")?
+        std.sys.write_text(source, "rewritten")?
+        let _ = test_run(root, "intake.resume", "{}")?
+        let (view, _) = test_run(root, "intake.process", "{}")?
+        assert view.contains("\"status\":\"failed\",\"attempt\":1") && view.contains("\"error_code\":\"intake_source_changed\"")
+    }
+}

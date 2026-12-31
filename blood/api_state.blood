@@ -47,6 +47,9 @@ priv shareable service ApiState {
     /// Publishes `fresh` unless another request already replaced `known`.
     fn replace_epoch(known: str, fresh: str) -> str
     fn owns_request(library: str, job: str, request: str) -> bool
+    /// Keeps the code of the last failed preparation of a library, or none.
+    fn record_intake(library: str, code: str)
+    fn intake_failure(library: str) -> str
 }
 
 priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiState needs { std.sys.Clock } {
@@ -56,6 +59,8 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
     defer drop_libraries(move opened)
     let epochs: std.sync.Mutex<str> = std.sync.Mutex.new("")
     defer drop_epochs(move epochs)
+    let preparation: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map<str, str>.new())
+    defer drop_preparation(move preparation)
     let catalog: Map<str, OperationSpec> = operation_specs()
     let runnable: std.sync.Semaphore = std.sync.Semaphore.new(0)
     let readers: std.sync.Semaphore = std.sync.Semaphore.new(0)
@@ -173,6 +178,14 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
         })
     }
 
+    fn record_intake(library: str, code: str) {
+        std.sync.Mutex.with(preparation, { mut failures => { failures.insert(library.clone(), code.clone()) } })
+    }
+
+    fn intake_failure(library: str) -> str {
+        std.sync.Mutex.with(preparation, { mut failures => failures.get_cloned(library) ?? "" })
+    }
+
     fn owns_request(library: str, job: str, request: str) -> bool {
         std.sync.Mutex.with(board, { mut b =>
             match b.jobs.get_view(job) {
@@ -191,6 +204,7 @@ priv fn wake_waiters(wake: ApiWake, runnable: std.sync.Semaphore, readers: std.s
 priv fn new_board_lock() -> std.sync.Mutex<ApiBoard> { std.sync.Mutex.new(empty_board()) }
 priv fn drop_board(move board: std.sync.Mutex<ApiBoard>) { let _ = std.sync.Mutex.into_inner(move board) }
 priv fn drop_epochs(move epochs: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move epochs) }
+priv fn drop_preparation(move failures: std.sync.Mutex<Map<str, str>>) { let _ = std.sync.Mutex.into_inner(move failures) }
 priv fn drop_libraries(move opened: std.sync.Mutex<Vec<ApiLibrary>>) { let _ = std.sync.Mutex.into_inner(move opened) }
 
 /// Lets commands written for the terminal observe a job's cancellation where

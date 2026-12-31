@@ -259,6 +259,18 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             let (report, history) = stage_import(library, text_parameters(bound, "ids"), text_parameter(bound, "to_playlist"), no_backup, signals, origin)?
             return import_analysis(library, bound, move report, history, no_backup)?
         },
+        "intake.list" | "intake.process" | "intake.enqueue" | "intake.cancel" | "intake.retry" | "intake.pause" | "intake.resume" => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            return match bound.name {
+                "intake.list" => intake_view_json(library, "", signals)?,
+                "intake.process" => intake_process(library, signals)?,
+                "intake.enqueue" => intake_enqueue(library, text_parameters(bound, "paths"), signals)?,
+                "intake.pause" => intake_suspend(library, false, signals)?,
+                "intake.resume" => intake_suspend(library, true, signals)?,
+                _ => intake_change_items(library, bound, signals)?,
+            }
+        },
         "library.history" => return history_listing(named_library(library, bound)?, true)?,
         "library.backup" => {
             let signals = std.sys.Signals.open([.Int, .Term])?

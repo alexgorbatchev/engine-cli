@@ -1,0 +1,213 @@
+namespace engine_cli
+
+// Preparation copies one queued source into staging, under the queue's worker
+// ownership. The quiet wait only makes it likely that a writer has finished.
+
+priv const INTAKE_QUIET_MILLIS: i64 = 2000
+
+/// Why a preparation ended without a staged copy.
+priv struct IntakeRefusal { code: str }
+
+priv fn intake_nonce() -> str needs { std.sys.Random } fails { OperationError } {
+    std.text.replace(edit_id()?, "-", "")
+}
+
+/// Returns abandoned preparation to the queue and takes the oldest queued item.
+/// The caller holds the worker and the state.
+priv fn claim_intake(db: Database) -> Option<IntakeRow>
+    needs { Store, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if !intake_rows(db, "status='preparing'")?.is_empty() {
+        transaction(db, "UPDATE Item SET status=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'queued' END
+            WHERE status='preparing';")?
+    }
+    if intake_control(db)?.paused { return .None }
+    if !intake_rows(db, "status='importing'")?.is_empty() { return .None }
+    let queued = intake_rows(db, "id=(SELECT id FROM Item WHERE status='queued' ORDER BY id LIMIT 1)")?
+    let .Some(next) = queued.get_cloned(0) else { return .None }
+    let stage = if next.stage_id.is_empty() { intake_nonce()? } else { next.stage_id.clone() }
+    transaction(db, "UPDATE Item SET status='preparing',attempt=attempt+1,stage_id=${engine_library.sql_text(stage)}
+        WHERE id=${next.id};")?
+    intake_row(db, next.id)?
+}
+
+/// Records how one attempt ended. A request to cancel wins over its outcome.
+priv fn complete_intake(db: Database, claimed: IntakeRow, content_hash: str, error_code: str) -> IntakeRow
+    needs { Store, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let failure = engine_library.sql_text(error_code)
+    intake_transition(db, claimed.id, "attempt=${claimed.attempt} AND status='preparing'",
+        "status=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN $failure<>'' THEN 'failed' ELSE 'staged' END,
+         content_hash=${engine_library.sql_text(content_hash)},error_code=$failure")?
+}
+
+/// Prepares the oldest queued item, or answers `.None` when there is none.
+priv fn prepare_next_intake(library: str, signals: std.sys.SignalWatcher) -> Option<IntakeRow>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let lease = lease_intake(library, false)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let worker = lock_intake_worker(library, signals)?
+    defer std.sys.IoChild.abort(move worker)
+    let state = lock_intake_state(library, signals)?
+    defer std.sys.IoChild.abort(move state)
+    let db = enroll_intake(library)?
+    let claim = claim_intake(db)?
+    release_publication_lock(mut state)?
+    let .Some(claimed) = claim else { return .None }
+
+    // Wait in steps, so that cancelling the job does not wait out the whole time.
+    for _ in 0..INTAKE_QUIET_MILLIS / 100 {
+        stop_when_cancelled()?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let .Some(current) = intake_row(db, claimed.id)? else { fail intake_state_changed() }
+    let content_hash = ""
+    let error_code = ""
+    if current.cancel_requested != 0 {
+        error_code = "cancelled"
+    } else {
+        try { content_hash = stage_local_copy(library, claimed.stage_id, item_source(claimed), signals)? } catch {
+            OperationError { message } => error_code = coded_failure(message).map({ move failure => failure.code.clone() }) ?? "operation_failed",
+            std.sys.IoError { kind: .NotFound, .. } => error_code = "resource_not_found",
+            std.sys.IoError { kind: .Denied, .. } => error_code = "permission_denied",
+            std.sys.IoError { .. } => error_code = "operation_failed",
+            std.json.Bad { .. } => error_code = "operation_failed",
+            error => fail error,
+        }
+    }
+    let settle = lock_intake_state(library, signals)?
+    defer std.sys.IoChild.abort(move settle)
+    let result = complete_intake(db, claimed, content_hash, error_code)?
+    release_publication_lock(mut settle)?
+    .Some(move result)
+}
+
+/// The staging folder, created on first use.
+priv fn staging_root(library: str) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let .Some(root) = storage(library, "staging", true)? else { fail OperationError { message: "Cannot open the staging directory." } }
+    move root
+}
+
+priv fn lock_staging(root: str, signals: std.sys.SignalWatcher) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    hold_publication_lock(root, signals, true, "lock.db")?
+}
+
+priv fn save_staged_item(root: str, item: StagedMedia) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = std.path.join(root, item.id)
+    let _ = real_directory(directory, true)?
+    write_edit_status(std.path.join(directory, "item.json"), escape_go_json(std.json.encode(item)))?
+}
+
+/// The staged item a queue copy goes into: reserved now, or found again. A
+/// copy that is already complete must still hold the bytes it was published with.
+priv fn reserve_staged_copy(root: str, id: str, source: LocalSource) -> (StagedMedia, str)
+    needs { std.sys.Fs, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let found: Option<StagedMedia> = try { .Some(read_staged_item(root, id)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+    let .Some(item) = found else {
+        let fresh = StagedMedia { id: id.clone(), kind: "track", title: discovery_name(source.path), status: "pending",
+            created_at: std.time.format_rfc3339(std.sys.Clock.wall()), owner: "intake", request: std.json.encode(source) }
+        save_staged_item(root, fresh)?
+        return (move fresh, "")
+    }
+    let captured = std.json.decode<LocalSource>(if item.request.is_empty() { "null" } else { item.request.clone() })?
+    if captured != source || item.kind != "track" || !item.parent_id.is_empty() {
+        fail OperationError { message: "staging reservation belongs to another source" }
+    }
+    if item.status != "ready" { return (move item, "") }
+    let digest = file_sha256(std.path.join(root, item.audio_path))?
+    stop_when_cancelled()?
+    if item.content_hash.is_empty() || item.content_hash != digest {
+        fail OperationError { message: "intake_staged_changed: staged copy no longer matches its published content" }
+    }
+    (move item, move digest)
+}
+
+priv fn require_source_version(file: std.os.Fd, source: LocalSource)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let info = std.sys.Fs.stat_fd(file)?
+    if info.kind != .File || local_source(source.path, info) != source {
+        fail OperationError { message: "intake_source_changed: local source changed after discovery" }
+    }
+}
+
+/// Copies one observed source version into its staged item and answers the
+/// content hash. The source is only read.
+priv fn stage_local_copy(library: str, id: str, source: LocalSource, signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let root = staging_root(library)?
+    let lock = lock_staging(root, signals)?
+    defer std.sys.IoChild.abort(move lock)
+    let (item, ready) = reserve_staged_copy(root, id, source)?
+    if !ready.is_empty() { return move ready }
+
+    let input = std.sys.Fs.open(source.path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    require_source_version(input, source)?
+    // The nonce isolates attempts; the name survives so an untagged track keeps its title.
+    let nonce = intake_nonce()?
+    let relative = "$id/$nonce/${discovery_name(source.path)}"
+    let _ = real_directory(std.path.join(root, "$id/$nonce"), true)?
+    let destination = std.path.join(root, relative)
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(destination), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move output)
+    let kept = false
+    defer {
+        if !kept { std.sys.Fs.remove(destination)? }
+    }
+    let digest = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        stop_when_cancelled()?
+        if std.sys.Fs.read_some_max(input, mut bytes, 262_144)? == 0 { break }
+        std.crypto.Sha256.update(mut digest, bytes.view_of())
+        std.sys.Fs.write_all(output, bytes.view_of())?
+        std.bytes.Bytes.clear(mut bytes)
+    }
+    std.sys.Fs.sync(output, .Stable)?
+    // The file that was read, and the one its path names now, are both the
+    // version that was discovered.
+    require_source_version(input, source)?
+    let current = std.sys.Fs.open(source.path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move current)
+    require_source_version(current, source)?
+
+    let hash = std.enc.hex_32(std.crypto.Sha256.finish(mut digest))
+    item.audio_path = relative
+    item.content_hash = hash.clone()
+    item.status = "ready"
+    item.error = ""
+    item.error_code = ""
+    // Once publication starts, keep the copy: either manifest outcome must
+    // still find its audio.
+    kept = true
+    save_staged_item(root, item)?
+    move hash
+}
+
+/// Forgets a queue-owned staged copy so preparation makes a new one.
+priv fn reset_staged_copy(library: str, id: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    let root = staging_root(library)?
+    let lock = lock_staging(root, signals)?
+    defer std.sys.IoChild.abort(move lock)
+    let found: Option<StagedMedia> = try { .Some(read_staged_item(root, id)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+    let .Some(item) = found else { return }
+    if item.owner != "intake" { fail OperationError { message: "staged item $id is not owned by the incoming queue" } }
+    item.status = "pending"
+    item.audio_path = ""
+    item.content_hash = ""
+    item.error = ""
+    item.error_code = ""
+    save_staged_item(root, item)?
+}
