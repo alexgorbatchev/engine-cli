@@ -51,12 +51,12 @@ priv fn review_sync(requested: SyncOptions) -> SyncReview
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, NativeDiscovery, Progress }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
     let options = requested.clone()
-    let source = read_sync_collection(options.source, true)?
+    let source = read_sync_collection(options.source, "source", true)?
     if !options.scope.playlist_refs.is_empty() {
         let db = open_collection(options.source, false)?
         options.scope.playlist_ids = sorted_ids(sync_playlist_refs(db, options.source, options.scope.playlist_refs)?)
     }
-    let destination = read_sync_collection(options.destination, true)?
+    let destination = read_sync_collection(options.destination, "destination", true)?
     let observed = observation_digest(destination)
     let plan = build_sync_plan(options, move source, move destination)?
     SyncReview { plan: move plan, destination: move observed }
@@ -129,7 +129,7 @@ priv fn apply_reviewed_sync(plan: SyncPlan, expected: str) -> Result<str, ApiFai
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe, Progress } {
     try {
         progress_stage("sync.backup", 20.0)
-        if observation_digest(read_sync_collection(plan.destination.path, false)?) != expected { fail sync_stale() }
+        if observation_digest(read_sync_collection(plan.destination.path, "destination", false)?) != expected { fail sync_stale() }
         apply_sync_plan(plan)?
         Result<str, ApiFailure>.Ok("{}")
     } catch {

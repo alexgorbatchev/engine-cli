@@ -383,7 +383,7 @@ priv fn sync_record_after(plan: SyncPlan, added: std.Map<str, i64>) -> SyncRecor
     for key in sorted_map_keys(added) {
         if plan.desired.get_view(key) is .Some(entity) && entity.kind == "playlist" { state.playlists.insert("${added.get_view(key) ?? 0}", key.clone()) }
     }
-    let after = read_sync_tables(open_collection(plan.destination.path, false)?, plan.destination.path, Option<SyncRecord>.Some(state.clone()))?
+    let after = read_sync_tables(open_collection(plan.destination.path, false)?, plan.destination.path, "destination", Option<SyncRecord>.Some(state.clone()))?
     read_sync_companions(mut after)?
     for key in sorted_keys(plan.expected_smartlists) {
         // The guard already matched the complete rows. Restore their resolved

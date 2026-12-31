@@ -93,7 +93,32 @@ priv fn peer_revision(record: SyncRecord, other: SyncCollection) -> i64 {
 }
 
 @derive(std.Json)
-priv struct SyncInformation { uuid: str, major: i64, minor: i64, patch: i64 }
+priv struct SyncInformation { uuid: str, major: Option<i64>, minor: Option<i64>, patch: Option<i64> }
+
+/// The collection UUID of a library that records the verified database version,
+/// and otherwise a refusal naming the library and which side of the sync it is.
+priv fn sync_library_uuid(db: Database, path: str, side: str) -> str
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let columns = Set<str>.new()
+    for column in sync_columns(db, "Information")? { let _ = columns.insert(column.clone()) }
+    let found = if columns.contains("schemaVersionMajor") && columns.contains("schemaVersionMinor") && columns.contains("schemaVersionPatch") {
+        std.json.decode<Vec<SyncInformation>>(query_json(db, "SELECT COALESCE(uuid,'') AS uuid,
+            CASE typeof(schemaVersionMajor) WHEN 'integer' THEN schemaVersionMajor END AS major,
+            CASE typeof(schemaVersionMinor) WHEN 'integer' THEN schemaVersionMinor END AS minor,
+            CASE typeof(schemaVersionPatch) WHEN 'integer' THEN schemaVersionPatch END AS patch FROM Information;")?)?
+    } else { [] }
+    let problem = if found.len() != 1 { "records no database version" } else {
+        match (found[0].major, found[0].minor, found[0].patch) {
+            (.Some(major), .Some(minor), .Some(patch)) => {
+                if major != 3 || minor != 0 || patch != 2 { "is database version $major.$minor.$patch" }
+                else if found[0].uuid.is_empty() { "records no database identifier" }
+                else { return found[0].uuid.clone() }
+            },
+            _ => "records no database version",
+        }
+    }
+    fail OperationError { message: "sync_${side}_schema_unsupported: the $side library at $path $problem; sync requires Engine database version 3.0.2. Update the library with Engine DJ Desktop, then preview again" }
+}
 
 priv fn sync_identifier(name: str) -> str { "\"${std.text.replace(name, "\"", "\"\"")}\"" }
 
@@ -153,20 +178,14 @@ priv fn sync_instance(library: str, uuid: str) -> (str, Option<RegisteredLibrary
 }
 
 /// The collection database alone, without its companions.
-priv fn read_sync_tables(db: Database, path: str, move current: Option<SyncRecord>) -> SyncCollection
+priv fn read_sync_tables(db: Database, path: str, side: str, move current: Option<SyncRecord>) -> SyncCollection
     needs { Store, std.sys.Fs }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
-    let information = std.json.decode<Vec<SyncInformation>>(query_json(db,
-        "SELECT COALESCE(uuid,'') AS uuid,schemaVersionMajor AS major,schemaVersionMinor AS minor,schemaVersionPatch AS patch FROM Information LIMIT 1;")?)?
-    if information.is_empty() { fail OperationError { message: "sql: no rows in result set" } }
-    let found = information[0].clone()
-    if found.uuid.is_empty() || found.major != 3 || found.minor != 0 || found.patch != 2 {
-        fail OperationError { message: "unsupported Engine database schema ${found.major}.${found.minor}.${found.patch}; sync requires verified schema 3.0.2" }
-    }
-    let (instance, registry) = sync_instance(path, found.uuid)?
-    let state = match move current { .Some(given) => move given, .None => load_sync_record(path, found.uuid)? }
+    let uuid = sync_library_uuid(db, path, side)?
+    let (instance, registry) = sync_instance(path, uuid)?
+    let state = match move current { .Some(given) => move given, .None => load_sync_record(path, uuid)? }
     let collection = SyncCollection {
-        path: path.clone(), uuid: found.uuid.clone(), instance: move instance, registry: move registry,
+        path: path.clone(), uuid: uuid.clone(), instance: move instance, registry: move registry,
         entities: Map<str, SyncEntity>.new(), playlists: Map<i64, str>.new(), state: move state,
         columns: Map<str, Vec<str>>.new(), smartlist_schema: "",
         tags: TagStore { present: false, version: TAG_STORE_VERSION, raw: "", state: empty_tag_state() },
@@ -494,10 +513,10 @@ priv fn read_sync_companions(mut collection: SyncCollection)
 
 /// Everything a sync compares. `project` shows pending Smartlist repairs as
 /// already made; without it the saved rows are read as they are.
-priv fn read_sync_collection(path: str, project: bool) -> SyncCollection
+priv fn read_sync_collection(path: str, side: str, project: bool) -> SyncCollection
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
-    let collection = read_sync_tables(open_collection(path, false)?, path, .None)?
+    let collection = read_sync_tables(open_collection(path, false)?, path, side, .None)?
     if project { project_smartlists(mut collection)? }
     read_sync_companions(mut collection)?
     move collection

@@ -88,3 +88,19 @@ test "a reviewed sync publishes once, repeats without a change, stops on diverge
         assert test_run(destination, "library.sync", referred)?.0 == "operation_failed"
     }
 }
+
+test "a sync names the side whose database version is not the verified one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-sync-schema")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let source = sync_library(std.path.join(base, "a"), ["One"])?
+        let destination = sync_library(std.path.join(base, "b"), ["One"])?
+        let preview = sync_body(source, destination, ",\"dry_run\":true")
+
+        transaction(open_database(std.path.join(destination, "Database2/m.db"), true)?, "UPDATE Information SET schemaVersionPatch=1;")?
+        assert test_run(destination, "library.sync", preview)?.0 == "sync_destination_schema_unsupported"
+        transaction(open_database(std.path.join(source, "Database2/m.db"), true)?, "UPDATE Information SET schemaVersionMajor=NULL;")?
+        assert test_run(destination, "library.sync", preview)?.0 == "sync_source_schema_unsupported"
+    }
+}
