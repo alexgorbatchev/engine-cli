@@ -270,18 +270,14 @@ priv fn guarded_edit(db: Database, edit: Edit, unchanged: str = "1", paths: Opti
 /// Whether a write's own check stopped it, which SQLite answers by rolling back.
 priv fn edit_refused(message: str) -> bool { message.contains("CHECK constraint failed: ok=1") }
 
-// Renames also rewrite Smartlist paths in the released CLI. Until that operation
-// is available, refuse a database with Smartlists even if none appear affected.
+// A rename of a saved Smartlist's path carries its own rewrite. Without one,
+// the write applies only while no Smartlist exists.
 priv fn smartlist_guard(db: Database, playlist: bool) -> str
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad, OperationError } {
     if !playlist { return "1" }
     let absent = "NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='smartlist')"
     if query_json(db, "SELECT 1 AS present WHERE $absent;")? != "[]" { return absent }
-    let empty = "NOT EXISTS(SELECT 1 FROM Smartlist)"
-    if query_json(db, "SELECT 1 AS empty WHERE $empty;")? == "[]" {
-        fail OperationError { message: "This library has Smartlists. Use the released CLI to rename this playlist safely." }
-    }
-    empty
+    "NOT EXISTS(SELECT 1 FROM Smartlist)"
 }
 
 /// With `expected`, the edit applies only while the track still has that
@@ -301,7 +297,6 @@ priv fn apply_edit(db: Database, library: str, playlist: bool, id: i64, requeste
             if field.name == "title" { paths = smartlist_path_rewrite(db, id, json_text(field.encoded) ?? "")? }
         }
     }
-    if paths.is_none() { let _ = smartlist_guard(db, playlist)? }
     let revision = Map<i64, str>.new()
     if !expected.is_empty() { revision.insert(id, expected.clone()) }
     let unchanged = if revision.is_empty() { "1" } else { require_track_revisions(db, revision)? }

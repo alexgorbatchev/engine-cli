@@ -76,7 +76,7 @@ priv fn smartlist_schema(db: Database) -> bool
     let exists = query_json(db, "SELECT type AS data FROM sqlite_schema WHERE lower(name)='smartlist';")?
     if exists == "[]" { return false }
     if std.json.decode<Vec<DataRow>>(exists)?[0].data != "table" {
-        fail OperationError { message: "Unsupported Smartlist schema. Use the released CLI." }
+        fail OperationError { message: "Unsupported Smartlist schema: Smartlist is not a table." }
     }
     true
 }
@@ -219,10 +219,10 @@ priv fn moved_smartlist_links(state: StructureState, nodes: Vec<PlaylistNode>, s
         }
         if !changes.is_empty() {
             let .Some(parent_path) = link.parent else {
-                fail structure_error("Smartlist has a missing parent path. Use the released CLI to inspect it.")
+                fail structure_error("Smartlist has a missing parent path. Run library smartlist-repair preview to inspect it.")
             }
             let .Some(next_path) = link.next else {
-                fail structure_error("Smartlist has a missing sibling path. Use the released CLI to inspect it.")
+                fail structure_error("Smartlist has a missing sibling path. Run library smartlist-repair preview to inspect it.")
             }
             link.parent = .Some(changes.get_cloned(parent_path) ?? parent_path.clone())
             link.next = .Some(changes.get_cloned(next_path) ?? next_path.clone())

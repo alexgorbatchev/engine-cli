@@ -35,17 +35,17 @@ priv fn require_repair_clear(library: str) needs { std.sys.Fs } fails { std.sys.
     let repair = std.path.join(base, "smartlist-repair")
     if stat_if_present(repair)? is .Some(info) {
         if info.kind != .Dir || stat_if_present(std.path.join(repair, "pending.json"))?.is_some() {
-            fail structure_error("smartlist_repair_pending: Use the released CLI to recover the interrupted Smartlist repair.")
+            fail structure_error("smartlist_repair_pending: Run library smartlist-repair recover to roll back the interrupted Smartlist repair.")
         }
     }
 }
 
 priv fn smartlist_repair_needed(reason: str) -> OperationError {
-    structure_error("smartlist_repair_required: $reason Use the released CLI to preview Smartlist repair.")
+    structure_error("smartlist_repair_required: $reason Run library smartlist-repair preview to review a repair.")
 }
 
-// Only a healthy native graph can be reversed from the ordinary edit receipt.
-// Stale links may require Go's cross-revision repair and a separate undo.
+// Only a healthy native graph can be checked against the ordinary edit receipt.
+// Stale links need a Smartlist repair, which has its own undo.
 priv fn checked_smartlist_paths(nodes: Vec<PlaylistNode>, links: Vec<SmartlistLink>) -> Map<i64, str>
     fails { OperationError } {
     let paths = structure_paths(nodes)?

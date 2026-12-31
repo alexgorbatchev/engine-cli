@@ -121,3 +121,21 @@ test "a removal that left a Smartlist behind is amended so that undoing it bring
         assert reviewed(root)?.contains("\"reconnected\":0,\"removed\":0")
     }
 }
+
+test "a write that repairs Smartlists first says what it repaired" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-repair-report")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = smart_library(root)?
+        let _ = test_run(root, "playlist.create", "{\"name\":\"Sets\"}")?
+        let _ = made_smartlist(root, "A", "house")?
+        transaction(db, "UPDATE Smartlist SET parentPlaylistPath='Gone;';")?
+        let steps = temp.join("steps")?
+        provide { RecordedSteps(steps.clone()) } {
+            let write = record_write(root, WriteOrigin { operation: "playlist.create", no_backup: true }) { .Ok("{}") }
+            assert write.outcome is .Ok(_)
+        }
+        assert std.sys.Fs.read_text(steps)?.contains("smartlist_repair library.smartlist-repair.apply")
+    }
+}

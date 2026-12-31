@@ -560,10 +560,6 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
     if refused.is_some() { return ApiExecution { result: "", history_id: "", failure: move refused } }
     if bound.name == "library.sync" {
         let outcome = run_sync(config.state_path, bound, config.no_backup)
-        if !outcome.repaired.is_empty() {
-            Progress.emit(ProgressStep { kind: "smartlist_repair", phase: REPAIR_APPLY.clone(), percent: 0.0,
-                processed: .None, total: 0, result: outcome.repaired.clone() })
-        }
         let failure: Option<ApiFailure> = match move outcome.failure {
             .Some(reason) => {
                 let failed = reason.clone()
@@ -594,10 +590,6 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
         }
         else if recorded { record_write(library, origin) { attempt_operation(library, config, bound, true) } }
         else { RecordedWrite { outcome: attempt_operation(library, config, bound, config.no_backup), history_id: "" } }
-    if !write.repaired.is_empty() {
-        Progress.emit(ProgressStep { kind: "smartlist_repair", phase: REPAIR_APPLY.clone(), percent: 0.0,
-            processed: .None, total: 0, result: write.repaired.clone() })
-    }
     match move write.outcome {
         .Err(reason) => ApiExecution { result: reason.result.clone(), history_id: write.history_id.clone(), failure: .Some(move reason),
             backup: write.backup.clone() },

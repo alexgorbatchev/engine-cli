@@ -32,8 +32,6 @@ priv struct RecordedWrite {
     receipt: str = ""
     /// The automatic backup taken before the write.
     backup: str = ""
-    /// The Smartlist repair applied first, or an empty string.
-    repaired: str = ""
 }
 
 /// Whether an operation's writes run inside a history entry of the whole
@@ -112,10 +110,13 @@ priv fn record_holding_locks(folder: str, library: str, history: str, origin: Wr
     if !files_only { require_desktop_closed(DesktopProbe.status())? }
     collect_history(history, entries)?
     // Broken Smartlist links are repaired before anything is built on them.
-    let repaired = ""
     if !files_only && !(origin.operation is "library.create" | "library.restore") {
-        repaired = repair_before_write(library, history, signals)?
-        if !repaired.is_empty() { entries = history_entries(history)? }
+        let repaired = repair_before_write(library, history, signals)?
+        if !repaired.is_empty() {
+            Progress.emit(ProgressStep { kind: "smartlist_repair", phase: REPAIR_APPLY.clone(), percent: 0.0,
+                processed: .None, total: 0, result: repaired.clone() })
+            entries = history_entries(history)?
+        }
     }
     let backup = if origin.no_backup || files_only { "" } else { automatic_backup(folder, signals)? }
     Progress.backup_saved(origin.operation, cli_command_kit.display_message(backup))
@@ -135,7 +136,7 @@ priv fn record_holding_locks(folder: str, library: str, history: str, origin: Wr
     entry = read_history_entry(std.path.join(records, "${entry.id}.json"))?
     let kept = halfway || finish_entry(place, records, mut entry, outcome, quiet)?
     let receipt = remove_writer_receipts(place, receipts)?
-    RecordedWrite { outcome: move outcome, history_id: if kept { entry.id.clone() } else { "" }, receipt: move receipt, backup: move backup, repaired: move repaired }
+    RecordedWrite { outcome: move outcome, history_id: if kept { entry.id.clone() } else { "" }, receipt: move receipt, backup: move backup }
 }
 
 priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, origin: WriteOrigin, signals: std.sys.SignalWatcher) -> HistoryEntry

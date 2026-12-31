@@ -279,7 +279,6 @@ Differences from the target revision:
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
 - Every edit of a rating also updates the playlists kept by tags. The target revision skips this for a rating that belongs to a single track of a batch and for a rating sent with an uploaded cover.
 - Covers are made with FFmpeg, so their bytes and hashes differ from those of the target revision. An unreadable image is reported before a missing track. An upload that is too large is refused before its track is looked up.
-- Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`.
 - The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved. Writes of file tags stop between files, as at the target revision.
 - `playlist.rm` with `identifiers` removes the chosen playlists as one change, even when one chosen playlist is inside another. The target revision reports a failure when the folder has the lower ID, after it has removed them. As there, `force` also removes an excluded playlist that is inside a chosen folder.
@@ -311,7 +310,7 @@ Close Engine DJ Desktop before applying a write. The CLI checks again before sna
 
 Each edit first takes an automatic backup under `.engine-cli/backups/`. It covers the databases and the color, tag and import stores and leaves out artwork, which the history entry covers when an edit changes it. `library backup --list` shows it as `automatic`. An edit that changes nothing still leaves its backup. `--no-backup` skips the backup and retains Desktop protection and history.
 
-Playlist removal leaves tracks and audio in place. It refuses stale references, ambiguous paths and membership links between playlists in the affected hierarchy before writing. It also refuses stale Smartlist links and pending Go repair journals. Use the released CLI to preview Smartlist repair or recover a pending repair.
+Playlist removal leaves tracks and audio in place. It refuses stale references, ambiguous paths and membership links between playlists in the affected hierarchy before writing. It also refuses stale Smartlist links and pending repair journals. `library smartlist-repair preview` reviews a repair, and `library smartlist-repair recover` rolls back an interrupted one.
 
 ## History and undo
 

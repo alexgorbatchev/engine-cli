@@ -80,12 +80,11 @@ priv struct SyncOutcome {
     result: str
     history_id: str
     failure: Option<ApiFailure>
-    repaired: str
     summary: str
 }
 
 priv fn sync_refused(failure: ApiFailure, result: str = "", summary: str = "") -> SyncOutcome {
-    SyncOutcome { result: result.clone(), history_id: "", failure: .Some(failure.clone()), repaired: "", summary: summary.clone() }
+    SyncOutcome { result: result.clone(), history_id: "", failure: .Some(failure.clone()), summary: summary.clone() }
 }
 
 priv fn attempt_sync(requested: SyncOptions, no_backup: bool, origin: WriteOrigin) -> SyncOutcome
@@ -100,7 +99,7 @@ priv fn attempt_sync(requested: SyncOptions, no_backup: bool, origin: WriteOrigi
     if !options.plan_token.is_empty() && options.plan_token != plan.report.plan_token {
         return sync_refused(command_failure(sync_stale().message), report, summary)
     }
-    let answered = SyncOutcome { result: report.clone(), history_id: "", failure: .None, repaired: "", summary: summary.clone() }
+    let answered = SyncOutcome { result: report.clone(), history_id: "", failure: .None, summary: summary.clone() }
     if options.dry_run { return move answered }
     if !plan.report.applicable {
         let message = "sync_conflicts: sync has ${plan.report.conflicts.len()} unresolved conflicts; preview and resolve them before applying"
@@ -121,7 +120,7 @@ priv fn attempt_sync(requested: SyncOptions, no_backup: bool, origin: WriteOrigi
         .Err(reason) => .Some(move reason),
         .Ok(_) => .None,
     }
-    SyncOutcome { result: move result, history_id: write.history_id.clone(), failure: move failure, repaired: write.repaired.clone(), summary: move summary }
+    SyncOutcome { result: move result, history_id: write.history_id.clone(), failure: move failure, summary: move summary }
 }
 
 /// Runs inside the destination's history entry, after any repair and backup.

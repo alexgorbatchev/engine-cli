@@ -59,7 +59,8 @@ priv layer CliProgress(format: ProgressFormat, job: str, records: BatchRecords, 
             std.sys.Stdio.write_out(std.bytes.of_str(batch_record(records, step.result))[..]) ?? ()
         }
         let line = match format {
-            .Silent => return,
+            // A repair is reported by every command that repairs before writing.
+            .Silent => if step.kind == "smartlist_repair" { repair_lines(step.result) ?? "" } else { return },
             .Lines => progress_line(job, sequence.fetch_add(1u64, .SeqCst) + 1, api_now(), step, percent),
             .Human | .Agent => {
                 if step.kind == "smartlist_repair" { repair_lines(step.result) ?? "" }
