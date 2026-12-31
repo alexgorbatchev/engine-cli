@@ -218,7 +218,9 @@ priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option
 priv fn board_progress(mut board: ApiBoard, id: str, now: str, step: ProgressStep) {
     let .Some(job) = board.jobs.remove(id) else { return }
     if !job.state.is_terminal() {
-        if !step.result.is_empty() {
+        if job.operation.name == "track.suggest" {
+            if !step.result.is_empty() { job.result = gathered_suggestions(job.result, step.result) }
+        } else if !step.result.is_empty() {
             let gathered = if job.result.ends_with("]}") { "${job.result[..job.result.len() - 2]}," } else { "{\"tracks\":[" }
             job.result = "$gathered${step.result}]}"
         }

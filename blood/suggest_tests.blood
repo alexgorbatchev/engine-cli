@@ -1,0 +1,107 @@
+namespace engine_cli
+
+/// A stand-in for `agent-ask` that gives the answer a test left for it.
+priv const FAKE_AGENT_ASK: str = r#"#!/bin/sh
+here=$(dirname "$0")
+if [ "$1" = --version ]; then echo 2.3.0; exit 0; fi
+cat >> "$here/asked"
+if [ -f "$here/refusal" ]; then cat "$here/refusal" >&2; exit 3; fi
+cat "$here/answer"
+"#
+
+priv fn fake_answer(items: str) -> str { "{\"harness\":\"codex\",\"output_kind\":\"json\",\"output\":{\"items\":[$items]}}" }
+
+/// A search path that finds the stand-in before any installed harness.
+priv fn fake_environment(temp: str) -> std.sys.EnvMap
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bin = std.path.join(temp, "bin")
+    std.sys.Fs.create_dir_mode(bin, 0o700)?
+    let program = std.path.join(bin, "agent-ask")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 0o700)?
+    std.sys.Fs.close_quiet(move file)
+    std.sys.write_text(program, FAKE_AGENT_ASK)?
+    let search = std.sys.Env.var("PATH") ?? ""
+    let environment = std.sys.Env.snapshot().set("PATH", "$bin:$search")?
+    environment.set("HOME", temp)?.set("XDG_DATA_HOME", std.path.join(temp, "data"))?
+}
+
+test "suggestions are saved batch by batch, continued, listed and dismissed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-suggest")?
+        defer std.r#test.TempDir.close(move temp)?
+        let folder = std.sys.Fs.resolve(temp.path())?
+        let root = std.path.join(folder, "library")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "Database2"), 0o700)?
+        let db = created(std.path.join(root, "Database2/m.db"))?
+        let one = engine_library.insert_track(native(db)?, "../one.wav", "one.wav", .Some("One <&> "))?
+        let two = engine_library.insert_track(native(db)?, "../two.wav", "two.wav", .Some("Two"))?
+        let answers = std.path.join(folder, "bin/answer")
+        provide { std.sys.Env.Fixed(fake_environment(folder)?) } {
+            let unchanged = "{\"id\":$two,\"title\":\"Two\",\"artist\":\"\",\"reason\":\"\"}"
+            let trimmed = "{\"id\":$one,\"title\":\"One <&>\",\"artist\":\"\",\"reason\":\"Trimmed.\"}"
+            std.sys.write_text(answers, fake_answer("$unchanged,$trimmed"))?
+            let (result, _) = test_run(root, "track.suggest", "{\"harness\":\"codex\",\"library\":true,\"report_id\":\"first\"}")?
+            assert result.starts_with("{\"report_id\":\"first\",\"items\":[{\"id\":$one,")
+            assert result.contains("\"suggestion\":{\"title\":\"One <&>\",\"artist\":\"\",\"reason\":\"Trimmed.\"}")
+            assert result.contains("\"suggestion\":null") && result.contains("\"processed\":2,\"total\":2,\"batch_count\":1")
+            // The harness receives the metadata with markup characters escaped.
+            assert std.sys.Fs.read_text(std.path.join(folder, "bin/asked"))?.contains("\"title\":\"One \\u003c\\u0026\\u003e \"")
+
+            let (saved, _) = test_run(root, "suggestion.get", "{\"id\":\"first\"}")?
+            assert saved.contains("\"status\":\"completed\"") && saved.contains("\"proposal_count\":1")
+            assert saved.contains("\"scope_label\":\"Whole library\",\"scope_kind\":\"library\"")
+
+            // A refusal is saved with its reason and no items.
+            std.sys.write_text(std.path.join(folder, "bin/refusal"), "{\"error\":{\"code\":\"auth_required\",\"message\":\"Sign in.\"}}")?
+            assert test_run(root, "track.suggest", "{\"harness\":\"codex\",\"tracks\":[\"$one\"],\"report_id\":\"second\"}")?.0 == "auth_required"
+            let (refused, _) = test_run(root, "suggestion.get", "{\"id\":\"second\"}")?
+            assert refused.contains("\"status\":\"failed\",\"error_code\":\"auth_required\",\"error\":\"Sign in.\"")
+            assert refused.contains("\"unfinished_track_ids\":[$one]")
+            std.sys.Fs.remove(std.path.join(folder, "bin/refusal"))?
+
+            // Another run under the same report replaces that track's answer in place.
+            std.sys.write_text(answers, fake_answer("{\"id\":$one,\"title\":\"One <&> \",\"artist\":\"\",\"reason\":\"\"}"))?
+            let _ = test_run(root, "track.suggest", "{\"harness\":\"codex\",\"tracks\":[\"$one\"],\"report_id\":\"first\"}")?
+            let (continued, _) = test_run(root, "suggestion.get", "{\"id\":\"first\"}")?
+            assert continued.contains("\"processed\":2,\"total\":2,\"proposal_count\":0")
+
+            for (items, code) in [("", "llm_response_invalid"),
+                    ("{\"id\":99,\"title\":\"x\",\"artist\":\"\",\"reason\":\"x\"}", "llm_response_invalid"),
+                    ("{\"id\":$one,\"title\":\"\",\"artist\":\"\",\"reason\":\"x\"}", "llm_response_invalid"),
+                    ("{\"id\":$one,\"title\":\"Other\",\"artist\":\"\",\"reason\":\" \"}", "llm_response_invalid")] {
+                std.sys.write_text(answers, fake_answer(items))?
+                assert test_run(root, "track.suggest", "{\"harness\":\"codex\",\"tracks\":[\"$one\"]}")?.0 == code
+            }
+            std.sys.write_text(answers, "not json")?
+            assert test_run(root, "track.suggest", "{\"harness\":\"codex\",\"tracks\":[\"$one\"]}")?.0 == "output_invalid"
+            assert test_run(root, "track.suggest", "{\"harness\":\"codex\",\"tracks\":[\"99\"]}")?.0 == "suggestion_selection_failed"
+
+            let (listed, _) = test_run(root, "suggestion.list", "{}")?
+            assert listed.contains("\"id\":\"first\"") && listed.contains("\"id\":\"second\"")
+            assert test_run(root, "suggestion.dismiss", "{\"id\":\"first\"}")?.0 == "{\"id\":\"first\",\"dismissed\":true}"
+            assert !test_run(root, "suggestion.list", "{}")?.0.contains("\"id\":\"first\"")
+            assert test_run(root, "suggestion.dismiss", "{\"id\":\"none\"}")?.0 == "not_found"
+            assert test_run(root, "suggestion.get", "{\"id\":\"none\"}")?.0 == "not_found"
+        }
+    }
+}
+
+test "suggestion requests are refused like the pin's and batches gather in order" {
+    for (members, message) in [
+        ("\"library\":true", "harness must be claude or codex"),
+        ("\"harness\":\"codex\"", "provide tracks, playlists, or library"),
+        ("\"harness\":\"codex\",\"library\":true,\"include_subplaylists\":true", "include_subplaylists requires playlists"),
+        ("\"harness\":\"codex\",\"tracks\":[\"0\"]", "use positive track IDs or track references"),
+        ("\"harness\":\"codex\",\"playlists\":[\"eng:a:track:b\"]", "use positive playlist IDs or playlist references"),
+        ("\"harness\":\"codex\",\"library\":true,\"timeout\":\"5\"", "timeout must be a positive duration, such as 5m"),
+        ("\"harness\":\"codex\",\"library\":true,\"rules\":{\"other\":true}", "json: unknown field \"other\""),
+    ] { assert test_refusal("track.suggest", "{$members}")? == message }
+    for (text, valid) in [("5m", true), ("1h30m", true), ("1.5s", true), ("250ms", true), ("0s", false), ("5", false),
+            ("m", false), ("-5m", false), ("5 m", false)] {
+        assert positive_duration(text) == valid
+    }
+    let first = gathered_suggestions("", "{\"items\":[{\"id\":1,\"current\":{\"title\":null,\"artist\":null},\"suggestion\":null}],\"processed\":1,\"total\":2}")
+    let both = gathered_suggestions(first, "{\"items\":[{\"id\":2,\"current\":{\"title\":null,\"artist\":null},\"suggestion\":null}],\"processed\":2,\"total\":2}")
+    assert both.starts_with("{\"items\":[{\"id\":1,") && both.contains("{\"id\":2,") && both.contains("\"processed\":2")
+}

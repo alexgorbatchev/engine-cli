@@ -134,6 +134,8 @@ priv fn parameter_members(kind: str) -> Vec<(str, str)> {
             for name in FILE_TAG_FIELDS { members.push((name.clone(), "*string")) }
             move members
         },
+        "suggest.CleanupRules" => [("fix_case", "bool"), ("strip_original_mix", "bool"), ("standardize_feat", "bool"),
+            ("fill_blank_tags", "bool")].to_vec(),
         "smartlist.Rule" => [("original_index", "*int"), ("filter", "string"), ("condition", "string"), ("value", "string"), ("upper", "string")].to_vec(),
         "track.LookupTagPick" => [("track_id", "int64"), ("album", "*string"), ("genre", "*string"), ("year", "*int64")].to_vec(),
         "track.BatchTrackEdit" => [("identifier", "string"), ("fields", "track.MetadataFields"), ("baseline", "*track.MetadataFields")].to_vec(),
@@ -150,6 +152,26 @@ priv fn accepts_structure(kind: str, raw: str) -> bool {
         if !known { return false }
     }
     true
+}
+
+/// A field that an object, or one in a list, has and its type does not.
+priv fn unknown_member(kind: str, raw: str) -> Option<str> {
+    if kind.starts_with("*") { return unknown_member(kind[1..kind.len()], raw) }
+    if kind.starts_with("[]") {
+        for item in json_items(raw) ?? [] {
+            if unknown_member(kind[2..kind.len()], item) is .Some(name) { return .Some(name) }
+        }
+        return .None
+    }
+    let members = parameter_members(kind)
+    if members.is_empty() { return .None }
+    let .Some(values) = object_fields(raw) else { return .None }
+    for name in values.keys_view() {
+        let expected = for (member, expected) in members { if member == name { break expected.clone() } } else { "" }
+        if expected.is_empty() { return .Some(name.clone()) }
+        if unknown_member(expected, values.get_cloned(name) ?? "null") is .Some(inner) { return .Some(inner) }
+    }
+    .None
 }
 
 /// Whether a value has the catalog's parameter type. `null` means not supplied.
@@ -230,6 +252,9 @@ priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8
             fail invalid_parameters("json: unknown field ${std.json.encode(key)}")
         }
         if !accepts_type(kind, values.get_cloned(key) ?? "null") {
+            if unknown_member(kind, values.get_cloned(key) ?? "null") is .Some(member) {
+                fail invalid_parameters("json: unknown field ${std.json.encode(member)}")
+            }
             fail invalid_parameters("$key must be ${type_label(kind)}")
         }
     }
@@ -245,6 +270,7 @@ priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8
     if operation_problem(bound) is .Some(problem) { fail move problem }
     for key in spec.required.clone() ?? [] { require_parameter(bound, key)? }
     if writes_file_tags(bound.name) { bound.effect = tag_effect(bound) }
+    if bound.name == "track.suggest" && flag_parameter(bound, "auto_install") { bound.effect = "system" }
     if bound.name == "track.artwork.write" && !bound.preview { bound.effect = cover_token_effect(text_parameter(bound, "plan_token")) }
     // A dry run only reads, so it never waits behind writes.
     if bound.preview { bound.effect = "read" }

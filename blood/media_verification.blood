@@ -126,13 +126,13 @@ priv fn media_capture_check(status: Result<(), MediaCaptureInterrupt>)
 }
 
 priv fn capture_media_process(command: std.sys.Command,
-        check: () -> Result<(), MediaCaptureInterrupt> from { check }, graceful: bool = true) -> std.sys.BytesOutput
+        check: () -> Result<(), MediaCaptureInterrupt> from { check }, graceful: bool = true,
+        input: str = "", limit: u64 = 1_048_576) -> std.sys.BytesOutput
     needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock }
     fails { std.sys.IoError, MediaCancelled } {
-    let limit = 1_048_576u64
     media_capture_check(check())?
     let options = std.sys.SpawnOptions.piped()
-    options.stdin = .Null
+    options.stdin = if input.is_empty() { .Null } else { .Pipe }
     options.own_group = true
     let deadline: Option<u64> = if command.timeout_ns == 0 { .None }
         else { .Some(std.sys.Clock.now().saturating_add(command.timeout_ns)) }
@@ -140,6 +140,14 @@ priv fn capture_media_process(command: std.sys.Command,
     process.timeout_ns = 0
     let child = std.sys.spawn_io(process, options)?
     defer std.sys.IoChild.abort(move child)
+    if !input.is_empty() {
+        // A child that exits before reading all of it says why on stderr.
+        let _ = try { child.write_all(std.bytes.of_str(input)[..])?; true } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => false,
+            error => fail error,
+        }
+        child.close_stdin()
+    }
     let stdout = std.bytes.Bytes.new()
     let stderr = std.bytes.Bytes.new()
     let stdout_done = false

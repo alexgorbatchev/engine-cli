@@ -255,6 +255,9 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
     let reviewed = !text_parameter(bound, "plan_token").is_empty()
     match bound.name {
         "system.check" => unknown_check(text_parameters(bound, "checks")),
+        "track.suggest" => suggestion_problem(bound),
+        "suggestion.get" | "suggestion.dismiss" => if !text_parameter(bound, "id").trim().is_empty() { .None }
+            else { .Some("id is required") },
         "track.inspect" | "playlist.inspect" => selection_problem(integer_parameters(bound, "ids"), text_parameters(bound, "refs")),
         "session.inspect" => session_parameter_problem(bound),
         "session.import" => {

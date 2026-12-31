@@ -49,7 +49,7 @@ test "metadata edits are refused with the pin's reasons before anything is read"
         ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{}}]", "choose at least one field for each per-track edit"),
         ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"title\":\" \"}}]", "track title must not be empty"),
         ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"year\":1},\"baseline\":{\"year\":-1}}]", "year must be between 0 and 9999"),
-        ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"bpm\":1}}]", "tracks must be a list of objects"),
+        ("track.batch.update", "\"tracks\":[{\"identifier\":\"1\",\"fields\":{\"bpm\":1}}]", "json: unknown field \"bpm\""),
         ("track.batch.update", "\"identifiers\":[\"1\"],\"exclude\":[\"\"],\"genre\":\"x\"", "choose a track for every excluded identifier"),
     ] {
         let said = try { let _ = text_asked(operation, members)?; "" } catch { OperationError { message } => message.clone() }

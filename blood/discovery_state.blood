@@ -76,17 +76,25 @@ priv fn local_state_transaction(selected: str, statements: Vec<str>) -> str
     let body = std.text.join(statements, "\n")
     let cmd = std.sys.command(sqlite_program())
     cmd.args = ["-noinit", "-batch", "-bail", "-safe", "-nofollow",
-        "-cmd", ".timeout 5000", path, "$setup\n$body\nCOMMIT;"].to_vec()
+        "-cmd", ".timeout 5000", path].to_vec()
     cmd.timeout_ns = 10000000000
-    let response = std.sys.run_bytes(cmd, 16777216)?
+    // The statements go through stdin: a saved report outgrows an argument list.
+    let child = std.sys.spawn_stdin(cmd)?
+    try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str("$setup\n$body\nCOMMIT;\n")[..])? } catch {
+        error => {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+    }
+    let response = std.sys.PipeChild.close(move child)?
     if !(response.status is .Code { code: 0 }) {
-        let diagnostic = std.text.from_utf8_lossy(response.stderr[..]).trim()
+        let diagnostic = response.stderr.trim()
         if diagnostic.contains("CHECK constraint failed: supported_engine_state") {
             fail OperationError { message: "not a supported Engine state database" }
         }
         fail OperationError { message: "Could not update the Engine state database: $diagnostic" }
     }
-    std.text.from_utf8_lossy(response.stdout[..])
+    response.stdout.clone()
 }
 
 priv fn remember_discovered_libraries(selected: str, libraries: Vec<DiscoveredLibrary>)

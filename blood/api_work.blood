@@ -106,7 +106,7 @@ priv fn run_job(run: ApiRun) -> ApiExecution
     let config = ApiState.config()
     // A started write always finishes: stopping one after it opened its
     // receipt would block every later write until somebody recovers it.
-    let observed: Option<str> = if run.operation.writes { .None } else { .Some(run.id.clone()) }
+    let observed: Option<str> = if run.operation.writes && run.operation.name != "track.suggest" { .None } else { .Some(run.id.clone()) }
     provide { std.sys.Env.Fixed(config.environment.clone()), DesktopProbe.Live, LiveStore(sqlite_in(config.environment)), std.sys.Signals.Test, JobSignals(observed), JobProgress(run.id) } {
         let execution = run_operation(run.library, config, run.operation)
         if run.operation.name.starts_with("intake.watch.") {

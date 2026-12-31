@@ -76,12 +76,17 @@ priv struct TagDependencies {
 
 priv fn tool_minimum(name: str) -> str {
     match name {
-        "agent-ask-cli" => "1.0.0",
+        "agent-ask-cli" => "2.0.0",
         "fetch-mix" => FETCH_MIX_MINIMUM,
-        "fetch-track" => "1.10.1",
+        "fetch-track" => "1.12.1",
         "tag-track" => "1.6.0",
         _ => "",
     }
+}
+
+/// The program a managed tool is installed as.
+priv fn tool_executable(name: str) -> str {
+    if name == "agent-ask-cli" { "agent-ask" } else { name.clone() }
 }
 
 priv fn tool_repository(name: str) -> str {
@@ -103,7 +108,7 @@ priv fn inspect_tool_requirement(name: str, mode: cli_command_kit.Mode) -> (Tool
     let tool = ToolInspection { name: name.clone(), minimum_version: minimum.clone() }
     let report = try {
         let bin = cli_deps.managed_bin_dir("engine-cli")?
-        cli_deps.verify(cli_deps.Dependency { name: name.clone(), minimum }, bin)?
+        cli_deps.verify(cli_deps.Dependency { name: tool_executable(name), minimum }, bin)?
     } catch {
         error => {
             tool.error = "Could not check the $name installation: $error"
@@ -116,7 +121,7 @@ priv fn inspect_tool_requirement(name: str, mode: cli_command_kit.Mode) -> (Tool
     tool.version = if report.version is .Some(version) {
         version.clone()
     } else if report.path is .Some(path) {
-        tool_version(path, name)
+        tool_version(path, tool_executable(name))
     } else { "" }
     if tool.version.starts_with("v") { tool.version = tool.version[1..].clone() }
     if !tool.available {

@@ -284,6 +284,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
     match bound.name {
         "system.check" => return system_check(true),
+        "track.suggest" => return suggest_metadata(library, state, bound)?,
+        "suggestion.list" | "suggestion.get" | "suggestion.dismiss" => return suggestion_report_operation(library, state, bound)?,
         "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
         "track.artwork.probe" => return probe_cover(bound)?,
