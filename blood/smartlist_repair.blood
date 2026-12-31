@@ -1,0 +1,243 @@
+namespace engine_cli
+
+priv const REPAIR_APPLY: str = "library.smartlist-repair.apply"
+
+priv struct SmartRepair {
+    /// Database fingerprint of the collection the plan was made from.
+    hash: str
+    engine_uuid: str
+    links: SmartLinkPlan
+    amendments: Vec<SmartAmendment>
+    token: str
+    reconnected: i64
+    removed: i64
+    /// The reviewed rows as JSON.
+    rows: str
+}
+
+priv fn stale_repair() -> OperationError {
+    structure_error("smartlist_repair_stale: Smartlist repair changed since review; preview again")
+}
+
+priv fn ambiguous_repair(message: str) -> OperationError {
+    structure_error("smartlist_repair_ambiguous: $message")
+}
+
+/// Reads the inventory of one database image and proves it did not change.
+priv fn read_smart_image(path: str, expected: str, sqlite: str, signals: std.sys.SignalWatcher) -> (RepairInventory, str)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let before = database_fingerprint(path, sqlite, signals)?
+    if !expected.is_empty() && before != expected {
+        fail OperationError { message: "saved Smartlist database fingerprint does not match history" }
+    }
+    let inventory = read_repair_inventory(open_database(path, false)?)?
+    if database_fingerprint(path, sqlite, signals)? != before {
+        fail ambiguous_repair("database changed while reading Smartlist evidence")
+    }
+    (move inventory, move before)
+}
+
+/// Both sides of every recorded write of the collection, oldest first.
+priv fn smart_versions(library: str, current: RepairInventory, entries: Vec<HistoryEntry>, sqlite: str, signals: std.sys.SignalWatcher)
+        -> Vec<SmartVersion>
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let versions = Vec<SmartVersion>.new()
+    for k in 0..entries.len() {
+        let i = entries.len() - 1 - k
+        let .Some(after) = entries[i].after.clone() else {
+            fail structure_error("history_recovery_required: operation ${entries[i].id} is incomplete")
+        }
+        if entries[i].scope != "collection" { continue }
+        if i > 0 && created_together(entries[i].created, entries[i - 1].created) {
+            fail ambiguous_repair("history chronology is ambiguous")
+        }
+        let images = [entries[i].before.databases.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {},
+            after.databases.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}]
+        for side in [false, true] {
+            let image = images[if side { 1 } else { 0 }].clone()
+            if image.hash.is_empty() != image.snapshot.is_empty() {
+                fail OperationError { message: "Smartlist history ${entries[i].id} contains incomplete database evidence" }
+            }
+            let version = SmartVersion { entry_id: entries[i].id.clone(), operation: entries[i].operation.clone(), after: side, image: image.clone() }
+            if !image.hash.is_empty() {
+                if image.snapshot.starts_with("/") || image.snapshot.contains("..") {
+                    fail OperationError { message: "Smartlist history ${entries[i].id} points outside the library" }
+                }
+                let (inventory, _) = read_smart_image(std.path.join(library, image.snapshot), image.hash, sqlite, signals)?
+                if inventory.engine_uuid != current.engine_uuid {
+                    fail ambiguous_repair("history belongs to a different Engine library identity")
+                }
+                if inventory.schema != current.schema {
+                    fail ambiguous_repair("native playlist identity schema changed across history")
+                }
+                version.present = true
+                version.inventory = move inventory
+            }
+            versions.push(move version)
+        }
+    }
+    move versions
+}
+
+priv fn created_together(a: str, b: str) -> bool {
+    let first = try staged_timestamp(a)
+    let second = try staged_timestamp(b)
+    if first is .Ok(left) && second is .Ok(right) { left.0 == right.0 && left.1 == right.1 } else { a == b }
+}
+
+/// Plans the repair. The caller holds the history lock if there is history.
+priv fn plan_smart_repair(library: str, signals: std.sys.SignalWatcher) -> SmartRepair
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let sqlite = sqlite_program()
+    let database = std.path.join(std.sys.Fs.resolve(library)?, COLLECTION_DATABASE)
+    let (current, hash) = read_smart_image(database, "", sqlite, signals)?
+    let history = storage(library, "history", false)?
+    let versions = Vec<SmartVersion>.new()
+    if !current.causes.is_empty() && history is .Some(directory) {
+        versions = smart_versions(std.sys.Fs.resolve(library)?, current, history_entries(directory)?, sqlite, signals)?
+    }
+    let engine_uuid = current.engine_uuid.clone()
+    let evidence = smart_evidence(move current, move versions)
+    let links = plan_smart_links(evidence)
+    let amendments = plan_smart_amendments(evidence, links)?
+
+    let owners = Map<str, str>.new()
+    for amendment in amendments { for patch in amendment.after { owners.insert(patch.before.uuid.clone(), amendment.entry_id.clone()) } }
+    let reviewed = Vec<(str, str)>.new()
+    let reconnected: i64 = 0
+    let removed: i64 = 0
+    for patch in links.patches {
+        let action = if patch.after.is_some() { "reconnect" } else { "remove" }
+        if patch.after.is_some() { reconnected += 1 } else { removed += 1 }
+        let owner = owners.get_cloned(patch.before.uuid) ?? ""
+        let deleted = if owner.is_empty() { "" } else { ",\"delete_entry_id\":${api_string(owner)}" }
+        reviewed.push((patch.before.uuid.clone(),
+            "{\"uuid\":${api_string(patch.before.uuid)},\"name\":${api_string(patch.before.name)},\"action\":\"$action\"$deleted}"))
+    }
+    reviewed.sort_by_key(|row| row.0.clone())
+    let shown = Vec<str>.new()
+    for row in reviewed { shown.push(row.1.clone()) }
+    let repair = SmartRepair { hash: move hash, engine_uuid: move engine_uuid, links: move links, amendments: move amendments, token: "",
+        reconnected, removed, rows: "[${std.text.join(shown, ",")}]" }
+    repair.token = smart_plan_token(library, history, repair)?
+    move repair
+}
+
+priv fn smart_review_counts(repair: SmartRepair, token: str) -> str {
+    "{\"plan_token\":\"$token\",\"reconnected\":${repair.reconnected},\"removed\":${repair.removed},\"amended_deletes\":${repair.amendments.len()},\"rows\":${repair.rows}"
+}
+
+priv fn smart_review(repair: SmartRepair) -> str {
+    let coverage = undo_effects([("restores_values", repair.reconnected, "playlist"), ("restores_removed", repair.removed, "playlist")])
+    "${smart_review_counts(repair, repair.token)},\"undo_coverage\":$coverage}"
+}
+
+/// Binds consent to the collection, the reviewed rows and the exact history.
+priv fn smart_plan_token(library: str, history: Option<str>, repair: SmartRepair) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = std.crypto.Sha256.new()
+    let review = "${smart_review_counts(repair, "")},\"undo_coverage\":{\"scope\":\"\",\"single_record\":false,\"effects\":null}}"
+    let head = "[${api_string(library)},${api_string(repair.hash)},$review]\n"
+    std.crypto.Sha256.update(mut digest, std.bytes.of_str(head)[..])
+    if history is .Some(directory) {
+        let names = Vec<str>.new()
+        for file in std.sys.Fs.list(directory)? {
+            if file.kind != .Dir && file.name.ends_with(".json") { names.push(file.name.clone()) }
+        }
+        names.sort()
+        for name in names {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(directory, name), 67_108_864)?
+            let line = "[${api_string(name)},\"${std.enc.base64_str(data.view_of(), .Standard)}\"]\n"
+            std.crypto.Sha256.update(mut digest, std.bytes.of_str(line)[..])
+        }
+    }
+    std.enc.hex_32(std.crypto.Sha256.finish(mut digest))
+}
+
+/// The repair that would run now. It neither creates storage nor recovers.
+priv fn preview_smart_repair(library: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let history = enrolled_history(library)?
+    if history is .Some(directory) {
+        let lock = hold_publication_lock(directory, signals)?
+        defer std.sys.IoChild.abort(move lock)
+        require_repair_clear(library)?
+        return smart_review(plan_smart_repair(library, signals)?)
+    }
+    smart_review(plan_smart_repair(library, signals)?)
+}
+
+/// Applies the reviewed repair, restoring everything if any part of it fails.
+priv fn apply_smart_repair(library: str, token: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let review = preview_smart_repair(library)?
+    if token.is_empty() || json_text(json_member(review, "plan_token")) != .Some(token.clone()) { fail stale_repair() }
+    if json_member(review, "reconnected") == "0" && json_member(review, "removed") == "0" {
+        return extended_object(review, "\"applied\":false")
+    }
+    require_desktop_closed(DesktopProbe.status())?
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let lock = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move lock)
+    let applied = apply_locked(library, history, token, signals)?
+    release_publication_lock(mut lock)?
+    move applied
+}
+
+/// Plans and publishes under the history lock. An empty token accepts the plan
+/// as it is, which the writes that repair first do.
+priv fn apply_locked(library: str, history: str, token: str, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    require_repair_clear(library)?
+    let repair = plan_smart_repair(library, signals)?
+    if !token.is_empty() && token != repair.token { fail stale_repair() }
+    if repair.links.patches.is_empty() { return extended_object(smart_review(repair), "\"applied\":false") }
+    let prepared = prepare_smart_repair(library, history, repair, signals)?
+    if plan_smart_repair(library, signals)?.token != repair.token { fail stale_repair() }
+    publish_smart_repair(library, prepared, signals)?
+    let undo = if prepared.undo_id.is_empty() { "" } else { ",\"undo_id\":${api_string(prepared.undo_id)}" }
+    extended_object(smart_review(repair), "\"applied\":true$undo")
+}
+
+/// Repairs what the next write would otherwise build on. Answers the applied
+/// result, or an empty string when nothing needed repair.
+priv fn repair_before_write(library: str, history: str, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let database = std.path.join(library, COLLECTION_DATABASE)
+    if stat_if_present(database)?.is_none() { return "" }
+    let db = open_database(database, false)?
+    if !smartlist_schema(db)? { return "" }
+    if read_repair_inventory(db)?.causes.is_empty() { return "" }
+    let result = apply_locked(library, history, "", signals)?
+    if json_member(result, "applied") == "true" { move result } else { "" }
+}
+
+/// Puts back every target of an interrupted repair.
+priv fn recover_smart_repair(library: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
+    require_desktop_closed(DesktopProbe.status())?
+    let .Some(history) = storage(library, "history", true)? else {
+        fail OperationError { message: "Cannot open the library history directory." }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let lock = hold_publication_lock(history, signals, false)?
+    defer std.sys.IoChild.abort(move lock)
+    let result = recover_locked(library, signals)?
+    release_publication_lock(mut lock)?
+    move result
+}

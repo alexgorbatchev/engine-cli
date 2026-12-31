@@ -4,6 +4,9 @@ priv fn verified_database_image(library: str, id: str, after: bool, image: Saved
         signals: std.sys.SignalWatcher) -> str
     needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
     fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
+    if valid_staged_id(id) && image.snapshot.starts_with(".engine-cli/smartlist-repairs/") {
+        return verified_repair_image(library, id, after, image, sqlite, signals)?
+    }
     let phase = if !after { "before" } else if image.snapshot.starts_with(".engine-cli/history/$id/recovered/") { "recovered" } else { "after" }
     let prefix = ".engine-cli/history/$id/$phase/"
     if !valid_staged_id(id) || !valid_staging_hex(image.hash, 64) || !image.snapshot.starts_with(prefix) {
@@ -27,6 +30,32 @@ priv fn verified_database_image(library: str, id: str, after: bool, image: Saved
     }
     if info.kind != .File || database_fingerprint(path, sqlite, signals)? != image.hash ||
             stat_if_present(path)? != .Some(info) {
+        fail OperationError { message: "Saved database is damaged for operation $id." }
+    }
+    move path
+}
+
+/// An image a Smartlist repair made: the reconnections it recorded, or the
+/// amended side of a playlist removal.
+priv fn verified_repair_image(library: str, id: str, after: bool, image: SavedDatabase, sqlite: str,
+        signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error, PublicationWaitCancelled } {
+    let parts = image.snapshot.split("/")
+    let side = if after { "after" } else { "before" }
+    let recorded = if after { "reconnected.db" } else { "deletion-baseline.db" }
+    if !valid_staging_hex(image.hash, 64) || parts.len() != 4 || !parts[2].ends_with("-images")
+            || !valid_staged_id(parts[2][..parts[2].len() - 7].clone()) || !(parts[3] == recorded || parts[3] == "$id-$side.db") {
+        fail OperationError { message: "Invalid saved database reference for operation $id." }
+    }
+    let walked = library.clone()
+    for part in parts.slice(0, 3) {
+        walked = std.path.join(walked, part)
+        if !real_directory(walked, false)? { fail OperationError { message: "Saved database directory is missing for operation $id." } }
+    }
+    let path = std.path.join(walked, parts[3])
+    let .Some(info) = stat_if_present(path)? else { fail OperationError { message: "Saved database is missing for operation $id." } }
+    if info.kind != .File || database_fingerprint(path, sqlite, signals)? != image.hash || stat_if_present(path)? != .Some(info) {
         fail OperationError { message: "Saved database is damaged for operation $id." }
     }
     move path

@@ -1,0 +1,165 @@
+namespace engine_cli
+
+/// The saved place of one Smartlist. Repair changes nothing else.
+@derive(std.Json, std.Eq)
+priv struct SmartRow {
+    uuid: str
+    name: str
+    parent: str
+    next: str
+    next_uuid: str
+}
+
+/// The exact relationship behind one kind of damage. A historical amendment is
+/// compared against these, so they carry more than a label.
+@derive(std.Json)
+priv struct SmartCause {
+    uuid: str = ""
+    kind: str
+    reason: str
+    parent: str = ""
+    next: str = ""
+    next_uuid: str = ""
+    target_parent: str = ""
+    parent_ids: Vec<i64> = []
+    target_ids: Vec<i64> = []
+    target_parent_ids: Vec<i64> = []
+    /// Every predecessor competing for one place.
+    members: Vec<str> = []
+}
+
+/// Saved Smartlists with the playlists their paths name.
+@derive(std.Json)
+priv struct RepairInventory {
+    engine_uuid: str = ""
+    schema: str = ""
+    playlists: Vec<PlaylistNode> = []
+    paths: Vec<str> = []
+    saved: Vec<SmartRow> = []
+    causes: Vec<SmartCause> = []
+}
+
+@derive(std.Json)
+priv struct SmartIdentity { uuid: str, schema: str }
+
+priv fn read_repair_inventory(db: Database) -> RepairInventory
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let exists = smartlist_schema(db)?
+    let identity = std.json.decode<Vec<SmartIdentity>>(query_json(db,
+        "SELECT COALESCE((SELECT uuid FROM Information WHERE id=1),'') AS uuid,
+            COALESCE((SELECT sql FROM sqlite_schema WHERE type='table' AND name='Playlist'),'') AS schema;")?)?
+    if identity.is_empty() || identity[0].uuid.is_empty() { fail OperationError { message: "library identity is empty" } }
+    let playlists = std.json.decode<Vec<PlaylistNode>>(query_json(db,
+        "SELECT id,COALESCE(title,'') AS title,COALESCE(parentListId,0) AS parent,nextListId AS next,NULL AS persisted,'' AS edited,NULL AS exported
+         FROM Playlist ORDER BY parentListId,id;")?)?
+    let by_id = structure_paths(playlists)?
+    let paths = Vec<str>.new()
+    for node in playlists { paths.push(by_id.get_cloned(node.id) ?? "") }
+    let saved = if exists {
+        std.json.decode<Vec<SmartRow>>(query_json(db,
+            "SELECT listUuid AS uuid,COALESCE(title,'') AS name,COALESCE(parentPlaylistPath,'') AS parent,
+                COALESCE(nextPlaylistPath,'') AS next,COALESCE(nextListUuid,'') AS next_uuid FROM Smartlist ORDER BY listUuid;")?)?
+    } else { Vec<SmartRow>.new() }
+    let inventory = RepairInventory { engine_uuid: identity[0].uuid.clone(), schema: identity[0].schema.clone(),
+        playlists: move playlists, paths: move paths, saved: move saved }
+    inventory.causes = smart_causes(inventory)?
+    move inventory
+}
+
+/// What is wrong with the stored paths and sibling links.
+priv fn smart_causes(inventory: RepairInventory) -> Vec<SmartCause> fails { OperationError } {
+    let path_ids = Map<str, Vec<i64>>.new()
+    path_ids.insert("", [0i64].to_vec())
+    let parents = Map<i64, i64>.new()
+    for index in 0..inventory.playlists.len() {
+        let node = inventory.playlists[index].clone()
+        parents.insert(node.id, node.parent ?? 0)
+        let path = inventory.paths[index].clone()
+        let ids = path_ids.get_cloned(path) ?? []
+        ids.push(node.id)
+        ids.sort()
+        path_ids.insert(move path, move ids)
+    }
+    let by_id = Map<str, SmartRow>.new()
+    for row in inventory.saved {
+        if by_id.contains(row.uuid) { fail OperationError { message: "Smartlist contains duplicate identities" } }
+        by_id.insert(row.uuid.clone(), row.clone())
+    }
+    let causes = Vec<SmartCause>.new()
+    let predecessors = Map<str, Vec<str>>.new()
+    let anchors = Vec<(str, str, str, str)>.new()
+    for row in inventory.saved {
+        let owners = path_ids.get_cloned(row.parent) ?? []
+        if owners.len() != 1 {
+            let cause = damaged(row, "parent_path_unresolved", "parent_identity")
+            cause.parent_ids = owners.clone()
+            causes.push(move cause)
+        }
+        if row.uuid.is_empty() { causes.push(damaged(row, "identity_invalid", "empty_identity")) }
+        if !row.next_uuid.is_empty() {
+            if by_id.get_cloned(row.next_uuid) is .Some(next) {
+                if next.parent != row.parent {
+                    let cause = damaged(row, "sibling_link_invalid", "saved_target_parent")
+                    cause.target_parent = next.parent.clone()
+                    causes.push(move cause)
+                }
+            } else {
+                causes.push(damaged(row, "sibling_link_invalid", "saved_target_missing"))
+            }
+            if !row.next.is_empty() { causes.push(damaged(row, "sibling_link_invalid", "dual_successors")) }
+        } else if !row.next.is_empty() {
+            let targets = path_ids.get_cloned(row.next) ?? []
+            if targets.len() != 1 || owners.len() != 1 || (parents.get_cloned(targets[0]) ?? 0) != owners[0] {
+                let cause = damaged(row, "next_path_unresolved", "ordinary_target_identity")
+                cause.parent_ids = owners.clone()
+                cause.target_ids = targets.clone()
+                for id in targets { cause.target_parent_ids.push(parents.get_cloned(id) ?? 0) }
+                causes.push(move cause)
+            }
+        }
+        let key = anchor_key(row.parent, row.next, row.next_uuid)
+        let members = predecessors.get_cloned(key) ?? []
+        if members.is_empty() { anchors.push((row.parent.clone(), row.next.clone(), row.next_uuid.clone(), key.clone())) }
+        members.push(row.uuid.clone())
+        predecessors.insert(move key, move members)
+    }
+    anchors.sort_by_key(|anchor| (anchor.0.clone(), anchor.1.clone(), anchor.2.clone()))
+    for (parent, next, next_uuid, key) in anchors {
+        let members = predecessors.get_cloned(key) ?? []
+        if members.len() > 1 {
+            members.sort()
+            causes.push(SmartCause { kind: "sibling_link_invalid", reason: "predecessor_collision",
+                parent: parent.clone(), next: next.clone(), next_uuid: next_uuid.clone(), members: move members })
+        }
+    }
+    // Each directed edge of a cycle is a cause of its own.
+    let finished = Set<str>.new()
+    for row in inventory.saved {
+        let chain = Vec<str>.new()
+        let positions = Map<str, u64>.new()
+        let id = row.uuid.clone()
+        while !id.is_empty() && !finished.contains(id) {
+            if positions.get_cloned(id) is .Some(start) {
+                for index in start..chain.len() {
+                    if by_id.get_cloned(chain[index]) is .Some(cyclic) { causes.push(damaged(cyclic, "sibling_cycle", "cycle_edge")) }
+                }
+                break
+            }
+            let .Some(next) = by_id.get_cloned(id) else { break }
+            positions.insert(id.clone(), chain.len())
+            chain.push(id.clone())
+            id = next.next_uuid.clone()
+        }
+        for visited in move chain { let _ = finished.insert(move visited) }
+    }
+    move causes
+}
+
+priv fn damaged(row: SmartRow, kind: str, reason: str) -> SmartCause {
+    SmartCause { uuid: row.uuid.clone(), kind: kind.clone(), reason: reason.clone(),
+        parent: row.parent.clone(), next: row.next.clone(), next_uuid: row.next_uuid.clone() }
+}
+
+priv fn anchor_key(parent: str, next: str, next_uuid: str) -> str {
+    std.json.encode([parent.clone(), next.clone(), next_uuid.clone()].to_vec())
+}

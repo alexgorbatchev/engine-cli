@@ -284,6 +284,9 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
     match bound.name {
         "system.check" => return system_check(true),
+        "library.smartlist-repair.preview" => return preview_smart_repair(library)?,
+        "library.smartlist-repair.apply" => return apply_smart_repair(library, token)?,
+        "library.smartlist-repair.recover" => return recover_smart_repair(library)?,
         "track.suggest" => return suggest_metadata(library, state, bound)?,
         "suggestion.list" | "suggestion.get" | "suggestion.dismiss" => return suggestion_report_operation(library, state, bound)?,
         "library.folders" | "library.files" => return list_folder(library, bound)?,
@@ -491,17 +494,28 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
     let write = if restoring { attempt_restore(library, bound, origin) }
         else if tagging { run_file_tags(library, bound, origin, .Agent) }
         else if covering { run_cover_write(library, bound, origin) }
-        else if recorded && is_checked(bound.name) && checked_operation(library, config, bound) is .Err(reason) {
+        // A write that repairs first may be refused only for what the repair fixes.
+        else if recorded && is_checked(bound.name) && checked_operation(library, config, bound) is .Err(reason)
+            && reason.code != "smartlist_repair_required" {
             RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
         }
         else if recorded { record_write(library, origin) { attempt_operation(library, config, bound, true) } }
         else { RecordedWrite { outcome: attempt_operation(library, config, bound, config.no_backup), history_id: "" } }
+    if !write.repaired.is_empty() {
+        Progress.emit(ProgressStep { kind: "smartlist_repair", phase: REPAIR_APPLY.clone(), percent: 0.0,
+            processed: .None, total: 0, result: write.repaired.clone() })
+    }
     match move write.outcome {
         .Err(reason) => ApiExecution { result: reason.result.clone(), history_id: write.history_id.clone(), failure: .Some(move reason) },
         .Ok(result) => {
             if bound.name == "library.undo" && !bound.preview {
                 // The undo is itself an entry, and its result.
                 let history = json_text(json_member(result, "id")) ?? ""
+                return ApiExecution { result: move result, history_id: move history, failure: .None }
+            }
+            if bound.name == "library.smartlist-repair.apply" {
+                // The reviewed result names its own entry.
+                let history = json_text(json_member(result, "undo_id")) ?? ""
                 return ApiExecution { result: move result, history_id: move history, failure: .None }
             }
             let (text, own) = published_result(result)

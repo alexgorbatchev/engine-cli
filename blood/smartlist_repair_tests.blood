@@ -1,0 +1,115 @@
+namespace engine_cli
+
+priv fn reviewed(root: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    fails { ApiFailure, std.NotFound } {
+    test_run(root, "library.smartlist-repair.preview", "{}")?.0
+}
+
+priv fn repaired(root: str) -> (str, str)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, std.tasks.Tasks }
+    fails { ApiFailure, std.NotFound } {
+    let token = json_member(reviewed(root)?, "plan_token")
+    test_run(root, "library.smartlist-repair.apply", "{\"plan_token\":$token}")?
+}
+
+/// A removal as an older tool wrote it: the playlist goes and the saved paths stay.
+priv fn removed_behind(root: str, db: Database, statements: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, DesktopProbe } {
+    let write = record_write(root, WriteOrigin { operation: "playlist.rm", no_backup: true }) {
+        try {
+            transaction(db, statements)?
+        } catch { _ => return .Err(command_failure("the fixture could not be changed")) }
+        .Ok("{}")
+    }
+    write.history_id.clone()
+}
+
+test "a playlist renamed behind its saved paths is reconnected, before a write or on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-repair-rename")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = smart_library(root)?
+        let _ = test_run(root, "playlist.create", "{\"name\":\"Sets\"}")?
+        let _ = made_smartlist(root, "A", "house")?
+        let second = made_smartlist(root, "B", "house")?
+        let _ = test_run(root, "smartlist.move", "{\"uuid\":\"$second\",\"to\":\"1\"}")?
+        assert reviewed(root)?.contains("\"reconnected\":0,\"removed\":0,\"amended_deletes\":0,\"rows\":[]")
+        assert smart_links(db)?.contains("B:Sets;>")
+
+        transaction(db, "UPDATE Playlist SET title='Gigs' WHERE id=1;")?
+        let review = reviewed(root)?
+        assert review.contains("\"reconnected\":1,\"removed\":0")
+        assert review.contains("\"name\":\"B\",\"action\":\"reconnect\"")
+        assert test_run(root, "library.smartlist-repair.apply", "{\"plan_token\":\"old\"}")?.0 == "smartlist_repair_stale"
+        assert smart_links(db)?.contains("B:Sets;>")
+
+        let (applied, entry) = repaired(root)?
+        assert applied.contains("\"applied\":true") && !entry.is_empty()
+        assert smart_links(db)?.contains("B:Gigs;>")
+        let _ = test_run(root, "library.undo", "{\"id\":\"$entry\"}")?
+        assert smart_links(db)?.contains("B:Sets;>")
+
+        // The next collection write repairs first and reports it on its job.
+        let config = ApiConfig { library: root.clone(), origins: [], state_path: std.path.join(root, "state.db"), no_backup: true, environment: std.sys.Env.snapshot() }
+        let ran = provide { NoAnalysisReviews, KeptCoverReviews, QuietProgress } {
+            run_operation(root, config, test_bound("playlist.create", "{\"name\":\"Fresh\"}")?)
+        }
+        assert ran.failure.is_none()
+        assert smart_links(db)?.contains("B:Gigs;>")
+        assert test_run(root, "library.history", "{}")?.0.split("library.smartlist-repair.apply").len() == 3
+    }
+}
+
+test "broken links without evidence are removed, and an interrupted repair blocks writes until recovered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-repair-broken")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = smart_library(root)?
+        let first = made_smartlist(root, "A", "house")?
+        let second = made_smartlist(root, "B", "house")?
+        transaction(db, "UPDATE Smartlist SET parentPlaylistPath='Gone;',nextPlaylistPath='',nextListUuid='' WHERE listUuid='$first';
+            UPDATE Smartlist SET nextPlaylistPath='',nextListUuid='missing' WHERE listUuid='$second';")?
+        assert reviewed(root)?.contains("\"reconnected\":0,\"removed\":2")
+        let (applied, entry) = repaired(root)?
+        // Nothing was reconnected, so there is nothing of its own to undo.
+        assert applied.contains("\"applied\":true") && entry.is_empty()
+        assert !smart_links(db)?.contains("A:")
+
+        // The same journal before its last step is a repair that stopped.
+        let active = std.path.join(root, ".engine-cli/smartlist-repair")
+        std.sys.Fs.rename(std.path.join(active, "committed.json"), std.path.join(active, "pending.json"))?
+        assert test_run(root, "library.smartlist-repair.preview", "{}")?.0 == "smartlist_repair_pending"
+        assert test_run(root, "playlist.create", "{\"name\":\"Held\"}")?.0 == "smartlist_repair_pending"
+        assert test_run(root, "library.smartlist-repair.recover", "{}")?.0 == "{\"rolled_back\":true,\"restored_targets\":1}"
+        assert smart_links(db)?.contains("A:Gone;>")
+        assert test_run(root, "library.smartlist-repair.recover", "{}")?.0 == "{\"rolled_back\":false,\"restored_targets\":0}"
+        assert reviewed(root)?.contains("\"removed\":2")
+    }
+}
+
+test "a removal that left a Smartlist behind is amended so that undoing it brings the Smartlist back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-repair-removal")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = smart_library(root)?
+        let _ = test_run(root, "playlist.create", "{\"name\":\"Sets\"}")?
+        let id = made_smartlist(root, "A", "house")?
+        let _ = test_run(root, "smartlist.move", "{\"uuid\":\"$id\",\"to\":\"1\"}")?
+        let removal = removed_behind(root, db, "DELETE FROM Playlist WHERE id=1;")
+        assert !removal.is_empty()
+        assert smart_links(db)?.contains("A:Sets;>")
+
+        let review = reviewed(root)?
+        assert review.contains("\"removed\":1,\"amended_deletes\":1")
+        assert review.contains("\"delete_entry_id\":\"$removal\"")
+        let _ = repaired(root)?
+        assert !smart_links(db)?.contains("A:")
+        let _ = test_run(root, "library.undo", "{\"id\":\"$removal\"}")?
+        assert smart_links(db)?.contains("A:Sets;>")
+        assert reviewed(root)?.contains("\"reconnected\":0,\"removed\":0")
+    }
+}

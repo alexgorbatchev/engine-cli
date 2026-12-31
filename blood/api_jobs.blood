@@ -61,6 +61,8 @@ priv struct ApiJob {
     result: str
     history_id: str
     failure: Option<ApiFailure>
+    /// The Smartlist repair this job applied before its write, or an empty string.
+    repaired: str = ""
 }
 
 priv struct TokenWaiter {
@@ -218,7 +220,9 @@ priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option
 priv fn board_progress(mut board: ApiBoard, id: str, now: str, step: ProgressStep) {
     let .Some(job) = board.jobs.remove(id) else { return }
     if !job.state.is_terminal() {
-        if job.operation.name == "track.suggest" {
+        if step.kind == "smartlist_repair" {
+            job.repaired = step.result.clone()
+        } else if job.operation.name == "track.suggest" {
             if !step.result.is_empty() { job.result = gathered_suggestions(job.result, step.result) }
         } else if !step.result.is_empty() {
             let gathered = if job.result.ends_with("]}") { "${job.result[..job.result.len() - 2]}," } else { "{\"tracks\":[" }
@@ -364,6 +368,7 @@ priv fn job_json(job: ApiJob, id: str) -> str {
     if !job.result.is_empty() && job.result != "null" { out.push(",\"result\":${job.result}") }
     if job.failure.clone() is .Some(reason) { out.push(",\"error\":${failure_json(reason)}") }
     if !job.history_id.is_empty() { out.push(",\"history_id\":${api_string(job.history_id)}") }
+    if !job.repaired.is_empty() { out.push(",\"smartlist_repair\":${job.repaired}") }
     out.push("}")
     move out
 }

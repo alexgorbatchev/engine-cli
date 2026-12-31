@@ -1,0 +1,451 @@
+namespace engine_cli
+
+/// One side of one recorded write, as repair evidence.
+@derive(std.Json)
+priv struct SmartVersion {
+    entry_id: str
+    operation: str
+    after: bool
+    image: SavedDatabase
+    /// The library had no collection database on this side.
+    present: bool = false
+    inventory: RepairInventory = RepairInventory {}
+}
+
+priv struct SmartEvidence {
+    current: RepairInventory
+    versions: Vec<SmartVersion>
+    /// The playlists each path has ever named.
+    path_ids: Map<str, Vec<i64>>
+}
+
+/// What a stored path meant.
+priv enum SmartPath {
+    /// The path, or the playlist behind it, has no single identity.
+    Ambiguous,
+    Unknown,
+    Found { id: i64, path: str, present: bool, delete_entry: str },
+}
+
+priv struct SmartPatch {
+    before: SmartRow
+    /// `None` removes the row.
+    after: Option<SmartRow>
+}
+
+priv struct SmartLinkPlan {
+    patches: Vec<SmartPatch>
+    /// Removed rows by the playlist removal that orphaned them.
+    deletions: Map<str, Vec<SmartRow>>
+}
+
+priv struct SmartAmendment {
+    entry_id: str
+    before_image: SavedDatabase
+    before: Vec<SmartPatch>
+    after_image: SavedDatabase
+    after: Vec<SmartPatch>
+}
+
+priv fn smart_evidence(move current: RepairInventory, move versions: Vec<SmartVersion>) -> SmartEvidence {
+    let path_ids = Map<str, Vec<i64>>.new()
+    index_paths(current, mut path_ids)
+    for version in versions { index_paths(version.inventory, mut path_ids) }
+    SmartEvidence { current: move current, versions: move versions, path_ids: move path_ids }
+}
+
+priv fn index_paths(inventory: RepairInventory, mut path_ids: Map<str, Vec<i64>>) {
+    for index in 0..inventory.playlists.len() {
+        let path = inventory.paths[index].clone()
+        let id = inventory.playlists[index].id
+        let ids = path_ids.get_cloned(path) ?? []
+        if !ids.contains(id) { ids.push(id) }
+        path_ids.insert(move path, move ids)
+    }
+}
+
+/// The path of a playlist in one inventory.
+priv fn path_of(inventory: RepairInventory, id: i64) -> Option<str> {
+    for index in 0..inventory.playlists.len() {
+        if inventory.playlists[index].id == id { return .Some(inventory.paths[index].clone()) }
+    }
+    .None
+}
+
+/// The playlist a stored path named, followed to where it is now.
+priv fn resolve_smart_path(evidence: SmartEvidence, path: str) -> SmartPath {
+    if path.is_empty() { return .Found { id: 0, path: "", present: true, delete_entry: "" } }
+    let ids = evidence.path_ids.get_cloned(path) ?? []
+    if ids.len() > 1 { return .Ambiguous }
+    if ids.is_empty() { return .Unknown }
+    let id = ids[0]
+    let seen = false
+    let gone = false
+    let delete_entry = ""
+    for index in 0..=evidence.versions.len() {
+        let present = if index < evidence.versions.len() { path_of(evidence.versions[index].inventory, id).is_some() }
+            else { path_of(evidence.current, id).is_some() }
+        if present && gone { return .Ambiguous }
+        if seen && !present && !gone {
+            gone = true
+            if index < evidence.versions.len() && evidence.versions[index].after && evidence.versions[index].operation == "playlist.rm" {
+                delete_entry = evidence.versions[index].entry_id.clone()
+            }
+        }
+        seen = seen || present
+    }
+    let now = path_of(evidence.current, id)
+    .Found { id, present: now.is_some(), path: now ?? "", delete_entry: move delete_entry }
+}
+
+/// The identity behind a path, when it is certain.
+priv fn smart_id(evidence: SmartEvidence, path: str) -> Option<i64> {
+    match resolve_smart_path(evidence, path) {
+        .Found { id, .. } => .Some(id),
+        .Ambiguous | .Unknown => .None,
+    }
+}
+
+/// How every saved Smartlist must change. A chain of siblings whose order cannot
+/// be proven loses its broken rows rather than getting an invented order.
+priv fn plan_smart_links(evidence: SmartEvidence) -> SmartLinkPlan {
+    let rows = evidence.current.saved.clone()
+    let count = rows.len()
+    let indices = Map<str, u64>.new()
+    for i in 0..count { indices.insert(rows[i].uuid.clone(), i) }
+    let updated = rows.clone()
+    let bad = Vec<bool>.filled(count, false)
+    let delete_entries = Vec<str>.filled(count, "")
+    let targets = Vec<i64>.filled(count, 0)
+    let parents = Vec<i64>.filled(count, 0)
+    let repair = Vec<bool>.filled(count, false)
+    for i in 0..count {
+        let parent = ""
+        let remove = true
+        match resolve_smart_path(evidence, rows[i].parent) {
+            .Found { path, present, delete_entry, .. } => {
+                if present {
+                    remove = false
+                    parent = path.clone()
+                } else {
+                    delete_entries[i] = delete_entry.clone()
+                }
+            },
+            // Without a proven identity there is nothing to guess from.
+            .Ambiguous | .Unknown => {},
+        }
+        updated[i].parent = move parent
+        bad[i] = remove || rows[i].uuid.is_empty() || (!rows[i].next_uuid.is_empty() && !rows[i].next.is_empty())
+    }
+    let links = Vec<Vec<u64>>.new()
+    for _ in 0..count { links.push(Vec<u64>.new()) }
+    for i in 0..count {
+        if !rows[i].next_uuid.is_empty() {
+            if indices.get_cloned(rows[i].next_uuid) is .Some(next) {
+                links[i].push(next)
+                links[next].push(i)
+                if updated[i].parent != updated[next].parent { bad[i] = true }
+            } else {
+                bad[i] = true
+            }
+        } else if !rows[i].next.is_empty() && !bad[i] {
+            let next = smart_id(evidence, rows[i].next)
+            let parent = smart_id(evidence, rows[i].parent)
+            if next is .Some(target) && parent is .Some(owner) {
+                targets[i] = target
+                parents[i] = owner
+                repair[i] = true
+                for node in evidence.current.playlists {
+                    if node.id == target && (node.parent ?? 0) == owner { repair[i] = false }
+                }
+            } else {
+                bad[i] = true
+            }
+        }
+    }
+    replay_unlinks(evidence, mut updated, mut bad, mut targets, parents, repair)
+    for i in 0..count {
+        if updated[i].next_uuid.is_empty() { continue }
+        if indices.get_cloned(updated[i].next_uuid) is .Some(next) {
+            links[i].push(next)
+            links[next].push(i)
+        }
+    }
+    let places = Map<str, u64>.new()
+    for i in 0..count {
+        if bad[i] { continue }
+        let key = anchor_key(updated[i].parent, updated[i].next, updated[i].next_uuid)
+        if places.get_cloned(key) is .Some(previous) {
+            links[i].push(previous)
+            links[previous].push(i)
+            bad[i] = true
+            bad[previous] = true
+        } else {
+            places.insert(move key, i)
+        }
+    }
+    // Peel what no cycle holds. The rest lies on one.
+    let incoming = Vec<u64>.filled(count, 0)
+    for row in updated {
+        if row.next_uuid.is_empty() { continue }
+        if indices.get_cloned(row.next_uuid) is .Some(next) { incoming[next] += 1 }
+    }
+    let queue = Vec<u64>.new()
+    for i in 0..count { if incoming[i] == 0 { queue.push(i) } }
+    let head: u64 = 0
+    while head < queue.len() {
+        let i = queue[head]
+        head += 1
+        if updated[i].next_uuid.is_empty() { continue }
+        if indices.get_cloned(updated[i].next_uuid) is .Some(next) {
+            incoming[next] -= 1
+            if incoming[next] == 0 { queue.push(next) }
+        }
+    }
+    for i in 0..count { if incoming[i] > 0 { bad[i] = true } }
+    let seen = Vec<bool>.filled(count, false)
+    let plan = SmartLinkPlan { patches: [], deletions: Map<str, Vec<SmartRow>>.new() }
+    for start in 0..count {
+        if seen[start] { continue }
+        let group = [start].to_vec()
+        seen[start] = true
+        let remove = false
+        let at: u64 = 0
+        while at < group.len() {
+            let i = group[at]
+            at += 1
+            remove = remove || bad[i]
+            for k in 0..links[i].len() {
+                let next = links[i][k]
+                if !seen[next] {
+                    seen[next] = true
+                    group.push(next)
+                }
+            }
+        }
+        for i in group {
+            if remove {
+                plan.patches.push(SmartPatch { before: rows[i].clone(), after: .None })
+                if !delete_entries[i].is_empty() {
+                    let owned = plan.deletions.get_cloned(delete_entries[i]) ?? []
+                    owned.push(rows[i].clone())
+                    plan.deletions.insert(delete_entries[i].clone(), move owned)
+                }
+            } else if updated[i] != rows[i] {
+                plan.patches.push(SmartPatch { before: rows[i].clone(), after: .Some(updated[i].clone()) })
+            }
+        }
+    }
+    move plan
+}
+
+/// Whether a saved row already held this linkage at a version and kept it.
+priv fn same_historical_link(evidence: SmartEvidence, row: SmartRow, version: u64) -> bool {
+    if !evidence.versions[version].present { return false }
+    for historical in evidence.versions[version].inventory.saved {
+        if historical.uuid != row.uuid { continue }
+        if historical.next_uuid != row.next_uuid { return false }
+        let then = smart_id(evidence, historical.parent)
+        let now = smart_id(evidence, row.parent)
+        if then.is_none() || then != now { return false }
+        if !row.next_uuid.is_empty() { return historical.next == row.next }
+        let target = smart_id(evidence, historical.next)
+        return target.is_some() && target == smart_id(evidence, row.next)
+    }
+    false
+}
+
+/// Replays each proven unlink before following its successor further, so that
+/// chains whose successors left in different writes keep their order.
+priv fn replay_unlinks(evidence: SmartEvidence, mut rows: Vec<SmartRow>, mut bad: Vec<bool>, mut targets: Vec<i64>,
+        parents: Vec<i64>, repair: Vec<bool>) {
+    let total = evidence.versions.len()
+    let introduced = Vec<u64>.filled(rows.len(), 0)
+    for i in 0..rows.len() {
+        if bad[i] { continue }
+        introduced[i] = total
+        let v = total
+        while v > 0 && same_historical_link(evidence, evidence.current.saved[i], v - 1) {
+            v -= 1
+            introduced[i] = v
+        }
+    }
+    for v in 0..total {
+        if v + 1 >= total { break }
+        if evidence.versions[v].after || !evidence.versions[v + 1].after || evidence.versions[v].entry_id != evidence.versions[v + 1].entry_id {
+            continue
+        }
+        // A removal or move unlinks one playlist from each sibling chain it
+        // touches. Several leaving one folder at once have no provable order.
+        let before = Map<i64, PlaylistNode>.new()
+        for node in evidence.versions[v].inventory.playlists { before.insert(node.id, node.clone()) }
+        let after = Map<i64, i64>.new()
+        for node in evidence.versions[v + 1].inventory.playlists { after.insert(node.id, node.parent ?? 0) }
+        let departures = Map<i64, Vec<i64>>.new()
+        for node in evidence.versions[v].inventory.playlists {
+            let parent = node.parent ?? 0
+            if after.get_cloned(node.id) == .Some(parent) { continue }
+            let departed = departures.get_cloned(parent) ?? []
+            departed.push(node.id)
+            departures.insert(parent, move departed)
+        }
+        let ordered = evidence.versions[v].operation is "playlist.rm" | "playlist.move"
+        for parent in departures.keys() {
+            let departed = departures.get_cloned(parent) ?? []
+            for id in departed {
+                let .Some(node) = before.get_view(id) else { continue }
+                let next = node.next ?? 0
+                let valid = departed.len() == 1 && ordered
+                if next != 0 {
+                    let sibling = if before.get_view(next) is .Some(found) { (found.parent ?? 0) == parent } else { false }
+                    valid = valid && sibling
+                }
+                unlink_saved(id, parent, next, valid, v, introduced, mut rows, mut bad, mut targets, parents, repair)
+            }
+        }
+    }
+    for i in 0..rows.len() {
+        if bad[i] || !rows[i].next_uuid.is_empty() { continue }
+        if targets[i] == 0 {
+            rows[i].next = ""
+            continue
+        }
+        let present = for index in 0..evidence.current.playlists.len() {
+            if evidence.current.playlists[index].id == targets[i] && (evidence.current.playlists[index].parent ?? 0) == parents[i] {
+                rows[i].next = evidence.current.paths[index].clone()
+                break true
+            }
+        } else { false }
+        bad[i] = !present
+    }
+}
+
+priv fn unlink_saved(id: i64, parent: i64, next: i64, valid: bool, version: u64, introduced: Vec<u64>,
+        mut rows: Vec<SmartRow>, mut bad: Vec<bool>, mut targets: Vec<i64>, parents: Vec<i64>, repair: Vec<bool>) {
+    let preceding: Option<u64> = .None
+    for i in 0..rows.len() {
+        if bad[i] || !repair[i] || version < introduced[i] || !rows[i].next_uuid.is_empty() || targets[i] != id || parents[i] != parent {
+            continue
+        }
+        if !valid || preceding.is_some() {
+            bad[i] = true
+            if preceding is .Some(other) { bad[other] = true }
+        } else {
+            preceding = .Some(i)
+        }
+    }
+    let .Some(chosen) = preceding else { return }
+    if bad[chosen] { return }
+    // Playlist identities stand in for paths, which differ between images.
+    let anchors = rows.clone()
+    for i in 0..anchors.len() { anchors[i].next = "${targets[i]}" }
+    anchors[chosen].next = "$next"
+    let .Some(head) = smart_chain_head(anchors, bad, chosen, introduced, version) else {
+        bad[chosen] = true
+        return
+    }
+    targets[chosen] = next
+    if !head.is_empty() { rows[chosen].next = "" }
+    rows[chosen].next_uuid = move head
+}
+
+/// The first Smartlist of the chain that sits where `preceding` now points, an
+/// empty string when there is none, or nothing when the order is not proven.
+priv fn smart_chain_head(rows: Vec<SmartRow>, bad: Vec<bool>, preceding: u64, introduced: Vec<u64>, version: u64) -> Option<str> {
+    let tails = Map<str, Vec<u64>>.new()
+    let previous = Map<str, Vec<u64>>.new()
+    for i in 0..rows.len() {
+        if bad[i] { continue }
+        if rows[i].next_uuid.is_empty() {
+            let key = anchor_key(rows[i].parent, rows[i].next, "")
+            let held = tails.get_cloned(key) ?? []
+            held.push(i)
+            tails.insert(move key, move held)
+        } else {
+            let key = anchor_key(rows[i].parent, "", rows[i].next_uuid)
+            let held = previous.get_cloned(key) ?? []
+            held.push(i)
+            previous.insert(move key, move held)
+        }
+    }
+    let parent = rows[preceding].parent.clone()
+    let head = ""
+    for i in tails.get_cloned(anchor_key(parent, rows[preceding].next, "")) ?? [] {
+        if i == preceding { continue }
+        if introduced[i] > version || !head.is_empty() { return .None }
+        head = rows[i].uuid.clone()
+    }
+    let seen = Set<str>.new()
+    while !head.is_empty() {
+        if !seen.insert(head.clone()) || head == rows[preceding].uuid { return .None }
+        let before = previous.get_cloned(anchor_key(parent, "", head)) ?? []
+        if before.is_empty() { return .Some(move head) }
+        if before.len() != 1 || before[0] == preceding || introduced[before[0]] > version { return .None }
+        head = rows[before[0]].uuid.clone()
+    }
+    .Some("")
+}
+
+priv fn saved_row(inventory: RepairInventory, uuid: str) -> Option<SmartRow> {
+    for row in inventory.saved { if row.uuid == uuid { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn same_linkage(a: SmartRow, b: SmartRow) -> bool {
+    a.uuid == b.uuid && a.parent == b.parent && a.next == b.next && a.next_uuid == b.next_uuid
+}
+
+/// How the images of each playlist removal must change so that undoing it
+/// brings its Smartlists back. Each image is planned against its own present.
+priv fn plan_smart_amendments(evidence: SmartEvidence, plan: SmartLinkPlan) -> Vec<SmartAmendment> fails { OperationError } {
+    let amendments = Vec<SmartAmendment>.new()
+    for v in 0..evidence.versions.len() {
+        let version = evidence.versions[v].clone()
+        let owned = plan.deletions.get_cloned(version.entry_id) ?? []
+        if version.after || owned.is_empty() { continue }
+        if version.operation != "playlist.rm" || v + 1 >= evidence.versions.len() || !evidence.versions[v + 1].after
+                || evidence.versions[v + 1].entry_id != version.entry_id {
+            fail structure_error("smartlist_repair_ambiguous: original deletion evidence changed before amendment")
+        }
+        if !version.present || !evidence.versions[v + 1].present {
+            fail OperationError { message: "original deletion lacks native database images" }
+        }
+        let removal = evidence.versions[v + 1].clone()
+        let past = smart_evidence(version.inventory.clone(), evidence.versions.slice(0, v))
+        let corrected = Map<str, SmartPatch>.new()
+        for patch in plan_smart_links(past).patches {
+            corrected.insert(patch.before.uuid.clone(), SmartPatch { before: patch.before.clone(), after: patch.after.clone() })
+        }
+        let before = Vec<SmartPatch>.new()
+        let after = Vec<SmartPatch>.new()
+        for row in owned {
+            // A row that vanished or changed since cannot be told apart from a
+            // later one, so it is removed without borrowing this undo.
+            let .Some(original) = saved_row(version.inventory, row.uuid) else { continue }
+            let continuous = same_linkage(original, row)
+            for k in v..evidence.versions.len() {
+                if !evidence.versions[k].present { continuous = false }
+                else if saved_row(evidence.versions[k].inventory, row.uuid) is .Some(held) {
+                    if !same_linkage(held, original) { continuous = false }
+                } else { continuous = false }
+            }
+            if !continuous { continue }
+            if corrected.get_view(row.uuid) is .Some(patch) {
+                // An order that cannot be proven then cannot be restored either.
+                let .Some(fixed) = patch.after.clone() else { continue }
+                before.push(SmartPatch { before: patch.before.clone(), after: .Some(move fixed) })
+            }
+            if saved_row(removal.inventory, row.uuid) is .Some(remaining) {
+                if !same_linkage(remaining, original) {
+                    fail structure_error("smartlist_repair_ambiguous: saved deletion linkage changed across historical images")
+                }
+                after.push(SmartPatch { before: move remaining, after: .None })
+            }
+        }
+        if !before.is_empty() || !after.is_empty() {
+            amendments.push(SmartAmendment { entry_id: version.entry_id.clone(), before_image: version.image.clone(), before: move before,
+                after_image: removal.image.clone(), after: move after })
+        }
+    }
+    move amendments
+}

@@ -1,0 +1,496 @@
+namespace engine_cli
+
+// The journal is written before any live file changes and names every original,
+// so an interrupted repair can always be put back. Every Engine CLI build reads
+// the same format.
+
+@derive(std.Json)
+priv struct RepairImage {
+    target: str = ""
+    database: bool = false
+    @std.Json(omit_empty)
+    original: str = ""
+    @std.Json(omit_empty)
+    original_hash: str = ""
+    staged: str = ""
+    staged_hash: str = ""
+}
+
+@derive(std.Json)
+priv struct RepairReference { path: str = "", hash: str = "" }
+
+@derive(std.Json)
+priv struct RepairJournal {
+    version: u64 = 0
+    library_uuid: str = ""
+    images: Vec<RepairImage> = []
+    @std.Json(omit_empty)
+    references: Vec<RepairReference> = []
+}
+
+priv struct PreparedRepair {
+    directory: str
+    journal: RepairJournal
+    /// The entry that undoes the reconnections.
+    undo_id: str
+}
+
+priv fn repair_directory(path: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if !real_directory(path, true)? { fail OperationError { message: "Smartlist storage is not a native directory" } }
+}
+
+/// Builds every staged image and entry, then commits to them with the journal.
+priv fn prepare_smart_repair(folder: str, history: str, repair: SmartRepair, signals: std.sys.SignalWatcher) -> PreparedRepair
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let id = std.text.replace(edit_id()?, "-", "")
+    // SQLite refuses any link in a path, and the library may lie below one.
+    let library = std.sys.Fs.resolve(folder)?
+    let root = std.path.join(library, ".engine-cli")
+    let archive = std.path.join(root, "smartlist-repairs")
+    repair_directory(archive)?
+    let images = std.path.join(archive, "$id-images")
+    repair_directory(images)?
+    let active = std.path.join(root, "smartlist-repair")
+    if stat_if_present(active)?.is_some() {
+        require_repair_clear(library)?
+        std.sys.Fs.rename(active, std.path.join(archive, "$id-previous"))?
+        sync_directory(archive)?
+    }
+    repair_directory(active)?
+    sync_directory(root)?
+    let prepared = PreparedRepair { directory: active.clone(), journal: RepairJournal { version: 1, library_uuid: repair.engine_uuid.clone() }, undo_id: "" }
+    stage_smart_entries(library, RepairPlaces { history: history.clone(), images: images.clone(), id: id.clone() }, repair, mut prepared, signals)?
+
+    let source = std.path.join(library, COLLECTION_DATABASE)
+    let original = std.path.join(active, "original.db")
+    snapshot_database(source, original)?
+    let sqlite = sqlite_program()
+    if database_fingerprint(original, sqlite, signals)? != repair.hash {
+        fail OperationError { message: "Smartlist source changed during preparation" }
+    }
+    let staged = stage_smart_rows(original, std.path.join(active, "repaired.db"), repair.hash, repair.links.patches, false, signals)?
+    prepared.journal.images.push(RepairImage { target: COLLECTION_DATABASE.clone(), database: true, original: "original.db",
+        original_hash: repair.hash.clone(), staged: "repaired.db", staged_hash: move staged })
+
+    check_publication_signal(signals)?
+    check_smart_targets(library, active, prepared.journal, false, signals)?
+    for reference in prepared.journal.references { sync_file(std.path.join(library, reference.path))? }
+    write_edit_status(std.path.join(active, "pending.json"), "${std.json.format_pretty(std.json.encode(prepared.journal))?}\n")?
+    move prepared
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn file_digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67_108_864)?
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+/// Records the fingerprint of every image an entry refers to.
+priv fn reference_images(entry: HistoryEntry, mut journal: RepairJournal) fails { OperationError } {
+    let sides = [entry.before.clone()].to_vec()
+    if entry.after is .Some(after) { sides.push(after.clone()) }
+    for side in sides {
+        for path in side.databases.keys() {
+            let image = side.databases.get_cloned(path) ?? SavedDatabase {}
+            if image.snapshot.is_empty() { continue }
+            let known = false
+            for reference in journal.references {
+                if reference.path != image.snapshot { continue }
+                if reference.hash != image.hash { fail OperationError { message: "conflicting Smartlist reference fingerprints" } }
+                known = true
+            }
+            if !known { journal.references.push(RepairReference { path: image.snapshot.clone(), hash: image.hash.clone() }) }
+        }
+    }
+}
+
+/// Where one publication keeps its history and images.
+priv struct RepairPlaces { history: str, images: str, id: str }
+
+/// Amends the images of the removals that orphaned Smartlists, and records the
+/// reconnections as a write of their own.
+priv fn stage_smart_entries(library: str, places: RepairPlaces, repair: SmartRepair, mut prepared: PreparedRepair,
+        signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let history = places.history.clone()
+    let images = places.images.clone()
+    let id = places.id.clone()
+    let previous = history_entries(history)?
+    let relative = ".engine-cli/smartlist-repairs/$id-images"
+    for amendment in repair.amendments {
+        let entry = read_history_entry(std.path.join(history, "${amendment.entry_id}.json"))?
+        if entry.library != "." { relocate_entry(mut entry)? }
+        if entry.scope.is_empty() { entry.scope = "collection" }
+        reference_images(entry, mut prepared.journal)?
+        if !amendment.before.is_empty() {
+            let name = "${entry.id}-before.db"
+            let hash = stage_smart_rows(std.path.join(library, amendment.before_image.snapshot), std.path.join(images, name),
+                amendment.before_image.hash, amendment.before, true, signals)?
+            entry.before.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/$name", hash: move hash })
+        }
+        if !amendment.after.is_empty() {
+            let name = "${entry.id}-after.db"
+            let hash = stage_smart_rows(std.path.join(library, amendment.after_image.snapshot), std.path.join(images, name),
+                amendment.after_image.hash, amendment.after, true, signals)?
+            let after = entry.after.clone() ?? HistorySnapshot {}
+            after.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/$name", hash: move hash })
+            entry.after = .Some(move after)
+        }
+        stage_smart_entry(library, history, entry, false, mut prepared)?
+        reference_images(entry, mut prepared.journal)?
+    }
+    if repair.reconnected == 0 { return }
+
+    let collection = std.path.join(library, COLLECTION_DATABASE)
+    let baseline = std.path.join(images, "deletion-baseline.db")
+    let removals = Vec<SmartPatch>.new()
+    for patch in repair.links.patches {
+        if patch.after.is_none() { removals.push(SmartPatch { before: patch.before.clone(), after: .None }) }
+    }
+    let baseline_hash = repair.hash.clone()
+    if removals.is_empty() {
+        snapshot_database(collection, baseline)?
+        if database_fingerprint(baseline, sqlite_program(), signals)? != repair.hash {
+            fail OperationError { message: "reconnect baseline changed" }
+        }
+    } else {
+        baseline_hash = stage_smart_rows(collection, baseline, repair.hash, removals, true, signals)?
+    }
+    let reconnected = stage_smart_rows(collection, std.path.join(images, "reconnected.db"), repair.hash, repair.links.patches, false, signals)?
+
+    let library_id = if previous.get_cloned(0) is .Some(latest) && !latest.library_id.is_empty() { latest.library_id.clone() } else { id.clone() }
+    let before = HistorySnapshot {}
+    before.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/deletion-baseline.db", hash: move baseline_hash })
+    let after = HistorySnapshot {}
+    after.databases.insert(COLLECTION_DATABASE.clone(), SavedDatabase { snapshot: "$relative/reconnected.db", hash: move reconnected })
+    let entry = HistoryEntry { id: id.clone(), operation: REPAIR_APPLY.clone(), scope: "collection",
+        created: std.time.format_rfc3339(std.sys.Clock.wall()), library: ".", library_id: move library_id, state: "complete",
+        before: move before, after: .Some(move after) }
+    prepared.undo_id = id.clone()
+    reference_images(entry, mut prepared.journal)?
+    stage_smart_entry(library, history, entry, true, mut prepared)?
+}
+
+/// Writes one entry beside the journal and adds it to the publication.
+priv fn stage_smart_entry(library: str, history: str, entry: HistoryEntry, created: bool, mut prepared: PreparedRepair)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let entities = Map<str, HistoryEntity>.new()
+    if entry.after is .Some(after) {
+        for path in changed_databases(entry.before, after) {
+            let was = entry.before.databases.get_cloned(path) ?? SavedDatabase {}
+            let now = after.databases.get_cloned(path) ?? SavedDatabase {}
+            if was.snapshot.is_empty() || now.snapshot.is_empty() { continue }
+            let changes = diff_databases(sqlite_program(), std.path.join(library, was.snapshot), std.path.join(library, now.snapshot))?
+            collect_entities("${entry.library_id}\0$path\0", changes, mut entities)
+        }
+    }
+    let staged = "${entry.id}.json"
+    let image = RepairImage { target: ".engine-cli/history/$staged", staged: staged.clone() }
+    if !created {
+        image.original = "${entry.id}-original.json"
+        let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(history, staged), 67_108_864)?
+        write_edit_status(std.path.join(prepared.directory, image.original), std.text.from_utf8_lossy(data.view_of()))?
+        image.original_hash = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    }
+    let amended = std.json.decode<HistoryEntry>(std.json.encode(entry))?
+    amended.entities = sorted_entities(entities)
+    write_history_entry(prepared.directory, amended)?
+    image.staged_hash = file_digest(std.path.join(prepared.directory, staged))?
+    prepared.journal.images.push(move image)
+}
+
+/// Copies a database and changes only the planned Smartlist rows in the copy.
+/// A live repair must leave no damage; a historical one may keep unrelated old
+/// damage but must add none.
+priv fn stage_smart_rows(source: str, destination: str, expected: str, patches: Vec<SmartPatch>, historical: bool,
+        signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let sqlite = sqlite_program()
+    if expected.is_empty() { fail OperationError { message: "missing Smartlist source fingerprint" } }
+    if database_fingerprint(source, sqlite, signals)? != expected { fail ambiguous_repair("Smartlist source changed before staging") }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        if stat_if_present("$destination$suffix")?.is_some() {
+            fail OperationError { message: "Smartlist stage destination already exists" }
+        }
+    }
+    snapshot_database(source, destination)?
+    if database_fingerprint(destination, sqlite, signals)? != expected { fail ambiguous_repair("Smartlist source changed during staging") }
+    let db = open_database(destination, true)?
+    let before = read_repair_inventory(db)?
+    let statements = Vec<str>.new()
+    let planned = Map<str, str>.new()
+    for patch in patches {
+        if planned.contains(patch.before.uuid) { fail OperationError { message: "duplicate Smartlist patch identity" } }
+        if saved_row(before, patch.before.uuid) != .Some(patch.before.clone()) {
+            fail ambiguous_repair("Smartlist row does not match reviewed linkage")
+        }
+        let identity = engine_library.sql_text(patch.before.uuid)
+        if patch.after is .Some(after) {
+            if after.uuid != patch.before.uuid || after.name != patch.before.name {
+                fail OperationError { message: "Smartlist patch cannot change identity or name" }
+            }
+            // Unchanged columns keep their stored value, NULL included.
+            let columns = Vec<str>.new()
+            if after.parent != patch.before.parent { columns.push("parentPlaylistPath=${engine_library.sql_text(after.parent)}") }
+            if after.next != patch.before.next { columns.push("nextPlaylistPath=${engine_library.sql_text(after.next)}") }
+            if after.next_uuid != patch.before.next_uuid { columns.push("nextListUuid=${engine_library.sql_text(after.next_uuid)}") }
+            statements.push("UPDATE Smartlist SET ${std.text.join(columns, ",")} WHERE listUuid=$identity;")
+            planned.insert(patch.before.uuid.clone(), "update")
+        } else {
+            statements.push("DELETE FROM Smartlist WHERE listUuid=$identity;")
+            planned.insert(patch.before.uuid.clone(), "delete")
+        }
+    }
+    transaction(db, std.text.join(statements, "\n"))?
+    let changes = diff_databases(sqlite, source, destination)?
+    if changes.wide { fail OperationError { message: "Smartlist stage cannot prove a row-scoped change" } }
+    let changed: u64 = 0
+    for change in changes.rows {
+        if change.table != "Smartlist" { fail OperationError { message: "Smartlist stage changed another native table" } }
+        if planned.get_cloned(text_cell(change.key[0])) != .Some(change.op.clone()) {
+            fail OperationError { message: "Smartlist stage changed unplanned native row contents" }
+        }
+        if change.op == "update" {
+            let .Some(table) = changes.tables.get_cloned(change.table) else { fail OperationError { message: "missing Smartlist columns" } }
+            for index in 0..table.columns.len() {
+                if table.columns[index] is "parentPlaylistPath" | "nextPlaylistPath" | "nextListUuid" { continue }
+                if change.before[index] != change.after[index] {
+                    fail OperationError { message: "Smartlist stage changed unplanned native row contents" }
+                }
+            }
+        }
+        changed += 1
+    }
+    if changed != patches.len() { fail OperationError { message: "Smartlist stage changed unplanned native row contents" } }
+    let after = read_repair_inventory(open_database(destination, false)?)?
+    if historical { check_historical_stage(before, after, planned)? }
+    else if !after.causes.is_empty() { fail OperationError { message: "staged Smartlist image still contains damaged links" } }
+    if database_fingerprint(source, sqlite, signals)? != expected {
+        fail ambiguous_repair("Smartlist source changed while applying staged patches")
+    }
+    database_fingerprint(destination, sqlite, signals)?
+}
+
+/// Every surviving selected row must be healthy and no other row may gain damage.
+priv fn check_historical_stage(before: RepairInventory, after: RepairInventory, selected: Map<str, str>) fails { OperationError } {
+    if before.engine_uuid != after.engine_uuid || before.schema != after.schema
+            || std.json.encode(before.playlists) != std.json.encode(after.playlists) {
+        fail OperationError { message: "historical Smartlist amendment changed native playlist identity" }
+    }
+    let existing = Set<str>.new()
+    let collisions = Map<str, Vec<str>>.new()
+    for cause in before.causes {
+        if cause.reason == "predecessor_collision" {
+            collisions.insert(anchor_key(cause.parent, cause.next, cause.next_uuid), cause.members.clone())
+        } else {
+            let _ = existing.insert(std.json.encode(cause))
+        }
+    }
+    for cause in after.causes {
+        if cause.reason == "predecessor_collision" {
+            let original = collisions.get_cloned(anchor_key(cause.parent, cause.next, cause.next_uuid)) ?? []
+            for id in cause.members {
+                if selected.contains(id) || !original.contains(id) {
+                    fail OperationError { message: "historical Smartlist amendment creates a predecessor collision" }
+                }
+            }
+            for id in original {
+                if !cause.members.contains(id) && !selected.contains(id) {
+                    fail OperationError { message: "historical Smartlist amendment changed an unrelated predecessor" }
+                }
+            }
+            continue
+        }
+        if selected.contains(cause.uuid) { fail OperationError { message: "historical Smartlist amendment leaves selected row damaged" } }
+        if !existing.contains(std.json.encode(cause)) {
+            fail OperationError { message: "historical Smartlist amendment creates or worsens unrelated damage" }
+        }
+    }
+}
+
+/// The live path of a journal target. A stored journal is untrusted input and
+/// may name only the collection database or a history entry.
+priv fn smart_target(library: str, image: RepairImage) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let parent = if image.database {
+        if image.target != COLLECTION_DATABASE { fail OperationError { message: "invalid Smartlist repair database target" } }
+        "Database2"
+    } else {
+        let prefix = ".engine-cli/history/"
+        let name = if image.target.starts_with(prefix) && image.target.ends_with(".json") { image.target[prefix.len()..image.target.len() - 5].clone() }
+            else { "" }
+        if !valid_staged_id(name) { fail OperationError { message: "invalid Smartlist repair history target" } }
+        ".engine-cli/history"
+    }
+    let walked = library.clone()
+    for part in parent.split("/") {
+        walked = std.path.join(walked, part)
+        if !real_directory(walked, false)? { fail OperationError { message: "Smartlist repair target parent is not a native directory" } }
+    }
+    std.path.join(library, image.target)
+}
+
+/// A file of the repair's own directory.
+priv fn journal_file(directory: str, name: str) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." {
+        fail OperationError { message: "Smartlist repair evidence escapes its directory" }
+    }
+    let path = std.path.join(directory, name)
+    if stat_if_present(path)? is .Some(info) && info.kind == .File { return move path }
+    fail OperationError { message: "Smartlist repair evidence is not a confined regular file" }
+}
+
+priv fn journal_hash(path: str, database: bool, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    if database { database_fingerprint(path, sqlite_program(), signals)? } else { file_digest(path)? }
+}
+
+priv fn removed_entry(path: str) -> str fails { OperationError } {
+    let folder = std.path.parent(path) catch { std.NotFound {} => fail OperationError { message: "invalid Smartlist repair target" } }
+    std.path.join(folder, ".${discovery_name(path)}.repair-removed")
+}
+
+/// Validates the whole target set before the first write. Recovery must not
+/// overwrite a state that neither side of the repair produced.
+priv fn check_smart_targets(library: str, directory: str, journal: RepairJournal, recovering: bool, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    if journal.version != 1 || journal.library_uuid.is_empty() || journal.images.is_empty() {
+        fail OperationError { message: "invalid Smartlist repair intent" }
+    }
+    let targets = Set<str>.new()
+    for image in journal.images {
+        if !targets.insert(image.target.clone()) { fail OperationError { message: "duplicate Smartlist repair target" } }
+        if image.original.is_empty() != image.original_hash.is_empty() || (image.database && image.original.is_empty())
+                || image.staged.is_empty() || image.staged_hash.is_empty() || image.staged == image.original {
+            fail OperationError { message: "incomplete Smartlist repair image" }
+        }
+        for (name, hash) in [(image.original.clone(), image.original_hash.clone()), (image.staged.clone(), image.staged_hash.clone())] {
+            if name.is_empty() { continue }
+            if journal_hash(journal_file(directory, name)?, image.database, signals)? != hash {
+                fail OperationError { message: "Smartlist repair evidence changed: $name" }
+            }
+        }
+    }
+    let seen = Set<str>.new()
+    for reference in journal.references {
+        if reference.hash.is_empty() || !seen.insert(reference.path.clone()) {
+            fail OperationError { message: "missing or duplicate Smartlist image reference" }
+        }
+        let parts = reference.path.split("/")
+        if parts.len() < 4 || parts[0] != ".engine-cli" || !(parts[1] is "history" | "smartlist-repairs") || parts.contains("..") {
+            fail OperationError { message: "Smartlist image reference is outside native history storage" }
+        }
+        let path = std.path.join(library, reference.path)
+        if database_fingerprint(path, sqlite_program(), signals)? != reference.hash {
+            fail OperationError { message: "Smartlist referenced image changed" }
+        }
+    }
+    for image in journal.images {
+        let path = smart_target(library, image)?
+        if image.original.is_empty() {
+            let removed = removed_entry(path)?
+            if stat_if_present(removed)?.is_some() && file_digest(removed)? != image.staged_hash {
+                fail OperationError { message: "Smartlist removed-entry evidence changed" }
+            }
+        }
+        let .Some(info) = stat_if_present(path)? else {
+            if image.original.is_empty() { continue }
+            fail std.sys.io(.NotFound, path)
+        }
+        if info.kind != .File { fail OperationError { message: "Smartlist repair target is not a regular file" } }
+        let hash = journal_hash(path, image.database, signals)?
+        if hash != image.original_hash && (!recovering || hash != image.staged_hash) {
+            fail ambiguous_repair("Smartlist repair target changed outside the pending repair")
+        }
+    }
+}
+
+priv fn write_smart_target(library: str, directory: str, image: RepairImage, original: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let path = smart_target(library, image)?
+    let name = if original { image.original.clone() } else { image.staged.clone() }
+    if name.is_empty() {
+        // The entry this repair created leaves the history but stays as evidence.
+        if stat_if_present(path)?.is_some() { std.sys.Fs.rename(path, removed_entry(path)?)? }
+        return
+    }
+    let source = journal_file(directory, name)?
+    if image.database {
+        replace_database(sqlite_program(), path, source)?
+    } else {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(source, 67_108_864)?
+        write_edit_status(path, std.text.from_utf8_lossy(data.view_of()))?
+    }
+}
+
+/// Retires the journal, which is what ends the pending state.
+priv fn finish_journal(directory: str, outcome: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(std.path.join(directory, "pending.json"), std.path.join(directory, outcome))?
+    sync_directory(directory)?
+}
+
+priv fn publish_smart_repair(library: str, prepared: PreparedRepair, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    try {
+        for image in prepared.journal.images {
+            check_publication_signal(signals)?
+            write_smart_target(library, prepared.directory, image, false)?
+        }
+        finish_journal(prepared.directory, "committed.json")?
+    } catch {
+        error => {
+            // A stop request does not stop the rollback. A rollback that fails
+            // keeps the journal for an explicit recovery.
+            let quiet = std.sys.Signals.open([])?
+            defer std.sys.Signals.close(move quiet)?
+            restore_smart_targets(library, prepared.directory, prepared.journal, quiet)?
+            finish_journal(prepared.directory, "rolled-back.json")?
+            fail error
+        },
+    }
+}
+
+priv fn restore_smart_targets(library: str, directory: str, journal: RepairJournal, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    check_smart_targets(library, directory, journal, true, signals)?
+    for image in journal.images { write_smart_target(library, directory, image, true)? }
+    check_smart_targets(library, directory, journal, false, signals)?
+}
+
+priv fn recover_locked(library: str, signals: std.sys.SignalWatcher) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
+    let active = std.path.join(library, ".engine-cli/smartlist-repair")
+    if stat_if_present(std.path.join(active, "pending.json"))?.is_none() {
+        require_repair_clear(library)?
+        return "{\"rolled_back\":false,\"restored_targets\":0}"
+    }
+    try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(journal_file(active, "pending.json")?, 16_777_216)?
+        let journal = std.json.decode<RepairJournal>(std.text.from_utf8_lossy(data.view_of()))?
+        let current = read_repair_inventory(open_database(std.path.join(library, COLLECTION_DATABASE), false)?)?
+        if current.engine_uuid != journal.library_uuid {
+            fail OperationError { message: "Smartlist repair belongs to a different native library" }
+        }
+        restore_smart_targets(library, active, journal, signals)?
+        finish_journal(active, "rolled-back.json")?
+        return "{\"rolled_back\":true,\"restored_targets\":${journal.images.len()}}"
+    } catch {
+        OperationError { message } => fail structure_error("smartlist_repair_pending: $message"),
+        std.json.Bad { .. } => fail structure_error("smartlist_repair_pending: the repair journal cannot be read"),
+        std.sys.IoError { kind, path } => fail structure_error("smartlist_repair_pending: $path: ${kind.message()}"),
+        other => fail other,
+    }
+}
