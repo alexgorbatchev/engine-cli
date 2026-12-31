@@ -110,8 +110,8 @@
   For example, use `--from 'Music\'` on Unix to select Windows-relative records explicitly.
   Use the destination's separators for the remaining path; a bare destination inherits the
   source syntax. Unix filenames containing literal backslashes cannot be relocated into
-  Windows directory paths. Inspect reported errors before retrying: earlier successful
-  updates remain applied when a later track fails, and the safety snapshot is retained.
+  Windows directory paths. The old and new prefixes may overlap. All matched tracks change
+  together: if one cannot, such as when another track already has its new path, none change.
 
 - `engine-cli track rm <id|path...>`. Flags: `--delete-file` (bool, default `false`); `--state-db` (string, default empty).
 

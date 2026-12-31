@@ -72,23 +72,47 @@ func RelocateTracks(ctx context.Context, database *sql.DB, oldPrefix string, new
 		return 0, fmt.Errorf("fetching tracks for relocation: %w", err)
 	}
 
-	count := 0
+	moved := make([]Track, 0, len(tracks))
 	for _, t := range tracks {
 		newPath, newFilename, matched, err := RelocatePath(t.PathString(), oldPrefix, newPrefix)
 		if err != nil {
-			return count, fmt.Errorf("relocating track %d: %w", t.ID, err)
+			return 0, fmt.Errorf("relocating track %d: %w", t.ID, err)
 		}
 		if !matched {
 			continue
 		}
 		t.Filename = sql.NullString{String: newFilename, Valid: true}
 		t.Path = sql.NullString{String: newPath, Valid: true}
-		if err := UpdateTrackMetadata(ctx, database, &t); err != nil {
-			return count, fmt.Errorf("updating relocated track %d: %w", t.ID, err)
-		}
-		count++
+		moved = append(moved, t)
 	}
-	return count, nil
+	if err := UpdateTrackPaths(ctx, database, moved); err != nil {
+		return 0, err
+	}
+	return len(moved), nil
+}
+
+// UpdateTrackPaths stores the relocated tracks in one transaction. A new path
+// may be the old path of another moved track, so all of them are released first.
+func UpdateTrackPaths(ctx context.Context, database *sql.DB, tracks []Track) error {
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("starting relocation: %w", err)
+	}
+	defer tx.Rollback()
+	for _, t := range tracks {
+		if _, err := tx.ExecContext(ctx, "UPDATE Track SET path=NULL WHERE id=?", t.ID); err != nil {
+			return fmt.Errorf("releasing the path of track %d: %w", t.ID, err)
+		}
+	}
+	for _, t := range tracks {
+		if err := UpdateTrackMetadata(ctx, tx, &t); err != nil {
+			return fmt.Errorf("updating relocated track %d: %w", t.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing relocation: %w", err)
+	}
+	return nil
 }
 
 func relocationWindowsPath(value string) bool {

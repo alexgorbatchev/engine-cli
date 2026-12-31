@@ -160,6 +160,7 @@ func ApplyRelocate(ctx context.Context, database *sql.DB, libDir string, opts Re
 	}
 	applied := make([]RelocateItem, 0, plan.ApplicableCount)
 	trackIDs := make([]int64, 0, plan.ApplicableCount)
+	moved := make([]db.Track, 0, plan.ApplicableCount)
 	for i, item := range plan.Items {
 		progress.Item(progress.Range(ctx, 10, 95), "relocate.tracks", i+1, len(plan.Items))
 		if err := ctx.Err(); err != nil {
@@ -174,11 +175,12 @@ func ApplyRelocate(ctx context.Context, database *sql.DB, libDir string, opts Re
 		}
 		t.Path = sql.NullString{String: item.NewPath, Valid: true}
 		t.Filename = sql.NullString{String: filepath.Base(strings.ReplaceAll(item.NewPath, `\`, "/")), Valid: true}
-		if err := db.UpdateTrackMetadata(ctx, database, t); err != nil {
-			return nil, fmt.Errorf("updating relocated track %d: %w", t.ID, err)
-		}
+		moved = append(moved, *t)
 		applied = append(applied, item)
 		trackIDs = append(trackIDs, t.ID)
+	}
+	if err := db.UpdateTrackPaths(ctx, database, moved); err != nil {
+		return nil, err
 	}
 	return &RelocateResult{
 		Updated:   len(applied),

@@ -269,3 +269,22 @@ func TestPlanAndApplyRelocatePrefixAndSearch(t *testing.T) {
 		t.Fatalf("expected non-numeric exclude to be ignored gracefully, got %v", err)
 	}
 }
+
+func TestApplyRelocateOverlappingPrefixes(t *testing.T) {
+	root := t.TempDir()
+	if _, err := db.CreateLibrary(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(filepath.Join(root, "Database2", "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.ExecContext(t.Context(), "INSERT INTO Track(path,filename) VALUES('Music/a.mp3','a.mp3'),('Music/old/a.mp3','a.mp3')"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := ApplyRelocate(t.Context(), database, root, RelocateOptions{From: "Music", To: "Music/old", Include: []string{"1", "2"}})
+	if err != nil || result.Updated != 2 {
+		t.Fatalf("apply: %+v %v", result, err)
+	}
+}
