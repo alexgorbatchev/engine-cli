@@ -398,7 +398,9 @@ priv fn operands(mut tree: Commands, cmd: cli.CmdId, name: str, label: str, coun
 }
 
 priv fn value(matches: cli.Matches, cmd: cli.CmdId, name: str) -> str {
-    cli.texts(matches, cmd, name).get_cloned(0) ?? ""
+    let given = cli.texts(matches, cmd, name)
+    // The last occurrence of a repeated option wins.
+    if given.is_empty() { "" } else { given[given.len() - 1].clone() }
 }
 
 priv fn enabled(matches: cli.Matches, cmd: cli.CmdId, name: str) -> bool {

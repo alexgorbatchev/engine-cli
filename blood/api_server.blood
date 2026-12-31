@@ -247,7 +247,7 @@ priv fn body_limit(req: http.Request, route: u32) -> u64 {
 }
 
 /// Validates a submission in the pinned order: operation, content type, body.
-priv fn bind_submission(req: http.Request, name: str) -> Result<BoundOperation, http.Response> needs { ApiState } {
+priv fn bind_submission(req: http.Request, name: str) -> Result<BoundOperation, http.Response> needs { ApiState, std.sys.Fs } {
     let .Some(spec) = ApiState.specs().get_cloned(name) else {
         return .Err(api_error(404, "unknown_operation", "operation not found"))
     }
@@ -258,7 +258,10 @@ priv fn bind_submission(req: http.Request, name: str) -> Result<BoundOperation, 
         .Err(reason) => .Err(api_refusal(400, reason)),
         .Ok(document) => {
             let bound: Result<BoundOperation, ApiFailure> = try bind_operation(spec, document)
-            match move bound { .Ok(operation) => .Ok(move operation), .Err(reason) => .Err(api_refusal(400, reason)) }
+            match move bound {
+                .Ok(operation) => if create_refusal(operation) is .Some(reason) { .Err(api_refusal(400, reason)) } else { .Ok(move operation) },
+                .Err(reason) => .Err(api_refusal(400, reason)),
+            }
         },
     }
 }
@@ -284,7 +287,7 @@ priv fn new_job_id() -> Option<str> needs { std.sys.Random } {
 
 priv struct ApiStreamState { job: str, after: u64, written_at: u64 }
 
-priv layer ApiEdge: http.Exchange needs { ApiState, MediaStreams, std.sys.Clock, std.sys.Random } {
+priv layer ApiEdge: http.Exchange needs { std.sys.Fs, ApiState, MediaStreams, std.sys.Clock, std.sys.Random } {
     let streams: std.sync.Mutex<Map<u64, ApiStreamState>> = std.sync.Mutex.new(Map.new())
     defer drop_streams(move streams)
 

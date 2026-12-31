@@ -19,6 +19,7 @@ priv const API_CATALOG: str = r#"[{"name":"intake.cancel","mutates":true,"effect
 {"name":"intake.watch.remove","mutates":true,"effect":"system","parameters":{"id":"string","revision":"int64"},"required":["id","revision"]},
 {"name":"library.backup","mutates":false,"effect":"read","parameters":{"label":"string","out_dir":"string","reason":"string"},"required":null},
 {"name":"library.backups","mutates":false,"effect":"read","parameters":{"out_dir":"string"},"required":null},
+{"name":"library.create","mutates":true,"effect":"collection","parameters":{"path":"string"},"required":["path"],"history_parameters":["group_id","history_source"]},
 {"name":"library.discover","mutates":false,"effect":"read","parameters":{"paths":"[]string"},"required":null},
 {"name":"library.entity.list","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"library.files","mutates":false,"effect":"read","parameters":{"kind":"string","path":"string","recursive":"bool"},"required":null},

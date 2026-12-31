@@ -1,0 +1,56 @@
+namespace engine_cli
+
+/// A request to create a library where one already has its database folder is
+/// refused before a job starts.
+priv fn create_refusal(bound: BoundOperation) -> Option<ApiFailure> needs { std.sys.Fs } {
+    if bound.name != "library.create" { return .None }
+    let database = std.path.join(text_parameter(bound, "path"), "Database2")
+    try {
+        if stat_if_present(database)?.is_some() {
+            return .Some(invalid_parameters("library database directory already exists: file already exists"))
+        }
+    } catch {
+        std.sys.IoError { kind, path } => return .Some(file_failure(kind, path)),
+    }
+    .None
+}
+
+/// Creates an empty library and records it, so that undo removes its database.
+priv fn create_library(bound: BoundOperation) -> RecordedWrite
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } {
+    let refused = ""
+    let root = try {
+        let path = absolute_path(text_parameter(bound, "path"))?
+        std.sys.Fs.make_dir_all(path)?
+        Option<str>.Some(move path)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            refused = "$path: ${kind.message()}"
+            .None
+        },
+    }
+    let .Some(library) = root else {
+        return RecordedWrite { outcome: .Err(command_failure(refused)), history_id: "" }
+    }
+    // There is no earlier database to back up.
+    let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: true }
+    record_write(library, origin) { new_collection(library) }
+}
+
+priv fn new_collection(library: str) -> Result<str, ApiFailure>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    try {
+        let directory = std.path.join(library, "Database2")
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+        let path = std.path.join(directory, "m.db")
+        let _ = engine_library.create(path, sqlite_program())?
+        let rows = std.json.decode<Vec<DataRow>>(query_json(open_database(path, false)?, "SELECT uuid AS data FROM Information WHERE id=1;")?)?
+        return .Ok("{\"path\":${api_string(library)},\"uuid\":${api_string(rows[0].data)}}")
+    } catch {
+        std.sys.IoError { kind, path } => return .Err(file_failure(kind, path)),
+        std.json.Bad { .. } => return .Err(command_failure("saved library data could not be read")),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => return .Err(command_failure(message)),
+        engine_library.Error.Collision { path } => return .Err(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => return .Err(command_failure(operation)),
+    }
+}

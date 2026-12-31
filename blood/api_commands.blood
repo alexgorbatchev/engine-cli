@@ -487,11 +487,13 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
     }
     if refused.is_some() { return ApiExecution { result: "", history_id: "", failure: move refused } }
     let restoring = !bound.preview && bound.name == "library.restore"
+    let creating = bound.name == "library.create"
     let tagging = writes_file_tags(bound.name)
     let covering = !bound.preview && bound.name == "track.artwork.write"
     let recorded = restoring || covering || (!bound.preview && (tagging || records_collection(bound.name)))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
-    let write = if restoring { attempt_restore(library, bound, origin) }
+    let write = if creating { create_library(bound) }
+        else if restoring { attempt_restore(library, bound, origin) }
         else if tagging { run_file_tags(library, bound, origin, .Agent) }
         else if covering { run_cover_write(library, bound, origin) }
         // A write that repairs first may be refused only for what the repair fixes.
@@ -519,7 +521,7 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
                 return ApiExecution { result: move result, history_id: move history, failure: .None }
             }
             let (text, own) = published_result(result)
-            ApiExecution { result: move text, history_id: if recorded { write.history_id.clone() } else { move own }, failure: .None }
+            ApiExecution { result: move text, history_id: if recorded || creating { write.history_id.clone() } else { move own }, failure: .None }
         },
     }
 }

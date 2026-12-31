@@ -1794,3 +1794,11 @@ test "only a refused serve call turns a usage error into the pinned exit code" {
         assert serve_usage_exit(move refused, args).code == code
     }
 }
+
+test "a repeated option takes its last value" {
+    let tree = commands()
+    let app = cli_command_kit.setup(move tree.spec, cli_command_kit.Options { completion_command: false })?
+    let action = cli_command_kit.parse(app, ["--lib-dir", "first", "-l", "second", "system", "check"].to_vec(), .Agent, cli_command_kit.HelpOptions {})
+    let .Domain { matches } = action else { assert false; return }
+    assert value(matches, cli.ROOT_CMD, "lib-dir") == "second"
+}

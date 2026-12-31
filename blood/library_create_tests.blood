@@ -1,0 +1,24 @@
+namespace engine_cli
+
+test "a new library is created once, holds an empty collection and one undo removes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-create")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let target = std.path.join(root, "made/here")
+        let request = "{\"path\":${api_string(target)}}"
+        assert create_refusal(test_bound("library.create", request)?).is_none()
+        let (created_result, entry) = test_run(root, "library.create", request)?
+        assert created_result.contains("\"path\":${api_string(target)},\"uuid\":\"")
+        assert !entry.is_empty()
+        let database = std.path.join(target, "Database2/m.db")
+        assert query_json(open_database(database, false)?, "SELECT count(*) AS n FROM Track")? == "[{\"n\":0}]"
+
+        let .Some(refused) = create_refusal(test_bound("library.create", request)?) else { assert false; return }
+        assert refused.code == "invalid_parameters"
+        assert test_run(root, "library.create", request)?.0 == "operation_failed"
+
+        let _ = test_run(target, "library.undo", "{\"id\":\"$entry\"}")?
+        assert stat_if_present(database)?.is_none()
+    }
+}
