@@ -89,6 +89,9 @@ func PreviewArtworkImport(ctx context.Context, d *sql.DB, identifiers []string, 
 	if err := ValidateArtworkImport(identifiers); err != nil {
 		return nil, err
 	}
+	if opts.Runner == nil {
+		opts.Runner = defaultUpgradeRunner
+	}
 	plan := &ArtworkImportPlan{Tracks: make([]ArtworkImportTrack, 0, len(identifiers))}
 	for i, identifier := range identifiers {
 		if err := ctx.Err(); err != nil {
