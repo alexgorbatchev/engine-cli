@@ -7,15 +7,20 @@ import (
 	"github.com/alexgorbatchev/engine-cli/internal/progress"
 )
 
+const (
+	sourceSide      = "source"
+	destinationSide = "destination"
+)
+
 // librarySchema returns the collection UUID of a library that records the verified schema, and otherwise refuses
-// naming the library and what its Information table says.
-func librarySchema(ctx context.Context, q queryer, path string) (string, error) {
+// naming the library and what its Information table says. The code tells a client which side of the sync it is.
+func librarySchema(ctx context.Context, q queryer, path, side string) (string, error) {
 	records, _, err := rows(ctx, q, "Information")
 	if err != nil {
 		return "", fmt.Errorf("read the database version of the library at %s: %w", path, err)
 	}
 	refuse := func(problem string) error {
-		return &progress.Error{Code: "sync_schema_unsupported", Cause: fmt.Errorf("the library at %s %s; sync requires Engine database version 3.0.2. Update the library with Engine DJ Desktop, then preview again", path, problem)}
+		return &progress.Error{Code: "sync_" + side + "_schema_unsupported", Cause: fmt.Errorf("the %s library at %s %s; sync requires Engine database version 3.0.2. Update the library with Engine DJ Desktop, then preview again", side, path, problem)}
 	}
 	var version [3]int64
 	var uuid string

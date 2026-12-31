@@ -10,8 +10,9 @@ import (
 
 func readCollection(ctx context.Context, q queryer, path string, current *state) (*collection, error) {
 	c := &collection{Path: path, Entities: map[string]*entity{}, Playlists: map[int64]string{}, Schema: map[string][]string{}}
+	// The source was checked when it was opened, so a refusal here is the destination changing during the sync.
 	var err error
-	if c.UUID, err = librarySchema(ctx, q, path); err != nil {
+	if c.UUID, err = librarySchema(ctx, q, path, destinationSide); err != nil {
 		return nil, err
 	}
 	c.Instance, c.Registry, err = libraryidentity.Instance(path, c.UUID)

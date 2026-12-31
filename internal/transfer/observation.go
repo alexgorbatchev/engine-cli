@@ -55,7 +55,7 @@ func observeSource(ctx context.Context, o *Options) (*collection, error) {
 	}
 	defer database.Close()
 	// Refuse before reading Smartlists, which an older library may not have.
-	if _, err := librarySchema(ctx, database, o.Source); err != nil {
+	if _, err := librarySchema(ctx, database, o.Source, sourceSide); err != nil {
 		return nil, err
 	}
 	return history.ReadSmartlistProjection(ctx, o.Source, database, func(ctx context.Context, tx *sql.Tx, projection *history.SmartlistProjection) (*collection, error) {

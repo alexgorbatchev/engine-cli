@@ -30,7 +30,7 @@ func TestSyncRefusesLibraryWithoutSchemaVersion(t *testing.T) {
 				execSQL(t, changed, tt.change)
 				_, err := Run(context.Background(), Options{Source: source, Destination: destination, Scope: Scope{Root: true}, DryRun: true})
 				var refusal *progress.Error
-				if !errors.As(err, &refusal) || refusal.Code != "sync_schema_unsupported" {
+				if !errors.As(err, &refusal) || refusal.Code != "sync_"+side+"_schema_unsupported" {
 					t.Fatalf("error %v", err)
 				}
 				for _, want := range []string{tt.says, path, "3.0.2"} {
