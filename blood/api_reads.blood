@@ -26,15 +26,9 @@ priv struct ApiPlayRow { identity: str, count: i64, last: str }
 priv struct ApiPlays { count: i64, last: i64 }
 
 @derive(std.Json)
-priv struct ApiSession {
-    id: i64, title: str, is_titled: bool, start_time: Option<i64>, last_play_time: Option<i64>,
-    timezone: str, drive: str, track_count: i64,
-}
-
-@derive(std.Json)
 priv struct ApiSessions {
     available: bool
-    sessions: Vec<ApiSession>
+    sessions: Vec<SessionSummary>
     @std.Json(omit_empty)
     track_id: Option<i64>
 }
@@ -245,14 +239,6 @@ priv fn read_api_performance(db: Database, id: i64) -> str
     }
 }
 
-priv fn api_session(row: SessionRow, zone: time.TimeZone, city: str) -> ApiSession fails { OperationError } {
-    let summary = session_summary(row, zone, city)?
-    let last = history_optional_int(row.last)?
-    let known: Option<i64> = if last is .Some(seconds) && summary.start_time is .Some(start) && seconds >= start { .Some(seconds) } else { .None }
-    ApiSession { id: summary.id, title: summary.title.clone(), is_titled: summary.is_titled, start_time: summary.start_time,
-        last_play_time: known, timezone: summary.timezone.clone(), drive: summary.drive.clone(), track_count: summary.track_count }
-}
-
 /// Requires the collection as the pin does, so that a missing library is not
 /// reported as one without history.
 priv fn session_collection(library: str) -> Database
@@ -278,7 +264,7 @@ priv fn contains_terms(text: str, terms: Vec<str>) -> bool {
 }
 
 /// Sessions whose saved title or any one play contains every search term.
-priv fn matching_sessions(history: Database, sessions: Vec<ApiSession>, query: str) -> Vec<ApiSession>
+priv fn matching_sessions(history: Database, sessions: Vec<SessionSummary>, query: str) -> Vec<SessionSummary>
     needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
     let terms = std.text.split_whitespace(folded_name(canonical_name(query)))
     if terms.is_empty() || sessions.is_empty() { return sessions.clone() }
@@ -289,7 +275,7 @@ priv fn matching_sessions(history: Database, sessions: Vec<ApiSession>, query: s
         WHERE l.isDeleted=0 AND l.startTime IS NOT NULL;")?)? {
         if contains_terms(row.text, terms) { let _ = matched.insert(row.id) }
     }
-    let kept = Vec<ApiSession>.new()
+    let kept = Vec<SessionSummary>.new()
     for session in sessions {
         if matched.contains(session.id) || session.is_titled && contains_terms(session.title, terms) { kept.push(session.clone()) }
     }
@@ -297,7 +283,7 @@ priv fn matching_sessions(history: Database, sessions: Vec<ApiSession>, query: s
 }
 
 /// Sessions that played one library track, latest play of it first.
-priv fn sessions_with_track(history: Database, tracks: LibraryTracks, sessions: Vec<ApiSession>, track: i64) -> Vec<ApiSession>
+priv fn sessions_with_track(history: Database, tracks: LibraryTracks, sessions: Vec<SessionSummary>, track: i64) -> Vec<SessionSummary>
     needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
     let latest = Map<i64, i64>.new()
     for row in std.json.decode<Vec<ApiSessionPlay>>(query_json(history, "
@@ -309,12 +295,12 @@ priv fn sessions_with_track(history: Database, tracks: LibraryTracks, sessions: 
             latest.insert(row.id, std.num.max(latest.get_cloned(row.id) ?? 0, history_int(row.last)?))
         }
     }
-    let kept = Vec<(i64, u64, ApiSession)>.new()
+    let kept = Vec<(i64, u64, SessionSummary)>.new()
     for session in sessions {
         if latest.get_cloned(session.id) is .Some(last) { kept.push((0 - last, kept.len(), session.clone())) }
     }
     kept.sort_by_key(|entry| (entry.0, entry.1))
-    let ordered = Vec<ApiSession>.new()
+    let ordered = Vec<SessionSummary>.new()
     for entry in move kept { ordered.push(move entry.2) }
     move ordered
 }
@@ -331,10 +317,10 @@ priv fn read_api_sessions(library: str, query: str, track: i64) -> str
             return std.json.encode(ApiSessions { available: false, sessions: [], track_id })
         }
         let local = history_local_zone()
-        let sessions = Vec<ApiSession>.new()
+        let sessions = Vec<SessionSummary>.new()
         for row in session_rows(history, 0)? {
             let (zone, city) = session_zone(row.timezone, local)
-            sessions.push(api_session(row, zone, city)?)
+            sessions.push(session_summary(row, zone, city)?)
         }
         let found = matching_sessions(history, sessions, query)?
         if track > 0 { found = sessions_with_track(history, tracks, found, track)? }
@@ -342,7 +328,7 @@ priv fn read_api_sessions(library: str, query: str, track: i64) -> str
     } catch { _ => fail read_refusal("play_history_unreadable", "Could not read the library's play history.") }
 }
 
-priv fn read_api_session(library: str, id: i64) -> str
+priv fn read_session_summary(library: str, id: i64) -> str
     needs { Store, std.sys.Env, std.sys.Fs } fails { OperationError } {
     let db = session_collection(library)?
     let tracks = try { import_track_rows(db)? } catch { _ => fail read_refusal("library_unavailable", "Could not read the library.") }
@@ -354,7 +340,7 @@ priv fn read_api_session(library: str, id: i64) -> str
             let snapshot = session_snapshot(history, id)?
             let row = std.json.decode<SessionRow>(snapshot.summary)?
             let (zone, city) = session_zone(row.timezone, history_local_zone())
-            let summary = std.json.encode(api_session(row, zone, city)?)
+            let summary = std.json.encode(session_summary(row, zone, city)?)
             Option<str>.Some("${summary[0..summary.len() - 1]},\"entries\":${std.json.encode(session_plays(tracks, snapshot.plays)?)}}")
         }
     } catch {
@@ -388,7 +374,7 @@ priv fn observe_api_read(library: str, request: ApiRead) -> str
             read_api_grid(db, id)?
         },
         .Sessions { query, track } => read_api_sessions(library, query, track)?,
-        .Session { id } => read_api_session(library, id)?,
+        .Session { id } => read_session_summary(library, id)?,
         .Playlists { mixed } => read_playlist_hierarchy(library, mixed)?,
         .TrackList => read_track_list(library)?,
         .Overviews { ids } => read_track_overviews(library, ids)?,

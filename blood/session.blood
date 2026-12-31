@@ -8,7 +8,7 @@ priv struct SessionRow {
     timezone: str
     drive: str
     track_count: i64
-    /// Latest recorded play start, for the HTTP API.
+    /// Latest recorded play start.
     last: Option<str>
 }
 
@@ -18,6 +18,8 @@ priv struct SessionSummary {
     title: str
     is_titled: bool
     start_time: Option<i64>
+    /// Absent when nothing was played, or only before the session started.
+    last_play_time: Option<i64>
     timezone: str
     drive: str
     track_count: i64
@@ -67,6 +69,7 @@ priv struct SessionDetails {
     title: str
     is_titled: bool
     start_time: Option<i64>
+    last_play_time: Option<i64>
     timezone: str
     drive: str
     track_count: i64
@@ -169,7 +172,9 @@ priv fn session_summary(row: SessionRow, zone: time.TimeZone, city: str) -> Sess
         let date = session_date(seconds, zone, true)?
         if city.is_empty() { date } else { "$date ($city)" }
     } else { row.title.clone() }
-    SessionSummary { id: row.id, title, is_titled, start_time, timezone: row.timezone.clone(),
+    let last = history_optional_int(row.last)?
+    let last_play_time: Option<i64> = if last is .Some(seconds) && start_time is .Some(start) && seconds >= start { .Some(seconds) } else { .None }
+    SessionSummary { id: row.id, title, is_titled, start_time, last_play_time, timezone: row.timezone.clone(),
         drive: row.drive.clone(), track_count: row.track_count }
 }
 
@@ -340,7 +345,7 @@ priv fn session_read(root: str, id: i64, json: bool) -> str
     if json {
         return std.json.encode(SessionDetails {
             id: summary.id, title: summary.title.clone(), is_titled: summary.is_titled,
-            start_time: summary.start_time, timezone: summary.timezone.clone(), drive: summary.drive.clone(),
+            start_time: summary.start_time, last_play_time: summary.last_play_time, timezone: summary.timezone.clone(), drive: summary.drive.clone(),
             track_count: summary.track_count, entries: move entries,
         })
     }

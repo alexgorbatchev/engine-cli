@@ -1204,8 +1204,11 @@ test "played sessions preserve native ordering, repeated plays and path-before-o
         assert list.sessions.len() == 2
         assert list.sessions[0].id == 2
         assert list.sessions[1].title == "01/07/2024 10:00 (UTC)"
+        assert list.sessions[0].last_play_time == .Some(1719828000)
+        assert list.sessions[1].last_play_time == .Some(1719828100)
         let details = std.json.decode<SessionDetails>(session_read(root, 1, true)?)?
         assert details.track_count == 4
+        assert details.last_play_time == .Some(1719828100)
         assert details.entries.len() == 4
         assert details.entries[0].track_id == .None
         assert details.entries[0].status == "missing"
