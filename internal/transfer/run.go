@@ -49,6 +49,9 @@ func previewSync(ctx context.Context, o Options, source *collection) (*Report, e
 		return nil, err
 	}
 	defer database.Close()
+	if _, err := librarySchema(ctx, database, o.Destination); err != nil {
+		return nil, err
+	}
 	return history.ReadSmartlistProjection(ctx, o.Destination, database, func(ctx context.Context, tx *sql.Tx, projection *history.SmartlistProjection) (*Report, error) {
 		destination, err := readObservedCollection(ctx, tx, o.Destination, projection)
 		if err != nil {

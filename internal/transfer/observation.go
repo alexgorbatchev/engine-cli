@@ -54,6 +54,10 @@ func observeSource(ctx context.Context, o *Options) (*collection, error) {
 		return nil, err
 	}
 	defer database.Close()
+	// Refuse before reading Smartlists, which an older library may not have.
+	if _, err := librarySchema(ctx, database, o.Source); err != nil {
+		return nil, err
+	}
 	return history.ReadSmartlistProjection(ctx, o.Source, database, func(ctx context.Context, tx *sql.Tx, projection *history.SmartlistProjection) (*collection, error) {
 		if len(o.Scope.PlaylistRefs) > 0 {
 			ids, err := libraryidentity.ResolveBatch(ctx, tx, o.Source, "playlist", o.Scope.PlaylistRefs)

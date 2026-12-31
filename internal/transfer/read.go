@@ -10,14 +10,10 @@ import (
 
 func readCollection(ctx context.Context, q queryer, path string, current *state) (*collection, error) {
 	c := &collection{Path: path, Entities: map[string]*entity{}, Playlists: map[int64]string{}, Schema: map[string][]string{}}
-	var major, minor, patch int
-	if err := q.QueryRowContext(ctx, "SELECT uuid,schemaVersionMajor,schemaVersionMinor,schemaVersionPatch FROM Information").Scan(&c.UUID, &major, &minor, &patch); err != nil {
+	var err error
+	if c.UUID, err = librarySchema(ctx, q, path); err != nil {
 		return nil, err
 	}
-	if c.UUID == "" || major != 3 || minor != 0 || patch != 2 {
-		return nil, fmt.Errorf("unsupported Engine database schema %d.%d.%d; sync requires verified schema 3.0.2", major, minor, patch)
-	}
-	var err error
 	c.Instance, c.Registry, err = libraryidentity.Instance(path, c.UUID)
 	if err != nil {
 		return nil, err
