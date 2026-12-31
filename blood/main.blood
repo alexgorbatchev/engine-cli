@@ -171,7 +171,7 @@ priv fn commands() -> Commands {
     option(mut tree, verify_media, "min-bandwidth-khz", "", "Minimum accepted bandwidth in kHz")
     flag(mut tree, verify_media, "auto-install", "Install missing verification dependencies")
     flag(mut tree, verify_media, "json", "Print compact structured results")
-    let tags = subcommand(mut tree, track, "tags", "Inspect tags embedded in audio files")
+    let tags = subcommand(mut tree, track, "tags", "Inspect and update tags embedded in audio files")
     let _ = cli.default_sub(mut tree.spec, tags, "")
     let inspect_media = subcommand(mut tree, tags, "inspect", "Inspect actual audio file tags")
     operands(mut tree, inspect_media, "media", "path|identifier", .Many)
@@ -180,6 +180,7 @@ priv fn commands() -> Commands {
     option(mut tree, inspect_media, "staging-id", "", "Select a staged item")
     repeat_option(mut tree, inspect_media, "staging-ids", "Select staged items; repeat or separate with commas")
     flag(mut tree, inspect_media, "json", "Print compact structured results")
+    file_tag_subcommands(mut tree, tags)
     file_edit_subcommands(mut tree, track)
     let color = subcommand(mut tree, track, "color", "Inspect and edit library-local track colors")
     let _ = cli.default_sub(mut tree.spec, color, "")
@@ -733,7 +734,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "verify" {
                     provide { std.os.Libc, LiveStore(sqlite_program()) } { verify_media_command(matches, command, mode)? }
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "tags" {
-                    provide { std.os.Libc, LiveStore(sqlite_program()) } { tag_inspection_command(matches, cli.chosen(matches, command), mode)? }
+                    provide { std.os.Libc, NativeProcesses, DesktopProbe.Live, LiveStore(sqlite_program()) } {
+                        let leaf = cli.chosen(matches, command)
+                        if matches.spec.command_name(leaf) == "inspect" { tag_inspection_command(matches, leaf, mode)? } else { file_tag_command(matches, mode)? }
+                    }
                 } else if matches.spec.command_name(domain) == "track" && matches.spec.command_name(command) == "duplicate" {
                     provide { std.os.Libc, LiveStore(sqlite_program()) } { duplicate_command(matches, cli.chosen(matches, command), mode)? }
                 } else {

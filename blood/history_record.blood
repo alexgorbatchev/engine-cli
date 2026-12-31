@@ -10,6 +10,11 @@ priv struct WriteOrigin {
     /// Files other than databases the write can change, relative to the library.
     files: Vec<str> = []
     no_backup: bool = false
+    /// `files` for a write that changes no database. It needs no closed Engine
+    /// DJ, no backup and no copies of the databases.
+    scope: str = "collection"
+    /// Whether the write can change staged items.
+    stages: bool = false
 }
 
 /// A write's own outcome and the entry that can undo it. The ID is empty when
@@ -67,6 +72,8 @@ priv fn record_write(library: str, origin: WriteOrigin, run: || -> Result<str, A
 priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Result<str, ApiFailure>) -> RecordedWrite
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    // Files outside a library can have tags before there is a library.
+    if origin.scope == "files" { std.sys.Fs.make_dir_all(folder)? }
     let .Some(history) = storage(folder, "history", true)? else {
         fail OperationError { message: "Cannot open the library history directory." }
     }
@@ -78,11 +85,24 @@ priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Re
     let publisher = hold_publication_lock(history, signals, false)?
     defer std.sys.IoChild.abort(move publisher)
     require_repair_clear(library)?
+    let write = if origin.stages && storage(library, "staging", false)? is .Some(root) {
+        let staging = hold_publication_lock(root, signals)?
+        defer std.sys.IoChild.abort(move staging)
+        record_holding_locks(folder, library, history, origin, signals, run)?
+    } else { record_holding_locks(folder, library, history, origin, signals, run)? }
+    release_publication_lock(mut publisher)?
+    move write
+}
+
+priv fn record_holding_locks(folder: str, library: str, history: str, origin: WriteOrigin, signals: std.sys.SignalWatcher, run: || -> Result<str, ApiFailure>) -> RecordedWrite
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let files_only = origin.scope == "files"
     let entries = history_entries(history)?
     require_history_recovered(entries)?
-    require_desktop_closed(DesktopProbe.status())?
+    if !files_only { require_desktop_closed(DesktopProbe.status())? }
     collect_history(history, entries)?
-    let backup = if origin.no_backup { "" } else { automatic_backup(folder, signals)? }
+    let backup = if origin.no_backup || files_only { "" } else { automatic_backup(folder, signals)? }
     let entry = begin_entry(library, history, entries, origin, signals)?
     let receipts = writer_receipts(library)?
     let outcome = run()
@@ -95,7 +115,6 @@ priv fn record_between_snapshots(folder: str, origin: WriteOrigin, run: || -> Re
     entry = read_history_entry(std.path.join(history, "${entry.id}.json"))?
     let kept = halfway || finish_entry(library, history, mut entry, outcome, quiet)?
     let receipt = remove_writer_receipts(library, receipts)?
-    release_publication_lock(mut publisher)?
     RecordedWrite { outcome: move outcome, history_id: if kept { entry.id.clone() } else { "" }, receipt: move receipt, backup: move backup }
 }
 
@@ -103,7 +122,7 @@ priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, orig
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let entry = new_history_entry(entries, origin.operation, "")?
-    entry.scope = "collection"
+    entry.scope = origin.scope.clone()
     entry.source = origin.source.clone()
     entry.group_id = origin.group.clone()
     let files = recorded_files(origin.operation)
@@ -116,7 +135,7 @@ priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, orig
             entry.before.files.insert(relative.clone(), move saved)
         }
     }
-    entry.before.databases = capture_databases(library, entry.id, "before", signals, latest_images(entries))?
+    if entry.scope == "collection" { entry.before.databases = capture_databases(library, entry.id, "before", signals, latest_images(entries))? }
     write_history_entry(history, entry)?
     move entry
 }

@@ -1,0 +1,340 @@
+namespace engine_cli
+
+/// A file a tag write replaced, and the track that wrote it. The track is named
+/// by its origin, because another row can take its ID.
+@derive(std.Json)
+priv struct TaggedAudio {
+    path: str
+    track: i64
+    origin_database: str
+    origin_track: i64
+    @std.Json(omit_empty)
+    reconciled: Option<bool> = .None
+}
+
+priv fn tagged_audio(entry: HistoryEntry) -> Vec<TaggedAudio> fails { std.json.Bad } {
+    if entry.tagged_audio is "" | "null" { return [] }
+    std.json.decode<Vec<TaggedAudio>>(entry.tagged_audio)?
+}
+
+@derive(std.Json)
+priv struct TagFileHint { path: str = "" }
+
+/// The recorded files that tag writes changed, followed through the undos and
+/// redos of those writes.
+priv fn tag_paths(session: UndoSession) -> Set<str> fails { std.json.Bad } {
+    let entries = Map<str, HistoryEntry>.new()
+    for entry in session.entries { entries.insert(entry.id.clone(), entry.clone()) }
+    let waiting = Vec<HistoryEntry>.new()
+    for target in session.targets { waiting.push(target.entry.clone()) }
+    let paths = Set<str>.new()
+    let seen = Set<str>.new()
+    while !waiting.is_empty() {
+        let entry = waiting.pop() catch { std.NotFound {} => break }
+        if !seen.insert(entry.id.clone()) { continue }
+        if entry.operation is "track.tags.edit" | "track.tags.update" | "track.artwork.embed" | "track.artwork.write" {
+            if entry.after is .Some(after) { for path in changed_files(entry.before, after) { let _ = paths.insert(path.clone()) } }
+        }
+        for audio in tagged_audio(entry)? { let _ = paths.insert(audio.path.clone()) }
+        // Histories of older builds name such files here.
+        let hints = if entry.file_changes is "" | "null" { Vec<TagFileHint>.new() } else { std.json.decode<Vec<TagFileHint>>(entry.file_changes) catch { std.json.Bad { .. } => [] } }
+        for hint in hints { let _ = paths.insert(portable_path(hint.path, "${session.library}/")) }
+        for id in undone_ids(entry) { if entries.get_cloned(id) is .Some(earlier) { waiting.push(move earlier) } }
+    }
+    move paths
+}
+
+/// The names that reach restored files, by the restored file they reach. All
+/// paths are absolute. A restored file under another real name reaches itself.
+priv fn audio_aliases(restores: Vec<str>, paths: Vec<str>) -> Map<str, str> needs { std.sys.Fs } fails { OperationError } {
+    let named = Map<str, str>.new()
+    let present = Vec<(std.sys.Stat, str)>.new()
+    let matched = Map<str, str>.new()
+    let missing = false
+    for path in restores {
+        let real = settled_audio_name(path) ?? path.clone()
+        if named.get_view(real) is .Some(other) { if other != path { fail shared_undo(other, path) } }
+        named.insert(real.clone(), path.clone())
+        if path != real { matched.insert(path.clone(), real.clone()) }
+        let .Some(info) = followed_file(real) else {
+            missing = true
+            continue
+        }
+        for (known, other) in present { if same_file(known, info) && same_entry(real, other) { fail shared_undo(other, path) } }
+        present.push((info, move real))
+    }
+    for path in paths {
+        if restores.contains(path) { continue }
+        let .Some(info) = followed_file(path) else {
+            if missing && settled_audio_name(path) is .Some(real) && named.get_cloned(real) is .Some(restore) { matched.insert(path.clone(), move restore) }
+            continue
+        }
+        if info.kind != .File { continue }
+        for (known, target) in present {
+            if !same_file(known, info) { continue }
+            // Another hard link keeps its old bytes when this name gets a new file.
+            if settled_audio_name(path) is .Some(real) && (real == target || same_entry(real, target)) {
+                matched.insert(path.clone(), named.get_cloned(target) ?? "")
+                break
+            }
+        }
+    }
+    move matched
+}
+
+priv fn shared_undo(first: str, second: str) -> OperationError {
+    undo_conflict(": undo changes the same audio through $first and $second; undo these operations one at a time")
+}
+
+/// Resolves a path whose end may be missing, also through a link to a missing
+/// file, which an undo can bring back.
+priv fn settled_audio_name(path: str, depth: u64 = 0) -> Option<str> needs { std.sys.Fs } {
+    if depth >= 64 { return .None }
+    let missing = try { return .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+    let parent = std.path.parent(path) ?? path
+    if !missing || parent == path { return .None }
+    let .Some(folder) = settled_audio_name(parent, depth + 1) else { return .None }
+    let name = std.path.join(folder, discovery_name(path))
+    let target = try { std.sys.Fs.read_link(name)? } catch { std.sys.IoError { .. } => return .Some(move name) }
+    settled_audio_name(std.path.normalize(located_path(folder, target)), depth + 1)
+}
+
+/// A track's path and stored file size.
+@derive(std.Json)
+priv struct SizedTrack { id: i64, path: str, bytes: i64, origin_database: str, origin_track: i64 }
+
+/// The tracks of a database image that have a path. An image without file sizes
+/// has none to correct.
+priv fn sized_tracks(session: UndoSession, image: str) -> Vec<SizedTrack>
+    needs { Store, std.sys.Fs } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let db = open_database(image, false)?
+    let known = std.json.decode<Vec<MemberHighwater>>(query_json(db, "SELECT COUNT(*) AS highest FROM pragma_table_info('Track') WHERE name IN ('path','fileBytes');")?)?
+    if known.is_empty() || known[0].highest != 2 { return [] }
+    let tracks = std.json.decode<Vec<SizedTrack>>(query_json(db, "SELECT id,path,CAST(COALESCE(fileBytes,0) AS INTEGER) AS bytes,
+        COALESCE(originDatabaseUuid,'') AS origin_database,CAST(COALESCE(originTrackId,0) AS INTEGER) AS origin_track FROM Track WHERE path<>'';")?)?
+    for index in 0..tracks.len() { tracks[index].path = stored_audio(session.library, tracks[index].path) }
+    move tracks
+}
+
+/// Gives every track whose audio the plan restores the size of that audio, as
+/// the last step of the plan. The tag write set the size it left behind, and
+/// later changes to the row, or other rows of the same file, may keep that one.
+priv fn plan_audio_sizes(session: UndoSession, name: str, mut plan: UndoPlan, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let tags = tag_paths(session)?
+    let live = session.live.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}
+    let images = Vec<str>.new()
+    for target in session.targets {
+        let after = target.entry.after ?? HistorySnapshot {}
+        for path in target.files {
+            if tags.contains(path) && !(target.entry.before.files.get_cloned(path) ?? SavedFile {}).hash.is_empty() { plan.restores.push(located_path(session.library, path)) }
+        }
+        let written = tagged_audio(target.entry)?
+        for audio in written { if audio.reconciled == .Some(true) || target.files.contains(audio.path) { plan.tagged_audio.push(audio.clone()) } }
+        // The review binds the collection that the tag write brought up to date.
+        if !written.is_empty() && (after.databases.contains(COLLECTION_DATABASE) || target.entry.before.databases.contains(COLLECTION_DATABASE)) { expect_collection(mut plan, live) }
+        for database in target.databases { if database.path == COLLECTION_DATABASE && !database.before.is_empty() { images.push(database.before.clone()) } }
+    }
+    if plan.restores.is_empty() && plan.tagged_audio.is_empty() { return }
+    if !live.snapshot.is_empty() { images.push(live.snapshot.clone()) }
+    if !plan.restores.is_empty() {
+        let paths = Set<str>.new()
+        for image in images { for track in sized_tracks(session, image)? { if track.bytes > 0 { let _ = paths.insert(track.path.clone()) } } }
+        plan.aliases = audio_aliases(plan.restores, paths.items_view().to_vec())?
+        plan.audio_paths = paths.items_view().to_vec()
+        if plan.audio_paths.any({ path => plan.restores.contains(path) || plan.aliases.contains(path) }) && !live.hash.is_empty() { expect_collection(mut plan, live) }
+    }
+    let image = plan.images.get_cloned(COLLECTION_DATABASE) ?? (if (plan.expected_databases.get_cloned(COLLECTION_DATABASE) ?? "").is_empty() { "" } else { live.snapshot.clone() })
+    if image.is_empty() {
+        plan.tagged_audio = []
+        return
+    }
+    let sizes = restored_sizes(session, image, live.snapshot, mut plan, signals)?
+    if sizes.is_empty() { return }
+    // The image can be a saved one, which must stay as it is.
+    let corrected = std.path.join(session.work, "$name-audio.db")
+    snapshot_database(image, corrected)?
+    let updates = Vec<str>.new()
+    for (id, bytes) in sizes { updates.push("UPDATE Track SET fileBytes=$bytes WHERE id=$id;") }
+    let _ = database_undo_sql(session.sqlite, corrected, "BEGIN IMMEDIATE;\n${std.text.join(updates, "\n")}\nCOMMIT;", true)?
+    plan.images.insert(COLLECTION_DATABASE.clone(), move corrected)
+}
+
+priv fn expect_collection(mut plan: UndoPlan, live: SavedDatabase) {
+    if !plan.expected_databases.contains(COLLECTION_DATABASE) { plan.expected_databases.insert(COLLECTION_DATABASE.clone(), live.hash.clone()) }
+}
+
+/// The file a path reaches once the plan is applied.
+priv fn restored_name(plan: UndoPlan, path: str) -> str {
+    if plan.restores.contains(path) { path.clone() } else { plan.aliases.get_cloned(path) ?? path.clone() }
+}
+
+/// The tracks in `image` whose stored size differs from the file they will
+/// have. Keeps the tag writes that a redo has to correct again.
+priv fn restored_sizes(session: UndoSession, image: str, live: str, mut plan: UndoPlan, signals: std.sys.SignalWatcher) -> Vec<(i64, i64)>
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let sizes = Map<str, i64>.new()
+    for path in plan.restores {
+        if (plan.files.get_cloned(portable_path(path, "${session.library}/")) ?? SavedFile {}).hash.is_empty() { continue }
+        if final_audio_size(session, path, mut plan, signals)? is .Some(bytes) { sizes.insert(path.clone(), bytes) }
+    }
+    let tracks = sized_tracks(session, image)?
+    let edits = Map<i64, i64>.new()
+    let matched = Vec<TaggedAudio>.new()
+    let changed: Option<Set<i64>> = .None
+    for audio in plan.tagged_audio.clone() {
+        let own = located_path(session.library, audio.path)
+        let recorded = false
+        for track in tracks {
+            if track.id != audio.track || track.origin_database != audio.origin_database || track.origin_track != audio.origin_track { continue }
+            let path = restored_name(plan, track.path)
+            let restored = path == own && sizes.contains(path)
+            let .Some(bytes) = final_audio_size(session, path, mut plan, signals)? else { continue }
+            // A file this undo does not restore matters only to rows it changes.
+            if !restored && changed.is_none() { changed = .Some(changed_tracks(session, live, image)?) }
+            if !restored && !(changed is .Some(rows) && rows.contains(track.id)) { continue }
+            let kept = audio.clone()
+            kept.reconciled = .Some(true)
+            matched.push(move kept)
+            recorded = true
+            if track.bytes > 0 && track.bytes != bytes { edits.insert(track.id, bytes) }
+        }
+        // A redo restores this file even when its track has moved away.
+        if !recorded && sizes.contains(own) { matched.push(audio.clone()) }
+    }
+    plan.tagged_audio = move matched
+    for track in tracks {
+        if track.bytes <= 0 { continue }
+        if sizes.get_cloned(restored_name(plan, track.path)) is .Some(bytes) && bytes != track.bytes { edits.insert(track.id, bytes) }
+    }
+    edits.entries()
+}
+
+/// The tracks an image changes in or adds to the library's collection.
+priv fn changed_tracks(session: UndoSession, live: str, image: str) -> Set<i64>
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let ids = Set<i64>.new()
+    if live.is_empty() || live == image { return move ids }
+    for change in diff_databases(session.sqlite, live, image)?.rows { if change.table == "Track" && change.op != "delete" { let _ = ids.insert(row_id(change.key)) } }
+    move ids
+}
+
+/// The size of the file that will be at a path, or nothing when none will.
+priv fn final_audio_size(session: UndoSession, path: str, mut plan: UndoPlan, signals: std.sys.SignalWatcher) -> Option<i64>
+    needs { std.sys.Fs, std.sys.Signals } fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let name = portable_path(path, "${session.library}/")
+    let source = name.clone()
+    let moved = false
+    for step in plan.moves {
+        if step.to != name { continue }
+        source = step.from.clone()
+        moved = true
+    }
+    if !moved {
+        if plan.files.get_view(name) is .Some(state) {
+            if state.hash.is_empty() { return .None }
+            return .Some(discovery_stat(saved_object(session.history, state))?.len.to_i64())
+        }
+        for step in plan.moves { if step.from == name { return .None } }
+    }
+    // Binding the measured file lets an apply notice that it changed.
+    let file = located_path(session.library, source)
+    let state = file_state(file, signals)?
+    if plan.expected_files.get_view(source) is .Some(expected) { if expected != state { fail undo_conflict(": file changed while preparing undo: $file") } }
+    plan.expected_files.insert(move source, state.clone())
+    if state.hash.is_empty() { .None } else { .Some(discovery_stat(file)?.len.to_i64()) }
+}
+
+priv fn saved_object(history: str, state: SavedFile) -> str { std.path.join(std.path.join(history, "objects"), state.hash) }
+
+/// Refuses a plan when another name came to reach, or left, a restored file.
+priv fn require_same_aliases(plan: UndoPlan) needs { std.sys.Fs } fails { OperationError } {
+    if plan.restores.is_empty() { return }
+    if alias_text(audio_aliases(plan.restores, plan.audio_paths)?) != alias_text(plan.aliases) {
+        fail OperationError { message: "undo_plan_stale: an audio alias changed while preparing undo; review it again" }
+    }
+}
+
+/// The aliases as one JSON object in name order.
+priv fn alias_text(aliases: Map<str, str>) -> str {
+    let names = aliases.keys()
+    names.sort()
+    let parts = Vec<str>.new()
+    for name in names { parts.push("${api_string(name)}:${api_string(aliases.get_cloned(name) ?? "")}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Refuses to restore a file whose size another known library also stores,
+/// because an undo corrects only its own collection.
+priv fn require_unshared_audio(session: UndoSession, plan: UndoPlan, state: str)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let tags = tag_paths(session)?
+    let restores = Vec<str>.new()
+    for name in plan.files.keys() {
+        let saved = plan.files.get_cloned(name) ?? SavedFile {}
+        if !tags.contains(name) || saved.hash.is_empty() { continue }
+        let path = located_path(session.library, name)
+        let size = discovery_stat(saved_object(session.history, saved))?.len
+        if !(followed_file(path) is .Some(now) && now.len == size) { restores.push(move path) }
+    }
+    if restores.is_empty() { return }
+    let peers = try { peer_audio(session.library, state)? } catch {
+        OperationError { message } => fail OperationError { message: "undo_shared_audio: could not check other collections: $message" },
+        std.sys.IoError { kind, path } => fail OperationError { message: "undo_shared_audio: could not check other collections: $path: ${kind.message()}" },
+        error => fail error,
+    }
+    if peers.unavailable.get_view(0) is .Some(library) { fail OperationError { message: "undo_shared_audio: could not check audio in collection $library" } }
+    let used = Vec<str>.new()
+    for library in peers.libraries.keys_view() { for path in peers.libraries.get_cloned(library) ?? [] { used.push(path.clone()) } }
+    let aliases = audio_aliases(restores, used)?
+    for library in peers.libraries.keys_view() {
+        for path in peers.libraries.get_cloned(library) ?? [] {
+            if restores.contains(path) || aliases.contains(path) { fail OperationError { message: "undo_shared_audio: restoring $path changes the size of audio also used by $library" } }
+        }
+    }
+}
+
+/// How long one review may spend reading tags.
+priv const TAG_COMPARISON_NS: u64 = 4_000_000_000
+
+/// The readable tags a restored file changes, as `file_tags`. `available` is
+/// false when either file cannot be read.
+priv fn compared_file_tags(session: UndoSession, file: str, saved: SavedFile, deadline: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let read: Option<(Map<str, str>, Map<str, str>)> = if saved.hash.is_empty() { .None } else {
+        try { .Some((readable_tags(located_path(session.library, file), deadline)?, readable_tags(saved_object(session.history, saved), deadline)?)) } catch { OperationError { .. } => .None }
+    }
+    let .Some((now, old)) = read else { return "{\"available\":false}" }
+    let names = now.keys()
+    for name in old.keys() { if !names.contains(name) { names.push(name.clone()) } }
+    names.sort()
+    let changes = Vec<str>.new()
+    for name in names {
+        let (from, to) = (now.get_cloned(name), old.get_cloned(name))
+        if from == to { continue }
+        changes.push("{\"field\":${api_string(name)},\"from\":${tag_value(from)},\"to\":${tag_value(to)}}")
+    }
+    if changes.is_empty() { "{\"available\":true}" } else { "{\"available\":true,\"changes\":[${std.text.join(changes, ",")}]}" }
+}
+
+priv fn tag_value(text: Option<str>) -> str { if text is .Some(value) { api_string(value) } else { "null" } }
+
+/// A file's tags by name. Those of an audio stream say which one.
+priv fn readable_tags(path: str, deadline: u64) -> Map<str, str> needs { std.sys.Process, std.sys.Clock } fails { OperationError } {
+    let unreadable = OperationError { message: "the tags could not be read" }
+    let command = std.sys.command("ffprobe")
+    command.args = ["-v", "error", "-select_streams", "a", "-show_entries", "format_tags:stream=index:stream_tags", "-of", "json", "file:$path"].to_vec()
+    command.timeout_ns = deadline.saturating_sub(std.sys.Clock.now())
+    if command.timeout_ns == 0 { fail unreadable }
+    let made = try { std.sys.run_bytes(command, 1_048_576)? } catch { std.sys.IoError { .. } => fail unreadable }
+    if !(made.status is .Code { code: 0 }) || made.truncated { fail unreadable }
+    let probe = try { std.json.decode_bytes<TaggedProbe>(made.stdout[..])? } catch { std.json.Bad { .. } => fail unreadable }
+    let streams = probe.streams.clone() ?? []
+    if streams.is_empty() { fail unreadable }
+    let tags = probe.format.tags.clone() ?? Map<str, str>.new()
+    for index in 0..streams.len() {
+        for (name, text) in (streams[index].tags.clone() ?? Map<str, str>.new()).entries() { tags.insert("Audio stream ${index + 1} · $name", text.clone()) }
+    }
+    move tags
+}

@@ -96,17 +96,22 @@ priv const OTHER_DRIVE: i32 = 18
 /// Unfinished copies carry the ID of the entry that makes them.
 priv const MOVE_COPY: str = ".engine-cli-move-"
 priv const UNDO_COPY: str = ".engine-cli-undo-"
+priv const TAG_COPY: str = ".engine-cli-tag-"
 
 /// Deletes the unfinished copies an interrupted operation left beside its
 /// files. Its recovery does not depend on them.
 priv fn clear_unfinished_copies(library: str, entry: HistoryEntry) needs { std.sys.Fs } fails { std.json.Bad } {
     let names = entry.before.files.keys()
     for moved in entry_moves(entry)? { names.push(moved.to.clone()) }
-    for name in names {
-        let parent = std.path.parent(located_path(library, name)) catch { std.NotFound {} => continue }
-        for kind in [MOVE_COPY.clone(), UNDO_COPY.clone()] {
-// A drive that is gone keeps its copy.
-            let _ = remove_copy(std.path.join(parent, "$kind${entry.id}"))
+    let folders = Set<str>.new()
+    for name in names { let _ = folders.insert(std.path.parent(located_path(library, name)) catch { std.NotFound {} => continue }) }
+    for folder in folders.items_view() {
+        // A drive that is gone keeps its copy.
+        for file in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue } {
+            for kind in [MOVE_COPY.clone(), UNDO_COPY.clone(), TAG_COPY.clone()] {
+                // The copy itself, or a temporary file that would have become it.
+                if file.name.contains("$kind${entry.id}") { let _ = remove_copy(std.path.join(folder, file.name)) }
+            }
         }
     }
 }

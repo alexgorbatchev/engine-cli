@@ -54,6 +54,8 @@ priv struct ApiJob {
     sequence: u64
     /// Overall completion, which never goes back.
     percent: f64
+    /// The file counts of a tag edit, which every one of its events repeats.
+    counted: str
     events: Vec<ApiEvent>
     /// While a job runs, the outcomes of its finished items.
     result: str
@@ -169,12 +171,14 @@ priv fn board_submit(mut board: ApiBoard, move request: ApiSubmission) -> ApiAcc
     let writes = operation.writes
     let weight = job_weight(operation)
     let observed = !operation.preview && (operation.effect == "collection" || operation.effect == "filesystem")
+    let counted = if operation.name == "track.tags.edit" && !operation.preview { ",\"files_written\":0" } else { "" }
     let job = ApiJob {
         library: move library, request_id: move request_id,
         // The observation ID cannot be used to fetch or cancel the job.
         activity_id: if observed { sha256_hex(id) } else { "" },
         created_at: created_at.clone(), started_at: "", finished_at: "",
         operation: move operation, state: .Queued, cancelled: false, sequence: 0, percent: 0.0,
+        counted: move counted,
         events: [], result: "", history_id: "", failure: .None,
     }
     job_event(mut job, id, created_at, "queued", .None)
@@ -195,8 +199,10 @@ priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option
         phase = done.phase.clone()
         job.percent = std.num.max(job.percent, std.num.min(99.0, done.percent))
         if done.processed is .Some(processed) { details = ",\"processed\":$processed,\"total\":${done.total}" }
-        if !done.result.is_empty() { details.push(",\"result\":${done.result}") }
+        if done.files_written is .Some(written) { job.counted = "$details,\"files_written\":$written" }
     }
+    if !job.counted.is_empty() { details = job.counted.clone() }
+    if step is .Some(done) && !done.result.is_empty() { details.push(",\"result\":${done.result}") }
     if kind == "complete" { job.percent = 100.0 }
     let json = "{\"job_id\":${api_string(id)},\"sequence\":${job.sequence},\"timestamp\":${api_string(now)},\"type\":\"$kind\",\"phase\":${api_string(phase)},\"percent\":${std.json.encode(job.percent)}$details"
     if failure is .Some(reason) {
@@ -290,11 +296,17 @@ priv fn cancelled_execution() -> ApiExecution {
     ApiExecution { result: "", history_id: "", failure: .Some(ApiFailure { code: "cancelled", message: "context canceled" }) }
 }
 
+priv fn board_note_stop(mut board: ApiBoard, id: str) {
+    let .Some(job) = board.jobs.remove(id) else { return }
+    if !job.state.is_terminal() { job.cancelled = true }
+    board.jobs.insert(id.clone(), move job)
+}
+
 /// Requests cancellation. A queued job ends at once; a running one stops at its
 /// next safe point.
 priv fn board_cancel(mut board: ApiBoard, id: str, now: str) -> ApiWake {
+    board_note_stop(mut board, id)
     let .Some(job) = board.jobs.remove(id) else { return ApiWake { reads: 0, jobs: 0 } }
-    if !job.state.is_terminal() { job.cancelled = true }
     let waiting = board.gate_waiters.contains(id) || waits_for_token(board, id)
     if waiting {
         remove_id(mut board.gate_waiters, id)
@@ -346,6 +358,7 @@ priv fn job_json(job: ApiJob, id: str) -> str {
     if !job.request_id.is_empty() { out.push(",\"request_id\":${api_string(job.request_id)}") }
     let progress = if job.events.is_empty() { "null" } else { job.events[job.events.len() - 1].json.clone() }
     out.push(",\"operation\":${api_string(job.operation.name)},\"state\":\"${job.state.label()}\",\"progress\":$progress")
+    if job.cancelled && !job.counted.is_empty() && !job.state.is_terminal() { out.push(",\"stop_requested\":true") }
     if !job.result.is_empty() && job.result != "null" { out.push(",\"result\":${job.result}") }
     if job.failure.clone() is .Some(reason) { out.push(",\"error\":${failure_json(reason)}") }
     if !job.history_id.is_empty() { out.push(",\"history_id\":${api_string(job.history_id)}") }

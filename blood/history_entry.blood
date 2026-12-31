@@ -104,6 +104,9 @@ priv fn relocate_entry(mut entry: HistoryEntry) fails { std.json.Bad } {
         moves[index].to = portable_path(moves[index].to, prefix)
     }
     if !moves.is_empty() { entry.moves = std.json.encode(moves) }
+    let audio = tagged_audio(entry)?
+    for index in 0..audio.len() { audio[index].path = portable_path(audio[index].path, prefix) }
+    if !audio.is_empty() { entry.tagged_audio = std.json.encode(audio) }
     entry.library = "."
 }
 

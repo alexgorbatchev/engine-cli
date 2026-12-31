@@ -1,0 +1,181 @@
+namespace engine_cli
+
+/// Why a request to update file tags cannot run.
+priv fn tag_update_problem(bound: BoundOperation) -> Option<str> {
+    let lookup = text_parameter(bound, "lookup")
+    if !(lookup is "" | "none" | "replace") { return .Some("lookup must be none or replace") }
+    if lookup != "replace" && !text_parameter(bound, "source_url").is_empty() { return .Some("source_url is recorded only with lookup replace") }
+    media_problem(bound)
+}
+
+priv fn media_problem(bound: BoundOperation) -> Option<str> {
+    try { let _ = requested_media(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) }
+}
+
+priv fn file_tag_problem(bound: BoundOperation) -> Option<str> {
+    try { let _ = file_tag_edits(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) }
+}
+
+/// The same values for every selected file.
+priv fn shared_tag_values(bound: BoundOperation) -> TagValues {
+    let values = TagValues { artwork: text_parameter(bound, "artwork"), lookup: text_parameter(bound, "lookup") == "replace",
+        source_url: text_parameter(bound, "source_url"), refresh: flag_parameter(bound, "refresh"), no_cache: flag_parameter(bound, "no_cache") }
+    for field in ["artist", "title", "album", "date", "genre", "comment"] {
+        if json_text(raw_parameter(bound, field)) is .Some(text) { values.fields.push((field.clone(), move text)) }
+    }
+    move values
+}
+
+/// Writes one set of values into each selected file, or shows what that would
+/// do. Files that fail leave the others written.
+priv fn update_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let selected = requested_media(bound)?
+    let values = shared_tag_values(bound)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let run = open_tag_run(library, bound.preview, mode)?
+    if !selected.batch {
+        match tag_media(mut run, selected.source, selected.items[0], values, bound.preview) {
+            .Ok(result) => return result.clone(),
+            .Err(reason) => fail StoppedOperation { result: if reason.result == "null" { "" } else { reason.result.clone() }, reason: coded_message(reason.code, reason.message) },
+        }
+    }
+    let field = match selected.source { .Library => "identifier", .Path => "path", .Staging => "staging_id" }
+    let total = selected.items.len()
+    let shown = Vec<str>.new()
+    let failed = 0u64
+    for index in 0..total {
+        if asked_to_stop(signals)? { fail StoppedOperation { result: tag_batch_json("cancelled", index - failed, failed, shown), reason: "" } }
+        let item = selected.items[index].clone()
+        let named = "\"$field\":${api_string(item)}"
+        let outcome = tag_media(mut run, selected.source, item, values, bound.preview)
+        if outcome is .Ok(result) { shown.push("{$named,\"result\":$result}") }
+        if outcome is .Err(reason) {
+            failed += 1
+            shown.push("{\"error\":${api_string(reason.message)},\"error_code\":${api_string(reason.code)},$named,\"result\":${reason.result}}")
+        }
+        progress_item("track.tags.update", index + 1, total)
+        if outcome is .Err(reason) && reason.code == HALFWAY {
+            fail StoppedOperation { result: tag_batch_json(batch_status(index + 1 - failed, failed), index + 1 - failed, failed, shown), reason: "$HALFWAY: ${reason.message}" }
+        }
+    }
+    let result = tag_batch_json(batch_status(total - failed, failed), total - failed, failed, shown)
+    if failed == total { fail StoppedOperation { result, reason: all_failed(failed) } }
+    move result
+}
+
+priv fn tag_batch_json(status: str, succeeded: u64, failed: u64, results: Vec<str>) -> str {
+    "{\"status\":\"$status\",\"succeeded\":$succeeded,\"failed\":$failed,\"results\":[${std.text.join(results, ",")}]}"
+}
+
+/// Reviews or writes the tags inside audio files, for the API and the command
+/// line alike. A write that reaches no collection file is recorded on its own,
+/// without a backup and while Engine DJ may run.
+priv fn run_file_tags(library: str, bound: BoundOperation, origin: WriteOrigin, mode: cli_command_kit.Mode) -> RecordedWrite
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    if bound.preview { return RecordedWrite { outcome: attempt_file_tags(library, bound, mode, false), history_id: "" } }
+    if bound.name == "track.tags.edit" && attempt_file_tags(library, bound, mode, true) is .Err(refused) {
+        return RecordedWrite { outcome: .Err(refused.clone()), history_id: "" }
+    }
+    let write = origin.clone()
+    let reached: Option<bool> = try reaches_collection(library, bound)
+    // A collection that cannot be read is handled as one that is reached.
+    write.scope = if reached == .Some(false) { "files" } else { "collection" }
+    write.stages = true
+    record_write(library, write) { attempt_file_tags(library, bound, mode, false) }
+}
+
+/// Runs a request, or only the checks it makes before anything is saved.
+priv fn attempt_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode, checking: bool) -> Result<str, ApiFailure>
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    try {
+        if bound.name == "track.tags.update" { return .Ok(update_file_tags(library, bound, mode)?) }
+        if checking {
+            let _ = reviewed_file_tags(library, bound, mode)?
+            return .Ok("{}")
+        }
+        if bound.preview { .Ok(file_tags_review_json(plan_file_tags(library, file_tag_edits(bound)?, mode)?)) } else { .Ok(write_file_tags(library, bound, mode)?) }
+    } catch {
+        OperationError { message } => .Err(command_failure(message)),
+        StoppedOperation { result, reason } => .Err(stopped_failure(result, reason)),
+        PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
+        std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Err(command_failure(message)),
+        engine_library.Error.Collision { path } => .Err(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => .Err(command_failure(operation)),
+        std.json.Bad { .. } | std.Malformed { .. } => .Err(command_failure("saved library data could not be read")),
+    }
+}
+
+/// The request `track tags edit` or `track tags update` makes.
+priv fn file_tag_request(matches: cli.Matches, operation: str, command: cli.CmdId) -> BoundOperation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    if operation == "track.tags.edit" { return command_request(matches)? }
+    let selected = media_selection(matches, command)?
+    let name = match selected.source { .Library => "identifier", .Path => "path", .Staging => "staging_id" }
+    let members = [if selected.batch { "\"${name}s\":${std.json.encode(selected.items)}" } else { "\"$name\":${std.json.encode(selected.items[0])}" }].to_vec()
+    for option in ["artist", "title", "album", "date", "genre", "comment", "lookup", "source-url", "artwork"] {
+        let .Some(given) = cli.texts(matches, command, option).get_cloned(0) else { continue }
+        members.push("\"${std.text.replace(option, "-", "_")}\":${std.json.encode(if option == "artwork" { shell_path(given)? } else { move given })}")
+    }
+    for option in ["refresh", "dry-run", "no-cache"] { if enabled(matches, command, option) { members.push("\"${std.text.replace(option, "-", "_")}\":true") } }
+    let .Some(spec) = operation_specs().get_cloned(operation) else { fail OperationError { message: "Choose a command with --help" } }
+    try { bind_operation(spec, "{${std.text.join(members, ",")}}")? } catch {
+        ApiFailure { code, message, .. } => fail OperationError { message: coded_message(if code == "invalid_parameters" { "" } else { code.clone() }, message) },
+    }
+}
+
+/// `track tags edit` and `track tags update`. The result is printed even when
+/// only some files could be written.
+priv fn file_tag_command(matches: cli.Matches, mode: cli_command_kit.Mode) -> cli_command_kit.Response
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, std.sys.Stdio, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad } {
+    let (operation, command) = selected_operation(matches)
+    if enabled(matches, command, "auto-install") { fail OperationError { message: NO_TAG_INSTALL } }
+    let bound = file_tag_request(matches, operation, command)?
+    media_phase(mode, operation, "phase_start")?
+    let given = given_library_path(matches)?
+    let library = if stat_if_present(given)?.is_some() { std.sys.Fs.resolve(given)? } else { move given }
+    let write = provide { TextProgress(mode) } {
+        run_file_tags(library, bound, WriteOrigin { operation: operation.clone(), no_backup: enabled(matches, cli.ROOT_CMD, "no-backup") }, mode)
+    }
+    let failure = if write.outcome is .Err(reason) { if reason.code == "operation_failed" || reason.code == "cancelled" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } } else { "" }
+    let result = match write.outcome { .Ok(answer) => answer.clone(), .Err(reason) => reason.result.clone() }
+    media_phase(mode, operation, if failure.is_empty() { "complete" } else { "error" })?
+    if result.starts_with("{") {
+        if !write.history_id.is_empty() { result = extended_object(result, "\"undo_id\":\"${write.history_id}\"") }
+        std.sys.Stdio.write_out_no_sigpipe("${structured_text(result, enabled(matches, command, "json"))?}\n")?
+        let failed = json_integer(json_member(result, "failed")) ?? 0
+        if failure.is_empty() && failed > 0 { failure = "$failed of ${failed + (json_integer(json_member(result, "succeeded")) ?? 0)} files failed; inspect per-file results" }
+    }
+    if failure.is_empty() { cli_command_kit.success("") } else { tool_failure(mode, failure) }
+}
+
+/// This build runs tag-track but does not install it.
+priv const NO_TAG_INSTALL: str = "tool_install_failed: this build does not install tag-track; run engine-cli tool upgrade tag-track with the released Engine CLI"
+
+/// The commands that write the tags inside audio files.
+priv fn file_tag_subcommands(mut tree: Commands, tags: cli.CmdId) {
+    let edit = subcommand(mut tree, tags, "edit", "Review and write per-file embedded tag values in place, bound to a reviewed plan")
+    option(mut tree, edit, "edits", "", "JSON list of files, each with an identifier, path or staging_id, new values, and take for values the track copies")
+    option(mut tree, edit, "plan-token", "", "Apply only the exact reviewed edit")
+    let update = subcommand(mut tree, tags, "update", "Write one set of embedded tag values into every selected file")
+    operands(mut tree, update, "media", "path|identifier", .Many)
+    option(mut tree, update, "path", "", "Select a local audio file")
+    repeat_option(mut tree, update, "paths", "Select local audio paths; repeat or separate with commas")
+    option(mut tree, update, "staging-id", "", "Select a staged item")
+    repeat_option(mut tree, update, "staging-ids", "Select staged items; repeat or separate with commas")
+    for field in ["title", "artist", "album", "genre", "date", "comment"] { option(mut tree, update, field, "", "New embedded $field; an empty value clears it") }
+    option(mut tree, update, "artwork", "", "Image file to embed as the cover")
+    option(mut tree, update, "lookup", "", "none (default), or replace to fill the other fields from an online match")
+    option(mut tree, update, "source-url", "", "Source address to record with an online match")
+    flag(mut tree, update, "refresh", "Look the file up again instead of using a saved match")
+    flag(mut tree, update, "no-cache", "Neither read nor save online matches")
+    for leaf in [edit, update] {
+        flag(mut tree, leaf, "dry-run", "Review without writing")
+        flag(mut tree, leaf, "auto-install", "Refused: this build does not install tag-track")
+        flag(mut tree, leaf, "json", "Print compact structured results")
+    }
+}

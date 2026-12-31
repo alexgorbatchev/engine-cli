@@ -1,0 +1,345 @@
+namespace engine_cli
+
+/// The embedded fields a reviewed edit can set, in the order reviews show them.
+priv const FILE_TAG_FIELDS: [str; 6] = ["title", "artist", "album", "genre", "date", "comment"]
+
+/// One file's requested values. `take` names fields the track copies from the
+/// file instead.
+priv struct FileTagEdit { source: MediaSource, key: str, values: Map<str, str>, take: Vec<str> }
+
+/// Reads the edits of a request, or says why they cannot be planned.
+priv fn file_tag_edits(bound: BoundOperation) -> Vec<FileTagEdit> fails { OperationError } {
+    let items = json_items(raw_parameter(bound, "edits")) ?? []
+    if items.is_empty() { fail OperationError { message: "edits must name at least one file" } }
+    let edits = Vec<FileTagEdit>.new()
+    let seen = Set<str>.new()
+    for item in items {
+        let named = Vec<(MediaSource, str)>.new()
+        for (source, name) in [(MediaSource.Library, "identifier"), (MediaSource.Path, "path"), (MediaSource.Staging, "staging_id")] {
+            let text = json_text(json_member(item, name)) ?? ""
+            if !text.trim().is_empty() { named.push((source, move text)) }
+        }
+        if named.is_empty() { fail OperationError { message: "every edit needs an identifier, path, or staging_id" } }
+        if named.len() > 1 { fail OperationError { message: "every edit needs only one of identifier, path, or staging_id" } }
+        let (source, key) = named[0].clone()
+        let shown = std.json.encode(key)
+        if !seen.insert(key.clone()) { fail OperationError { message: "file $shown is edited twice" } }
+        let edit = FileTagEdit { source, key: move key, values: Map<str, str>.new(), take: [] }
+        for field in FILE_TAG_FIELDS { if json_text(json_member(item, field)) is .Some(text) { edit.values.insert(field.clone(), move text) } }
+        if edit.values.get_view("date") is .Some(date) && !date.is_empty() && !is_tag_date(date) {
+            fail OperationError { message: "invalid_tag_date: date ${std.json.encode(date)} must be YYYY, YYYY-MM or YYYY-MM-DD" }
+        }
+        for name in json_items(json_member(item, "take")) ?? [] {
+            let field = json_text(name) ?? ""
+            if edit.source is .Staging { fail OperationError { message: "take is supported only for collection tracks" } }
+            if !FILE_TAG_FIELDS[..].to_vec().contains(field) { fail OperationError { message: "take names unknown field ${std.json.encode(field)}" } }
+            if edit.take.contains(field) { fail OperationError { message: "take names ${std.json.encode(field)} twice" } }
+            if edit.values.contains(field) { fail OperationError { message: "file $shown both sets and takes $field; choose one" } }
+            edit.take.push(move field)
+        }
+        edits.push(move edit)
+    }
+    move edits
+}
+
+/// A year, or one with a month or a full date. Files hold nothing else here.
+priv fn is_tag_date(text: str) -> bool {
+    if !(text.len() is 4 | 7 | 10) { return false }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if if index is 4 | 7 { byte != '-' } else { byte < '0' || byte > '9' } { return false }
+    }
+    true
+}
+
+/// What an edit changes in one file and in its track, or why it cannot.
+priv struct FileTagPlan {
+    source: MediaSource
+    key: str
+    track_id: i64 = 0
+    staging_id: str = ""
+    title: str = ""
+    path: str = ""
+    changes: Vec<TagChange> = []
+    /// Values the track takes from the file, by the track's own field.
+    track_changes: Vec<TagChange> = []
+    error: str = ""
+    error_code: str = ""
+    /// The file's real path, size and time when it was read.
+    real: str = ""
+    observed: str = ""
+}
+
+@derive(std.Json)
+priv struct TagChange { field: str, before: str, after: str }
+
+/// Reads each file's tags and works out what changes. It writes nothing.
+priv fn plan_file_tags(library: str, edits: Vec<FileTagEdit>, mode: cli_command_kit.Mode) -> Vec<FileTagPlan>
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let owners = audio_owners(library)?
+    let db: Option<Database> = if has_collection(library) { .Some(open_collection(library, false)?) } else { .None }
+    let plans = Vec<FileTagPlan>.new()
+    for index in 0..edits.len() {
+        stop_when_cancelled()?
+        let plan = FileTagPlan { source: edits[index].source, key: edits[index].key.clone() }
+        let refused: Option<ApiFailure> = try { plan_file_tag_edit(library, db, owners, edits[index], mode, mut plan)?; .None } catch {
+            OperationError { message } => .Some(command_failure(message)),
+            std.sys.IoError { kind, path } => .Some(file_failure(kind, path)),
+            error => fail error,
+        }
+        if refused is .Some(reason) {
+            // Without the tool no file can be read, so there is no review.
+            if reason.code is "tool_unavailable" | "tool_outdated" { fail OperationError { message: "${reason.code}: ${reason.message}" } }
+            plan.error = reason.message.clone()
+            plan.error_code = reason.code.clone()
+            plan.changes = []
+            plan.track_changes = []
+        }
+        plans.push(move plan)
+        progress_item("track.tags.edit", index + 1, edits.len())
+    }
+    move plans
+}
+
+priv fn plan_file_tag_edit(library: str, db: Option<Database>, owners: AudioOwners, edit: FileTagEdit, mode: cli_command_kit.Mode, mut plan: FileTagPlan)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let owner: Option<TaggedTrack> = .None
+    match edit.source {
+        .Library => {
+            let .Some(collection) = db else { fail OperationError { message: "library_not_found: a library is required to edit collection tracks" } }
+            owner = tagged_track(collection, library, edit.key)?
+            let .Some(track) = owner.clone() else { fail OperationError { message: "not_found: track ${std.json.encode(edit.key)} not found" } }
+            plan.path = track.path.clone()
+            plan.track_id = track.id
+            plan.title = track.title.clone()
+            plan.real = track_audio(library, track, "file_not_found")?
+        },
+        .Staging => {
+            plan.staging_id = edit.key.clone()
+            plan.path = staged_media_path(library, edit.key)?
+            plan.real = plan.path.clone()
+        },
+        .Path => {
+            plan.path = edit.key.clone()
+            require_audio_file(edit.key)?
+            plan.real = std.sys.Fs.resolve(edit.key)?
+            let key = audio_key(plan.real) ?? ""
+            if db is .Some(collection) && owners.tracks.get_view(key) is .Some(found) { owner = tagged_track(collection, library, "${found.id}")? }
+            if owner is .Some(track) {
+                plan.track_id = track.id
+                plan.title = track.title.clone()
+            } else { plan.staging_id = owners.staged.get_cloned(key) ?? "" }
+            if owner.is_none() && !edit.take.is_empty() { fail OperationError { message: "take is supported only for collection tracks" } }
+        },
+    }
+    let info = discovery_stat(plan.real)?
+    plan.observed = "${plan.real}:${info.len}:${info.modified.ns}"
+    let run = inspect_tags(plan.real, mode)
+    if !run.message.is_empty() { fail OperationError { message: coded_message(run.code, run.message) } }
+    let found = if run.result.results is .Some(files) && !files.is_empty() { files[0].inspection.clone() } else { Option<EmbeddedInspection>.None }
+    let .Some(inspection) = found else { fail OperationError { message: "tag-track returned no inspection" } }
+    if plan.title.is_empty() { plan.title = inspection.title.clone() }
+    for field in FILE_TAG_FIELDS {
+        let before = inspected_field(inspection, field)
+        if edit.values.get_cloned(field) is .Some(after) && after != before { plan.changes.push(TagChange { field: field.clone(), before: before.clone(), after: move after }) }
+        if !edit.take.contains(field) { continue }
+        let .Some(track) = owner.clone() else { continue }
+        let dated = field == "date" && !before.is_empty()
+        if dated && !is_tag_date(before) { fail OperationError { message: "invalid_tag_date: the file's date ${std.json.encode(before)} is not YYYY, YYYY-MM or YYYY-MM-DD" } }
+        let after = if dated { before[..4].clone() } else { before.clone() }
+        let now = track_field(track, field)
+        if now != after { plan.track_changes.push(TagChange { field: if field == "date" { "year" } else { field.clone() }, before: move now, after: move after }) }
+    }
+}
+
+priv fn inspected_field(inspection: EmbeddedInspection, field: str) -> str {
+    match field {
+        "title" => inspection.title.clone(),
+        "artist" => inspection.artist.clone(),
+        "album" => inspection.album.clone(),
+        "genre" => inspection.genre.clone(),
+        "date" => inspection.date.clone(),
+        _ => inspection.comment.clone(),
+    }
+}
+
+priv fn track_field(track: TaggedTrack, field: str) -> str {
+    match field {
+        "title" => track.title.clone(),
+        "artist" => track.artist.clone(),
+        "album" => track.album.clone(),
+        "genre" => track.genre.clone(),
+        "date" => if track.year == 0 { "" } else { "${track.year}" },
+        _ => track.comment.clone(),
+    }
+}
+
+priv fn file_tag_json(plan: FileTagPlan) -> str {
+    let parts = ["\"identifier\":${api_string(plan.key)}"].to_vec()
+    push_id(mut parts, "track_id", plan.track_id)
+    for (name, text) in [("staging_id", plan.staging_id.clone()), ("title", plan.title.clone()), ("path", plan.path.clone())] { push_text(mut parts, name, text) }
+    parts.push("\"changes\":${escape_go_json(std.json.encode(plan.changes))},\"track_changes\":${escape_go_json(std.json.encode(plan.track_changes))}")
+    for (name, text) in [("error", plan.error.clone()), ("error_code", plan.error_code.clone())] { push_text(mut parts, name, text) }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Binds a write to the values and files its review showed.
+priv fn file_tags_token(plans: Vec<FileTagPlan>) -> str {
+    let evidence = Vec<str>.new()
+    for plan in plans { evidence.push("${std.json.encode(plan.key)}${std.json.encode(plan.observed)}${std.json.encode(plan.changes)}${std.json.encode(plan.track_changes)}") }
+    sha256_hex(std.json.encode(evidence))
+}
+
+/// The files and tracks an edit changes.
+priv fn changed_file_tags(plans: Vec<FileTagPlan>) -> (u64, u64) {
+    let files = 0u64
+    let tracks = 0u64
+    for plan in plans {
+        if !plan.changes.is_empty() { files += 1 }
+        if !plan.track_changes.is_empty() { tracks += 1 }
+    }
+    (files, tracks)
+}
+
+priv fn file_tags_review_json(plans: Vec<FileTagPlan>) -> str {
+    let files = Vec<str>.new()
+    let (changed, tracks) = changed_file_tags(plans)
+    let fields = 0u64
+    let cleared = 0u64
+    let collection = false
+    for plan in plans {
+        files.push(file_tag_json(plan))
+        fields += plan.changes.len()
+        for change in plan.changes { if change.after.is_empty() { cleared += 1 } }
+        collection = collection || !plan.track_changes.is_empty() || (!plan.changes.is_empty() && plan.track_id > 0)
+    }
+    let coverage = undo_effects([("restores_file_contents", changed.to_i64(), "file"), ("restores_values", tracks.to_i64(), "track")])
+    "{\"files\":[${std.text.join(files, ",")}],\"changed_files\":$changed,\"changed_fields\":$fields,\"cleared_fields\":$cleared,\"changed_tracks\":$tracks,\"includes_collection\":$collection,\"can_apply\":${changed + tracks > 0},\"plan_token\":\"${file_tags_token(plans)}\",\"undo_coverage\":$coverage}"
+}
+
+/// The plan of a write, which must be the one the reader reviewed.
+priv fn reviewed_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> Vec<FileTagPlan>
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let token = text_parameter(bound, "plan_token")
+    if token.is_empty() { fail OperationError { message: "plan_token is required; review the edit with dry_run first" } }
+    let plans = plan_file_tags(library, file_tag_edits(bound)?, mode)?
+    if token != file_tags_token(plans) { fail file_tags_stale() }
+    let (files, tracks) = changed_file_tags(plans)
+    if files + tracks == 0 { fail OperationError { message: "file_tags_unchanged: the files already have these values" } }
+    move plans
+}
+
+priv fn file_tags_stale() -> OperationError {
+    OperationError { message: "file_tags_plan_stale: the files changed since review; review the edit again" }
+}
+
+/// What a write did so far. `tried` holds the outcome of each file by its key.
+priv struct FileTagsWritten { tried: Map<str, FileTagPlan> = Map<str, FileTagPlan>.new(), succeeded: u64 = 0, failed: u64 = 0, saved: bool = false }
+
+priv fn file_tags_result(plans: Vec<FileTagPlan>, written: FileTagsWritten, status: str) -> str {
+    let files = Vec<str>.new()
+    let ids = Vec<i64>.new()
+    let updated = 0u64
+    for plan in plans {
+        let shown = plan.clone()
+        let done = written.tried.get_cloned(plan.key)
+        if done is .Some(outcome) { shown = outcome.clone() }
+        let took = written.saved && !plan.track_changes.is_empty() && shown.error.is_empty()
+        shown.track_changes = if took { plan.track_changes.clone() } else { [] }
+        if took { updated += 1 }
+        if done.is_none() && !took { continue }
+        if shown.error.is_empty() && plan.track_id > 0 && !ids.contains(plan.track_id) { ids.push(plan.track_id) }
+        files.push(file_tag_json(shown))
+    }
+    "{\"status\":\"$status\",\"succeeded\":${written.succeeded},\"failed\":${written.failed},\"track_ids\":${std.json.encode(ids)},\"files\":[${std.text.join(files, ",")}],\"updated_tracks\":$updated,\"track_info_committed\":${written.saved}}"
+}
+
+/// Applies a reviewed edit file by file, then stores what the tracks take from
+/// their files. A file that fails leaves the others to be written. A stop lets
+/// the current file finish.
+priv fn write_file_tags(library: str, bound: BoundOperation, mode: cli_command_kit.Mode) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let plans = reviewed_file_tags(library, bound, mode)?
+    let (changed, tracks) = changed_file_tags(plans)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let run = open_tag_run(library, false, mode)?
+    let written = FileTagsWritten {}
+    for plan in plans {
+        if plan.changes.is_empty() { continue }
+        if asked_to_stop(signals)? { fail StoppedOperation { result: file_tags_result(plans, written, "cancelled"), reason: "" } }
+        let values = TagValues {}
+        for change in plan.changes { values.fields.push((change.field.clone(), change.after.clone())) }
+        let outcome = plan.clone()
+        let (source, item) = match plan.source { .Library => (MediaSource.Library, "${plan.track_id}"), .Staging => (MediaSource.Staging, plan.key.clone()), .Path => (MediaSource.Path, plan.real.clone()) }
+        if tag_media(mut run, source, item, values, false) is .Err(reason) {
+            outcome.error = reason.message.clone()
+            outcome.error_code = reason.code.clone()
+            written.failed += 1
+        } else { written.succeeded += 1 }
+        let halfway = outcome.error_code == HALFWAY
+        let why = outcome.error.clone()
+        written.tried.insert(plan.key.clone(), move outcome)
+        file_written("track.tags.edit", written.succeeded + written.failed, changed, written.succeeded)
+        if halfway { fail StoppedOperation { result: file_tags_result(plans, written, batch_status(written.succeeded, written.failed)), reason: "$HALFWAY: $why" } }
+    }
+    if tracks > 0 {
+        if asked_to_stop(signals)? { fail StoppedOperation { result: file_tags_result(plans, written, "cancelled"), reason: "" } }
+        let refused = store_taken_values(library, plans, written)
+        if refused.is_empty() { written.saved = true } else {
+            fail StoppedOperation { result: file_tags_result(plans, written, if written.succeeded == 0 { "failed" } else { "partial" }), reason: move refused }
+        }
+    }
+    let result = file_tags_result(plans, written, batch_status(written.succeeded, written.failed))
+    let kept = json_member(result, "updated_tracks") != "0"
+    if written.failed == 0 || written.succeeded > 0 { return move result }
+    if kept { return file_tags_result(plans, written, "partial") }
+    fail StoppedOperation { result, reason: all_failed(written.failed) }
+}
+
+priv fn asked_to_stop(signals: std.sys.SignalWatcher) -> bool needs { Progress, std.sys.Signals } fails { std.sys.IoError } {
+    Progress.cancelled() || std.sys.Signals.try_recv(signals)?.is_some()
+}
+
+/// Reports a finished file, and how many files have new content so far.
+priv fn file_written(phase: str, done: u64, total: u64, written: u64) needs { Progress } {
+    Progress.emit(ProgressStep { kind: "progress", phase: phase.clone(), percent: 10.0 + 85.0 * done.to_f64() / total.to_f64(),
+        processed: .Some(done), total, result: "", files_written: .Some(written) })
+}
+
+/// Stores the values tracks take from their files in one transaction, except
+/// for files that failed. Answers why it could not.
+priv fn store_taken_values(library: str, plans: Vec<FileTagPlan>, written: FileTagsWritten) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, DesktopProbe } {
+    let guards = ["1"].to_vec()
+    let updates = Vec<str>.new()
+    for plan in plans {
+        let failed = if written.tried.get_view(plan.key) is .Some(outcome) { !outcome.error.is_empty() } else { false }
+        if plan.track_changes.is_empty() || failed { continue }
+        let columns = Vec<str>.new()
+        for change in plan.track_changes {
+            let year = change.field == "year"
+            let (before, after) = if year { (if change.before.is_empty() { "0" } else { change.before.clone() }, if change.after.is_empty() { "0" } else { change.after.clone() }) }
+                else { (engine_library.sql_text(change.before), engine_library.sql_text(change.after)) }
+            columns.push("${change.field}=$after")
+            guards.push("(SELECT COALESCE(${change.field},${if year { "0" } else { "''" }}) FROM Track WHERE id=${plan.track_id}) IS $before")
+        }
+        updates.push("UPDATE Track SET ${std.text.join(columns, ",")},lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id=${plan.track_id};
+            INSERT INTO temp.blood_edit_check VALUES (changes()=1);\n")
+    }
+    if updates.is_empty() { return "" }
+    try {
+        require_desktop_closed(DesktopProbe.status())?
+        checked_transaction(library, std.text.join(guards, " AND "), std.text.join(updates, ""), file_tags_stale())?
+        ""
+    } catch {
+        OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => message.clone(),
+        engine_library.Error.Collision { path } => "$path already exists",
+        engine_library.Error.Cleanup { operation, .. } => operation.clone(),
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+    }
+}

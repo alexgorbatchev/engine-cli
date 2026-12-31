@@ -68,9 +68,9 @@ priv fn undo_command(library: str, matches: cli.Matches, command: cli.CmdId, no_
         keep_later: enabled(matches, command, "keep-later"), force: enabled(matches, command, "force"), plan_token: value(matches, command, "plan-token") }
     if enabled(matches, command, "dry-run") {
         if !request.plan_token.is_empty() { fail OperationError { message: "--plan-token applies a reviewed undo; --dry-run returns a new one" } }
-        let review = review_undo(library, request)?
+        let review = review_undo(library, request, .Some(""))?
         return if json { review_json(review) } else { review_text(review) }
     }
-    let entry = apply_undo(library, request, WriteOrigin { operation: "library.undo" }, no_backup)?
+    let entry = apply_undo(library, request, WriteOrigin { operation: "library.undo" }, no_backup, .Some(""))?
     if json { entry_json(library, entry) } else { "operation_id: ${entry.id}\ndry_run: false" }
 }

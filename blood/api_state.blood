@@ -82,8 +82,9 @@ priv layer LiveApiState(settings: ApiConfig, server: http.ServerHandle): ApiStat
     }
 
     fn cancel(library: str, id: str, now: str) -> Option<str> {
-        // The answer shows the job as it was when the request arrived.
+        // The answer shows the job as the request found it, with the stop noted.
         let (view, wake) = std.sync.Mutex.with(board, { mut b =>
+            if board_job(b, library, id).is_some() { board_note_stop(mut b, id) }
             let before = board_job(b, library, id)
             let released = if before.is_some() { board_cancel(mut b, id, now) } else { ApiWake { reads: 0, jobs: 0 } }
             (move before, released)

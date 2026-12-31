@@ -203,6 +203,9 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         "track.batch.update" => metadata_batch_problem(bound),
         "track.batch.find-replace" | "track.batch.capitalize" | "track.batch.transform" | "track.genre.merge" =>
             try { let _ = text_edit(bound)?; .None } catch { OperationError { message } => .Some(message.clone()) },
+        "track.tags.inspect" => media_problem(bound),
+        "track.tags.edit" => file_tag_problem(bound),
+        "track.tags.update" => tag_update_problem(bound),
         "track.rm" => {
             if !flag_parameter(bound, "delete_file") && (bound.preview || reviewed) { return .Some("a removal review requires delete_file") }
             if bound.preview && reviewed { .Some("a removal preview does not take a plan token") } else { .None }

@@ -18,6 +18,9 @@ priv fn entry_json(library: str, entry: HistoryEntry, undone_by: str = "") -> st
         moves[index].to = located_path(library, moves[index].to)
     }
     if !moves.is_empty() { shown.moves = std.json.encode(moves) }
+    let audio = tagged_audio(entry) ?? []
+    for index in 0..audio.len() { audio[index].path = located_path(library, audio[index].path) }
+    if !audio.is_empty() { shown.tagged_audio = std.json.encode(audio) }
     let encoded = escape_go_json(std.json.encode(shown))
     if undone_by.is_empty() { encoded } else { extended_object(encoded, "\"undone_by\":\"$undone_by\"") }
 }
@@ -63,6 +66,8 @@ priv fn undo_status(library: str, token: str) -> str needs { std.sys.Fs } fails 
 
 priv fn push_text(mut parts: Vec<str>, name: str, text: str) { if !text.is_empty() { parts.push("\"$name\":${api_string(text)}") } }
 
+priv fn push_member(mut parts: Vec<str>, name: str, json: str) { if !json.is_empty() { parts.push("\"$name\":$json") } }
+
 priv fn push_id(mut parts: Vec<str>, name: str, id: i64) { if id != 0 { parts.push("\"$name\":$id") } }
 
 priv fn review_record_json(entry: HistoryEntry) -> str {
@@ -100,6 +105,7 @@ priv fn conflict_json(conflict: ReviewConflict) -> str {
     push_text(mut parts, "path", conflict.path)
     if !conflict.fields.is_empty() { parts.push("\"fields\":${deltas_json(conflict.fields)}") }
     if conflict.restores is .Some(restored) { parts.push("\"restores\":${deltas_json(restored)}") }
+    push_member(mut parts, "file_tags", conflict.file_tags)
     if conflict.later is .Some(entry) { parts.push("\"later\":${review_record_json(entry)}") }
     if conflict.blocking { parts.push("\"blocking\":true") }
     "{${std.text.join(parts, ",")}}"
@@ -117,7 +123,11 @@ priv fn review_json(review: UndoReview) -> str {
     let conflicts = Vec<str>.new()
     for conflict in review.conflicts { conflicts.push(conflict_json(conflict)) }
     let files = Vec<str>.new()
-    for file in review.files { files.push("{\"path\":${api_string(file.0)},\"action\":\"${file.1}\"}") }
+    for file in review.files {
+        let parts = ["\"path\":${api_string(file.path)}", "\"action\":\"${file.action}\""].to_vec()
+        push_member(mut parts, "file_tags", file.file_tags)
+        files.push("{${std.text.join(parts, ",")}}")
+    }
     let moves = Vec<str>.new()
     for (from, to) in review.moves { moves.push("{\"from\":${api_string(from)},\"to\":${api_string(to)}}") }
     let stores = Vec<str>.new()
@@ -138,7 +148,7 @@ priv fn review_text(review: UndoReview) -> str {
         for field in change.fields { names.push(field.name.clone()) }
         lines.push("change: ${change.entity} action: ${change.action} title: ${std.json.encode(change.title)} fields: ${std.text.join(names, ",")}")
     }
-    for file in review.files { lines.push("file: ${std.text.escape_term_hazards(file.0)} action: ${file.1}") }
+    for file in review.files { lines.push("file: ${std.text.escape_term_hazards(file.path)} action: ${file.action}") }
     for (from, to) in review.moves { lines.push("move: ${std.text.escape_term_hazards(from)} to: ${std.text.escape_term_hazards(to)}") }
     for conflict in review.conflicts {
         let later = if conflict.later is .Some(entry) { entry.id.clone() } else { "" }

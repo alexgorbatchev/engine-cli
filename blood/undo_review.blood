@@ -34,8 +34,13 @@ priv struct ReviewConflict {
     restores: Option<Vec<FieldDelta>> = .None
     later: Option<HistoryEntry> = .None
     blocking: bool = false
+    file_tags: str = ""
     collection: bool = false
 }
+
+/// A file an undo restores or removes. `file_tags` holds the compared tags of a
+/// file that a tag write changed.
+priv struct ReviewFile { path: str, action: str, file_tags: str = "" }
 
 /// An undo's dry run: what it changes, what it meets and the token that binds
 /// an apply to it.
@@ -47,7 +52,7 @@ priv struct UndoReview {
     removes: ReviewCounts = ReviewCounts {}
     restores: ReviewCounts = ReviewCounts {}
     updates: ReviewCounts = ReviewCounts {}
-    files: Vec<(str, str)> = []
+    files: Vec<ReviewFile> = []
     moves: Vec<(str, str)> = []
     stores: Vec<str> = []
     database_wide: bool = false
@@ -56,8 +61,8 @@ priv struct UndoReview {
 }
 
 /// Reviews an undo without writing the library or its history.
-priv fn review_undo(folder: str, request: UndoRequest) -> UndoReview
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals }
+priv fn review_undo(folder: str, request: UndoRequest, state: Option<str> = .None) -> UndoReview
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let missing = OperationError { message: "operation ${std.json.encode(request.ids.get_cloned(0) ?? "")} not found in library history" }
     let _ = parse_exclusions(request.exclude)?
@@ -76,9 +81,11 @@ priv fn review_undo(folder: str, request: UndoRequest) -> UndoReview
     defer std.sys.Fs.remove_tree(work)?
     let session = open_undo_session(library, history, work, entries, selected, signals)?
     let plan = plan_undo(session, "kept", request.exclude, if forced { .Overwrite } else { .Keep }, true, signals)?
+    if state is .Some(known) { require_unshared_audio(session, plan, known)? }
     let review = UndoReview { scope: undo_scope(session, plan), records: move selected }
     describe_plan(session, plan, mut review)?
     describe_conflicts(session, plan, mut review)?
+    describe_file_tags(session, plan, mut review)?
     describe_forced(session, plan, request.exclude, forced, mut review, signals)?
     review.plan_token = undo_plan_token(folder, session, request.exclude, plan)
     release_publication_lock(mut publisher)?
@@ -121,9 +128,29 @@ priv fn describe_plan(session: UndoSession, plan: UndoPlan, mut review: UndoRevi
     files.sort()
     for path in files {
         let state = plan.files.get_cloned(path) ?? SavedFile {}
-        review.files.push((located_path(session.library, path), if state.hash.is_empty() { "remove" } else { "restore" }))
+        review.files.push(ReviewFile { path: located_path(session.library, path), action: if state.hash.is_empty() { "remove" } else { "restore" } })
     }
     for moved in plan.moves { review.moves.push((located_path(session.library, moved.from), located_path(session.library, moved.to))) }
+}
+
+/// Adds what readers see change inside restored files and files in conflict.
+priv fn describe_file_tags(session: UndoSession, plan: UndoPlan, mut review: UndoReview)
+    needs { std.sys.Process, std.sys.Clock } fails { std.json.Bad } {
+    let tags = tag_paths(session)?
+    let deadline = std.sys.Clock.now() + TAG_COMPARISON_NS
+    for index in 0..review.files.len() {
+        let name = portable_path(review.files[index].path, "${session.library}/")
+        if review.files[index].action != "restore" || !tags.contains(name) { continue }
+        review.files[index].file_tags = compared_file_tags(session, name, plan.files.get_cloned(name) ?? SavedFile {}, deadline)
+    }
+    for index in 0..review.conflicts.len() {
+        let name = portable_path(review.conflicts[index].path, "${session.library}/")
+        if review.conflicts[index].kind != "file" || !tags.contains(name) { continue }
+        // Forcing the undo leaves what the oldest record found.
+        let saved = SavedFile {}
+        for target in session.targets { if target.files.contains(name) { saved = target.entry.before.files.get_cloned(name) ?? SavedFile {} } }
+        review.conflicts[index].file_tags = compared_file_tags(session, name, saved, deadline)
+    }
 }
 
 priv fn row_id(key: Vec<str>) -> i64 { if key.len() == 1 { integer_cell(key[0]) ?? 0 } else { 0 } }

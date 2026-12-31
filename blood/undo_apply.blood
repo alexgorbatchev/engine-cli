@@ -1,7 +1,8 @@
 namespace engine_cli
 
-/// Undoes records and returns the entry that records doing so.
-priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_backup: bool) -> HistoryEntry
+/// Undoes records and returns the entry that records doing so. `state` names
+/// the database of known libraries, whose shared audio the undo respects.
+priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_backup: bool, state: Option<str> = .None) -> HistoryEntry
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let missing = OperationError { message: "operation ${std.json.encode(request.ids.get_cloned(0) ?? "")} not found in library history" }
@@ -30,6 +31,7 @@ priv fn apply_undo(folder: str, request: UndoRequest, origin: WriteOrigin, no_ba
     if !request.plan_token.is_empty() && undo_plan_token(folder, session, request.exclude, plan) != request.plan_token {
         fail OperationError { message: "undo_plan_stale: the library or its history changed after this undo was reviewed; review it again" }
     }
+    if state is .Some(known) { require_unshared_audio(session, plan, known)? }
     let scope = undo_scope(session, plan)
     if scope == "collection" {
         require_desktop_closed(DesktopProbe.status())?
@@ -105,6 +107,8 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
             if !entry.before.databases.contains(path) { entry.before.databases.insert(path.clone(), SavedDatabase {}) }
         }
     }
+    require_same_aliases(plan)?
+    if !plan.tagged_audio.is_empty() { entry.tagged_audio = std.json.encode(plan.tagged_audio) }
     write_history_entry(session.history, entry)?
     let outcome: Result<str, ApiFailure> = try {
         restore_files(session, plan, mut entry, signals)?

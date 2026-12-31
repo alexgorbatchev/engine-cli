@@ -1,0 +1,148 @@
+namespace engine_cli
+
+priv fn edit_problem(edits: str) -> str {
+    try {
+        let _ = file_tag_edits(text_asked("track.tags.edit", "\"dry_run\":true,\"edits\":$edits")?)?
+        ""
+    } catch { OperationError { message } => message.clone() }
+}
+
+test "a tag edit names each file once and never sets and takes the same field" {
+    assert edit_problem(r#"[{"identifier":"1","title":"","date":"2021-05"},{"path":"/a.mp3","take":["artist"]}]"#) == ""
+    for (edits, problem) in [
+        ("[]", "at least one"), (r#"[{"title":"x"}]"#, "needs"), (r#"[{"identifier":"1","path":"/a"}]"#, "only one"),
+        (r#"[{"identifier":"1"},{"identifier":"1"}]"#, "twice"), (r#"[{"identifier":"1","date":"21"}]"#, "invalid_tag_date"),
+        (r#"[{"identifier":"1","title":"x","take":["title"]}]"#, "title"), (r#"[{"identifier":"1","take":["bpm"]}]"#, "bpm"),
+    ] { assert edit_problem(edits).contains(problem) }
+    for date in ["2021", "2021-05", "2021-05-31"] { assert is_tag_date(date) }
+    for date in ["", "21", "2021-5", "2021-", "2021/05", "2021-05-3x", "20210531"] { assert !is_tag_date(date) }
+}
+
+test "changed members keep the other members of a staged item" {
+    let document = r#"{ "id": "x", "title": "Old", "genre": "<b>", "artist": "A" }"#
+    let changed = changed_members(document, [("title", ""), ("artist", ""), ("album", "New")])?
+    assert json_member(changed, "title") == "\"\"" && json_member(changed, "artist") == "null" && json_member(changed, "album") == "\"New\"" && json_member(changed, "genre") == "\"<b>\""
+}
+
+test "a row follows only the edited tags, and every tag after a lookup" {
+    let tags = Map<str, str>.new()
+    for (name, text) in [("TITLE", "It's"), ("DATE", "2020-01-02"), ("Encoder", "Lavf"), ("genre", "House")] { tags.insert(name.clone(), text.clone()) }
+    let probe = TaggedProbe { format: TaggedFormat { tags: .Some(move tags) } }
+    let edited = std.text.join(row_assignments(TagValues { fields: [("date", "2020-01-02")].to_vec() }, probe, 9, .None), ",")
+    assert edited.contains("fileBytes=9") && edited.contains("year=2020") && !edited.contains("title=") && !edited.contains("genre=")
+    let matched = std.text.join(row_assignments(TagValues { lookup: true }, probe, 9, .None), ",")
+    for (name, text) in [("title", "It's"), ("genre", "House"), ("artist", "")] { assert matched.contains("$name=${engine_library.sql_text(text)}") }
+    assert !matched.contains("Lavf")
+}
+
+test "names of a restored file include links to it, also while it is missing, but no other hard link" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-names")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Fs.create_dir_mode(temp.join("music")?, 0o700)?
+        let root = std.sys.Fs.resolve(temp.join("music")?)?
+        let song = std.path.join(root, "song.mp3")
+        let link = std.path.join(root, "link.mp3")
+        let hard = std.path.join(root, "hard.mp3")
+        let other = std.path.join(root, "other.mp3")
+        std.sys.write_text(song, "sound")?
+        std.sys.write_text(other, "sound")?
+        std.sys.Fs.symlink("song.mp3", link)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(song), std.path.OsPath.from_str(hard))?
+        let paths = [song.clone(), link.clone(), hard.clone(), other.clone()].to_vec()
+        let found = audio_aliases([song.clone()].to_vec(), paths)?
+        assert found.keys() == [link.clone()].to_vec() && found.get_cloned(link) == .Some(song.clone())
+        std.sys.Fs.remove(song)?
+        assert audio_aliases([song.clone()].to_vec(), paths)?.keys() == [link.clone()].to_vec()
+        // Two records that would restore one file through two names cannot run together.
+        assert try { let _ = audio_aliases([song.clone(), link.clone()].to_vec(), [])?; false } catch { OperationError { message } => message.contains("one at a time") }
+    }
+}
+
+/// Replaces a track's file as a tag write does, and returns the record's ID.
+priv fn tag_written(root: str, text: str) -> str
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe } fails { OperationError } {
+    let write = record_write(root, WriteOrigin { operation: "track.tags.update", no_backup: true }) {
+        try {
+            let signals = std.sys.Signals.open([])?
+            defer std.sys.Signals.close(move signals)?
+            let open = open_recording(root)?
+            let _ = preserve_file(mut open, "music/one.wav", signals)?
+            open.entry.tagged_audio = std.json.encode([TaggedAudio { path: "music/one.wav", track: 1, origin_database: "tests", origin_track: 1 }].to_vec())
+            write_history_entry(open.history, open.entry)?
+            std.sys.write_text(std.path.join(root, "music/one.wav"), text)?
+            std.sys.write_text(std.path.join(root, "music/.$TAG_COPY${open.entry.id}.blood-tmp-1-2"), "half a copy")?
+            checked_transaction(root, "1", "UPDATE Track SET fileBytes=${text.len()} WHERE id=1;", OperationError { message: "changed" })?
+            .Ok("{}")
+        } catch { _ => .Err(ApiFailure { code: HALFWAY, message: "the write did not finish" }) }
+    }
+    if write.outcome is .Err(reason) { fail OperationError { message: reason.message.clone() } }
+    move write.history_id
+}
+
+priv fn stored_sizes(root: str) -> str needs { Store, std.sys.Fs } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    std.text.replace(query_json(open_collection(root, false)?, "SELECT id,fileBytes FROM Track ORDER BY id;")?, "\n", "")
+}
+
+test "undo and redo of a tag write give every row of the file its size" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-size")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        // The second track reaches the first one's file through a link; the third has a file of its own.
+        std.sys.Fs.remove(std.path.join(root, "music/two.wav"))?
+        std.sys.Fs.symlink("one.wav", std.path.join(root, "music/two.wav"))?
+        checked_transaction(root, "1", "UPDATE Track SET fileBytes=12,originDatabaseUuid='tests',originTrackId=id;", OperationError { message: "changed" })?
+        let before = stored_sizes(root)?
+        let id = tag_written(root, "audio of one with longer tags")?
+        checked_transaction(root, "1", "UPDATE Track SET fileBytes=29 WHERE id=2;", OperationError { message: "changed" })?
+        let after = stored_sizes(root)?
+        let review = review_undo(root, UndoRequest { ids: [id.clone()].to_vec() })?
+        assert review.scope == "collection" && review.files.len() == 1 && !review.files[0].file_tags.is_empty() && review.updates.tracks == 2
+        let first = undone(root, id)?
+        assert stored_sizes(root)? == before && std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))? == "audio of one"
+        assert std.json.encode(tagged_audio(first)?).contains("\"reconciled\":true")
+        let second = undone(root, first.id)?
+        assert stored_sizes(root)? == after
+        let _ = undone(root, second.id)?
+        assert stored_sizes(root)? == before
+    }
+}
+
+test "undo leaves audio alone whose size another known library stores" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-shared")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = audio_library(temp)?
+        checked_transaction(root, "1", "UPDATE Track SET fileBytes=12,originDatabaseUuid='tests',originTrackId=id;", OperationError { message: "changed" })?
+        for folder in ["peer", "peer/Database2"] { std.sys.Fs.create_dir_mode(temp.join(folder)?, 0o700)? }
+        let peer = created(temp.join("peer/Database2/m.db")?)?
+        let _ = engine_library.insert_track(native(peer)?, "../lib/music/one.wav", "one.wav", .Some("one"))?
+        let state = audio_state(root)
+        let known = std.sys.Fs.resolve(temp.join("peer")?)?
+        let _ = peer_audio(root, state)?
+        let _ = local_state_transaction(state, ["INSERT INTO libraries(path) VALUES(${engine_library.sql_text(known)});"].to_vec())?
+        let id = tag_written(root, "audio of one with longer tags")?
+        let request = UndoRequest { ids: [id.clone()].to_vec() }
+        let refusal = try { let _ = review_undo(root, request, .Some(state.clone()))?; "" } catch { OperationError { message } => message.clone(), error => fail error }
+        assert refusal.starts_with("undo_shared_audio: ") && refusal.contains(known)
+        assert std.sys.Fs.read_text(std.path.join(root, "music/one.wav"))?.contains("longer")
+        let _ = local_state_transaction(state, ["DELETE FROM libraries;"].to_vec())?
+        assert review_undo(root, request, .Some(state.clone()))?.files.len() == 1
+    }
+}
+
+test "every event of a tag edit repeats its file counts, and a stop shows as pending" {
+    let board = empty_board()
+    let asked = ApiSubmission { id: "edit", library: "/one", request_id: "", created_at: "2026-01-01T00:00:00Z", operation: test_operation("track.tags.edit", "collection", false) }
+    assert board_submit(mut board, asked)?.view.contains("\"files_written\":0")
+    assert test_take(mut board) == "edit"
+    board_progress(mut board, "edit", "now", ProgressStep { kind: "progress", phase: "track.tags.edit", percent: 20.0, processed: .Some(2), total: 9, result: "", files_written: .Some(1) })
+    board_progress(mut board, "edit", "now", ProgressStep { kind: "progress", phase: "child", percent: 30.0, processed: .Some(5), total: 5, result: "" })
+    let running = board_job(board, "/one", "edit") ?? ""
+    assert running.contains("\"phase\":\"child\"") && running.contains("\"processed\":2,\"total\":9,\"files_written\":1") && !running.contains("stop_requested")
+    let _ = board_cancel(mut board, "edit", "now")
+    assert (board_job(board, "/one", "edit") ?? "").contains("\"stop_requested\":true")
+    let _ = board_finish(mut board, "edit", "now", cancelled_execution())
+    assert !(board_job(board, "/one", "edit") ?? "").contains("stop_requested")
+}

@@ -1,0 +1,112 @@
+namespace engine_cli
+
+// tag-track reads and writes the tags inside audio files. It copies the audio
+// and never encodes it again.
+
+priv const TAG_READ_NS: u64 = 30_000_000_000
+/// A write copies the whole file and can look it up online.
+priv const TAG_WRITE_NS: u64 = 600_000_000_000
+
+/// What one write puts into a file. A field that is not named keeps its value,
+/// unless a lookup replaces it.
+priv struct TagValues {
+    fields: Vec<(str, str)> = []
+    artwork: str = ""
+    lookup: bool = false
+    source_url: str = ""
+    refresh: bool = false
+    no_cache: bool = false
+}
+
+/// tag-track's answer for one file, with why it failed and the code for that.
+priv struct TagToolRun { result: TagInspectionResult, message: str = "", code: str = "" }
+
+priv fn inspect_tags(path: str, mode: cli_command_kit.Mode) -> TagToolRun needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_tag_tool(["--json", "track", "inspect", "--", path.clone()].to_vec(), TAG_READ_NS, mode)
+}
+
+/// Writes a tagged copy of `path` into the folder `work`, or only says what it
+/// would write.
+priv fn copy_with_tags(path: str, work: str, values: TagValues, dry: bool, mode: cli_command_kit.Mode) -> TagToolRun
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = ["--json", "track", "update"].to_vec()
+    for (name, text) in [("out-dir", work.clone()), ("artwork", values.artwork.clone())] {
+        if text.is_empty() { continue }
+        args.push("--$name")
+        args.push(text.clone())
+    }
+    for (name, text) in values.fields {
+        args.push("--$name")
+        args.push(text.clone())
+    }
+    if !values.source_url.is_empty() {
+        args.push("--source-url")
+        args.push(values.source_url.clone())
+    }
+    for (name, wanted) in [("refresh", values.refresh), ("dry-run", dry), ("no-cache", values.no_cache), ("no-lookup", !values.lookup)] {
+        if wanted { args.push("--$name") }
+    }
+    args.push("--")
+    args.push(path.clone())
+    run_tag_tool(args, TAG_WRITE_NS, mode)
+}
+
+priv fn failed_tag_run(message: str, code: str) -> TagToolRun {
+    TagToolRun { result: TagInspectionResult {}, message: message.clone(), code: code.clone() }
+}
+
+priv fn run_tag_tool(args: Vec<str>, limit_ns: u64, mode: cli_command_kit.Mode) -> TagToolRun
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (tool, found) = inspect_tool_requirement("tag-track", mode)
+    if !tool.satisfied { return failed_tag_run(tool.error, tool.error_code) }
+    let .Some(executable) = found else { return failed_tag_run("Could not resolve tag-track", "tool_unavailable") }
+    let child = try {
+        let bin = cli_deps.managed_bin_dir("tag-track")?
+        let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
+        let command = std.sys.command(executable)
+        command.args = args.clone()
+        command.env = .Some(provider_environment(bin, .Some(tool_search_path("tag-track", executable, engine_bin))))
+        command.timeout_ns = limit_ns
+        std.sys.run_bytes(command, 1_048_576)?
+    } catch {
+        std.sys.IoError { kind, .. } => return failed_tag_run("Could not run tag-track: ${kind.message()}", "tool_failed"),
+        error => return failed_tag_run("Could not resolve managed tag-track directories: $error", "tool_failed"),
+    }
+    if child.timed_out { return failed_tag_run("tag-track timed out", "timed_out") }
+    if child.truncated { return failed_tag_run("tag-track output exceeded 1 MiB", "tool_failed") }
+    let failure = if child.status is .Code { code: 0 } { "" }
+        else if child.status is .Code { code } {
+            let stderr = tool_diagnostic(std.text.from_utf8_lossy(child.stderr.view_of()))
+            "tag-track failed: tag-track: exit status $code; $stderr"
+        } else { "tag-track stopped before it answered" }
+    let source = std.text.from_utf8_lossy(child.stdout.view_of())
+    let decoded = try { std.json.decode<Option<TagInspectionResult>>(source)? ?? TagInspectionResult {} } catch {
+        std.json.Bad { .. } => {
+            if !failure.is_empty() { return failed_tag_run(failure, "tool_failed") }
+            return failed_tag_run("tag-track did not return its machine JSON result; install a version supporting --json", "operation_failed")
+        },
+    }
+    decoded.error_code = if decoded.error.is_empty() { "" } else { "tool_failed" }
+    if decoded.results is .Some(files) {
+        let normalized = Vec<InspectedTagFile>.new()
+        for file in files {
+            let row = file.clone()
+            row.error_code = if file.error.is_empty() { "" } else { "tool_failed" }
+            if file.inspection is .Some(inspection) {
+                row.inspection = .Some(normalize_embedded_inspection(inspection))
+            }
+            normalized.push(move row)
+        }
+        decoded.results = .Some(move normalized)
+    }
+    if !failure.is_empty() { return TagToolRun { result: move decoded, message: move failure, code: "tool_failed" } }
+    let error = media_status_error(decoded.status, decoded.error)
+    if !error.is_empty() { return TagToolRun { result: move decoded, message: move error, code: "tool_failed" } }
+    let count = if decoded.results is .Some(rows) { rows.len() } else { 0 }
+    if count != 1 {
+        return TagToolRun { result: move decoded, message: "tag-track returned $count results for one file", code: "operation_failed" }
+    }
+    let message = if decoded.results is .Some(rows) { media_status_error(rows[0].status, rows[0].error) } else { "" }
+    let code = if message.is_empty() { "" } else { "tool_failed" }
+    TagToolRun { result: move decoded, message: move message, code }
+}

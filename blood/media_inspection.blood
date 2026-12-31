@@ -1,6 +1,6 @@
 namespace engine_cli
 
-@derive(Copy)
+@derive(Copy, std.Eq)
 priv enum MediaSource { Library, Staging, Path }
 
 priv struct MediaSelection {
@@ -40,15 +40,7 @@ priv fn media_selection(matches: cli.Matches, cmd: cli.CmdId) -> MediaSelection 
     if !paths.is_empty() { selections.push(MediaSelection { source: .Path, items: move paths, batch: true }) }
     if !staging_id.is_empty() { selections.push(MediaSelection { source: .Staging, items: [staging_id].to_vec(), batch: false }) }
     if !staging_ids.is_empty() { selections.push(MediaSelection { source: .Staging, items: move staging_ids, batch: true }) }
-    if selections.len() != 1 {
-        fail OperationError { message: "choose exactly one of identifier, staging_id, path, identifiers, staging_ids, or paths" }
-    }
-    let selected = selections[0]
-    if selected.items.len() > 200 { fail OperationError { message: "select at most 200 files" } }
-    for item in selected.items {
-        if item.trim().is_empty() { fail OperationError { message: "media selection contains an empty item" } }
-    }
-    selected.clone()
+    one_selection(selections)?
 }
 
 @derive(std.Json)
@@ -121,6 +113,21 @@ priv struct EmbeddedInspection {
     genre: str = ""
     @std.Json(omit_empty)
     comment: str = ""
+    @std.Json(omit_empty)
+    label: str = ""
+    @std.Json(omit_empty)
+    composer: str = ""
+    @std.Json(omit_empty)
+    remixer: str = ""
+    @std.Json(omit_empty)
+    track_number: str = ""
+    @std.Json(omit_empty)
+    album_artist: str = ""
+    /// The collection track whose file this is, when the request named a path.
+    @std.Json(omit_empty)
+    track_id: Option<i64> = .None
+    @std.Json(omit_empty)
+    track_title: str = ""
     has_artwork: bool = false
     @std.Json(omit_empty)
     artwork_width: Option<i64> = .None
@@ -143,7 +150,27 @@ priv fn normalize_embedded_inspection(inspection: EmbeddedInspection) -> Embedde
         if inspection.raw_tags.get_cloned(key) is .Some(value) { sorted.insert(key.clone(), move value) }
     }
     result.raw_tags = move sorted
+    fill_from_raw_tags(mut result)
     move result
+}
+
+/// Takes the fields tag-track does not name itself from the tags as stored.
+priv fn fill_from_raw_tags(mut inspection: EmbeddedInspection) {
+    let raw = Map<str, str>.new()
+    for (key, value) in inspection.raw_tags.entries() {
+        if !value.trim().is_empty() { raw.insert(std.text.lower(key.trim()), value.trim().clone()) }
+    }
+    if inspection.label.is_empty() { inspection.label = first_tag(raw, ["publisher", "label", "tpub", "organization"]) }
+    if inspection.composer.is_empty() { inspection.composer = first_tag(raw, ["composer", "tcom"]) }
+    if inspection.remixer.is_empty() { inspection.remixer = first_tag(raw, ["remixer", "mixartist", "tpe4"]) }
+    if inspection.track_number.is_empty() { inspection.track_number = first_tag(raw, ["track", "tracknumber", "trck"]) }
+    if inspection.album_artist.is_empty() { inspection.album_artist = first_tag(raw, ["album_artist", "albumartist", "tpe2"]) }
+}
+
+/// The value of the first of several tag names a file has.
+priv fn first_tag(tags: Map<str, str>, names: [str]) -> str {
+    for name in names { if tags.get_cloned(name) is .Some(found) { return move found } }
+    ""
 }
 
 @derive(std.Json)
@@ -202,62 +229,8 @@ priv fn media_status_error(status: str, error: str) -> str {
     else { tool_diagnostic(error) }
 }
 
-priv fn run_tag_inspection(path: str, mode: cli_command_kit.Mode) -> (TagInspectionResult, str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let (tool, found) = inspect_tool_requirement("tag-track", mode)
-    if !tool.satisfied { return (TagInspectionResult {}, tool.error.clone(), tool.error_code.clone()) }
-    let .Some(executable) = found else { return (TagInspectionResult {}, "Could not resolve tag-track", "tool_unavailable") }
-    let child = try {
-        let bin = cli_deps.managed_bin_dir("tag-track")?
-        let engine_bin = cli_deps.managed_bin_dir("engine-cli")?
-        let command = std.sys.command(executable)
-        command.args = ["--json", "track", "inspect", "--", path.clone()]
-        command.env = .Some(provider_environment(bin, .Some(tool_search_path("tag-track", executable, engine_bin))))
-        command.timeout_ns = 30_000_000_000
-        std.sys.run_bytes(command, 1_048_576)?
-    } catch {
-        std.sys.IoError { kind, .. } => return (TagInspectionResult {}, "Could not run tag-track: ${kind.message()}", "tool_failed"),
-        error => return (TagInspectionResult {}, "Could not resolve managed tag-track directories: $error", "tool_failed"),
-    }
-    if child.timed_out { return (TagInspectionResult {}, "tag-track inspection timed out", "timed_out") }
-    if child.truncated { return (TagInspectionResult {}, "tag-track inspection output exceeded 1 MiB", "tool_failed") }
-    let failure = if child.status is .Code { code: 0 } { "" }
-        else if child.status is .Code { code } {
-            let stderr = tool_diagnostic(std.text.from_utf8_lossy(child.stderr.view_of()))
-            "tag-track failed: tag-track: exit status $code; $stderr"
-        } else { "tag-track stopped before returning the inspection" }
-    let source = std.text.from_utf8_lossy(child.stdout.view_of())
-    let decoded = try { std.json.decode<Option<TagInspectionResult>>(source)? ?? TagInspectionResult {} } catch {
-        std.json.Bad { .. } => {
-            if !failure.is_empty() { return (TagInspectionResult {}, move failure, "tool_failed") }
-            return (TagInspectionResult {}, "tag-track did not return its machine JSON result; install a version supporting --json",
-                "operation_failed")
-        },
-    }
-    decoded.error_code = if decoded.error.is_empty() { "" } else { "tool_failed" }
-    if decoded.results is .Some(files) {
-        let normalized = Vec<InspectedTagFile>.new()
-        for file in files {
-            let row = file.clone()
-            row.error_code = if file.error.is_empty() { "" } else { "tool_failed" }
-            if file.inspection is .Some(inspection) {
-                row.inspection = .Some(normalize_embedded_inspection(inspection))
-            }
-            normalized.push(move row)
-        }
-        decoded.results = .Some(move normalized)
-    }
-    if !failure.is_empty() { return (move decoded, move failure, "tool_failed") }
-    let error = media_status_error(decoded.status, decoded.error)
-    if !error.is_empty() { return (move decoded, move error, "tool_failed") }
-    let count = if decoded.results is .Some(rows) { rows.len() } else { 0 }
-    if count != 1 { return (move decoded, "tag-track returned $count results for one file", "operation_failed") }
-    let message = if decoded.results is .Some(rows) { media_status_error(rows[0].status, rows[0].error) } else { "" }
-    let code = if message.is_empty() { "" } else { "tool_failed" }
-    (move decoded, move message, code)
-}
-
-priv fn resolve_media_item(matches: cli.Matches, source: MediaSource, item: str) -> (TagInspectionEntry, Option<str>)
+/// The file an item of a selection names.
+priv fn resolve_media_item(library: str, source: MediaSource, item: str) -> (TagInspectionEntry, Option<str>)
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
     let entry = TagInspectionEntry {}
     match source {
@@ -267,11 +240,11 @@ priv fn resolve_media_item(matches: cli.Matches, source: MediaSource, item: str)
     }
     let path = try {
         match source {
-            .Library => read_with_history(library_path(matches)?, .MediaPath { track: item.clone() }, false)?,
+            .Library => read_with_history(std.sys.Fs.resolve(library)?, .MediaPath { track: item.clone() }, false)?,
             .Path => item.clone(),
             .Staging => {
                 if !valid_staged_id(item) { fail OperationError { message: "invalid staged item ID" } }
-                staged_media_path(library_path(matches)?, item)?
+                staged_media_path(std.sys.Fs.resolve(library)?, item)?
             },
         }
     } catch {
@@ -306,15 +279,88 @@ priv fn resolve_media_item(matches: cli.Matches, source: MediaSource, item: str)
     (move entry, .Some(move path))
 }
 
-priv fn inspect_media_item(matches: cli.Matches, source: MediaSource, item: str, mode: cli_command_kit.Mode) -> TagInspectionEntry
+/// Reads the tags of each selected file. A file named by its path also says
+/// which collection track plays it.
+priv fn inspect_media(library: str, selected: MediaSelection, mode: cli_command_kit.Mode) -> Vec<TagInspectionEntry>
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { PublicationWaitCancelled } {
+    let owners = if selected.source is .Path { known_owners(library) } else { AudioOwners {} }
+    let entries = Vec<TagInspectionEntry>.new()
+    for index in 0..selected.items.len() {
+        stop_when_cancelled()?
+        entries.push(inspect_media_item(library, selected.source, selected.items[index], owners, mode))
+        if selected.batch { progress_item("track.tags.inspect", index + 1, selected.items.len()) }
+    }
+    move entries
+}
+
+/// The owners of audio files, or none when the library cannot be read.
+priv fn known_owners(library: str) -> AudioOwners needs { Store, std.sys.Fs } {
+    let owners: Option<AudioOwners> = try audio_owners(library)
+    owners ?? AudioOwners {}
+}
+
+priv fn inspect_media_item(library: str, source: MediaSource, item: str, owners: AudioOwners, mode: cli_command_kit.Mode) -> TagInspectionEntry
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } {
-    let (entry, resolved) = resolve_media_item(matches, source, item)
+    let (entry, resolved) = resolve_media_item(library, source, item)
     let .Some(path) = resolved else { return move entry }
-    let (result, error, error_code) = run_tag_inspection(path, mode)
-    entry.result = .Some(move result)
-    entry.error = move error
-    entry.error_code = move error_code
+    if source is .Path {
+        let refused = try { require_audio_file(path)?; Option<ApiFailure>.None } catch {
+            OperationError { message } => .Some(command_failure(message)),
+            std.sys.IoError { kind, path: file } => .Some(file_failure(kind, file)),
+        }
+        if refused is .Some(reason) {
+            entry.error = reason.message.clone()
+            entry.error_code = reason.code.clone()
+            return move entry
+        }
+    }
+    let run = inspect_tags(path, mode)
+    entry.error = run.message.clone()
+    entry.error_code = run.code.clone()
+    if source is .Path && run.result.results is .Some(files) && files.len() == 1 && audio_key(path) is .Some(key) {
+        let file = files[0].clone()
+        if file.inspection is .Some(found) && owners.tracks.get_cloned(key) is .Some(track) {
+            let inspection = found.clone()
+            inspection.track_id = .Some(track.id)
+            inspection.track_title = track.title.clone()
+            file.inspection = .Some(move inspection)
+            run.result.results = .Some([move file].to_vec())
+        }
+    }
+    entry.result = .Some(run.result.clone())
     move entry
+}
+
+priv fn inspection_batch(entries: Vec<TagInspectionEntry>) -> TagInspectionBatch {
+    let failed = 0u64
+    for entry in entries { if !entry.error.is_empty() { failed += 1 } }
+    TagInspectionBatch { status: batch_status(entries.len() - failed, failed), succeeded: entries.len() - failed, failed, results: entries.clone() }
+}
+
+priv fn batch_status(succeeded: u64, failed: u64) -> str {
+    if failed == 0 { "success" } else if succeeded == 0 { "failed" } else { "partial" }
+}
+
+priv fn all_failed(count: u64) -> str { "batch_failed: all $count files failed; inspect per-file results" }
+
+/// A failure as an operation reports it: with its code unless it has none.
+priv fn coded_message(code: str, message: str) -> str { if code is "" | "operation_failed" { message.clone() } else { "$code: $message" } }
+
+/// `track.tags.inspect` over HTTP.
+priv fn inspect_file_tags(library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, StoppedOperation, PublicationWaitCancelled } {
+    let selected = requested_media(bound)?
+    let entries = inspect_media(library, selected, .Agent)?
+    if !selected.batch {
+        let result = if entries[0].result is .Some(found) { escape_go_json(std.json.encode(found)) } else { "" }
+        if !entries[0].error.is_empty() { fail StoppedOperation { result, reason: coded_message(entries[0].error_code, entries[0].error) } }
+        return move result
+    }
+    let batch = inspection_batch(entries)
+    let result = escape_go_json(std.json.encode(batch))
+    if batch.status == "failed" { fail StoppedOperation { result, reason: all_failed(batch.failed) } }
+    move result
 }
 
 priv fn media_phase(mode: cli_command_kit.Mode, operation: str, phase: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -329,30 +375,23 @@ priv fn tag_inspection_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_c
     let selected = try { media_selection(matches, cmd)? } catch { OperationError { message } => return tool_failure(mode, message) }
     let compact = enabled(matches, cmd, "json")
     media_phase(mode, "track.tags.inspect", "phase_start")?
-    if !selected.batch {
-        let entry = inspect_media_item(matches, selected.source, selected.items[0], mode)
-        media_phase(mode, "track.tags.inspect", if entry.error.is_empty() { "complete" } else { "error" })?
-        if entry.result is .Some(result) {
-            let output = if compact { std.json.encode(result) } else { std.json.encode_pretty(result) }
-            std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
-        }
-        if !entry.error.is_empty() { return tool_failure(mode, entry.error) }
-        return cli_command_kit.success("")
+    let entries = try { provide { QuietProgress } { inspect_media(given_library_path(matches)?, selected, mode)? } } catch {
+        OperationError { message } => return tool_failure(mode, message),
+        PublicationWaitCancelled {} => return tool_failure(mode, "context canceled"),
     }
-    let items = Vec<TagInspectionEntry>.new()
-    let failures = 0u64
-    for item in selected.items {
-        let entry = inspect_media_item(matches, selected.source, item, mode)
-        if !entry.error.is_empty() { failures += 1 }
-        items.push(move entry)
+    let failure = ""
+    let output = ""
+    if selected.batch {
+        let batch = inspection_batch(entries)
+        if batch.status == "failed" { failure = "all ${batch.failed} files failed; inspect per-file results" }
+        else if batch.failed > 0 { failure = "${batch.failed} of ${entries.len()} files failed; inspect per-file results" }
+        media_phase(mode, "track.tags.inspect", if batch.status == "failed" { "error" } else { "complete" })?
+        output = if compact { std.json.encode(batch) } else { std.json.encode_pretty(batch) }
+    } else {
+        failure = entries[0].error.clone()
+        media_phase(mode, "track.tags.inspect", if failure.is_empty() { "complete" } else { "error" })?
+        if entries[0].result is .Some(result) { output = if compact { std.json.encode(result) } else { std.json.encode_pretty(result) } }
     }
-    let total = items.len()
-    let status = if failures == 0 { "success" } else if failures == total { "failed" } else { "partial" }
-    let batch = TagInspectionBatch { status: status.clone(), succeeded: total - failures, failed: failures, results: move items }
-    media_phase(mode, "track.tags.inspect", if status == "failed" { "error" } else { "complete" })?
-    let output = if compact { std.json.encode(batch) } else { std.json.encode_pretty(batch) }
-    std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")?
-    if failures == 0 { return cli_command_kit.success("") }
-    if status == "failed" { return tool_failure(mode, "all $total files failed; inspect per-file results") }
-    tool_failure(mode, "$failures of $total files failed; inspect per-file results")
+    if !output.is_empty() { std.sys.Stdio.write_out_no_sigpipe("${escape_go_json(output)}\n")? }
+    if failure.is_empty() { cli_command_kit.success("") } else { tool_failure(mode, failure) }
 }

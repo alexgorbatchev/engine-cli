@@ -314,7 +314,10 @@ priv fn apply_metadata_edit(db: Database, library: str, bound: BoundOperation) -
     require_desktop_closed(DesktopProbe.status())?
     let viewed = !text_parameter(bound, "expected_revision").is_empty() || raw_parameter(bound, "expected_revisions") != "null"
     let stale = if viewed { track_changed() } else { metadata_stale() }
-    if bound.cover is .Some(cover) && covers { write_with_cover(library, cover, plan.guard, updates.finish(), stale)? }
+    if bound.cover is .Some(cover) && covers {
+        let open = open_recording(library)?
+        write_with_cover(library, mut open, cover, plan.guard, updates.finish(), stale)?
+    }
     else { checked_transaction(library, plan.guard, updates.finish(), stale)? }
     // A changed rating can move tracks between tag playlists.
     if writes_rating(plan) { let _ = reconcile_tag_playlists(library, "")? }
@@ -323,12 +326,11 @@ priv fn apply_metadata_edit(db: Database, library: str, bound: BoundOperation) -
 
 /// Publishes a cover with the rows that show it. A refused write puts back what
 /// the artwork folder held.
-priv fn write_with_cover(library: str, cover: PreparedCover, guard: str, updates: str, stale: OperationError)
+priv fn write_with_cover(library: str, mut open: Recording, cover: PreparedCover, guard: str, updates: str, stale: OperationError)
     needs { Store, std.sys.Fs, std.sys.Process, std.sys.Signals }
-    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.Malformed } {
     let signals = std.sys.Signals.open([])?
     defer std.sys.Signals.close(move signals)?
-    let open = open_recording(library)?
     let before = publish_cover(mut open, cover, signals)?
     let hash = engine_library.sql_text(cover.hash)
     let added = "INSERT INTO AlbumArt(hash,albumArt) SELECT $hash,${engine_library.sql_blob(cover.thumbnail[..])}

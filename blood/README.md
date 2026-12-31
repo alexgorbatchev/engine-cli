@@ -51,6 +51,8 @@ just build
 | `track duplicate inspect ID\|REF...` | Compares track format, bitrate, duration, file size, saved cues, loops, play status and direct playlist memberships in request order. Stable references require a registered collection. |
 | `track analyze ID\|REF\|PATH...` | Analyzes BPM, musical key, and beat grids with Blood using FFmpeg and FFprobe on PATH. Accepts `--bpm`, `--key`, `--grid`, `--bpm-range`, `--missing-only`, and `--json`. Analyzes up to four tracks concurrently and reports results in request order. Completed writes survive cancellation and share one operation ID. |
 | `track tags inspect SELECTOR...` | Reads embedded media metadata through managed `tag-track`. Accepts local files, collection IDs and stable references, or `--staging-id`. Batch options retain order and report individual failures. |
+| `track tags edit --edits JSON` | Writes per-file values into audio files after a review with `--dry-run`, and copies file values into track info. Apply with `--plan-token TOKEN`. See [Embedded track tags](#embedded-track-tags). |
+| `track tags update SELECTOR...` | Writes the same `--title`, `--artist`, `--album`, `--genre`, `--date`, `--comment` or `--artwork` into every selected file. An empty value clears a field. `--dry-run` shows the result without writing. `--lookup replace` fills the other fields from an online match. |
 | `track candidates QUERY` | Returns a candidate list through an installed Blood `fetch-track` build and saves a selection token. |
 | `track fetch QUERY` | Downloads a track into staging through an installed Blood `fetch-track` build. Returns the staged item and companion result. |
 | `track verify SELECTOR` | Reports spectral bandwidth, peak, RMS, and suggested gain through an installed Blood `fetch-track` build. Accepts a path, URL, collection ID or stable reference, or `--staging-id`. Use `--min-bandwidth-khz` to set the cutoff. `--auto-install` allows the installed companion to provision its own dependencies. |
@@ -132,6 +134,22 @@ An interrupted import blocks further edits until you recover it with `library un
 
 Use `--path` to select a file whose name looks like a track ID. Repeat `--paths` or `--staging-ids`, or give them comma-separated values with CSV quoting for paths that contain commas. Library-backed selectors read the saved collection without writing to it. Staged media must be regular files within staging. A batch returns successful inspections and individual errors in request order, and exits with failure if any inspection failed. Use `--json` for compact output.
 
+Reading and writing tags needs `tag-track` 1.6.0 or later, `ffmpeg` and `ffprobe`. This build does not install `tag-track` and refuses `--auto-install`.
+
+`track tags edit` takes a JSON list with up to 200 files:
+
+```json
+[{"identifier": "12", "title": "New title", "comment": ""}, {"identifier": "13", "take": ["artist", "date"]}]
+```
+
+A field you leave out stays. An empty string clears it. `take` copies the file's value into the track's own info, where a date becomes the year. An entry can name a file with `path` or `staging_id` instead of `identifier`, without `take`. A review is refused with `file_tags_plan_stale` once a file or one of the shown values has changed.
+
+A write tags a copy, checks that its compressed audio equals the original's, and then replaces the original. The file keeps its name, permissions and owner. The track's row gets the new file size and the edited fields. If the row cannot be saved, the original file returns. A staged item keeps its original file and plays the tagged copy from then on. Files outside the collection and staging change in place without a collection backup.
+
+One failed file leaves the others written. The command then prints every file's outcome and exits with failure.
+
+Undo restores the whole file, including its cover, and gives every track that uses the file its size again, also through a link. The undo review lists the tags that change under `file_tags`. The undo stops with `undo_shared_audio` if the size changes and another known library uses the file, or if a known library cannot be read.
+
 ## Played sessions
 
 Sessions read `Database2/hm.db` and inspect resolves saved track copies against `Database2/m.db` by exact path, then exact origin ID and database UUID. The history reader does not create or modify either database. SQLite may use sidecars to read committed WAL data. Displayed times and generated titles use the host's installed IANA time zone data. An empty or unknown zone uses local time. Inspect does not display a play time when the recorded zone is NULL.
@@ -202,7 +220,7 @@ Operations take the parameter names that the target revision documents. Review o
 | --- | --- |
 | Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.files`, `library.folders`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
-| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.rm`, `track.move`, `track.relocate`, `track.duplicate.list` |
+| Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.tags.inspect`, `track.tags.edit`, `track.tags.update`, `track.rm`, `track.move`, `track.relocate`, `track.duplicate.list` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.batch-update`, `track.color.reconcile` |
 | Custom tags | `tag.category.list`, `tag.category.create`, `tag.category.update`, `tag.category.move`, `tag.category.mode`, `tag.category.delete`, `tag.value.create`, `tag.value.update`, `tag.value.move`, `tag.value.merge`, `tag.value.delete`, `tag.reconcile`, `tag.playlist.list`, `tag.playlist.create`, `tag.playlist.reconcile`, `tag.playlist.delete`, `track.custom-tags.list`, `track.custom-tags.inspect`, `track.custom-tags.batch-inspect`, `track.custom-tags.update`, `track.custom-tags.batch-update` |
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
@@ -213,6 +231,8 @@ Operations take the parameter names that the target revision documents. Review o
 
 `track.analysis.status` and `playlist.analysis.status` tell for each track whether a BPM, a key and a usable beat grid are saved, and whether the grid is locked. An unreadable grid counts as missing. A playlist lists its tracks in playlist order and leaves out members that name no track of the library.
 
+`track.tags.edit` and `track.tags.update` do what the commands in [Embedded track tags](#embedded-track-tags) do. Cancelling lets the current file finish and skips the others. For `track.tags.edit` the job then shows `stop_requested`, and `progress.files_written` counts the files with new content.
+
 `library.folders` and `library.files` list the folders, and the audio or image files, below the library's folder and the home's `Music` folder. Hidden names, and links that lead out of those folders, are left out.
 
 PCM and waveform routes need FFmpeg on PATH and answer 503 without it. The server prepares up to 8 files and runs 2 decoders for them at a time. It forgets a prepared file when the file changes or after 2 minutes without a read. Up to 2 waveforms are measured at once, the newest request first. When more than 8 wait, the oldest is refused as busy.
@@ -222,9 +242,11 @@ Collection writes run one at a time across all open libraries, in the order they
 Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
-- Some commands have no operation yet. `track.duplicate.inspect` and the acquisition and tag inspection commands are not offered yet.
+- Some commands have no operation yet. `track.duplicate.inspect`, `track.tags.lookup`, `track.artwork.embed`, `track.artwork.write` and the acquisition commands are not offered yet.
 - These parameters are refused as unknown fields: `identifiers` and `exclude` for `playlist.rm`; `report_id` for `track.batch.update`, because this build saves no suggestion reports; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
+- `track.tags.edit` and `track.tags.update` refuse `auto_install: true` with `tool_install_failed`. They do not pass on the progress steps of `tag-track`.
+- `track.tags.update` also tags a track whose path is a link, by writing the file the link names. The target revision refuses it.
 - `library.undo` cannot undo some operations of the Go server, which [History and undo](#history-and-undo) lists.
 - A history summary names changed fields in the order of the changed rows' IDs. The target revision uses the order in which SQLite's change log lists the rows.
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
@@ -232,7 +254,7 @@ Differences from the target revision:
 - Covers are made with FFmpeg, so their bytes and hashes differ from those of the target revision. An unreadable image is reported before a missing track. An upload that is too large is refused before its track is looked up.
 - Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
 - The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
-- Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved.
+- Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved. Writes of file tags stop between files, as at the target revision.
 - `track.rm` removes all requested tracks or none, and accepts a track named twice. The target revision keeps the removals that succeed.
 - `track.move` puts the file back when the collection refuses its new path. The target revision leaves it at the new name. `track.move` of a missing file fails with `resource_not_found`, not `operation_failed`.
 - `track.relocate` changes all paths together, also when the old and new prefixes overlap. The target revision fails when one track's new path is another's old one.
@@ -281,7 +303,7 @@ A write that was interrupted, for example by a power loss, leaves an entry witho
 
 An entry of a file move names the old and the new path and holds no copy of the audio. Its undo moves the file back and stops if the file changed or if another file has its old name. An entry of a deletion holds a copy of the audio, so it takes as much space as the file.
 
-Some entries of the released CLI can only be undone there: moved libraries, embedded tags, and changes to the intake queue.
+Some entries of the released CLI can only be undone there: moved libraries and changes to the intake queue.
 
 ## Track files
 
@@ -391,4 +413,4 @@ The following are v2.12.2 command paths outside the Blood command tree. They req
 | `migrate` | `export`, `import` |
 | `tool` | `dependencies install`, `dependencies update`, `upgrade` |
 | `tools` | `dependencies install`, `dependencies update` |
-| `track` | `add`, `artwork embed`, `artwork normalize`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `suggest`, `tags update`, `upgrade` |
+| `track` | `add`, `artwork embed`, `artwork normalize`, `duplicate list --type audio`, `duplicate merge`, `duplicate scan`, `suggest`, `upgrade` |

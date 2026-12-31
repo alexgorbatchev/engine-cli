@@ -153,22 +153,25 @@ priv fn restore_staging_file(path: str, object: str, expected: SavedFile, absent
     if std.enc.hex_32(std.crypto.Sha256.finish(mut digest)) != expected.hash {
         fail OperationError { message: "Saved file ${expected.hash} changed while restoring it." }
     }
-    if (std.sys.Fs.stat_fd(file)?.mode & 0o777) != expected.mode {
-        let mode = expected.mode
-        let permissions = "0${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}"
-        let command = std.sys.command("/bin/chmod")
-        command.args = [permissions, scratch.clone()].to_vec()
-        command.timeout_ns = 2_000_000_000
-        let result = std.sys.run_bytes(command, 4096)?
-        if !(result.status is .Code { code: 0 }) || (std.sys.Fs.stat_fd(file)?.mode & 0o777) != mode {
-            fail OperationError { message: "Could not restore the permissions for $path." }
-        }
-    }
+    give_mode(scratch, expected.mode, path)?
     std.sys.Fs.sync(file, .Stable)?
     check_publication_signal(signals)?
     if absent {
         std.sys.Fs.link_os(std.path.OsPath.from_str(scratch), std.path.OsPath.from_str(path))?
     } else {
         std.sys.Fs.rename(scratch, path)?
+    }
+}
+
+/// Gives a new file the permissions of the one it replaces.
+priv fn give_mode(file: str, mode: u16, path: str) needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    if (std.sys.Fs.lstat(file)?.mode & 0o777) == mode { return }
+    let permissions = "0${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}"
+    let command = std.sys.command("/bin/chmod")
+    command.args = [permissions, file.clone()].to_vec()
+    command.timeout_ns = 2_000_000_000
+    let result = std.sys.run_bytes(command, 4096)?
+    if !(result.status is .Code { code: 0 }) || (std.sys.Fs.lstat(file)?.mode & 0o777) != mode {
+        fail OperationError { message: "Could not restore the permissions for $path." }
     }
 }

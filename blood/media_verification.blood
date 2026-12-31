@@ -256,7 +256,8 @@ priv fn verify_media_command(matches: cli.Matches, cmd: cli.CmdId, mode: cli_com
         OperationError { message } => return tool_failure(mode, message),
     }
     media_phase(mode, "track.verify", "phase_start")?
-    let (entry, path) = resolve_media_item(matches, source, item)
+    let library = try { given_library_path(matches)? } catch { OperationError { message } => return tool_failure(mode, message) }
+    let (entry, path) = resolve_media_item(library, source, item)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
     let cancelled = false

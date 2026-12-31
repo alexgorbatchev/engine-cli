@@ -33,6 +33,13 @@ priv struct UndoPlan {
     expected_databases: Map<str, str> = Map<str, str>.new()
     expected_files: Map<str, SavedFile> = Map<str, SavedFile>.new()
     conflicts: Vec<UndoConflict> = []
+    /// The tag writes whose tracks this undo brings up to date, for its redo.
+    tagged_audio: Vec<TaggedAudio> = []
+    /// Audio files with saved content that tag writes changed, and the
+    /// collection paths that reach them. These paths are absolute.
+    restores: Vec<str> = []
+    audio_paths: Vec<str> = []
+    aliases: Map<str, str> = Map<str, str>.new()
 }
 
 /// Everything one undo works with. `live` holds a copy of each database it
@@ -107,9 +114,7 @@ priv fn select_undo_entry(entries: Vec<HistoryEntry>, id: str) -> HistoryEntry f
 
 /// Refuses records that hold more than this build can put back.
 priv fn require_supported_undo(entry: HistoryEntry) fails { OperationError } {
-    let what = if !entry.relocation_from.is_empty() { "moved the library" }
-        else if !(entry.tagged_audio is "" | "[]") { "wrote embedded tags" } else { "" }
-    if !what.is_empty() { fail OperationError { message: "operation ${entry.id} $what; undo it with the released Engine CLI" } }
+    if !entry.relocation_from.is_empty() { fail OperationError { message: "operation ${entry.id} moved the library; undo it with the released Engine CLI" } }
     for state in [entry.before.clone(), entry.after.clone() ?? HistorySnapshot {}].to_vec() {
         for path in state.databases.keys() {
             // A restore names both even when the library never had them.
@@ -168,7 +173,13 @@ priv fn open_undo_session(library: str, history: str, work: str, entries: Vec<Hi
         }
         targets.push(UndoTarget { files: changed_files(entry.before, after), databases: move databases, entry: move entry })
     }
-    UndoSession { library: library.clone(), history: history.clone(), work: work.clone(), sqlite: move sqlite, entries: entries.clone(), targets: move targets, live: move live }
+    let session = UndoSession { library: library.clone(), history: history.clone(), work: work.clone(), sqlite: move sqlite, entries: entries.clone(), targets: move targets, live: move live }
+    // Restored audio can have rows although no record changed the collection.
+    if !session.live.contains(COLLECTION_DATABASE) && !tag_paths(session)?.items_view().is_empty() {
+        let image = live_image(library, work, COLLECTION_DATABASE, latest.get_cloned(COLLECTION_DATABASE) ?? SavedDatabase {}, session.sqlite, signals)?
+        session.live.insert(COLLECTION_DATABASE.clone(), move image)
+    }
+    move session
 }
 
 priv fn target_database(library: str, entry: HistoryEntry, path: str, after: HistorySnapshot, sqlite: str, signals: std.sys.SignalWatcher) -> TargetDatabase
@@ -231,6 +242,7 @@ priv fn plan_undo(session: UndoSession, name: str, exclude: Vec<str>, later: Lat
             plan.images.insert(database.path.clone(), move image)
         }
     }
+    plan_audio_sizes(session, name, mut plan, signals)?
     move plan
 }
 
@@ -363,6 +375,6 @@ priv fn undo_plan_token(folder: str, session: UndoSession, exclude: Vec<str>, pl
     let names = plan.expected_files.keys()
     names.sort()
     for path in names { files.push("${api_string(located_path(folder, path))}:${std.json.encode(plan.expected_files.get_cloned(path) ?? SavedFile {})}") }
-    let bound = "{\"ids\":${std.json.encode(ids)},\"exclude\":${if kept.is_empty() { "null" } else { escape_go_json(std.json.encode(kept)) }},\"db\":{${std.text.join(databases, ",")}},\"files\":{${std.text.join(files, ",")}}}"
+    let bound = "{\"ids\":${std.json.encode(ids)},\"exclude\":${if kept.is_empty() { "null" } else { escape_go_json(std.json.encode(kept)) }},\"db\":{${std.text.join(databases, ",")}},\"files\":{${std.text.join(files, ",")}}${if plan.aliases.is_empty() { "" } else { ",\"audio_aliases\":${alias_text(plan.aliases)}" }}}"
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(bound)[..]))
 }

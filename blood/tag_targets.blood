@@ -1,0 +1,105 @@
+namespace engine_cli
+
+/// The most audio files one request may name.
+priv const MEDIA_FILES: u64 = 200
+
+/// Who owns each audio file. Links and hard links lead to the same owner.
+priv struct AudioOwners {
+    /// Collection tracks by the file they play.
+    tracks: Map<str, AudioTrack> = Map<str, AudioTrack>.new()
+    /// Staged items by their audio file.
+    staged: Map<str, str> = Map<str, str>.new()
+}
+
+/// Reads the owners once for a whole request. A library that does not exist
+/// owns nothing.
+priv fn audio_owners(library: str) -> AudioOwners
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let owners = AudioOwners {}
+    if has_collection(library) {
+        for track in audio_tracks(open_collection(library, false)?)? {
+            if track.path.is_empty() { continue }
+            let .Some(key) = audio_key(stored_audio(library, track.path)) else { continue }
+            if !owners.tracks.contains(key) { owners.tracks.insert(move key, track.clone()) }
+        }
+    }
+    let .Some(root) = storage(library, "staging", false)? else { return move owners }
+    for item in list_staged_items(root)? {
+        // The intake queue keeps its own files.
+        if item.owner == "intake" || item.audio_path.is_empty() { continue }
+        let audio = try { checked_staged_audio(root, item)? } catch { OperationError { .. } | std.sys.IoError { .. } => continue }
+        if audio_key(audio) is .Some(key) { owners.staged.insert(move key, item.id.clone()) }
+    }
+    move owners
+}
+
+priv fn has_collection(library: str) -> bool needs { std.sys.Fs } { followed_file(std.path.join(library, COLLECTION_DATABASE)).is_some() }
+
+/// Refuses a path that is not an audio file, with the reason.
+priv fn require_audio_file(path: str) needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let info = try { discovery_stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail OperationError { message: "file_not_found: file not found: $path" },
+        std.sys.IoError { kind: .Denied, .. } => fail OperationError { message: "permission_denied: permission denied: $path" },
+        error => fail error,
+    }
+    if info.kind == .Dir { fail OperationError { message: "path_is_directory: path is a folder: $path" } }
+    if info.kind != .File { fail OperationError { message: "unsupported_audio_format: path is not a regular audio file: $path" } }
+    if !listed_kind(path, "audio") { fail OperationError { message: "unsupported_audio_format: unsupported audio format: ${discovery_name(path)}" } }
+}
+
+/// The only non-empty selection a request makes.
+priv fn one_selection(given: Vec<MediaSelection>) -> MediaSelection fails { OperationError } {
+    let selections = Vec<MediaSelection>.new()
+    for selection in given { if !selection.items.is_empty() && !(selection.items.len() == 1 && !selection.batch && selection.items[0].is_empty()) { selections.push(selection.clone()) } }
+    if selections.len() != 1 {
+        fail OperationError { message: "choose exactly one of identifier, staging_id, path, identifiers, staging_ids, or paths" }
+    }
+    if selections[0].items.len() > MEDIA_FILES { fail OperationError { message: "select at most $MEDIA_FILES files" } }
+    for item in selections[0].items {
+        if item.trim().is_empty() { fail OperationError { message: "media selection contains an empty item" } }
+    }
+    selections[0].clone()
+}
+
+/// The files a request names through its selector parameters.
+priv fn requested_media(bound: BoundOperation) -> MediaSelection fails { OperationError } {
+    let given = Vec<MediaSelection>.new()
+    for (source, single, several) in [(MediaSource.Library, "identifier", "identifiers"), (MediaSource.Staging, "staging_id", "staging_ids"), (MediaSource.Path, "path", "paths")] {
+        given.push(MediaSelection { source, items: [text_parameter(bound, single)].to_vec(), batch: false })
+        given.push(MediaSelection { source, items: text_parameters(bound, several), batch: true })
+    }
+    one_selection(given)?
+}
+
+/// Writes the tags inside audio files rather than the collection's columns.
+priv fn writes_file_tags(operation: str) -> bool { operation is "track.tags.edit" | "track.tags.update" }
+
+/// What a tag write changes, as far as its selectors tell. A path can still
+/// turn out to belong to the collection.
+priv fn tag_effect(bound: BoundOperation) -> str {
+    let sources = Vec<MediaSource>.new()
+    if bound.name == "track.tags.edit" {
+        for edit in json_items(raw_parameter(bound, "edits")) ?? [] {
+            for (source, name) in [(MediaSource.Library, "identifier"), (MediaSource.Path, "path"), (MediaSource.Staging, "staging_id")] {
+                if !(json_text(json_member(edit, name)) ?? "").is_empty() { sources.push(source) }
+            }
+        }
+    } else if (try requested_media(bound)) is .Ok(selection) { sources.push(selection.source) }
+    if sources.is_empty() || sources.contains(.Library) { "collection" } else if sources.contains(.Path) { "filesystem" } else { "staging" }
+}
+
+/// Whether a tag write reaches a file the collection plays.
+priv fn reaches_collection(library: str, bound: BoundOperation) -> bool
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if bound.effect != "filesystem" { return bound.effect == "collection" }
+    let paths = Vec<str>.new()
+    if bound.name == "track.tags.edit" {
+        for edit in json_items(raw_parameter(bound, "edits")) ?? [] { paths.push(json_text(json_member(edit, "path")) ?? "") }
+    } else { paths = requested_media(bound)?.items.clone() }
+    let owners = audio_owners(library)?
+    for path in paths {
+        if path.is_empty() { continue }
+        if audio_key(path) is .Some(key) && owners.tracks.contains(key) { return true }
+    }
+    false
+}

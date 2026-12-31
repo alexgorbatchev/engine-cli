@@ -1,0 +1,432 @@
+namespace engine_cli
+
+/// How long FFmpeg may take to read one whole audio file.
+priv const AUDIO_READ_NS: u64 = 600_000_000_000
+
+/// What one tag write has to say about its file: the members that name it, and
+/// the tag tool's answer once it ran.
+priv struct TagReport { members: str = "", tool: Option<TagInspectionResult> = .None }
+
+priv fn tag_report_json(report: TagReport) -> str {
+    let tool = if report.tool is .Some(result) { escape_go_json(std.json.encode(result)) } else { "null" }
+    if report.members.is_empty() { move tool } else { "{${report.members},\"result\":$tool}" }
+}
+
+/// Everything the writes of one request share.
+priv struct TagRun {
+    library: str
+    mode: cli_command_kit.Mode
+    owners: AudioOwners
+    /// The entry that keeps the original files. A preview has none.
+    open: Option<Recording> = .None
+}
+
+/// Reads who owns the files, and finds the open history entry of a write.
+priv fn open_tag_run(library: str, dry: bool, mode: cli_command_kit.Mode) -> TagRun
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let run = TagRun { library: library.clone(), mode, owners: audio_owners(library)? }
+    if !dry { run.open = .Some(open_recording(library)?) }
+    move run
+}
+
+/// Writes the tags of one selected file, or shows what a write would do.
+priv fn tag_media(mut run: TagRun, source: MediaSource, item: str, values: TagValues, dry: bool) -> Result<str, ApiFailure>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    let report = TagReport {}
+    let failure = try {
+        match source {
+            .Library => tag_track(mut run, item, values, dry, mut report)?,
+            .Staging => tag_staged(mut run, item, values, dry, mut report)?,
+            .Path => {
+                let path = std.sys.Fs.resolve(item)?
+                let key = audio_key(path) ?? ""
+                if run.owners.tracks.get_cloned(key) is .Some(track) {
+                    if run.open is .Some(open) && open.entry.scope == "files" {
+                        fail OperationError { message: "file now belongs to the collection; retry with a fresh safety check" }
+                    }
+                    tag_track(mut run, "${track.id}", values, dry, mut report)?
+                } else if run.owners.staged.get_cloned(key) is .Some(id) { tag_staged(mut run, id, values, dry, mut report)? }
+                else { tag_loose(mut run, path, values, dry, mut report)? }
+            },
+        }
+        return .Ok(tag_report_json(report))
+    } catch {
+        OperationError { message } | AcquisitionError { message, .. } => command_failure(message),
+        PublicationWaitCancelled {} | MediaCancelled {} => ApiFailure { code: "cancelled", message: "context canceled" },
+        std.sys.IoError { kind, path } => file_failure(kind, path),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => command_failure(message),
+        engine_library.Error.Collision { path } => command_failure("$path already exists"),
+        engine_library.Error.Cleanup { operation, .. } => command_failure(operation),
+        std.json.Bad { .. } | std.Malformed { .. } => command_failure("saved library data could not be read"),
+    }
+    failure.result = tag_report_json(report)
+    .Err(move failure)
+}
+
+/// A collection track as a tag write finds it.
+@derive(std.Json)
+priv struct TaggedTrack {
+    id: i64
+    path: str
+    title: str
+    artist: str
+    album: str
+    genre: str
+    comment: str
+    year: i64
+    /// The path and edit time, to notice another writer.
+    state: str
+    origin_database: str
+    origin_track: i64
+}
+
+priv const TRACK_STATE: str = "quote(path)||'|'||quote(lastEditTime)"
+
+/// The track a selector names, or nothing.
+priv fn tagged_track(db: Database, library: str, selector: str) -> Option<TaggedTrack>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let ids = named_track_ids(db, library, [selector.clone()].to_vec())?
+    std.json.decode<Vec<TaggedTrack>>(query_json(db, "SELECT id,COALESCE(path,'') AS path,COALESCE(title,'') AS title,COALESCE(artist,'') AS artist,
+        COALESCE(album,'') AS album,COALESCE(genre,'') AS genre,COALESCE(comment,'') AS comment,CAST(COALESCE(year,0) AS INTEGER) AS year,
+        $TRACK_STATE AS state,COALESCE(originDatabaseUuid,'') AS origin_database,CAST(COALESCE(originTrackId,0) AS INTEGER) AS origin_track
+        FROM Track WHERE id=${ids[0]};")?)?.get_cloned(0)
+}
+
+/// A track's audio file, which must be there.
+priv fn track_audio(library: str, track: TaggedTrack, missing: str = "resource_not_found") -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if track.path.is_empty() { fail OperationError { message: "track has no audio file path" } }
+    let path = stored_audio(library, track.path)
+    let info = try { discovery_stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail OperationError { message: "$missing: opening original audio: stat $path: no such file or directory" },
+        error => fail error,
+    }
+    if info.kind != .File { fail OperationError { message: "original track must be a regular audio file" } }
+    move path
+}
+
+/// Tags a collection track's file in place and brings its row up to date.
+priv fn tag_track(mut run: TagRun, selector: str, values: TagValues, dry: bool, mut report: TagReport)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(run.library, false)?
+    let .Some(track) = tagged_track(db, run.library, selector)? else { fail OperationError { message: "track not found" } }
+    let named = track_audio(run.library, track)?
+    let original = std.sys.Fs.resolve(named)?
+    let work = private_workspace("tags")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let made = tagged_copy(mut run, original, work, values, dry, "\"track_id\":${track.id},\"original_path\":${api_string(named)}", mut report)?
+    let .Some(copy) = made else { return }
+    let probe = probe_tagged(copy.path)?
+    require_engine_audio(copy.path, probe)?
+    let cover = if values.lookup || !values.artwork.is_empty() { embedded_cover(copy.path, probe)? } else { Option<PreparedCover>.None }
+    require_desktop_closed(DesktopProbe.status())?
+    let .Some(open) = run.open.clone() else { return }
+    if !track.origin_database.is_empty() && track.origin_track > 0 {
+        let audio = tagged_audio(open.entry)?
+        audio.push(TaggedAudio { path: copy.name.clone(), track: track.id, origin_database: track.origin_database.clone(), origin_track: track.origin_track })
+        open.entry.tagged_audio = std.json.encode(audio)
+        write_history_entry(open.history, open.entry)?
+    }
+    // Once the file is replaced, the write finishes or takes the file back.
+    let quiet = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move quiet)?
+    replace_audio(copy, original, open.entry.id)?
+    let bytes = discovery_stat(original)?.len
+    let update = "UPDATE Track SET ${std.text.join(row_assignments(values, probe, bytes, cover), ",")} WHERE id=${track.id};
+        INSERT INTO temp.blood_edit_check VALUES (changes()=1);\n"
+    let guard = "(SELECT $TRACK_STATE FROM Track WHERE id=${track.id}) IS ${engine_library.sql_text(track.state)}"
+    let stale = OperationError { message: "track changed while tagging; retry" }
+    let stored: Result<(), OperationError> = try {
+        if cover is .Some(image) { write_with_cover(run.library, mut open, image, guard, update, stale)? }
+        else { checked_transaction(run.library, guard, update, stale)? }
+        .Ok(())
+    } catch {
+        OperationError { message } | engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => .Err(OperationError { message: message.clone() }),
+        std.sys.IoError { kind, path } => .Err(OperationError { message: "$path: ${kind.message()}" }),
+        error => fail error,
+    }
+    run.open = .Some(open.clone())
+    if stored is .Err(refused) {
+        try { restore_file(open.library, open.history, copy.name, copy.before, false, open.entry.id, quiet)? } catch {
+            OperationError { .. } | PublicationWaitCancelled {} | std.sys.IoError { .. } =>
+                fail OperationError { message: "$HALFWAY: the file has new tags but its track was not updated: ${refused.message}" },
+        }
+        fail refused.clone()
+    }
+    report.members = "\"track_id\":${track.id},\"path\":${api_string(track.path)},\"original_path\":${api_string(named)}"
+}
+
+/// Tags a file outside the collection and staging in place.
+priv fn tag_loose(mut run: TagRun, original: str, values: TagValues, dry: bool, mut report: TagReport)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    if !(discovery_stat(original)?.kind == .File) { fail OperationError { message: "audio must be a regular file" } }
+    let work = private_workspace("tags")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let made = tagged_copy(mut run, original, work, values, dry, "", mut report)?
+    let .Some(copy) = made else { return }
+    let .Some(open) = run.open.clone() else { return }
+    if extension_of(copy.path) != extension_of(original) { fail OperationError { message: "tag-track changed the audio file format" } }
+    replace_audio(copy, original, open.entry.id)?
+    name_output(mut report, original)
+}
+
+priv fn name_output(mut report: TagReport, path: str) {
+    let .Some(tool) = report.tool.clone() else { return }
+    let files = tool.results.clone() ?? []
+    if files.is_empty() { return }
+    files[0].output_file = path.clone()
+    tool.results = .Some(move files)
+    report.tool = .Some(move tool)
+}
+
+/// A tagged copy that holds the same audio as the original it will replace.
+priv struct TaggedCopy { path: str, name: str, seen: AudioSeen, before: SavedFile }
+
+/// Saves the original and makes a tagged copy of it. A preview makes none.
+priv fn tagged_copy(mut run: TagRun, original: str, work: str, values: TagValues, dry: bool, members: str, mut report: TagReport) -> Option<TaggedCopy>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError } {
+    let .Some(seen) = observed_audio(original) else { fail OperationError { message: "audio must be a regular file" } }
+    let name = ""
+    let before = SavedFile {}
+    if run.open.clone() is .Some(open) {
+        let quiet = std.sys.Signals.open([])?
+        defer std.sys.Signals.close(move quiet)?
+        name = recorded_name(open.library, original)
+        before = preserve_file(mut open, name, quiet)?
+        run.open = .Some(move open)
+    }
+    report.members = members.clone()
+    let answer = copy_with_tags(original, work, values, dry, run.mode)
+    report.tool = .Some(answer.result.clone())
+    if !answer.message.is_empty() { fail OperationError { message: coded_message(answer.code, answer.message) } }
+    if dry { return .None }
+    let output = std.sys.Fs.resolve(tool_output(answer.result))?
+    if !output.starts_with("${std.sys.Fs.resolve(work)?}/") { fail OperationError { message: "tag-track returned audio outside its workspace" } }
+    require_same_audio(original, output)?
+    .Some(TaggedCopy { path: move output, name: move name, seen, before: move before })
+}
+
+priv fn tool_output(result: TagInspectionResult) -> str {
+    if result.results is .Some(files) && !files.is_empty() { files[0].output_file.clone() } else { "" }
+}
+
+/// Compares the compressed packets, which tags are no part of.
+priv fn require_same_audio(original: str, tagged: str) needs { std.sys.Process } fails { OperationError } {
+    if audio_packets(original)? != audio_packets(tagged)? {
+        fail OperationError { message: "tagged audio changed its compressed bitstream; original retained" }
+    }
+}
+
+priv fn audio_packets(path: str) -> str needs { std.sys.Process } fails { OperationError } {
+    let hash = std.text.from_utf8_lossy(audio_tool("ffmpeg", ["-v", "error", "-nostdin", "-i", path.clone(), "-map", "0:a:0", "-c:a", "copy", "-f", "hash", "-hash", "sha256", "-"].to_vec(),
+        "checking preserved audio", 4096)?[..]).trim().clone()
+    if !hash.starts_with("SHA256=") || hash.len() <= 7 { fail OperationError { message: "audio hash is missing" } }
+    move hash
+}
+
+/// Runs FFmpeg or ffprobe and answers what it printed.
+priv fn audio_tool(name: str, args: Vec<str>, purpose: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { OperationError } {
+    let command = std.sys.command(name)
+    command.args = args.clone()
+    command.timeout_ns = AUDIO_READ_NS
+    let made = try { std.sys.run_bytes(command, limit)? } catch {
+        std.sys.IoError { kind, .. } => fail OperationError { message: "$purpose: $name: ${kind.message()}" },
+    }
+    if !(made.status is .Code { code: 0 }) || made.truncated {
+        fail OperationError { message: "$purpose: $name: ${tool_diagnostic(std.text.from_utf8_lossy(made.stderr.view_of()))}" }
+    }
+    move made.stdout
+}
+
+/// Puts a tagged copy in place of the original. The new file keeps the
+/// original's name, permissions and owner.
+priv fn replace_audio(copy: TaggedCopy, original: str, id: str)
+    needs { std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let parent = std.path.parent(original) catch { std.NotFound {} => fail std.sys.io(.NotFound, original) }
+    let scratch = std.path.join(parent, "$TAG_COPY$id")
+    let _ = std.sys.Fs.copy_file_with(copy.path, scratch, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    defer { let _ = remove_copy(scratch) }
+    give_mode(scratch, copy.before.mode, original)?
+    keep_owner(scratch, original)?
+    let made = std.sys.Fs.open(scratch, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move made)
+    std.sys.Fs.sync(made, .Stable)?
+    if observed_audio(original) != .Some(copy.seen) { fail OperationError { message: "audio changed while tagging; original retained" } }
+    std.sys.Fs.rename(scratch, original)?
+    sync_directory(parent)?
+}
+
+/// Gives a new file the owner and group of the one it replaces.
+priv fn keep_owner(file: str, original: str) needs { std.sys.Process } fails { OperationError } {
+    if std.os.target() == .Windows { return }
+    let format = if std.os.target() == .MacOs { "-f" } else { "-c" }
+    let listed = std.text.from_utf8_lossy(audio_tool("/usr/bin/stat", [format, "%u:%g", original.clone(), file.clone()].to_vec(), "keeping the file's owner", 4096)?[..])
+    let owners = listed.trim().lines()
+    if owners.len() == 2 && owners[0] == owners[1] { return }
+    let _ = audio_tool("chown", [owners.get_cloned(0) ?? "", file.clone()].to_vec(), "keeping the file's owner", 4096)?
+}
+
+@derive(std.Json)
+priv struct TaggedStream {
+    index: i64 = 0
+    codec_type: str = ""
+    codec_name: str = ""
+    disposition: ArtworkDisposition = ArtworkDisposition {}
+    tags: Option<Map<str, str>> = .None
+}
+
+@derive(std.Json)
+priv struct TaggedFormat { tags: Option<Map<str, str>> = .None }
+
+@derive(std.Json)
+priv struct TaggedProbe { streams: Option<Vec<TaggedStream>> = .None, format: TaggedFormat = TaggedFormat {} }
+
+priv fn probe_tagged(path: str) -> TaggedProbe needs { std.sys.Process } fails { OperationError } {
+    let output = audio_tool("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", path.clone()].to_vec(), "reading the tagged file", 1_048_576)?
+    try { std.json.decode_bytes<TaggedProbe>(output[..])? } catch { std.json.Bad { .. } => fail OperationError { message: "ffprobe gave no readable answer about the tagged file" } }
+}
+
+/// Refuses audio that Engine DJ cannot play from a collection.
+priv fn require_engine_audio(path: str, probe: TaggedProbe) fails { OperationError } {
+    let extension = extension_of(path)
+    for stream in probe.streams ?? [] {
+        if stream.codec_type != "audio" { continue }
+        let codec = stream.codec_name.clone()
+        let playable = match extension[..] {
+            "m4a" | "mp4" => codec is "aac" | "alac",
+            "mp3" => codec == "mp3",
+            "flac" => codec == "flac",
+            "ogg" => codec == "vorbis",
+            "wav" | "aif" | "aiff" => codec is "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_f32le" | "pcm_s16be" | "pcm_s24be" | "pcm_s32be" | "pcm_f32be",
+            _ => false,
+        }
+        if playable { return }
+        fail OperationError { message: "upgrade_unsupported_format: replacement format .$extension/$codec is not supported for Engine DJ upgrades; original retained (audio is never re-encoded)" }
+    }
+    fail OperationError { message: "replacement contains no audio" }
+}
+
+/// The file's own tags, by lowercase name, without those that describe its
+/// encoding, level or timing.
+priv fn song_tags(probe: TaggedProbe) -> Map<str, str> {
+    let sources = Vec<Map<str, str>>.new()
+    for stream in probe.streams ?? [] { if stream.codec_type == "audio" { sources.push(stream.tags.clone() ?? Map<str, str>.new()) } }
+    sources.push(probe.format.tags.clone() ?? Map<str, str>.new())
+    let tags = Map<str, str>.new()
+    for source in sources {
+        for (key, value) in source.entries() {
+            let name = std.text.lower(key)
+            let technical = name.starts_with("replaygain_") || name.starts_with("r128_") || name is "encoder" | "encoded_by" | "major_brand" | "minor_version"
+                | "compatible_brands" | "duration" | "itunesgapless" | "itunsmpb" | "itunnorm" | "metadata_block_picture"
+            if !value.is_empty() && !technical { tags.insert(move name, value.clone()) }
+        }
+    }
+    move tags
+}
+
+/// The columns a tagged file changes in its row. A lookup rewrites every field,
+/// so the row follows the file. Otherwise only the edited fields do.
+priv fn row_assignments(values: TagValues, probe: TaggedProbe, bytes: u64, cover: Option<PreparedCover>) -> Vec<str> {
+    let tags = song_tags(probe)
+    let edited = Set<str>.new()
+    for (name, _) in values.fields { let _ = edited.insert(name.clone()) }
+    let columns = ["fileBytes=$bytes", "lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ')"].to_vec()
+    for field in ["title", "artist", "album", "genre", "comment", "label", "composer", "remixer"] {
+        if values.lookup || edited.contains(field) { columns.push("$field=${engine_library.sql_text(tags.get_cloned(field) ?? "")}") }
+    }
+    if values.lookup || edited.contains("date") {
+        let date = tags.get_cloned("date") ?? ""
+        let digits = date.len() >= 4 && std.text.is_ascii(date[..4])
+        for index in 0..4 { digits = digits && date.byte(index) >= '0' && date.byte(index) <= '9' }
+        columns.push("year=${if digits { std.text.parse_i64(date[..4]) ?? 0 } else { 0 }}")
+    }
+    if cover is .Some(image) { columns.push(metadata_assignment(cover_value(image.hash))) }
+    move columns
+}
+
+/// The picture inside a file, prepared for the collection.
+priv fn embedded_cover(path: str, probe: TaggedProbe) -> Option<PreparedCover>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    for stream in probe.streams ?? [] {
+        if stream.codec_type != "video" || stream.disposition.attached_pic != 1 { continue }
+        let picture = audio_tool("ffmpeg", ["-v", "error", "-nostdin", "-i", path.clone(), "-map", "0:${stream.index}", "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"].to_vec(),
+            "reading tagged artwork", COVER_OUTPUT_BYTES)?
+        return .Some(prepare_cover(picture[..])?)
+    }
+    .None
+}
+
+/// Tags a staged item. The item then plays the tagged copy, which stays beside
+/// the original in the item's folder.
+priv fn tag_staged(mut run: TagRun, id: str, values: TagValues, dry: bool, mut report: TagReport)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock }
+    fails { OperationError, AcquisitionError, MediaCancelled, PublicationWaitCancelled, std.sys.IoError, std.json.Bad } {
+    if !valid_staged_id(id) { fail OperationError { message: "invalid staged item ID" } }
+    let .Some(root) = storage(run.library, "staging", false)? else { fail std.sys.io(.NotFound, std.path.join(run.library, ".engine-cli/staging")) }
+    let original = checked_staged_audio(root, read_staged_item(root, id)?)?
+    let folder = std.path.join(std.sys.Fs.resolve(root)?, id)
+    let manifest = std.path.join(folder, "item.json")
+    let document = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow(manifest, 4_194_304)?.view_of())
+    let named = "\"item\":${changed_members(document, [])?}"
+    // A tool can outlive this program and must not write into the item then.
+    let work = private_workspace("tags")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let made = tagged_copy(mut run, original, work, values, dry, named, mut report)?
+    let .Some(copy) = made else { return }
+    let .Some(open) = run.open.clone() else { return }
+    let quiet = std.sys.Signals.open([])?
+    defer std.sys.Signals.close(move quiet)?
+    let checked = inspect_tags(copy.path, run.mode)
+    if !checked.message.is_empty() { fail OperationError { message: coded_message(checked.code, checked.message) } }
+    let found = if checked.result.results is .Some(files) && !files.is_empty() { files[0].inspection.clone() } else { Option<EmbeddedInspection>.None }
+    let .Some(tags) = found else { fail OperationError { message: "tag-track inspection is missing" } }
+    let cover = std.path.join(work, "cover-${edit_id()?}.png")
+    let shown = extract_track_artwork(copy.path, cover, quiet)?
+    let tagged = std.path.join(folder, "tagged-${std.text.replace(edit_id()?, "-", "")}")
+    let preview = std.path.join(folder, "artwork-${std.text.replace(edit_id()?, "-", "")}")
+    let audio = std.path.join(tagged, discovery_name(copy.path))
+    let picture = std.path.join(preview, "cover.png")
+    // The entry names the new files before they exist, so an undo removes them.
+    for path in [audio.clone(), picture.clone()] { open.entry.before.files.insert(recorded_name(open.library, path), SavedFile {}) }
+    write_history_entry(open.history, open.entry)?
+    let _ = preserve_file(mut open, recorded_name(open.library, manifest), quiet)?
+    run.open = .Some(open.clone())
+    std.sys.Fs.create_dir_mode(tagged, 0o700)?
+    errdefer { std.sys.Fs.remove_tree(tagged) ?? () }
+    std.sys.Fs.create_dir_mode(preview, 0o700)?
+    errdefer { std.sys.Fs.remove_tree(preview) ?? () }
+    add_file(copy.path, audio, open.entry.id)?
+    if shown { add_file(cover, picture, open.entry.id)? }
+    let changed = changed_members(document, [("title", tags.title.clone()), ("artist", tags.artist.clone()), ("album", tags.album.clone()),
+        ("audio_path", "$id/${recorded_name(folder, audio)}"), ("artwork_path", if shown { "$id/${recorded_name(folder, picture)}" } else { "" })])?
+    write_edit_status(manifest, changed)?
+    report.members = "\"item\":$changed"
+    name_output(mut report, audio)
+}
+
+/// Copies a finished file to a new name. No half copy ever has that name.
+priv fn add_file(source: str, target: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(target) catch { std.NotFound {} => fail std.sys.io(.NotFound, target) }
+    let scratch = std.path.join(parent, "$TAG_COPY$id")
+    let _ = std.sys.Fs.copy_file_with(source, scratch, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    defer { let _ = remove_copy(scratch) }
+    let made = std.sys.Fs.open(scratch, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move made)
+    std.sys.Fs.sync(made, .Stable)?
+    std.sys.Fs.rename(scratch, target)?
+    sync_directory(parent)?
+}
+
+/// A JSON object with other values for some members. An empty value takes its
+/// member away, except for the title, which every staged item has.
+priv fn changed_members(document: str, changes: [(str, str)]) -> str fails { OperationError } {
+    let .Some(fields) = object_fields(document) else { fail OperationError { message: "the staged item is damaged" } }
+    for (name, text) in changes {
+        if text.is_empty() && name != "title" { let _ = fields.shift_remove(name) } else { fields.insert(name.clone(), api_string(text)) }
+    }
+    let parts = Vec<str>.new()
+    for name in fields.keys_view() { parts.push("${std.json.encode(name)}:${fields.get_cloned(name) ?? "null"}") }
+    "{${std.text.join(parts, ",")}}"
+}

@@ -131,6 +131,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "system.check" => return system_check(true),
         "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
+        "track.tags.inspect" => return inspect_file_tags(library, bound)?,
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
         "library.preferences.update" => {
             let hidden = raw_parameter(bound, "hidden")
@@ -161,8 +162,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "library.undo" => {
             let target = named_library(library, bound)?
             let request = undo_request(bound)
-            if dry { return review_json(review_undo(target, request)?) }
-            return entry_json(target, apply_undo(target, request, origin, no_backup)?)
+            if dry { return review_json(review_undo(target, request, .Some(state.clone()))?) }
+            return entry_json(target, apply_undo(target, request, origin, no_backup, .Some(state.clone()))?)
         },
         "staging.list" => return escape_go_json(read_staging(library)?),
         "staging.inspect" => return escape_go_json(read_staged_item_json(library, text_parameter(bound, "id"))?),
@@ -273,6 +274,13 @@ priv fn file_failure(kind: std.sys.IoKind, path: str) -> ApiFailure {
     ApiFailure { code: code.clone(), message: public_message("$path: ${kind.message()}") }
 }
 
+/// Why an operation ended early, with what it finished.
+priv fn stopped_failure(result: str, reason: str) -> ApiFailure {
+    let failure = if reason.is_empty() { ApiFailure { code: "cancelled", message: "context canceled" } } else { command_failure(reason) }
+    failure.result = result.clone()
+    move failure
+}
+
 /// Runs one operation. A write that can change the collection runs inside a
 /// history entry, whose ID belongs on the job.
 priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation) -> ApiExecution
@@ -284,9 +292,11 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
     }
     if refused.is_some() { return ApiExecution { result: "", history_id: "", failure: move refused } }
     let restoring = !bound.preview && bound.name == "library.restore"
-    let recorded = restoring || (!bound.preview && records_collection(bound.name))
+    let tagging = writes_file_tags(bound.name)
+    let recorded = restoring || (!bound.preview && (tagging || records_collection(bound.name)))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
     let write = if restoring { attempt_restore(library, bound, origin) }
+        else if tagging { run_file_tags(library, bound, origin, .Agent) }
         else if recorded && is_checked(bound.name) && checked_operation(library, config, bound) is .Err(reason) {
             RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
         }
@@ -334,11 +344,7 @@ priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation
         .Ok(run_command(library, config.state_path, bound, no_backup)?)
     } catch {
         OperationError { message } => .Err(command_failure(message)),
-        StoppedOperation { result, reason } => {
-            let failure = if reason.is_empty() { ApiFailure { code: "cancelled", message: "context canceled" } } else { command_failure(reason) }
-            failure.result = result.clone()
-            .Err(move failure)
-        },
+        StoppedOperation { result, reason } => .Err(stopped_failure(result, reason)),
         PublicationWaitCancelled {} => .Err(ApiFailure { code: "cancelled", message: "context canceled" }),
         std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
         engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Err(command_failure(message)),

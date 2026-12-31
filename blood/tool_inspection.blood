@@ -79,7 +79,7 @@ priv fn tool_minimum(name: str) -> str {
         "agent-ask-cli" => "1.0.0",
         "fetch-mix" => FETCH_MIX_MINIMUM,
         "fetch-track" => "1.10.1",
-        "tag-track" => "1.1.1",
+        "tag-track" => "1.6.0",
         _ => "",
     }
 }

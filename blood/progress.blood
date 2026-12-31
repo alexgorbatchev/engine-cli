@@ -10,6 +10,8 @@ priv struct ProgressStep {
     total: u64
     /// The outcome of one item as JSON, or an empty string.
     result: str
+    /// Files a write has changed so far, for phases that count them.
+    files_written: Option<u64> = .None
 }
 
 /// Where an operation reports its progress and learns that it should stop.
