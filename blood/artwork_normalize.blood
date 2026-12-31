@@ -139,9 +139,6 @@ priv fn reviewed_normalize_plan(db: Database, library: str, bound: BoundOperatio
     needs { Store, Progress, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
     let token = text_parameter(bound, "plan_token")
     let exclude = text_parameters(bound, "exclude")
-    if token.is_empty() && exclude.is_empty() {
-        fail OperationError { message: "review the covers with dry_run first, then apply with its plan_token; squaring without a review is not part of this build" }
-    }
     let plan = plan_normalize(db, library, exclude)?
     if !token.is_empty() && token != plan.token { fail OperationError { message: "artwork_normalize_plan_stale: artwork changed since normalization was reviewed" } }
     move plan

@@ -143,3 +143,15 @@ test "squaring covers is reviewed, leaves excluded ones, and undo restores the o
         assert query_json(db, "SELECT hash,hex(albumArt) AS image FROM AlbumArt WHERE id=7;")? == stored
     }
 }
+
+test "normalizing without a review needs no token and counts tracks without a picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-normalize-embedded")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let db = smart_library(root)?
+        transaction(db, "INSERT INTO Track (path,filename) VALUES ('','a'),('../gone.mp3','b');")?
+        let (result, _) = test_run(root, "track.artwork.normalize", "{}")?
+        assert result.contains("\"normalizedCount\":0") && result.contains("\"noArtCount\":1,\"errorCount\":4")
+    }
+}

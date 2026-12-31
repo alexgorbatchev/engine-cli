@@ -59,19 +59,11 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
             else { command_parameters(matches, leaf, operation) }
         let bound = bind_operation(spec, parameters)?
         provide { NoAnalysisReviews, KeptCoverReviews, KeptUpgradeReviews, QuietProgress } {
-            // The command crops in one step, so it reviews and applies that review.
-            if operation == "track.artwork.normalize" {
-                let reviewed = run_operation(library, config, bind_operation(spec, "{\"dry_run\":true}")?)
-                if reviewed.failure is .Some(_) { reviewed } else {
-                    let token = std.json.Cursor.new(std.bytes.of_str(reviewed.result).view_of()).field("plan_token")?.as_str()?
-                    run_operation(library, config, bind_operation(spec, "{\"plan_token\":${std.json.encode(token)}}")?)
-                }
-            } else { run_operation(library, config, bound) }
+            run_operation(library, config, bound)
         }
     } catch {
         std.NotFound {} => fail OperationError { message: "operation not found" },
         ApiFailure { code, message, .. } => fail OperationError { message: "$code: $message" },
-        std.json.Bad { .. } => fail OperationError { message: "the review could not be read" },
         _ => ?,
     }
     // These commands end their printed result with the history ID, as their Go forms do.
@@ -82,6 +74,9 @@ priv fn operation_command(library: str, matches: cli.Matches, leaf: cli.CmdId, o
         else { "${backup_line(ended.backup, if agent { cli_command_kit.Mode.Agent } else { cli_command_kit.Mode.Human })}\n" }
     // The snapshot stays when the write fails, so its path still shows.
     if !saved.is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(saved)[..])? }
+    if operation == "track.artwork.normalize" && !agent && !enabled(matches, leaf, "json") {
+        std.sys.Stdio.write_out(std.bytes.of_str("Normalizing collection artwork to 1:1 square (1400x1400)...\n")[..])?
+    }
     if ended.failure is .Some(reason) {
         if listed_last { std.sys.Stdio.write_out(std.bytes.of_str(history)[..])? }
         fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } }

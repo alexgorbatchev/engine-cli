@@ -1,0 +1,154 @@
+namespace engine_cli
+
+// Normalizing without a review: each track takes the squared copy of the picture
+// embedded in its audio, then stored and cached covers that are not square are
+// cropped.
+
+priv const SQUARE_FULL: str = "crop=w='min(iw,ih)':h='min(iw,ih)',scale=1400:1400"
+
+@derive(std.Json)
+priv struct ArtworkTrack { id: i64, path: str }
+
+/// Whether ffmpeg made `output` from `input` with these output options.
+priv fn ffmpeg_made(input: str, options: Vec<str>, output: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let command = std.sys.command("ffmpeg")
+    let args = ["-v", "quiet", "-hide_banner", "-y", "-i", input.clone()].to_vec()
+    for option in options { args.push(option.clone()) }
+    args.push(output.clone())
+    command.args = move args
+    let ran = try { std.sys.run_bytes(command, 65536)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+    ran && (try { std.sys.Fs.exists(output)? } catch { std.sys.IoError { .. } => false })
+}
+
+/// The size of the picture an audio file carries.
+priv fn embedded_size(path: str) -> Option<(i64, i64)> needs { std.sys.Process } {
+    let command = std.sys.command("ffprobe")
+    command.args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,codec_name", "-of", "json", path.clone()]
+    let probed = try {
+        let made = std.sys.run_bytes(command, 65536)?
+        if !(made.status is .Code { code: 0 }) { return .None }
+        std.text.from_utf8_lossy(made.stdout.view_of())
+    } catch { std.sys.IoError { .. } => return .None }
+    let .Some(streams) = json_items(json_member(probed, "streams")) else { return .None }
+    let .Some(first) = streams.get_view(0) else { return .None }
+    let width = json_integer(json_member(first, "width")) ?? 0
+    let height = json_integer(json_member(first, "height")) ?? 0
+    if width <= 0 || height <= 0 { return .None }
+    .Some((width, height))
+}
+
+/// The squared picture embedded in an audio file.
+priv fn embedded_square(path: str, work: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let raw = std.path.join(work, "raw.jpg")
+    let square = std.path.join(work, "square.jpg")
+    for made in [raw.clone(), square.clone()] {
+        if std.sys.Fs.exists(made)? { std.sys.Fs.remove(made)? }
+    }
+    // Copying keeps the picture as stored; a codec JPEG cannot hold is transcoded.
+    if !ffmpeg_made(path, ["-an", "-vcodec", "copy"].to_vec(), raw)
+            && !ffmpeg_made(path, ["-an", "-vframes", "1"].to_vec(), raw) {
+        return .None
+    }
+    if !ffmpeg_made(raw, ["-vf", SQUARE_FULL.clone(), "-q:v", "2"].to_vec(), square) { return .None }
+    let data = std.sys.Fs.read(square)?
+    if data.is_empty() { return .None }
+    .Some(move data)
+}
+
+/// The two names Engine DJ looks a cached cover up by.
+priv fn cached_cover_files(hash: str, data: Vec<u8>, mut files: Vec<SquaredFile>) fails { std.Malformed } {
+    files.push(SquaredFile { name: cover_file(hash)?, data: data.clone() })
+    files.push(SquaredFile { name: "Artwork/$hash.jpg", data: data.clone() })
+}
+
+priv fn oblong_picture(data: [u8]) -> bool {
+    picture_header(data) is .Size { width, height } && width > 0 && height > 0 && width != height
+}
+
+priv fn normalize_embedded(db: Database, library: str) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    progress_stage("artwork.normalize", 10.0)
+    require_desktop_closed(DesktopProbe.status())?
+    let tracks = std.json.decode<Vec<ArtworkTrack>>(query_json(db, "SELECT id,COALESCE(path,'') AS path FROM Track ORDER BY id;")?)?
+    let work = private_workspace("embedded")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let files = Vec<SquaredFile>.new()
+    let updates = std.text.Builder.new()
+    let replaced = Set<str>.new()
+    let (normalized, square, missing, errors) = (0u64, 0u64, 0u64, 0u64)
+    let total = tracks.len()
+    for index in 0..total {
+        progress_item("artwork.tracks", index, total, "", 15.5, 62.25)
+        stop_when_cancelled()?
+        let track = tracks[index].clone()
+        if track.path.is_empty() {
+            missing += 1
+            continue
+        }
+        let audio = media_location(library, track.path)
+        if !(try { std.sys.Fs.exists(audio)? } catch { std.sys.IoError { .. } => false }) {
+            errors += 1
+            continue
+        }
+        let .Some((width, height)) = embedded_size(audio) else {
+            missing += 1
+            continue
+        }
+        let .Some(cover) = embedded_square(audio, work)? else {
+            errors += 1
+            continue
+        }
+        let hash = std.enc.hex_str(std.crypto.sha1(cover[..])[..])
+        let identity = engine_library.sql_text(hash)
+        let blob = engine_library.sql_blob(cover[..])
+        let art = "(SELECT id FROM AlbumArt WHERE hash=$identity ORDER BY id LIMIT 1)"
+        updates.push_str("UPDATE AlbumArt SET albumArt=$blob WHERE hash=$identity;
+            INSERT INTO AlbumArt (hash,albumArt) SELECT $identity,$blob WHERE NOT EXISTS $art;
+            UPDATE Track SET albumArtId=$art,albumArt='image://planck/'||$art,albumArtSourceHash=$identity,
+                lastEditTime=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=${track.id};\n")
+        let _ = replaced.insert(hash.clone())
+        cached_cover_files(hash, cover, mut files)?
+        if width == height && width >= 1000 { square += 1 } else { normalized += 1 }
+    }
+    progress_stage("artwork.database", 70.0)
+    let rows = std.json.decode<Vec<StoredCover>>(query_json(db, "SELECT id,COALESCE(hex(albumArt),'') AS image FROM AlbumArt ORDER BY id;")?)?
+    let hashes = Set<str>.new()
+    let input = std.path.join(work, "stored")
+    let output = std.path.join(work, "stored.jpg")
+    for index in 0..rows.len() {
+        progress_item("artwork.database.items", index, rows.len(), "", 71.0, 79.5)
+        stop_when_cancelled()?
+        let data = std.enc.hex_decode_vec(rows[index].image)?
+        // A row a track cover above already rewrote is square.
+        if !oblong_picture(data[..]) || replaced.contains(std.enc.hex_str(std.crypto.sha1(data[..])[..])) { continue }
+        std.sys.Fs.write(input, data)?
+        if std.sys.Fs.exists(output)? { std.sys.Fs.remove(output)? }
+        if !ffmpeg_made(input, ["-vf", SQUARE_FULL.clone(), "-q:v", "2"].to_vec(), output) { continue }
+        let cover = std.sys.Fs.read(output)?
+        if cover.is_empty() { continue }
+        let hash = std.enc.hex_str(std.crypto.sha1(cover[..])[..])
+        updates.push_str("UPDATE AlbumArt SET hash=${engine_library.sql_text(hash)},albumArt=${engine_library.sql_blob(cover[..])} WHERE id=${rows[index].id};\n")
+        if hashes.insert(hash.clone()) { cached_cover_files(hash, cover, mut files)? }
+        normalized += 1
+    }
+    progress_stage("artwork.cache", 85.0)
+    let written = Set<str>.new()
+    for file in files { let _ = written.insert(file.name.clone()) }
+    let entries = artwork_files(library)?
+    for index in 0..entries.len() {
+        progress_item("artwork.cache.items", index, entries.len(), "", 86.0, 94.5)
+        stop_when_cancelled()?
+        let name = "Artwork/${entries[index].name}"
+        if written.contains(name) || !std.text.ascii_lower_str(name).ends_with(".jpg") { continue }
+        let path = std.path.join(library, name)
+        let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => continue }
+        if !oblong_picture(data[..]) { continue }
+        if std.sys.Fs.exists(output)? { std.sys.Fs.remove(output)? }
+        if !ffmpeg_made(path, ["-vf", SQUARE_FULL.clone(), "-q:v", "2"].to_vec(), output) { continue }
+        files.push(SquaredFile { name, data: std.sys.Fs.read(output)? })
+    }
+    let unchanged = files.is_empty()
+    if !unchanged { write_squared(library, files, ["1"].to_vec(), updates.finish())? }
+    "{\"totalTracks\":$total,\"normalizedCount\":$normalized,\"alreadySquare\":$square,\"noArtCount\":$missing,\"errorCount\":$errors${if unchanged { ",\"unchanged\":true" } else { "" }}}"
+}
