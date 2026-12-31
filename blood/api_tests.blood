@@ -670,3 +670,24 @@ test "the staging list reads facts from the audio and names the tracks it alread
         assert listed.contains("\"matches\":[{\"track_id\":1,") && listed.contains("\"same_length\":true,\"kind\":\"metadata\"")
     }
 }
+
+test "a file added through a link to the library is stored relative to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-add-linked")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let root = std.path.join(base, "lib")
+        std.sys.Fs.make_dir_all(std.path.join(root, "Database2"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "Music"))?
+        let db = created(std.path.join(root, "Database2/m.db"))?
+        std.sys.Fs.symlink(root, std.path.join(base, "linked"))?
+        let song = std.path.join(root, "Music/song.wav")
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", song.clone()].to_vec(), "making audio", 1024)?
+
+        let through = std.path.join(base, "linked/Music/song.wav")
+        let (added, _) = test_run(root, "track.add", "{\"paths\":[${std.json.encode(through)}],\"move\":true}")?
+        assert added.starts_with("[{")
+        assert std.sys.Fs.exists(song)?
+        assert query_json(db, "SELECT path FROM Track;")? == "[{\"path\":\"Music/song.wav\"}]"
+    }
+}

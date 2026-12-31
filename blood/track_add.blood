@@ -74,7 +74,9 @@ priv fn add_one_track(db: Database, library: str, path: str, target: AddTarget,
             code: if kind == .NotFound { "resource_not_found" } else { "operation_failed" } },
     }
     if info.kind == .Dir { fail OperationError { message: "${std.json.encode(path)} is a directory, expected an audio file" } }
-    let source = std.path.normalize(path)
+    // A relative argument is relative to the caller, while a relative stored
+    // path is relative to the library.
+    let source = absolute_path(path)?
     let filename = discovery_name(source)
     try { require_staged_import_audio(source, filename, signals)? } catch {
         MediaCancelled {} => fail PublicationWaitCancelled {},
@@ -86,7 +88,11 @@ priv fn add_one_track(db: Database, library: str, path: str, target: AddTarget,
         let folder = std.path.join(library, "Music")
         std.sys.Fs.make_dir_all(folder)?
         let destination = std.path.join(folder, filename)
-        if destination != source {
+        // The same file under another spelling is already in place; renaming
+        // onto it could destroy it.
+        if followed_file(destination) is .Some(existing) && same_file(info, existing) {
+            actual = move destination
+        } else {
             let open = open_recording(library)?
             move_recorded(mut open, recorded_name(open.library, resolved_entry(source)?),
                 recorded_name(open.library, resolved_entry(destination)?), signals)?
@@ -104,7 +110,7 @@ priv fn add_one_track(db: Database, library: str, path: str, target: AddTarget,
     let raw: Option<str> = if !metadata.truncated && !metadata.timed_out && metadata.status is .Code { code: 0 } && metadata.stdout.len() > 0 {
         .Some(std.text.from_utf8_lossy(metadata.stdout.view_of()))
     } else { .None }
-    let track = StagedImportTrack { source: actual.clone(), path: stored_name(library, actual),
+    let track = StagedImportTrack { source: actual.clone(), path: library_stored_name(library, actual)?,
         filename: filename.clone(), file_type: move extension, file_bytes: info.len }
     read_staged_import_metadata(mut track, move fallback_title, move raw)
     let existing = staged_import_existing_row(db, track.path)?

@@ -34,7 +34,7 @@ priv fn plan_move(db: Database, library: str, state: str, bound: BoundOperation,
     let track = named[0].clone()
     let source = stored_audio(library, track.path)
     let target = move_target(library, source, destination)
-    let plan = MovePlan { source: source.clone(), stored: stored_name(library, target), target: target.clone(), track: track.clone(),
+    let plan = MovePlan { source: source.clone(), stored: library_stored_name(library, target)?, target: target.clone(), track: track.clone(),
         conflicts: [], shared_with: [], unavailable: [], token: "" }
     let current = try { Option<std.sys.Stat>.Some(discovery_stat(source)?) } catch {
         std.sys.IoError { kind: .NotFound, .. } => .None,

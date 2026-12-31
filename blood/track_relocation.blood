@@ -158,7 +158,7 @@ priv fn search_relocations(library: str, search_root: str, tracks: Vec<AudioTrac
         let exact = Vec<FoundAudio>.new()
         for file in found { if track.bytes > 0 && file.bytes == track.bytes.to_u64() { exact.push(file.clone()) } }
         let best = if exact.is_empty() { found[0].clone() } else { exact[0].clone() }
-        item.path = stored_name(library, best.path)
+        item.path = library_stored_name(library, best.path)?
         item.filename = discovery_name(best.path)
         item.bytes = best.bytes
         item.status = "found"

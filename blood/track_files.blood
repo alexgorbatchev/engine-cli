@@ -57,6 +57,27 @@ priv fn stored_audio(library: str, stored: str) -> str { std.path.normalize(loca
 /// How a collection stores a path: relative inside the library's folder.
 priv fn stored_name(library: str, path: str) -> str { portable_path(path, "${std.path.normalize(library)}/") }
 
+/// The stored form of a file that was named some way. Spelling alone does not
+/// decide whether it is inside the library: either side may reach the folder
+/// through a link. The file's own folders are walked rather than resolved, so a
+/// linked folder inside the library keeps its name.
+priv fn library_stored_name(library: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let absolute = absolute_path(path)?
+    let spelled = stored_name(library, absolute)
+    if spelled != absolute { return move spelled }
+    let .Some(root) = followed_file(library) else { return move absolute }
+    let folder: str = absolute.clone()
+    loop {
+        let parent = std.path.parent(folder) catch { std.NotFound {} => break }
+        if parent == folder { break }
+        folder = parent.clone()
+        if followed_file(folder) is .Some(found) && same_file(found, root) {
+            return absolute[folder.len() + 1..absolute.len()].clone()
+        }
+    }
+    move absolute
+}
+
 /// The real path of what exists, and the plain path of what does not.
 priv fn settled_path(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => std.path.normalize(path) }
