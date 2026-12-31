@@ -117,7 +117,13 @@ func createSmartlistDirectory(path string) error {
 		return err
 	}
 	parent := filepath.Dir(path)
-	info, err := os.Lstat(parent)
+	lstat := os.Lstat
+	if filepath.Base(path) == ".engine-cli" {
+		// The parent here is the library folder the user chose, which may be a
+		// link to the drive that holds it. Only what is stored inside must be native.
+		lstat = os.Stat
+	}
+	info, err := lstat(parent)
 	if err != nil {
 		return err
 	}
