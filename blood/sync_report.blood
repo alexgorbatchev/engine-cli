@@ -1,0 +1,122 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SyncFieldDiff { field: str, source: str, destination: str }
+
+@derive(std.Json)
+priv struct SyncChange {
+    entity: str
+    id: str
+    action: str = ""
+    @std.Json(omit_empty)
+    source_id: Option<i64> = .None
+    @std.Json(omit_empty)
+    destination_id: Option<i64> = .None
+    @std.Json(omit_empty)
+    label: str = ""
+    @std.Json(omit_empty)
+    artist: str = ""
+    @std.Json(omit_empty)
+    bytes: Option<i64> = .None
+    @std.Json(omit_empty)
+    playlist_ids: Vec<i64> = []
+    @std.Json(omit_empty)
+    destination_title: str = ""
+    @std.Json(omit_empty)
+    field: str = ""
+    @std.Json(omit_empty)
+    source_value: str = ""
+    @std.Json(omit_empty)
+    destination_value: str = ""
+    @std.Json(omit_empty)
+    diffs: Vec<SyncFieldDiff> = []
+    /// A stable identifier for `reason`.
+    @std.Json(omit_empty)
+    code: str = ""
+    @std.Json(omit_empty)
+    reason: str = ""
+}
+
+/// An absent identifier or size, which the report leaves out.
+priv fn nonzero(value: i64) -> Option<i64> { if value == 0 { .None } else { .Some(value) } }
+
+@derive(std.Json)
+priv struct SyncSummary {
+    bytes_required_estimate: i64 = 0
+    bytes_available: u64 = 0
+    tracks_added: i64 = 0
+    tracks_reused: i64 = 0
+    tracks_updated: i64 = 0
+    tracks_removed: i64 = 0
+    playlists_added: i64 = 0
+    playlists_updated: i64 = 0
+    playlists_removed: i64 = 0
+    smartlists_added: i64 = 0
+    smartlists_updated: i64 = 0
+    smartlists_removed: i64 = 0
+    source_smartlists_reconnected: i64 = 0
+    source_smartlists_omitted: i64 = 0
+    destination_smartlists_reconnected: i64 = 0
+    destination_smartlists_removed: i64 = 0
+    files_copied: i64 = 0
+    bytes_to_copy: i64 = 0
+    bytes_to_preserve: i64 = 0
+    conflicts: i64 = 0
+}
+
+@derive(std.Json)
+priv struct SyncEvidence {
+    duplicate_candidate: bool
+    coverage_a: VerificationNumber
+    coverage_b: VerificationNumber
+    agreement_coverage_a: VerificationNumber
+    agreement_coverage_b: VerificationNumber
+    mean_bit_errors: VerificationNumber
+    offset_seconds: VerificationNumber
+    reason: str
+}
+
+@derive(std.Json)
+priv struct SyncAudioMatch {
+    source_id: i64
+    destination_id: i64
+    method: str = ""
+    @std.Json(omit_empty)
+    evidence: Option<SyncEvidence> = .None
+    reused: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct SyncPlaylistSize { tracks: u64, bytes: i64 }
+
+priv struct SyncReport {
+    applicable: bool
+    plan_token: str
+    operation_id: str
+    summary: SyncSummary
+    changes: Vec<SyncChange>
+    conflicts: Vec<SyncChange>
+    audio_matches: Vec<SyncAudioMatch>
+    playlist_sizes: std.Map<i64, SyncPlaylistSize>
+    undo_coverage: str
+}
+
+priv fn empty_sync_report() -> SyncReport {
+    SyncReport { applicable: true, plan_token: "", operation_id: "", summary: SyncSummary {}, changes: Vec<SyncChange>.new(),
+        conflicts: Vec<SyncChange>.new(), audio_matches: Vec<SyncAudioMatch>.new(),
+        playlist_sizes: Map<i64, SyncPlaylistSize>.new(), undo_coverage: "" }
+}
+
+priv fn sync_report_json(report: SyncReport) -> str {
+    let operation = if report.operation_id.is_empty() { "" } else { "\"operation_id\":${go_string(report.operation_id)}," }
+    let sizes = Vec<str>.new()
+    let ids = Vec<str>.new()
+    for id in report.playlist_sizes.keys() { ids.push("$id") }
+    ids.sort()
+    for id in ids {
+        let .Some(size) = report.playlist_sizes.get_view(sql_number(id)) else { continue }
+        sizes.push("\"$id\":${std.json.encode(size)}")
+    }
+    let shown = if sizes.is_empty() { "" } else { ",\"playlist_sizes\":{${std.text.join(sizes, ",")}}" }
+    escape_go_json("{\"applicable\":${report.applicable},\"plan_token\":\"${report.plan_token}\",$operation\"summary\":${std.json.encode(report.summary)},\"changes\":${std.json.encode(report.changes)},\"conflicts\":${std.json.encode(report.conflicts)},\"warnings\":[],\"audio_matches\":${std.json.encode(report.audio_matches)}$shown,\"undo_coverage\":${report.undo_coverage}}")
+}

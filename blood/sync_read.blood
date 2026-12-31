@@ -1,0 +1,556 @@
+namespace engine_cli
+
+@derive(std.Json)
+priv struct SyncBaseline {
+    @std.Json(rename: "Source", alias: "source")
+    source: str
+    @std.Json(rename: "Destination", alias: "destination")
+    destination: str
+}
+
+/// The record a library keeps of what it last synced, in the released CLI's form.
+@derive(std.Json)
+priv struct SyncState {
+    @std.Json(rename: "Version", alias: "version")
+    version: i64 = 0
+    @std.Json(rename: "Library", alias: "library")
+    library: str = ""
+    @std.Json(rename: "Playlists", alias: "playlists")
+    playlists: Option<std.Map<str, str>> = .None
+    @std.Json(rename: "Peers", alias: "peers")
+    peers: Option<std.Map<str, std.Map<str, SyncBaseline>>> = .None
+    @std.Json(rename: "Revisions", alias: "revisions")
+    revisions: Option<std.Map<str, i64>> = .None
+    @std.Json(rename: "Tracks", alias: "tracks")
+    tracks: Option<std.Map<str, str>> = .None
+}
+
+/// The same record, ready to change.
+priv struct SyncRecord {
+    version: i64
+    library: str
+    playlists: std.Map<str, str>
+    peers: std.Map<str, std.Map<str, SyncBaseline>>
+    revisions: std.Map<str, i64>
+    tracks: std.Map<str, str>
+}
+
+priv struct SyncSmartAction { omit: bool, uuid: str, name: str }
+
+priv struct SyncCollection {
+    path: str
+    uuid: str
+    instance: str
+    registry: Option<RegisteredLibrary>
+    entities: std.Map<str, SyncEntity>
+    playlists: std.Map<i64, str>
+    state: SyncRecord
+    columns: std.Map<str, Vec<str>>
+    smartlist_schema: str
+    tags: TagStore
+    colors: ColorState
+    imports: ImportState
+    smart_actions: Vec<SyncSmartAction>
+    projected: bool
+}
+
+priv const SYNC_STATE: str = ".engine-cli/sync/state.json"
+
+priv const SYNC_TABLES: [str; 7] = ["Track", "PerformanceData", "AlbumArt", "Playlist", "PlaylistEntity", "Smartlist", "PreparelistEntity"]
+
+priv fn load_sync_record(library: str, uuid: str) -> SyncRecord
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let record = SyncRecord { version: 1, library: uuid.clone(), playlists: Map<str, str>.new(),
+        peers: Map<str, std.Map<str, SyncBaseline>>.new(), revisions: Map<str, i64>.new(), tracks: Map<str, str>.new() }
+    let text = try { std.sys.Fs.read_text(std.path.join(library, SYNC_STATE))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return move record,
+        std.Malformed { .. } => fail OperationError { message: "sync state does not belong to this library or is damaged" },
+        error => fail error,
+    }
+    let saved = try { std.json.decode<SyncState>(text)? } catch {
+        std.json.Bad { .. } => fail OperationError { message: "sync state does not belong to this library or is damaged" },
+    }
+    if saved.version != 1 || saved.library != uuid || saved.playlists.is_none() || saved.peers.is_none() || saved.revisions.is_none() {
+        fail OperationError { message: "sync state does not belong to this library or is damaged" }
+    }
+    if saved.playlists is .Some(found) { record.playlists = found.clone() }
+    if saved.peers is .Some(found) { record.peers = found.clone() }
+    if saved.revisions is .Some(found) { record.revisions = found.clone() }
+    if saved.tracks is .Some(found) { record.tracks = found.clone() }
+    move record
+}
+
+/// Registration replaces the Engine UUID a library synced under with its
+/// instance ID, so state recorded before registration still belongs to it.
+priv fn peer_baselines(record: SyncRecord, other: SyncCollection) -> std.Map<str, SyncBaseline> {
+    if record.peers.get_cloned(other.instance) is .Some(found) { return move found }
+    record.peers.get_cloned(other.uuid) ?? Map<str, SyncBaseline>.new()
+}
+
+priv fn peer_revision(record: SyncRecord, other: SyncCollection) -> i64 {
+    if record.revisions.get_cloned(other.instance) is .Some(found) { return found }
+    record.revisions.get_cloned(other.uuid) ?? 0
+}
+
+@derive(std.Json)
+priv struct SyncInformation { uuid: str, major: i64, minor: i64, patch: i64 }
+
+priv fn sync_identifier(name: str) -> str { "\"${std.text.replace(name, "\"", "\"\"")}\"" }
+
+priv fn sync_columns(db: Database, table: str) -> Vec<str>
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<DataRow>>(query_json(db,
+        "SELECT name AS data FROM pragma_table_xinfo(${engine_library.sql_text(table)}) WHERE hidden!=1 ORDER BY cid;")?)?
+    if rows.is_empty() { fail OperationError { message: "no such table: $table" } }
+    let names = Vec<str>.new()
+    for row in rows { names.push(row.data.clone()) }
+    move names
+}
+
+priv fn sync_rows(db: Database, table: str, columns: Vec<str>) -> Vec<SyncRow>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let quoted = Vec<str>.new()
+    for column in columns { quoted.push("quote(${sync_identifier(column)})") }
+    let rows = std.json.decode<Vec<DataRow>>(query_json(db,
+        "SELECT json_array(${std.text.join(quoted, ",")}) AS data FROM ${sync_identifier(table)};")?)?
+    let result = Vec<SyncRow>.new()
+    for row in rows {
+        let cells = std.json.decode<Vec<str>>(row.data)?
+        let values = sync_row()
+        for i in 0..columns.len() { values.cells.insert(columns[i].clone(), cells[i].clone()) }
+        result.push(move values)
+    }
+    move result
+}
+
+priv fn without_columns(row: SyncRow, columns: Vec<str>) -> SyncRow {
+    let result = row.clone()
+    for column in columns { let _ = result.cells.shift_remove(column) }
+    move result
+}
+
+priv fn playlist_entity_id(registry: RegisteredLibrary, id: i64) -> str {
+    let mapped = registry.playlists.get_cloned("$id") ?? ""
+    if mapped.is_empty() { reference_key("${registry.id}\0playlist", id) } else { mapped }
+}
+
+priv fn sync_instance(library: str, uuid: str) -> (str, Option<RegisteredLibrary>)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let registry: Option<RegisteredLibrary> = try { read_registration(library)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail OperationError { message: "reading library identity: the file is not valid" },
+        error => fail error,
+    }
+    match move registry {
+        .None => (uuid.clone(), .None),
+        .Some(found) => {
+            if found.version != 1 || found.id.is_empty() || found.engine_uuid.is_empty() {
+                fail OperationError { message: "unsupported or damaged library identity" }
+            }
+            if found.engine_uuid != uuid { fail OperationError { message: "registered identity belongs to a different Engine library" } }
+            (found.id.clone(), .Some(move found))
+        },
+    }
+}
+
+/// The collection database alone, without its companions.
+priv fn read_sync_tables(db: Database, path: str, move current: Option<SyncRecord>) -> SyncCollection
+    needs { Store, std.sys.Fs }
+    fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let information = std.json.decode<Vec<SyncInformation>>(query_json(db,
+        "SELECT COALESCE(uuid,'') AS uuid,schemaVersionMajor AS major,schemaVersionMinor AS minor,schemaVersionPatch AS patch FROM Information LIMIT 1;")?)?
+    if information.is_empty() { fail OperationError { message: "sql: no rows in result set" } }
+    let found = information[0].clone()
+    if found.uuid.is_empty() || found.major != 3 || found.minor != 0 || found.patch != 2 {
+        fail OperationError { message: "unsupported Engine database schema ${found.major}.${found.minor}.${found.patch}; sync requires verified schema 3.0.2" }
+    }
+    let (instance, registry) = sync_instance(path, found.uuid)?
+    let state = match move current { .Some(given) => move given, .None => load_sync_record(path, found.uuid)? }
+    let collection = SyncCollection {
+        path: path.clone(), uuid: found.uuid.clone(), instance: move instance, registry: move registry,
+        entities: Map<str, SyncEntity>.new(), playlists: Map<i64, str>.new(), state: move state,
+        columns: Map<str, Vec<str>>.new(), smartlist_schema: "",
+        tags: TagStore { present: false, version: TAG_STORE_VERSION, raw: "", state: empty_tag_state() },
+        colors: ColorState { present: false, assignments: Vec<ColorAssignment>.new() },
+        imports: empty_imports(), smart_actions: Vec<SyncSmartAction>.new(), projected: false,
+    }
+    let tables = Map<str, Vec<SyncRow>>.new()
+    for table in SYNC_TABLES {
+        let columns = sync_columns(db, table)?
+        tables.insert(table.clone(), sync_rows(db, table, columns)?)
+        collection.columns.insert(table.clone(), move columns)
+    }
+    let schema = std.json.decode<Vec<DataRow>>(query_json(db, "SELECT sql AS data FROM sqlite_schema WHERE type='table' AND name='Smartlist';")?)?
+    if schema.is_empty() { fail OperationError { message: "sql: no rows in result set" } }
+    collection.smartlist_schema = schema[0].data.clone()
+
+    let arts = Map<i64, SyncRow>.new()
+    for row in tables.get_cloned("AlbumArt") ?? [] { arts.insert(cell_number(row, "id"), without_columns(row, ["id"].to_vec())) }
+    let performances = Map<i64, SyncRow>.new()
+    for row in tables.get_cloned("PerformanceData") ?? [] { performances.insert(cell_number(row, "trackId"), without_columns(row, ["trackId"].to_vec())) }
+    for row in tables.get_cloned("Track") ?? [] {
+        let id = cell_number(row, "id")
+        let origin = cell_text(row, "originDatabaseUuid")
+        let origin_id = cell_number(row, "originTrackId")
+        if origin.is_empty() || origin_id <= 0 { fail OperationError { message: "track $id has no stable origin identity" } }
+        let native = "track:$origin:$origin_id"
+        let mapped = collection.state.tracks.get_cloned(native) ?? ""
+        let key = if mapped.is_empty() { move native } else { move mapped }
+        if collection.entities.contains(key) { fail OperationError { message: "duplicate track origin identity $key" } }
+        collection.entities.insert(key.clone(), SyncEntity {
+            kind: "track", key: key.clone(), id,
+            values: without_columns(row, ["id", "path", "filename", "albumArtId", "albumArt", "lastEditTime", "dateAdded",
+                "isMetadataOfPackedTrackChanged", "isPerfomanceDataOfPackedTrackChanged", "playedIndicator", "isAvailable"].to_vec()),
+            performance: performances.get_cloned(id), art: arts.get_cloned(cell_number(row, "albumArtId")),
+            file: media_location(path, cell_text(row, "path")),
+        })
+    }
+    let playlists = tables.get_cloned("Playlist") ?? []
+    for row in playlists {
+        let id = cell_number(row, "id")
+        let key = collection.state.playlists.get_cloned("$id") ?? ""
+        if key.is_empty() && collection.registry is .Some(registry) { key = "playlist:${playlist_entity_id(registry, id)}" }
+        if key.is_empty() { key = "playlist:${collection.uuid}:$id" }
+        if collection.entities.contains(key) { fail OperationError { message: "duplicate playlist identity $key" } }
+        collection.playlists.insert(id, key.clone())
+        collection.entities.insert(key.clone(), SyncEntity {
+            kind: "playlist", key: key.clone(), id,
+            values: without_columns(row, ["id", "parentListId", "nextListId", "lastEditTime", "isExplicitlyExported"].to_vec()),
+            members: .Some(Vec<str>.new()),
+        })
+    }
+    let memberships = tables.get_cloned("PlaylistEntity") ?? []
+    for row in playlists {
+        let id = cell_number(row, "id")
+        let key = collection.playlists.get_cloned(id) ?? ""
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        entity.parent = collection.playlists.get_cloned(cell_number(row, "parentListId")) ?? ""
+        entity.next = collection.playlists.get_cloned(cell_number(row, "nextListId")) ?? ""
+        if cell_number(row, "parentListId") != 0 && entity.parent.is_empty() {
+            fail OperationError { message: "playlist $id has missing parent" }
+        }
+        let members = Map<i64, SyncRow>.new()
+        let pointed = Set<i64>.new()
+        for membership in memberships {
+            if cell_number(membership, "listId") != id { continue }
+            members.insert(cell_number(membership, "id"), membership.clone())
+            let _ = pointed.insert(cell_number(membership, "nextEntityId"))
+        }
+        let head: i64 = 0
+        for member in members.keys() {
+            if pointed.contains(member) { continue }
+            if head != 0 { fail OperationError { message: "playlist $id has multiple membership heads" } }
+            head = member
+        }
+        let seen = Set<i64>.new()
+        let ordered = Vec<str>.new()
+        while head != 0 {
+            let .Some(membership) = members.get_view(head) else { fail OperationError { message: "playlist $id has invalid membership order" } }
+            if !seen.insert(head) { fail OperationError { message: "playlist $id has invalid membership order" } }
+            let native = "track:${cell_text(membership, "databaseUuid")}:${cell_number(membership, "trackId")}"
+            let mapped = collection.state.tracks.get_cloned(native) ?? ""
+            ordered.push(if mapped.is_empty() { move native } else { move mapped })
+            head = cell_number(membership, "nextEntityId")
+        }
+        if seen.len() != members.len() { fail OperationError { message: "playlist $id has cyclic membership order" } }
+        entity.members = .Some(move ordered)
+        collection.entities.insert(key, move entity)
+    }
+    for row in tables.get_cloned("Smartlist") ?? [] {
+        let key = "smartlist:${cell_text(row, "listUuid")}"
+        collection.entities.insert(key.clone(), SyncEntity { kind: "smartlist", key: key.clone(), values: without_columns(row, ["lastEditTime"].to_vec()) })
+    }
+    let prepared = tables.get_cloned("PreparelistEntity") ?? []
+    if !prepared.is_empty() {
+        prepared.sort_by_key(|row| cell_number(row, "trackNumber"))
+        let by_id = Map<i64, str>.new()
+        for key in collection.entities.keys() {
+            let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+            if entity.kind == "track" { by_id.insert(entity.id, key.clone()) }
+        }
+        let members = Vec<str>.new()
+        for row in prepared {
+            let member = by_id.get_cloned(cell_number(row, "trackId")) ?? ""
+            if member.is_empty() { fail OperationError { message: "prepare list references a missing track" } }
+            members.push(move member)
+        }
+        collection.entities.insert("preparelist", SyncEntity { kind: "preparelist", key: "preparelist", values: sync_row(), members: .Some(move members) })
+    }
+    for key in sorted_keys(collection.entities) {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind != "playlist" { continue }
+        let seen = Set<str>.new()
+        let _ = seen.insert(key.clone())
+        let parent = entity.parent.clone()
+        while !parent.is_empty() {
+            if !seen.insert(parent.clone()) { fail OperationError { message: "playlist ${entity.id} has a cyclic parent hierarchy" } }
+            let .Some(above) = collection.entities.get_cloned(parent) else { break }
+            parent = above.parent.clone()
+        }
+    }
+    move collection
+}
+
+/// Where a stored track path points.
+priv fn media_location(library: str, path: str) -> str {
+    std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(library, path) })
+}
+
+priv fn saved_link(row: SyncRow, column: str, value: str) -> SyncRow {
+    let result = row.clone()
+    if cell_text(row, column) != value { result.cells.insert(column.clone(), sql_cell(value)) }
+    move result
+}
+
+/// Shows the saved Smartlists as a repair would leave them, without repairing.
+priv fn project_smartlists(mut collection: SyncCollection)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    collection.projected = true
+    let library = collection.path.clone()
+    let db = open_collection(library, false)?
+    let inventory = read_repair_inventory(db)?
+    let patches = Map<str, SmartPatch>.new()
+    if !inventory.causes.is_empty() {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        let repair = plan_smart_repair(library, signals)?
+        for patch in repair.links.patches { patches.insert(patch.before.uuid.clone(), patch.clone()) }
+        let uuids = sorted_names_of(patches)
+        for uuid in uuids {
+            let .Some(patch) = patches.get_cloned(uuid) else { continue }
+            collection.smart_actions.push(SyncSmartAction { omit: patch.after.is_none(), uuid: uuid.clone(), name: patch.before.name.clone() })
+        }
+    }
+    // Which playlist each stored path names now.
+    let by_path = Map<str, i64>.new()
+    for index in 0..inventory.playlists.len() {
+        let path = inventory.paths[index].clone()
+        by_path.insert(move path, inventory.playlists[index].id)
+    }
+    for key in sorted_keys(collection.entities) {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind != "smartlist" { continue }
+        let uuid = value_text(entity, "listUuid")
+        if patches.get_cloned(uuid) is .Some(patch) {
+            match patch.after {
+                .None => {
+                    let _ = collection.entities.shift_remove(key)
+                    continue
+                },
+                .Some(after) => {
+                    entity.values = saved_link(entity.values, "parentPlaylistPath", after.parent)
+                    entity.values = saved_link(entity.values, "nextPlaylistPath", after.next)
+                    entity.values = saved_link(entity.values, "nextListUuid", after.next_uuid)
+                },
+            }
+        }
+        let parent_path = value_text(entity, "parentPlaylistPath")
+        if !parent_path.is_empty() {
+            entity.parent = collection.playlists.get_cloned(by_path.get_cloned(parent_path) ?? 0) ?? ""
+            if entity.parent.is_empty() { fail OperationError { message: "Smartlist projection references a missing parent" } }
+        }
+        let next_uuid = value_text(entity, "nextListUuid")
+        let next_path = value_text(entity, "nextPlaylistPath")
+        if !next_uuid.is_empty() {
+            entity.next = "smartlist:$next_uuid"
+        } else if !next_path.is_empty() {
+            entity.next = collection.playlists.get_cloned(by_path.get_cloned(next_path) ?? 0) ?? ""
+            if entity.next.is_empty() { fail OperationError { message: "Smartlist projection references a missing successor" } }
+        }
+        collection.entities.insert(key.clone(), move entity)
+    }
+}
+
+priv fn sorted_names_of(patches: std.Map<str, SmartPatch>) -> Vec<str> {
+    let names = Vec<str>.new()
+    for name in patches.keys() { names.push(name.clone()) }
+    names.sort()
+    move names
+}
+
+/// Track keys by where each track came from.
+priv fn track_origins(collection: SyncCollection) -> std.Map<str, str> {
+    let result = Map<str, str>.new()
+    for key in sorted_keys(collection.entities) {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind == "track" { result.insert(native_track_key(entity), key.clone()) }
+    }
+    move result
+}
+
+priv fn track_keys(collection: SyncCollection) -> Vec<str> {
+    let result = Vec<str>.new()
+    for key in sorted_keys(collection.entities) {
+        let .Some(entity) = collection.entities.get_view(key) else { continue }
+        if entity.kind == "track" { result.push(key.clone()) }
+    }
+    move result
+}
+
+priv fn read_sync_tags(mut collection: SyncCollection)
+    needs { Store, std.sys.Fs } fails { OperationError } {
+    let store = read_tag_store(collection.path)?
+    let by_origin = Map<str, Vec<str>>.new()
+    for assignment in store.state.assignments {
+        let origin = "track:${assignment.origin_uuid}:${assignment.origin_track_id}"
+        let values = by_origin.get_cloned(origin) ?? []
+        values.push(assignment.value_id.clone())
+        by_origin.insert(move origin, move values)
+    }
+    let position: i64 = 0
+    for category in store.state.categories {
+        let key = "tag_category:${category.id}"
+        let row = sync_row()
+        row.cells.insert("name", sql_cell(category.name))
+        row.cells.insert("mode", sql_cell(category.mode))
+        row.cells.insert("position", "$position")
+        collection.entities.insert(key.clone(), SyncEntity { kind: "tag_category", key: key.clone(), values: move row })
+        position += 1
+        let place: i64 = 0
+        for value in category.values {
+            let value_key = "tag_value:${value.id}"
+            let cells = sync_row()
+            cells.cells.insert("name", sql_cell(value.name))
+            cells.cells.insert("category", sql_cell(category.id))
+            cells.cells.insert("position", "$place")
+            collection.entities.insert(value_key.clone(), SyncEntity { kind: "tag_value", key: value_key.clone(), values: move cells })
+            place += 1
+        }
+    }
+    collection.tags = move store
+    for track_key in track_keys(collection) {
+        let .Some(track) = collection.entities.get_cloned(track_key) else { continue }
+        let origin = native_track_key(track)
+        let values = by_origin.get_cloned(origin) ?? []
+        let _ = by_origin.shift_remove(origin)
+        let key = "tag_assignment:$track_key"
+        let row = sync_row()
+        row.cells.insert("track", sql_cell(track_key))
+        row.cells.insert("values", list_literal(values))
+        collection.entities.insert(key.clone(), SyncEntity { kind: "tag_assignment", key: key.clone(), values: move row })
+    }
+    if by_origin.len() > 0 {
+        fail read_refusal("tag_assignments_stale", "custom-tag assignments reference unavailable tracks; review tag reconcile --dry-run and apply its exact plan before syncing")
+    }
+}
+
+priv fn read_sync_colors(mut collection: SyncCollection)
+    needs { Store, std.sys.Fs } fails { OperationError } {
+    let state = read_color_store(collection.path)?
+    let by_origin = Map<str, str>.new()
+    for assignment in state.assignments {
+        by_origin.insert("track:${assignment.origin_uuid}:${assignment.origin_track_id}", assignment.color.clone())
+    }
+    collection.colors = move state
+    for track_key in track_keys(collection) {
+        let .Some(track) = collection.entities.get_cloned(track_key) else { continue }
+        let origin = native_track_key(track)
+        let key = "color_assignment:$track_key"
+        let row = sync_row()
+        row.cells.insert("track", sql_cell(track_key))
+        row.cells.insert("color", sql_cell(by_origin.get_cloned(origin) ?? ""))
+        collection.entities.insert(key.clone(), SyncEntity { kind: "color_assignment", key: key.clone(), values: move row })
+        let _ = by_origin.shift_remove(origin)
+    }
+    if by_origin.len() > 0 {
+        fail read_refusal("color_assignments_stale", "track colors reference unavailable tracks; review and apply color reconciliation before syncing")
+    }
+}
+
+priv fn read_sync_imports(mut collection: SyncCollection)
+    needs { Store, std.sys.Fs } fails { OperationError } {
+    let state = read_imports(collection.path)?
+    let by_origin = track_origins(collection)
+    for document in state.documents {
+        let key = "import_document:${document.id}"
+        let row = sync_row()
+        row.cells.insert("xml", "X'${document.xml}'")
+        collection.entities.insert(key.clone(), SyncEntity { kind: "import_document", key: key.clone(), values: move row })
+    }
+    for track in state.tracks {
+        let key = "import_mapping:${sha256_hex(go_strings([track.document_id.clone(), track.source_id.clone()].to_vec()))}"
+        let row = sync_row()
+        row.cells.insert("document", sql_cell(track.document_id))
+        row.cells.insert("source", sql_cell(track.source_id))
+        let found = by_origin.get_cloned("track:${track.origin_uuid}:${track.origin_track_id}") ?? ""
+        row.cells.insert("track", sql_cell(found))
+        // Removed tracks remain historical evidence, but are never selected for
+        // transfer without an extant Engine origin to map at the destination.
+        if found.is_empty() {
+            row.cells.insert("origin", sql_cell(track.origin_uuid))
+            row.cells.insert("originId", "${track.origin_track_id}")
+        }
+        collection.entities.insert(key.clone(), SyncEntity { kind: "import_mapping", key: key.clone(), values: move row })
+    }
+    collection.imports = move state
+}
+
+priv fn read_sync_companions(mut collection: SyncCollection)
+    needs { Store, std.sys.Fs } fails { OperationError } {
+    read_sync_tags(mut collection)?
+    read_sync_colors(mut collection)?
+    read_sync_imports(mut collection)?
+}
+
+/// Everything a sync compares. `project` shows pending Smartlist repairs as
+/// already made; without it the saved rows are read as they are.
+priv fn read_sync_collection(path: str, project: bool) -> SyncCollection
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let collection = read_sync_tables(open_collection(path, false)?, path, .None)?
+    if project { project_smartlists(mut collection)? }
+    read_sync_companions(mut collection)?
+    move collection
+}
+
+/// The destination after any repair must match what was reviewed. Smartlist
+/// links are compared through their saved paths only.
+priv fn observation_digest(collection: SyncCollection) -> str {
+    let parts = Vec<str>.new()
+    parts.push(collection.uuid.clone())
+    parts.push(collection.instance.clone())
+    parts.push(match collection.registry { .Some(found) => std.json.encode(found.playlists), .None => "" })
+    for key in sorted_keys(collection.entities) {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind == "smartlist" {
+            entity.parent = ""
+            entity.next = ""
+        }
+        parts.push("$key ${entity.id} ${entity.file} ${entity_fingerprint(entity)}")
+    }
+    parts.push(sync_record_json(collection.state))
+    parts.push(collection.smartlist_schema.clone())
+    parts.push(collection.tags.raw.clone())
+    parts.push(import_revision(collection.imports))
+    parts.push(std.json.encode(collection.colors.assignments))
+    sha256_hex(std.text.join(parts, "\n"))
+}
+
+priv fn sorted_map_keys<V>(map: std.Map<str, V>) -> Vec<str> {
+    let keys = Vec<str>.new()
+    for key in map.keys() { keys.push(key.clone()) }
+    keys.sort()
+    move keys
+}
+
+priv fn go_string_map(map: std.Map<str, str>) -> str {
+    let fields = Vec<str>.new()
+    for key in sorted_map_keys(map) { fields.push("${go_string(key)}:${go_string(map.get_cloned(key) ?? "")}") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn sync_record_json(record: SyncRecord) -> str {
+    let peers = Vec<str>.new()
+    for peer in sorted_map_keys(record.peers) {
+        let baselines = record.peers.get_cloned(peer) ?? Map<str, SyncBaseline>.new()
+        let entries = Vec<str>.new()
+        for key in sorted_map_keys(baselines) {
+            let .Some(baseline) = baselines.get_view(key) else { continue }
+            entries.push("${go_string(key)}:{\"Source\":${go_string(baseline.source)},\"Destination\":${go_string(baseline.destination)}}")
+        }
+        peers.push("${go_string(peer)}:{${std.text.join(entries, ",")}}")
+    }
+    let revisions = Vec<str>.new()
+    for key in sorted_map_keys(record.revisions) { revisions.push("${go_string(key)}:${record.revisions.get_cloned(key) ?? 0}") }
+    "{\"Version\":${record.version},\"Library\":${go_string(record.library)},\"Playlists\":${go_string_map(record.playlists)},\"Peers\":{${std.text.join(peers, ",")}},\"Revisions\":{${std.text.join(revisions, ",")}},\"Tracks\":${go_string_map(record.tracks)}}"
+}

@@ -123,6 +123,8 @@ priv fn parameter_members(kind: str) -> Vec<(str, str)> {
         "duplicate.MergeGroupRequest" => [("group_key", "string"), ("keep", "int64"), ("remove", "[]int64"), ("performance_from", "int64"),
             ("keep_ref", "string"), ("remove_refs", "[]string"), ("performance_from_ref", "string"), ("color", "string")].to_vec(),
         "sync.RefreshExclusion" => [("track_id", "int64"), ("field", "string")].to_vec(),
+        "transfer.Scope" => [("root", "bool"), ("playlist_ids", "[]int64"), ("playlist_refs", "[]string")].to_vec(),
+        "transfer.PlaylistMapping" => [("source_id", "int64"), ("destination_id", "int64")].to_vec(),
         "track.TransformExclusion" => [("track_id", "int64"), ("field", "string")].to_vec(),
         "track.TransformStep" => [("kind", "string"), ("fields", "[]string"), ("find", "string"), ("replacement", "*string"), ("mode", "string"),
             ("match_case", "bool"), ("trim_spaces", "bool"), ("recipe", "string"), ("language", "string"), ("separator", "string"), ("only_empty_artist", "*bool")].to_vec(),
@@ -194,6 +196,11 @@ priv fn accepts_type(kind: str, raw: str) -> bool {
         for key in entries.keys_view() {
             if json_integer(key).is_none() || !accepts_type(entry_kind, entries.get_cloned(key) ?? "null") { return false }
         }
+        return true
+    }
+    if kind == "map[string]string" {
+        let .Some(entries) = object_fields(raw) else { return false }
+        for key in entries.keys_view() { if !accepts_type("string", entries.get_cloned(key) ?? "null") { return false } }
         return true
     }
     match kind {

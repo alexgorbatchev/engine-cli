@@ -1,0 +1,1111 @@
+namespace engine_cli
+
+priv struct SyncPlan {
+    report: SyncReport
+    source: SyncCollection
+    destination: SyncCollection
+    selected: std.Set<str>
+    excluded: std.Set<str>
+    remove: std.Set<str>
+    desired: std.Map<str, SyncEntity>
+    /// Track keys to the destination file each copies to.
+    copy: std.Map<str, str>
+    /// Artwork cache targets to the file each copies.
+    artwork: std.Map<str, SyncEntity>
+    baseline: std.Map<str, SyncBaseline>
+    reused: std.Set<str>
+    playlist_orders: std.Map<str, Vec<str>>
+    final_entities: std.Map<str, SyncEntity>
+    expected_smartlists: std.Map<str, SyncEntity>
+}
+
+priv fn sync_conflict(mut plan: SyncPlan, change: SyncChange, code: str, reason: str) {
+    let conflict = change.clone()
+    conflict.action = "conflict"
+    conflict.code = code.clone()
+    conflict.reason = reason.clone()
+    plan.report.conflicts.push(move conflict)
+}
+
+priv fn count_sync_change(mut plan: SyncPlan, change: SyncChange) {
+    match "${change.entity}:${change.action}" {
+        "track:add" => plan.report.summary.tracks_added += 1,
+        "track:update" => plan.report.summary.tracks_updated += 1,
+        "track:remove" => plan.report.summary.tracks_removed += 1,
+        "playlist:add" => plan.report.summary.playlists_added += 1,
+        "playlist:update" => plan.report.summary.playlists_updated += 1,
+        "playlist:remove" => plan.report.summary.playlists_removed += 1,
+        "smartlist:add" => plan.report.summary.smartlists_added += 1,
+        "smartlist:update" => plan.report.summary.smartlists_updated += 1,
+        "smartlist:remove" => plan.report.summary.smartlists_removed += 1,
+        _ => (),
+    }
+}
+
+/// Validates inputs without opening writable storage and answers canonical paths.
+priv fn normalize_sync(options: SyncOptions) -> SyncOptions
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let result = options.clone()
+    if result.source.is_empty() || result.destination.is_empty() { fail OperationError { message: "source and destination library paths are required" } }
+    result.source = canonical_library(result.source)?
+    result.destination = canonical_library(result.destination)?
+    if folder_holds(result.source, result.destination) || folder_holds(result.destination, result.source) {
+        fail OperationError { message: "source and destination libraries must be distinct and must not contain each other" }
+    }
+    let first = std.sys.Fs.stat(std.path.join(result.source, "Database2/m.db"))?
+    let second = std.sys.Fs.stat(std.path.join(result.destination, "Database2/m.db"))?
+    if same_file(first, second) { fail OperationError { message: "source and destination refer to the same database" } }
+    let ids = result.scope.playlist_ids.len() > 0
+    let refs = result.scope.playlist_refs.len() > 0
+    if ids && refs { fail OperationError { message: "choose playlist references or numeric IDs" } }
+    if result.scope.root == (ids || refs) { fail OperationError { message: "choose root or one or more playlist IDs" } }
+    for id in result.scope.playlist_ids { if id <= 0 { fail OperationError { message: "playlist IDs must be positive" } } }
+    result.scope.playlist_ids = sorted_ids(result.scope.playlist_ids)
+    if result.conflict.is_empty() { result.conflict = "error" }
+    if !(result.conflict is "error" | "source" | "destination") { fail OperationError { message: "conflict must be error, source, or destination" } }
+    if result.conflict_choices is .Some(choices) {
+        for key in choices.keys() {
+            if go_trim(key).is_empty() { fail OperationError { message: "conflict_choices keys must not be empty" } }
+            let choice = choices.get_cloned(key) ?? ""
+            if !(choice is "source" | "destination") { fail OperationError { message: "conflict_choices values must be source or destination" } }
+        }
+    }
+    for key in result.exclude { if go_trim(key).is_empty() { fail OperationError { message: "exclude entries must not be empty" } } }
+    result.exclude = sorted_distinct(result.exclude)
+    if result.media.is_empty() { result.media = "changed" }
+    if !(result.media is "changed" | "none") { fail OperationError { message: "media must be changed or none" } }
+    move result
+}
+
+priv fn canonical_library(path: str) -> str needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let absolute = discovery_absolute(path)?
+    if !std.sys.Fs.exists(absolute)? { fail OperationError { message: "resource_not_found: lstat ${first_missing(absolute)?}: no such file or directory" } }
+    std.sys.Fs.resolve(absolute)?
+}
+
+/// The shortest prefix of an absolute path that names nothing.
+priv fn first_missing(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        prefix.push("/")
+        prefix.push(part)
+        if !std.sys.Fs.exists(prefix)? { break }
+    }
+    move prefix
+}
+
+priv fn sorted_distinct(values: Vec<str>) -> Vec<str> {
+    let ordered = values.clone()
+    ordered.sort()
+    let result = Vec<str>.new()
+    for value in ordered { if result.is_empty() || result[result.len() - 1] != value { result.push(value.clone()) } }
+    move result
+}
+
+priv fn sorted_ids(values: Vec<i64>) -> Vec<i64> {
+    let ordered = values.clone()
+    ordered.sort()
+    let result = Vec<i64>.new()
+    for value in ordered { if result.is_empty() || result[result.len() - 1] != value { result.push(value) } }
+    move result
+}
+
+priv fn select_imports(collection: SyncCollection, mut selected: std.Set<str>) {
+    for key in sorted_keys(collection.entities) {
+        let .Some(entity) = collection.entities.get_view(key) else { continue }
+        if entity.kind != "import_mapping" || !selected.contains(value_text(entity, "track")) { continue }
+        let _ = selected.insert(key.clone())
+        let _ = selected.insert("import_document:${value_text(entity, "document")}")
+    }
+}
+
+/// The selected entities and the folders selected only to hold them.
+priv fn sync_selection(collection: SyncCollection, scope: SyncScope) -> (std.Set<str>, std.Set<str>) fails { OperationError } {
+    let selected = Set<str>.new()
+    let ancestors = Set<str>.new()
+    let keys = sorted_keys(collection.entities)
+    if scope.root {
+        for key in keys {
+            let .Some(entity) = collection.entities.get_view(key) else { continue }
+            if !is_import_kind(entity.kind) { let _ = selected.insert(key.clone()) }
+        }
+        select_imports(collection, mut selected)
+        return (move selected, move ancestors)
+    }
+    for id in scope.playlist_ids {
+        let key = collection.playlists.get_cloned(id) ?? ""
+        if key.is_empty() { fail OperationError { message: "source playlist ID $id not found" } }
+        let _ = selected.insert(move key)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for key in keys {
+            let .Some(entity) = collection.entities.get_view(key) else { continue }
+            if entity.kind == "playlist" && selected.contains(entity.parent) && selected.insert(key.clone()) { changed = true }
+        }
+    }
+    for key in keys {
+        if !selected.contains(key) { continue }
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        for track in members_of(entity) { let _ = selected.insert(track.clone()) }
+    }
+    for key in keys {
+        if !selected.contains(key) { continue }
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        let parent = entity.parent.clone()
+        while !parent.is_empty() && !selected.contains(parent) {
+            let _ = selected.insert(parent.clone())
+            let _ = ancestors.insert(parent.clone())
+            let .Some(above) = collection.entities.get_cloned(parent) else { break }
+            parent = above.parent.clone()
+        }
+    }
+    for key in keys {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind != "tag_assignment" || !selected.contains(value_text(entity, "track")) { continue }
+        let _ = selected.insert(key.clone())
+        for id in tag_values(entity) {
+            let .Some(value) = collection.entities.get_cloned("tag_value:$id") else { continue }
+            let _ = selected.insert(value.key.clone())
+            let _ = selected.insert("tag_category:${value_text(value, "category")}")
+        }
+    }
+    select_imports(collection, mut selected)
+    for key in keys {
+        let .Some(entity) = collection.entities.get_view(key) else { continue }
+        if entity.kind == "color_assignment" && selected.contains(value_text(entity, "track")) { let _ = selected.insert(key.clone()) }
+    }
+    (move selected, move ancestors)
+}
+
+/// Gives mapped destination playlists the identity of their source playlist.
+priv fn map_sync_playlists(mappings: Vec<SyncMapping>, source: SyncCollection, mut destination: SyncCollection) fails { OperationError } {
+    let replacements = Map<str, str>.new()
+    let seen = Set<str>.new()
+    for mapping in mappings {
+        let from = source.playlists.get_cloned(mapping.source_id) ?? ""
+        let to = destination.playlists.get_cloned(mapping.destination_id) ?? ""
+        if from.is_empty() || to.is_empty() { fail OperationError { message: "playlist mapping requires existing source and destination IDs" } }
+        if seen.contains(from) || replacements.contains(to) { fail OperationError { message: "playlist mapping must be one-to-one" } }
+        if from != to && destination.entities.contains(from) { fail OperationError { message: "source playlist is already mapped to another destination playlist" } }
+        let _ = seen.insert(from.clone())
+        replacements.insert(move to, move from)
+    }
+    for old in sorted_map_keys(replacements) {
+        let key = replacements.get_cloned(old) ?? ""
+        let .Some(entity) = destination.entities.get_cloned(old) else { continue }
+        let _ = destination.entities.shift_remove(old)
+        entity.key = key.clone()
+        destination.playlists.insert(entity.id, key.clone())
+        destination.state.playlists.insert("${entity.id}", key.clone())
+        destination.entities.insert(key, move entity)
+    }
+    for key in sorted_keys(destination.entities) {
+        let .Some(entity) = destination.entities.get_cloned(key) else { continue }
+        let parent = replacements.get_cloned(entity.parent) ?? ""
+        let next = replacements.get_cloned(entity.next) ?? ""
+        if parent.is_empty() && next.is_empty() { continue }
+        if !parent.is_empty() { entity.parent = move parent }
+        if !next.is_empty() { entity.next = move next }
+        destination.entities.insert(key.clone(), move entity)
+    }
+}
+
+priv fn sync_label(entity: SyncEntity) -> str {
+    let title = go_trim(value_text(entity, "title"))
+    if !title.is_empty() { return title.clone() }
+    if entity.file.is_empty() { return "" }
+    discovery_name(entity.file)
+}
+
+priv fn track_artist(entity: SyncEntity) -> str { go_trim(value_text(entity, "artist")) }
+
+priv fn track_change(entity: SyncEntity, id: str, source_id: i64, destination_id: i64) -> SyncChange {
+    SyncChange { entity: "track", id: id.clone(), source_id: nonzero(source_id), destination_id: nonzero(destination_id),
+        label: sync_label(entity), artist: track_artist(entity) }
+}
+
+priv fn compare_audio(source: SyncEntity, destination: SyncEntity, source_index: Map<str, FingerprintAudio>, destination_index: Map<str, FingerprintAudio>)
+    -> (SyncAudioMatch, bool) fails { OperationError } {
+    let found = SyncAudioMatch { source_id: source.id, destination_id: destination.id }
+    if source.hash.is_empty() || destination.hash.is_empty() { return (move found, false) }
+    if source.hash == destination.hash {
+        found.method = "identical_file"
+        return (move found, true)
+    }
+    let .Some(first) = source_index.get_cloned(source.hash) else { return (move found, false) }
+    let .Some(second) = destination_index.get_cloned(destination.hash) else { return (move found, false) }
+    let evidence = compare_fingerprints(first, second)?
+    found.method = "acoustic_candidate"
+    let duplicate = evidence.duplicate_candidate
+    found.evidence = .Some(SyncEvidence {
+        duplicate_candidate: duplicate,
+        coverage_a: VerificationNumber { value: evidence.coverage_a },
+        coverage_b: VerificationNumber { value: evidence.coverage_b },
+        agreement_coverage_a: VerificationNumber { value: evidence.agreement_coverage_a },
+        agreement_coverage_b: VerificationNumber { value: evidence.agreement_coverage_b },
+        mean_bit_errors: VerificationNumber { value: evidence.mean_bit_errors },
+        offset_seconds: VerificationNumber { value: evidence.offset_seconds },
+        reason: evidence.reason.clone(),
+    })
+    (move found, duplicate)
+}
+
+/// Moves a destination track to the identity of the source track it holds.
+priv fn remap_audio(mut plan: SyncPlan, old: str, key: str) {
+    let .Some(entity) = plan.destination.entities.get_cloned(old) else { return }
+    let _ = plan.destination.entities.shift_remove(old)
+    entity.key = key.clone()
+    plan.destination.state.tracks.insert(native_track_key(entity), key.clone())
+    plan.destination.entities.insert(key.clone(), move entity)
+    for kind in ["tag_assignment", "color_assignment"] {
+        let .Some(assignment) = plan.destination.entities.get_cloned("$kind:$old") else { continue }
+        let _ = plan.destination.entities.shift_remove("$kind:$old")
+        assignment.key = "$kind:$key"
+        assignment.values.cells.insert("track", sql_cell(key))
+        plan.destination.entities.insert("$kind:$key", move assignment)
+    }
+    for other_key in sorted_keys(plan.destination.entities) {
+        let .Some(other) = plan.destination.entities.get_cloned(other_key) else { continue }
+        let changed = false
+        if other.kind == "import_mapping" && value_text(other, "track") == old {
+            other.values.cells.insert("track", sql_cell(key))
+            changed = true
+        }
+        let members = members_of(other)
+        for i in 0..members.len() {
+            if members[i] == old {
+                members[i] = key.clone()
+                changed = true
+            }
+        }
+        if !changed { continue }
+        if other.members.is_some() { other.members = .Some(move members) }
+        plan.destination.entities.insert(other_key.clone(), move other)
+    }
+}
+
+/// Audio associations reuse the destination entry, audio, metadata and timing.
+/// They never transfer cue or grid data between independently imported recordings.
+priv fn match_sync_audio(mut plan: SyncPlan)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let source_index = load_fingerprints(plan.source.path)?
+    let destination_index = load_fingerprints(plan.destination.path)?
+    let links = Vec<(str, str, SyncAudioMatch)>.new()
+    let source_count = Map<str, i64>.new()
+    let destination_count = Map<str, i64>.new()
+    for source_key in track_keys(plan.source) {
+        if !plan.selected.contains(source_key) { continue }
+        let .Some(source) = plan.source.entities.get_cloned(source_key) else { continue }
+        if plan.destination.entities.get_cloned(source_key) is .Some(destination) {
+            if native_track_key(source) == native_track_key(destination) { continue }
+            let (found, same) = compare_audio(source, destination, source_index, destination_index)?
+            if !same {
+                sync_conflict(mut plan, track_change(source, source_key, source.id, destination.id), "sync_audio_unverified",
+                    "linked audio changed or lacks current fingerprints; scan and resolve before syncing")
+            } else {
+                found.reused = true
+                let _ = plan.reused.insert(source_key.clone())
+                plan.report.audio_matches.push(move found)
+            }
+            continue
+        }
+        if source.hash.is_empty() { continue }
+        for destination_key in track_keys(plan.destination) {
+            let .Some(destination) = plan.destination.entities.get_cloned(destination_key) else { continue }
+            if destination.hash.is_empty() { continue }
+            let (found, same) = compare_audio(source, destination, source_index, destination_index)?
+            if !same { continue }
+            links.push((source_key.clone(), destination_key.clone(), move found))
+            source_count.insert(source_key.clone(), (source_count.get_cloned(source_key) ?? 0) + 1)
+            destination_count.insert(destination_key.clone(), (destination_count.get_cloned(destination_key) ?? 0) + 1)
+        }
+    }
+    for link in links {
+        let source_key = link.0.clone()
+        let destination_key = link.1.clone()
+        let found = link.2.clone()
+        let .Some(source) = plan.source.entities.get_cloned(source_key) else { continue }
+        if (source_count.get_cloned(source_key) ?? 0) != 1 || (destination_count.get_cloned(destination_key) ?? 0) != 1
+            || plan.selected.contains(destination_key) && plan.source.entities.contains(destination_key) {
+            sync_conflict(mut plan, track_change(source, source_key, found.source_id, found.destination_id), "sync_audio_ambiguous",
+                "multiple audio matches; resolve duplicate candidates before syncing")
+        } else {
+            remap_audio(mut plan, destination_key, source_key)
+            found.reused = true
+            let _ = plan.reused.insert(source_key.clone())
+            let change = track_change(source, source_key, found.source_id, found.destination_id)
+            change.action = "reuse"
+            change.bytes = nonzero(source.size)
+            change.code = "sync_audio_reused"
+            change.reason = "reuse destination audio, metadata, cues and grid"
+            plan.report.changes.push(move change)
+        }
+        plan.report.audio_matches.push(move found)
+    }
+}
+
+priv fn format_track_field(column: str, literal: str) -> str {
+    if literal == "NULL" { return "" }
+    if column == "rating" {
+        let rating = sql_number(literal)
+        if rating <= 0 { return "Unrated" }
+        let stars = (rating + 10) / 20
+        return if stars == 1 { "1 star" } else { "$stars stars" }
+    }
+    if column is "bpm" | "year" | "key" && !literal.starts_with("'") && !literal.starts_with("X'") {
+        if literal.contains(".") || literal.contains("e") {
+            let number = try { std.num.parse_f64(literal)? } catch {
+                std.Malformed {} => return "",
+            }
+            return if number == 0.0 { "" } else { verification_decimal(number, true) }
+        }
+        return if sql_number(literal) == 0 && column != "key" { "" } else { "${sql_number(literal)}" }
+    }
+    go_trim(sql_string(literal))
+}
+
+priv fn diff_track(source: SyncEntity, destination: SyncEntity) -> Vec<SyncFieldDiff> {
+    let diffs = Vec<SyncFieldDiff>.new()
+    for field in ["title", "artist", "album", "genre", "comment", "label", "composer", "remixer", "year", "bpm", "rating", "key"] {
+        let from = format_track_field(field, cell(source.values, field))
+        let to = format_track_field(field, cell(destination.values, field))
+        if from != to { diffs.push(SyncFieldDiff { field: field.clone(), source: move from, destination: move to }) }
+    }
+    if !source.hash.is_empty() && !destination.hash.is_empty() && source.hash != destination.hash {
+        diffs.push(SyncFieldDiff { field: "audio", source: discovery_name(source.file), destination: discovery_name(destination.file) })
+    }
+    if go_optional_row(source.performance) != go_optional_row(destination.performance) {
+        diffs.push(SyncFieldDiff { field: "cues_grid", source: "Source cues and grid", destination: "Destination cues and grid" })
+    }
+    if go_optional_row(source.art) != go_optional_row(destination.art) {
+        diffs.push(SyncFieldDiff { field: "artwork", source: if source.art.is_none() { "None" } else { "Artwork" },
+            destination: if destination.art.is_none() { "None" } else { "Artwork" } })
+    }
+    move diffs
+}
+
+priv fn diff_playlist(source: SyncEntity, destination: SyncEntity) -> Vec<SyncFieldDiff> {
+    let diffs = Vec<SyncFieldDiff>.new()
+    let from = go_trim(value_text(source, "title"))
+    let to = go_trim(value_text(destination, "title"))
+    if from != to { diffs.push(SyncFieldDiff { field: "title", source: move from, destination: move to }) }
+    let first = members_of(source)
+    let second = members_of(destination)
+    if go_strings(first) != go_strings(second) {
+        diffs.push(SyncFieldDiff { field: "tracks", source: "${first.len()} tracks", destination: "${second.len()} tracks" })
+    }
+    if source.parent != destination.parent { diffs.push(SyncFieldDiff { field: "parent", source: "Moved", destination: "Current folder" }) }
+    move diffs
+}
+
+priv fn format_tag_assignment(collection: SyncCollection, entity: Option<SyncEntity>) -> str {
+    let .Some(assignment) = entity else { return "None" }
+    let ids = tag_values(assignment)
+    if ids.is_empty() { return "None" }
+    let labels = Vec<str>.new()
+    for id in ids {
+        let .Some(value) = collection.entities.get_cloned("tag_value:$id") else {
+            labels.push(id.clone())
+            continue
+        }
+        let name = value_text(value, "name")
+        let category = match collection.entities.get_cloned("tag_category:${value_text(value, "category")}") {
+            .Some(found) => value_text(found, "name"),
+            .None => "",
+        }
+        labels.push(if category.is_empty() { move name } else { "$category: $name" })
+    }
+    labels.sort()
+    std.text.join(labels, ", ")
+}
+
+priv fn format_color_value(entity: Option<SyncEntity>) -> str {
+    let .Some(assignment) = entity else { return "None" }
+    let color = go_trim(value_text(assignment, "color"))
+    if color.is_empty() { "None" } else { color.clone() }
+}
+
+/// The IDs of the playlists that hold each track.
+priv fn playlist_membership(collection: SyncCollection) -> std.Map<str, Vec<i64>> {
+    let result = Map<str, Vec<i64>>.new()
+    for key in sorted_keys(collection.entities) {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind != "playlist" { continue }
+        for member in members_of(entity) {
+            let ids = result.get_cloned(member) ?? []
+            if !ids.contains(entity.id) { ids.push(entity.id) }
+            result.insert(member.clone(), move ids)
+        }
+    }
+    for member in sorted_map_keys(result) {
+        let ids = result.get_cloned(member) ?? []
+        ids.sort()
+        result.insert(member.clone(), move ids)
+    }
+    move result
+}
+
+priv fn playlist_sizes(collection: SyncCollection) -> std.Map<i64, SyncPlaylistSize> {
+    let children = Map<str, Vec<str>>.new()
+    let keys = sorted_keys(collection.entities)
+    for key in keys {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind != "playlist" || entity.parent.is_empty() { continue }
+        let below = children.get_cloned(entity.parent) ?? []
+        below.push(key.clone())
+        children.insert(entity.parent.clone(), move below)
+    }
+    let sizes = Map<i64, SyncPlaylistSize>.new()
+    for key in keys {
+        let .Some(entity) = collection.entities.get_cloned(key) else { continue }
+        if entity.kind != "playlist" { continue }
+        let tracks = Set<str>.new()
+        let total: i64 = 0
+        let pending = [key.clone()].to_vec()
+        let seen = Set<str>.new()
+        let _ = seen.insert(key.clone())
+        while !pending.is_empty() {
+            let current = pending.pop() catch { std.NotFound {} => break }
+            let .Some(playlist) = collection.entities.get_cloned(current) else { continue }
+            for member in members_of(playlist) {
+                if !tracks.insert(member.clone()) { continue }
+                let .Some(track) = collection.entities.get_view(member) else { continue }
+                if track.size > 0 { total += track.size }
+                else if value_number(track, "fileBytes") > 0 { total += value_number(track, "fileBytes") }
+            }
+            for child in children.get_cloned(current) ?? [] { if seen.insert(child.clone()) { pending.push(child.clone()) } }
+        }
+        sizes.insert(entity.id, SyncPlaylistSize { tracks: tracks.len(), bytes: total })
+    }
+    move sizes
+}
+
+/// Adds what a person needs to judge a change.
+priv fn enrich_change(plan: SyncPlan, mut change: SyncChange, source: Option<SyncEntity>, destination: Option<SyncEntity>,
+    membership: std.Map<str, Vec<i64>>) {
+    let reference = if source.is_some() { source.clone() } else { destination.clone() }
+    match change.entity {
+        "track" => {
+            if reference is .Some(found) {
+                change.label = sync_label(found)
+                change.artist = track_artist(found)
+                change.bytes = nonzero(found.size)
+            }
+            if membership.get_cloned(change.id) is .Some(ids) { change.playlist_ids = move ids }
+            if source is .Some(from) && destination is .Some(to) { change.diffs = diff_track(from, to) }
+            first_diff(mut change)
+        },
+        "playlist" => {
+            if source is .Some(from) && destination is .Some(to) { change.diffs = diff_playlist(from, to) }
+            first_diff(mut change)
+        },
+        "tag_assignment" | "color_assignment" => {
+            let track_key = match reference { .Some(found) => value_text(found, "track"), .None => "" }
+            let track = match plan.source.entities.get_cloned(track_key) {
+                .Some(found) => Option<SyncEntity>.Some(move found),
+                .None => plan.destination.entities.get_cloned(track_key),
+            }
+            if track is .Some(found) {
+                change.label = sync_label(found)
+                change.artist = track_artist(found)
+            }
+            if membership.get_cloned(track_key) is .Some(ids) { change.playlist_ids = move ids }
+            let tags = change.entity == "tag_assignment"
+            change.field = if tags { "tags" } else { "color" }
+            change.source_value = if tags { format_tag_assignment(plan.source, source) } else { format_color_value(source) }
+            change.destination_value = if tags { format_tag_assignment(plan.destination, destination) } else { format_color_value(destination) }
+            change.diffs = [SyncFieldDiff { field: change.field.clone(), source: change.source_value.clone(), destination: change.destination_value.clone() }].to_vec()
+        },
+        _ => (),
+    }
+}
+
+priv fn first_diff(mut change: SyncChange) {
+    if change.diffs.is_empty() { return }
+    change.field = change.diffs[0].field.clone()
+    change.source_value = change.diffs[0].source.clone()
+    change.destination_value = change.diffs[0].destination.clone()
+}
+
+/// Why a media destination must not be written, or nothing.
+priv fn unsafe_destination(base: str, path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if folder_holds(std.path.join(base, ".engine-cli"), path) || folder_holds(std.path.join(base, "Database2"), path) {
+        return .Some(("sync_destination_reserved", "audio destination overlaps library management files"))
+    }
+    let current = path.clone()
+    while current != base {
+        if !folder_holds(base, current) { return .Some(("sync_destination_escapes", "destination escapes library")) }
+        let info: Result<Option<std.sys.Stat>, str> = try { Result<Option<std.sys.Stat>, str>.Ok(linked_stat(current)?) } catch {
+            std.sys.IoError { kind, .. } => Result<Option<std.sys.Stat>, str>.Err("lstat $current: ${kind.message()}"),
+        }
+        match info {
+            .Err(message) => return .Some(("sync_destination_unreadable", message.clone())),
+            .Ok(found) => if found is .Some(stat) && stat.kind == .Symlink {
+                return .Some(("sync_destination_symlink", "destination traverses a symbolic link"))
+            },
+        }
+        current = std.path.parent(current) ?? "/"
+    }
+    .None
+}
+
+/// Records the content and size of a file, or neither when it is gone.
+priv fn content_of(path: str) -> (str, i64) needs { std.sys.Fs, Progress } fails { OperationError, std.sys.IoError } {
+    let size = try { audio_size(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ("", 0),
+        std.sys.IoError { kind: .Invalid, .. } => fail OperationError { message: "media is not a regular file: $path" },
+        error => fail error,
+    }
+    (file_sha256(path)?, size)
+}
+
+priv fn plan_sync_removals(mut plan: SyncPlan, options: SyncOptions)
+    needs { std.sys.Fs } fails {  } {
+    let scope = Set<str>.new()
+    let keys = sorted_keys(plan.destination.entities)
+    if options.scope.root {
+        for key in keys { let _ = scope.insert(key.clone()) }
+    } else {
+        for id in options.scope.playlist_ids { let _ = scope.insert(plan.source.playlists.get_cloned(id) ?? "") }
+        let changed = true
+        while changed {
+            changed = false
+            for key in keys {
+                let .Some(entity) = plan.destination.entities.get_view(key) else { continue }
+                if entity.kind == "playlist" && scope.contains(entity.parent) && scope.insert(key.clone()) { changed = true }
+            }
+        }
+    }
+    for key in keys {
+        if !scope.contains(key) { continue }
+        let .Some(entity) = plan.destination.entities.get_cloned(key) else { continue }
+        for track in members_of(entity) { let _ = scope.insert(track.clone()) }
+    }
+    let membership = playlist_membership(plan.destination)
+    for key in keys {
+        if !scope.contains(key) || plan.selected.contains(key) || plan.excluded.contains(key) { continue }
+        let .Some(entity) = plan.destination.entities.get_cloned(key) else { continue }
+        if entity.kind is "tag_assignment" | "color_assignment" && plan.excluded.contains(value_text(entity, "track")) { continue }
+        if is_import_kind(entity.kind) { continue }
+        if entity.kind == "track" {
+            let used = false
+            for holder in keys {
+                if scope.contains(holder) && !plan.selected.contains(holder) && !plan.excluded.contains(holder) { continue }
+                let playlist = match plan.desired.get_cloned(holder) {
+                    .Some(replacement) => Option<SyncEntity>.Some(move replacement),
+                    .None => plan.destination.entities.get_cloned(holder),
+                }
+                if playlist is .Some(found) && found.kind is "playlist" | "preparelist" && members_of(found).contains(key) { used = true }
+            }
+            if used { continue }
+        }
+        let change = SyncChange { entity: entity.kind.clone(), id: key.clone(), action: "remove", destination_id: nonzero(entity.id),
+            label: value_text(entity, "title") }
+        enrich_change(plan, mut change, .None, .Some(entity.clone()), membership)
+        if entity.kind == "track" && !entity.hash.is_empty() {
+            if unsafe_destination(plan.destination.path, entity.file) is .Some(refusal) {
+                sync_conflict(mut plan, change, refusal.0, refusal.1)
+                continue
+            }
+            if shares_source_audio(plan.source, entity.file) {
+                sync_conflict(mut plan, change, "sync_destination_audio_shared", "destination audio is also referenced by the source library")
+                continue
+            }
+        }
+        if plan.baseline.get_cloned(key) is .Some(baseline) && entity_fingerprint(entity) != baseline.destination {
+            let policy = conflict_policy(options, key)
+            if policy == "error" {
+                sync_conflict(mut plan, change, "sync_destination_changed", "destination changed since the last sync")
+                continue
+            }
+            if policy == "destination" { continue }
+        }
+        let _ = plan.remove.insert(key.clone())
+        if entity.kind == "track" && !entity.hash.is_empty() { plan.report.summary.bytes_to_preserve += entity.size }
+        let _ = plan.baseline.shift_remove(key)
+        count_sync_change(mut plan, change)
+        plan.report.changes.push(move change)
+    }
+    plan.report.changes.sort_by_key(|change| change.id.clone())
+}
+
+priv fn conflict_policy(options: SyncOptions, key: str) -> str {
+    if options.conflict_choices is .Some(choices) && choices.get_cloned(key) is .Some(chosen) { return chosen.clone() }
+    options.conflict.clone()
+}
+
+priv fn shares_source_audio(source: SyncCollection, path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    for key in track_keys(source) {
+        let .Some(track) = source.entities.get_cloned(key) else { continue }
+        let other = std.sys.Fs.stat(track.file) catch { std.sys.IoError { .. } => continue }
+        if same_file(other, info) { return true }
+    }
+    false
+}
+
+/// Cache filenames are content identities, independent of database AlbumArt IDs.
+priv fn plan_sync_artwork(mut plan: SyncPlan)
+    needs { std.sys.Fs, Progress } fails { OperationError, std.sys.IoError } {
+    for key in track_keys(plan.source) {
+        if !plan.selected.contains(key) { continue }
+        let .Some(track) = plan.source.entities.get_cloned(key) else { continue }
+        if !plan.desired.contains(key) && entity_fingerprint(track) != optional_fingerprint(plan.destination.entities, key) { continue }
+        let art = match track.art { .Some(row) => cell_text(row, "hash"), .None => "" }
+        for hash in [value_text(track, "albumArtSourceHash"), move art] {
+            let raw = try { std.enc.hex_decode_vec(hash)? } catch {
+                std.Malformed {} => continue,
+            }
+            if raw.len() != 20 { continue }
+            for name in ["${std.text.ascii_lower_str(hash)}.jpg", "${std.enc.base64_str(raw[..], .UrlNoPad)}.jpg"] {
+                let target = std.path.join(std.path.join(plan.destination.path, "Artwork"), name)
+                if plan.artwork.contains(target) { continue }
+                let source = std.path.join(std.path.join(plan.source.path, "Artwork"), name)
+                let (content, size) = content_of(source)?
+                if content.is_empty() { continue }
+                if unsafe_destination(plan.destination.path, target) is .Some(refusal) { fail OperationError { message: refusal.1.clone() } }
+                let (old, old_size) = content_of(target)?
+                if old == content { continue }
+                if !old.is_empty() { fail OperationError { message: "artwork cache contents differ for content identity $name" } }
+                plan.artwork.insert(move target, SyncEntity { kind: "artwork", key: name.clone(), values: sync_row(), file: move source, hash: move content, size })
+                plan.report.summary.files_copied += 1
+                plan.report.summary.bytes_to_copy += size
+                plan.report.summary.bytes_to_preserve += old_size
+            }
+        }
+    }
+}
+
+priv fn database_bytes(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if stat_if_present(path)? is .Some(info) { info.len.to_i64() } else { 0 }
+}
+
+priv fn check_sync_space(mut plan: SyncPlan)
+    needs { std.sys.Fs, NativeDiscovery } fails { OperationError, std.sys.IoError } {
+    let destination = plan.destination.path.clone()
+    let .Some(available) = free_bytes(destination) else { fail OperationError { message: "free space could not be read for $destination" } }
+    let total: i64 = 0
+    for library in [plan.source.path.clone(), destination.clone()] {
+        for name in ["tags.db", "imports.db", "colors.db", "intake.db", "watch.db"] {
+            let path = std.path.join(std.path.join(library, ".engine-cli"), name)
+            total += database_bytes(path)? + database_bytes("$path-wal")?
+        }
+    }
+    for base in [std.path.join(plan.source.path, "Database2"), destination.clone(), std.path.join(destination, "Database2")] {
+        for entry in std.sys.Fs.list(base)? {
+            if entry.kind == .Dir || !(entry.name.ends_with(".db") || entry.name.ends_with(".db-wal")) { continue }
+            total += database_bytes(std.path.join(base, entry.name))?
+        }
+    }
+    // Covers safety and history images, database growth and publication overhead.
+    let required = plan.report.summary.bytes_to_copy + plan.report.summary.bytes_to_preserve + 4 * total + 16 * 1024 * 1024
+    plan.report.summary.bytes_required_estimate = required
+    plan.report.summary.bytes_available = available
+    if required.to_u64() > available {
+        sync_conflict(mut plan, SyncChange { entity: "library", id: "" }, "sync_insufficient_space",
+            "destination needs approximately $required free bytes; $available available")
+    }
+}
+
+priv fn planned_entities(plan: SyncPlan) -> std.Map<str, SyncEntity> {
+    let result = Map<str, SyncEntity>.new()
+    for key in sorted_keys(plan.destination.entities) {
+        if plan.remove.contains(key) { continue }
+        if plan.destination.entities.get_cloned(key) is .Some(entity) { result.insert(key.clone(), move entity) }
+    }
+    for key in sorted_keys(plan.desired) {
+        if plan.desired.get_cloned(key) is .Some(entity) { result.insert(key.clone(), move entity) }
+    }
+    move result
+}
+
+/// The custom tags the destination would hold.
+priv fn planned_tags(plan: SyncPlan) -> TagState {
+    let entities = planned_entities(plan)
+    let keys = sorted_keys(entities)
+    let categories = Vec<(i64, str)>.new()
+    let values = Map<str, Vec<(i64, str, str)>>.new()
+    for key in keys {
+        let .Some(entity) = entities.get_cloned(key) else { continue }
+        if entity.kind == "tag_category" { categories.push((value_number(entity, "position"), key.clone())) }
+        if entity.kind == "tag_value" {
+            let category = value_text(entity, "category")
+            let held = values.get_cloned(category) ?? []
+            held.push((value_number(entity, "position"), key["tag_value:".len()..].clone(), value_text(entity, "name")))
+            values.insert(move category, move held)
+        }
+    }
+    categories.sort_by_key(|row| (row.0, row.1.clone()))
+    let assignments = Vec<TagAssignment>.new()
+    for key in keys {
+        let .Some(entity) = entities.get_cloned(key) else { continue }
+        if entity.kind != "tag_assignment" { continue }
+        let .Some(track) = entities.get_cloned(value_text(entity, "track")) else { continue }
+        for id in tag_values(entity) {
+            if !entities.contains("tag_value:$id") { continue }
+            assignments.push(TagAssignment { origin_uuid: value_text(track, "originDatabaseUuid"), origin_track_id: value_number(track, "originTrackId"), value_id: id.clone() })
+        }
+    }
+    assignments.sort_by_key(|row| (row.origin_uuid.clone(), row.origin_track_id, row.value_id.clone()))
+    let counts = Map<str, u64>.new()
+    for row in assignments { counts.insert(row.value_id.clone(), (counts.get_cloned(row.value_id) ?? 0) + 1) }
+    let state = empty_tag_state()
+    for row in categories {
+        let .Some(entity) = entities.get_cloned(row.1) else { continue }
+        let id = row.1["tag_category:".len()..].clone()
+        let held = values.get_cloned(id) ?? []
+        held.sort_by_key(|value| (value.0, value.1.clone()))
+        let shown = Vec<TagValue>.new()
+        for value in held { shown.push(TagValue { id: value.1.clone(), name: value.2.clone(), track_count: counts.get_cloned(value.1) ?? 0 }) }
+        state.categories.push(TagCategory { id: move id, name: value_text(entity, "name"), mode: value_text(entity, "mode"), values: move shown })
+    }
+    state.assignments = move assignments
+    move state
+}
+
+priv fn planned_colors(plan: SyncPlan) -> Vec<ColorAssignment> {
+    let entities = planned_entities(plan)
+    let result = Vec<ColorAssignment>.new()
+    for key in sorted_keys(entities) {
+        let .Some(entity) = entities.get_cloned(key) else { continue }
+        if entity.kind != "color_assignment" || value_text(entity, "color").is_empty() { continue }
+        let .Some(track) = entities.get_cloned(value_text(entity, "track")) else { continue }
+        result.push(ColorAssignment { origin_uuid: value_text(track, "originDatabaseUuid"), origin_track_id: value_number(track, "originTrackId"), color: value_text(entity, "color") })
+    }
+    sort_colors(mut result)
+    move result
+}
+
+priv fn planned_imports(plan: SyncPlan) -> ImportState {
+    let entities = planned_entities(plan)
+    let state = empty_imports()
+    for key in sorted_keys(entities) {
+        let .Some(entity) = entities.get_cloned(key) else { continue }
+        if entity.kind == "import_document" {
+            let literal = cell(entity.values, "xml")
+            state.documents.push(ImportDocument { id: key["import_document:".len()..].clone(), xml: literal[2..literal.len() - 1].clone() })
+        }
+        if entity.kind != "import_mapping" { continue }
+        let row = ImportTrack { document_id: value_text(entity, "document"), source_id: value_text(entity, "source"),
+            origin_uuid: value_text(entity, "origin"), origin_track_id: value_number(entity, "originId") }
+        let track_key = value_text(entity, "track")
+        // Mirroring may remove the track, not the original import evidence.
+        let track = match entities.get_cloned(track_key) {
+            .Some(found) => Option<SyncEntity>.Some(move found),
+            .None => plan.destination.entities.get_cloned(track_key),
+        }
+        if track is .Some(found) {
+            row.origin_uuid = value_text(found, "originDatabaseUuid")
+            row.origin_track_id = value_number(found, "originTrackId")
+        }
+        state.tracks.push(move row)
+    }
+    sorted_imports(state)
+}
+
+priv fn check_tag_names(mut plan: SyncPlan) {
+    let state = planned_tags(plan)
+    let names = Map<str, str>.new()
+    for category in state.categories {
+        let key = "category:${folded_name(category.name)}"
+        if names.get_view(key) is .Some(previous) && previous != category.id {
+            sync_conflict(mut plan, SyncChange { entity: "tag_category", id: category.id.clone(), label: category.name.clone() },
+                "sync_tag_name_conflict", "distinct category identities use the same normalized name; resolve their taxonomy before syncing")
+        }
+        names.insert(move key, category.id.clone())
+        for value in category.values {
+            let value_key = "value:${category.id}:${folded_name(value.name)}"
+            if names.get_view(value_key) is .Some(previous) && previous != value.id {
+                sync_conflict(mut plan, SyncChange { entity: "tag_value", id: value.id.clone(), label: value.name.clone() },
+                    "sync_tag_name_conflict", "distinct value identities use the same name within a category; resolve their taxonomy before syncing")
+            }
+            names.insert(move value_key, value.id.clone())
+        }
+    }
+}
+
+priv fn check_tag_references(mut plan: SyncPlan) {
+    let entities = planned_entities(plan)
+    for key in sorted_keys(entities) {
+        let .Some(entity) = entities.get_cloned(key) else { continue }
+        if entity.kind == "tag_value" && !entities.contains("tag_category:${value_text(entity, "category")}") {
+            sync_conflict(mut plan, SyncChange { entity: entity.kind.clone(), id: key.clone() }, "sync_tag_reference_conflict",
+                "retained values require a category removed by this plan")
+        }
+        if entity.kind == "tag_assignment" && entities.contains(value_text(entity, "track")) {
+            for id in tag_values(entity) {
+                if !entities.contains("tag_value:$id") {
+                    sync_conflict(mut plan, SyncChange { entity: entity.kind.clone(), id: key.clone() }, "sync_tag_reference_conflict",
+                        "retained track assignments require a value removed by this plan")
+                }
+            }
+        }
+    }
+}
+
+/// What one undo of the reviewed sync does to the destination.
+priv fn sync_undo_coverage(plan: SyncPlan) -> str {
+    let summary = plan.report.summary
+    let deleted: i64 = 0
+    for key in sorted_keys(plan.destination.entities) {
+        if !plan.remove.contains(key) { continue }
+        let .Some(entity) = plan.destination.entities.get_view(key) else { continue }
+        if entity.kind != "track" || entity.hash.is_empty() { continue }
+        if !shared_media(plan, key, entity.file) { deleted += 1 }
+    }
+    undo_effects([
+        ("removes_added", summary.tracks_added, "track"),
+        ("removes_added", summary.playlists_added + summary.smartlists_added, "playlist"),
+        ("restores_values", summary.tracks_updated, "track"),
+        ("restores_values", summary.playlists_updated + summary.smartlists_updated, "playlist"),
+        ("restores_removed", summary.tracks_removed, "track"),
+        ("restores_removed", summary.playlists_removed + summary.smartlists_removed, "playlist"),
+        ("deletes_created_files", summary.files_copied, "file"),
+        ("restores_deleted_files", deleted, "file"),
+    ])
+}
+
+/// Whether a track the sync keeps uses the same file.
+priv fn shared_media(plan: SyncPlan, removed: str, file: str) -> bool {
+    for key in track_keys(plan.destination) {
+        if key == removed || plan.remove.contains(key) { continue }
+        if plan.destination.entities.get_view(key) is .Some(other) && other.file == file { return true }
+    }
+    false
+}
+
+priv fn build_sync_plan(options: SyncOptions, move source: SyncCollection, move destination: SyncCollection) -> SyncPlan
+    needs { Store, std.sys.Fs, std.sys.Process, NativeDiscovery, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error } {
+    if source.instance == destination.instance { fail OperationError { message: "libraries share the same identity; register the copied library with --new-copy" } }
+    for table in SYNC_TABLES {
+        if go_strings(source.columns.get_cloned(table) ?? []) != go_strings(destination.columns.get_cloned(table) ?? []) {
+            fail OperationError { message: "source and destination database columns differ" }
+        }
+    }
+    map_sync_playlists(options.playlist_map, source, mut destination)?
+    let (selected, ancestors) = sync_selection(source, options.scope)?
+    let excluded = Set<str>.new()
+    for key in options.exclude { let _ = excluded.insert(key.clone()) }
+    let plan = SyncPlan { report: empty_sync_report(), source: move source, destination: move destination, selected: move selected,
+        excluded: move excluded, remove: Set<str>.new(), desired: Map<str, SyncEntity>.new(), copy: Map<str, str>.new(),
+        artwork: Map<str, SyncEntity>.new(), baseline: Map<str, SyncBaseline>.new(), reused: Set<str>.new(),
+        playlist_orders: Map<str, Vec<str>>.new(), final_entities: Map<str, SyncEntity>.new(), expected_smartlists: Map<str, SyncEntity>.new() }
+    let selection = Vec<str>.new()
+    for key in plan.selected.items_view() { selection.push(key.clone()) }
+    selection.sort()
+    for key in selection {
+        if !plan.source.entities.contains(key) {
+            sync_conflict(mut plan, SyncChange { entity: "track", id: key.clone() }, "sync_source_track_missing", "selected playlist references a missing source track")
+        }
+    }
+    plan.baseline = peer_baselines(plan.destination.state, plan.source)
+    if peer_revision(plan.source.state, plan.destination) > peer_revision(plan.destination.state, plan.source) || plan.baseline.len() == 0 {
+        let reversed = peer_baselines(plan.source.state, plan.destination)
+        let swapped = Map<str, SyncBaseline>.new()
+        for key in sorted_map_keys(reversed) {
+            let .Some(baseline) = reversed.get_cloned(key) else { continue }
+            swapped.insert(key.clone(), SyncBaseline { source: baseline.destination.clone(), destination: baseline.source.clone() })
+        }
+        plan.baseline = move swapped
+    }
+    // Hash the selected media and any destination media considered for removal.
+    for key in track_keys(plan.source) {
+        if !plan.selected.contains(key) && !options.mirror { continue }
+        let .Some(track) = plan.source.entities.get_cloned(key) else { continue }
+        stop_when_cancelled()?
+        let (hash, size) = content_of(track.file)?
+        track.hash = move hash
+        track.size = size
+        plan.source.entities.insert(key.clone(), move track)
+    }
+    for key in track_keys(plan.destination) {
+        let .Some(track) = plan.destination.entities.get_cloned(key) else { continue }
+        stop_when_cancelled()?
+        let (hash, size) = content_of(track.file)?
+        track.hash = move hash
+        track.size = size
+        plan.destination.entities.insert(key.clone(), move track)
+    }
+    let membership = playlist_membership(plan.source)
+    plan.report.playlist_sizes = playlist_sizes(plan.source)
+    match_sync_audio(mut plan)?
+    for i in 0..plan.report.changes.len() {
+        if plan.report.changes[i].entity != "track" { continue }
+        if membership.get_cloned(plan.report.changes[i].id) is .Some(ids) { plan.report.changes[i].playlist_ids = move ids }
+    }
+    for key in sorted_keys(plan.source.entities) {
+        if !plan.selected.contains(key) || plan.excluded.contains(key) { continue }
+        let .Some(source_entity) = plan.source.entities.get_cloned(key) else { continue }
+        if source_entity.kind is "tag_assignment" | "color_assignment" && plan.excluded.contains(value_text(source_entity, "track")) { continue }
+        let existing = plan.destination.entities.get_cloned(key)
+        if source_entity.kind == "track" && existing is .Some(found) && native_track_key(source_entity) != native_track_key(found) {
+            if plan.reused.contains(key) {
+                plan.report.summary.tracks_reused += 1
+                plan.baseline.insert(key.clone(), SyncBaseline { source: entity_fingerprint(source_entity), destination: entity_fingerprint(found) })
+            }
+            continue
+        }
+        if ancestors.contains(key) {
+            if existing.is_some() { continue }
+            source_entity.members = .Some(Vec<str>.new())
+        }
+        let desired = source_entity.clone()
+        if source_entity.kind is "playlist" | "preparelist" {
+            let members = members_of(desired)
+            if !options.exclude.is_empty() {
+                let kept = Vec<str>.new()
+                for member in members {
+                    if !(plan.excluded.contains(member) && !plan.destination.entities.contains(member)) { kept.push(member.clone()) }
+                }
+                members = move kept
+            }
+            if existing is .Some(found) && !options.mirror {
+                for member in members_of(found) { if !members.contains(member) { members.push(member.clone()) } }
+            }
+            desired.members = .Some(move members)
+        }
+        if source_entity.kind == "playlist" && !plan.selected.contains(source_entity.next) { desired.next = "" }
+        let source_print = entity_fingerprint(source_entity)
+        let destination_print = match existing { .Some(found) => entity_fingerprint(found), .None => "" }
+        if source_entity.kind == "import_mapping" && existing.is_some() && source_print != destination_print {
+            sync_conflict(mut plan, SyncChange { entity: source_entity.kind.clone(), id: key.clone() }, "sync_import_mapping_conflict",
+                "the same source selector maps to different Engine origins; review the original import evidence")
+            continue
+        }
+        // Empty assignment groups carry a clearing baseline, but adding an
+        // unassigned track does not itself mutate the companion database.
+        if existing.is_none() && empty_assignment(source_entity) {
+            plan.baseline.insert(key.clone(), SyncBaseline { source: source_print.clone(), destination: source_print.clone() })
+            continue
+        }
+        let known = plan.baseline.get_cloned(key)
+        let change = SyncChange { entity: source_entity.kind.clone(), id: key.clone(), action: "add", source_id: nonzero(source_entity.id),
+            label: value_text(source_entity, "title") }
+        if existing is .Some(found) {
+            change.action = "update"
+            change.destination_id = nonzero(found.id)
+        }
+        enrich_change(plan, mut change, .Some(source_entity.clone()), existing, membership)
+        if existing.is_some() && source_print != destination_print {
+            let conflicted = match known {
+                .Some(baseline) => source_print != baseline.source && destination_print != baseline.destination,
+                .None => true,
+            }
+            if options.mirror && source_entity.kind == "playlist" {
+                let recorded = match known { .Some(baseline) => baseline.destination.clone(), .None => "" }
+                if destination_print != recorded { conflicted = true }
+            }
+            let policy = conflict_policy(options, key)
+            if conflicted && policy == "error" {
+                sync_conflict(mut plan, change, "sync_diverged", "source and destination differ without an uncontested baseline")
+                continue
+            }
+            // A recorded destination choice persists until its source changes.
+            let unchanged_source = match known { .Some(baseline) => source_print == baseline.source, .None => false }
+            if conflicted && policy == "destination" || !conflicted && unchanged_source {
+                plan.baseline.insert(key.clone(), SyncBaseline { source: source_print.clone(), destination: destination_print.clone() })
+                continue
+            }
+        }
+        if source_entity.kind == "track" {
+            if source_entity.hash.is_empty() {
+                sync_conflict(mut plan, change, "sync_source_audio_missing", "source audio is missing")
+                continue
+            }
+            let existing_hash = match existing { .Some(found) => found.hash.clone(), .None => "" }
+            if options.media == "none" && (existing.is_none() || existing_hash.is_empty() || source_entity.hash != existing_hash) {
+                sync_conflict(mut plan, change, "sync_destination_audio_required", "media=none requires matching destination audio")
+                continue
+            }
+            if existing.is_none() || existing_hash != source_entity.hash {
+                // New content gets a stable identity directory, preserving unrelated files.
+                let target = std.path.join(std.path.join(std.path.join(plan.destination.path, "Music/engine-cli"), sha256_hex(go_string(key))),
+                    discovery_name(source_entity.file))
+                if existing is .Some(found) { target = found.file.clone() }
+                if !folder_holds(plan.destination.path, target) {
+                    sync_conflict(mut plan, change, "sync_destination_outside_library", "destination audio lies outside the destination library")
+                    continue
+                }
+                if unsafe_destination(plan.destination.path, target) is .Some(refusal) {
+                    sync_conflict(mut plan, change, refusal.0, refusal.1)
+                    continue
+                }
+                if existing.is_none() && linked_stat(target)?.is_some() {
+                    sync_conflict(mut plan, change, "sync_destination_path_taken", "destination media path already exists without a matching track")
+                    continue
+                }
+                plan.copy.insert(key.clone(), move target)
+                plan.report.summary.files_copied += 1
+                plan.report.summary.bytes_to_copy += source_entity.size
+                if existing is .Some(found) { plan.report.summary.bytes_to_preserve += found.size }
+            }
+        }
+        let desired_print = entity_fingerprint(desired)
+        plan.baseline.insert(key.clone(), SyncBaseline { source: source_print.clone(), destination: desired_print.clone() })
+        if existing.is_some() && desired_print == destination_print { continue }
+        plan.desired.insert(key.clone(), move desired)
+        count_sync_change(mut plan, change)
+        plan.report.changes.push(move change)
+    }
+    if options.mirror { plan_sync_removals(mut plan, options) }
+    plan_sync_smartlists(mut plan, options)?
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_cloned(key) else { continue }
+        for member in members_of(entity) {
+            if !plan.source.entities.contains(member) && !plan.destination.entities.contains(member) {
+                sync_conflict(mut plan, SyncChange { entity: entity.kind.clone(), id: entity.key.clone(), source_id: nonzero(entity.id) },
+                    "sync_playlist_track_unresolved", "playlist contains an unresolved track reference: $member")
+            }
+        }
+    }
+    plan_sync_artwork(mut plan)?
+    // Engine constrains sibling titles. A collision is not evidence of identity.
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_cloned(key) else { continue }
+        if entity.kind != "playlist" { continue }
+        for other_key in sorted_keys(plan.destination.entities) {
+            if other_key == key || plan.remove.contains(other_key) { continue }
+            let .Some(other) = plan.destination.entities.get_cloned(other_key) else { continue }
+            if other.kind != "playlist" || other.parent != entity.parent || value_text(other, "title") != value_text(entity, "title") { continue }
+            sync_conflict(mut plan, SyncChange { entity: "playlist", id: key.clone(), source_id: nonzero(entity.id), destination_id: nonzero(other.id),
+                    label: value_text(entity, "title"), destination_title: value_text(other, "title") },
+                "sync_playlist_title_conflict", "unmapped destination playlist has the same sibling title; explicit identity mapping is required")
+        }
+    }
+    check_sync_space(mut plan)?
+    check_tag_names(mut plan)
+    check_tag_references(mut plan)
+    plan.report.summary.conflicts = plan.report.conflicts.len().to_i64()
+    plan.report.applicable = plan.report.conflicts.is_empty()
+    plan.report.conflicts.sort_by_key(|change| (change.id.clone(), change.reason.clone(), change.destination_id.unwrap_or(0)))
+    plan.report.plan_token = sync_plan_token(plan, options)
+    plan.report.undo_coverage = sync_undo_coverage(plan)
+    move plan
+}
+
+/// Binds the options, both libraries and the planned changes, so that a preview
+/// cannot authorize a different plan.
+priv fn sync_plan_token(plan: SyncPlan, options: SyncOptions) -> str {
+    let reviewed = options.clone()
+    reviewed.dry_run = false
+    reviewed.plan_token = ""
+    let choices = match reviewed.conflict_choices { .Some(found) => go_string_map(found), .None => "" }
+    reviewed.conflict_choices = .None
+    let parts = Vec<str>.new()
+    parts.push(std.json.encode(reviewed))
+    parts.push(move choices)
+    parts.push(observation_digest(plan.source))
+    parts.push(observation_digest(plan.destination))
+    for key in sorted_map_keys(plan.playlist_orders) { parts.push("$key ${go_strings(plan.playlist_orders.get_cloned(key) ?? [])}") }
+    for key in sorted_keys(plan.expected_smartlists) {
+        parts.push("$key ${optional_fingerprint(plan.expected_smartlists, key)}")
+    }
+    for target in sorted_keys(plan.artwork) { parts.push("$target ${optional_fingerprint(plan.artwork, target)}") }
+    parts.push(std.json.encode(plan.report.changes))
+    parts.push(std.json.encode(plan.report.conflicts))
+    sha256_hex(std.text.join(parts, "\n"))
+}

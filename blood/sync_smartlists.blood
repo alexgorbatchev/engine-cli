@@ -1,0 +1,313 @@
+namespace engine_cli
+
+priv fn merged_playlist_order(siblings: std.Map<str, SyncEntity>) -> Vec<str> {
+    let order = Vec<str>.new()
+    let seen = Set<str>.new()
+    let pointed = Set<str>.new()
+    let keys = sorted_keys(siblings)
+    for key in keys {
+        if siblings.get_cloned(key) is .Some(entity) { let _ = pointed.insert(entity.next.clone()) }
+    }
+    for unpointed in [true, false] {
+        for start in keys {
+            if unpointed && pointed.contains(start) { continue }
+            let key = start.clone()
+            while !seen.contains(key) {
+                let .Some(entity) = siblings.get_cloned(key) else { break }
+                let _ = seen.insert(key.clone())
+                order.push(key.clone())
+                key = entity.next.clone()
+            }
+        }
+    }
+    move order
+}
+
+/// The sibling order the sync publishes wherever it changes a folder.
+priv fn plan_playlist_orders(mut plan: SyncPlan) {
+    let parents = Set<str>.new()
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_cloned(key) else { continue }
+        if entity.kind != "playlist" { continue }
+        let _ = parents.insert(entity.parent.clone())
+        if plan.destination.entities.get_cloned(key) is .Some(old) { let _ = parents.insert(old.parent.clone()) }
+    }
+    for key in sorted_keys(plan.destination.entities) {
+        if !plan.remove.contains(key) { continue }
+        if plan.destination.entities.get_cloned(key) is .Some(old) && old.kind == "playlist" { let _ = parents.insert(old.parent.clone()) }
+    }
+    let ordered = Vec<str>.new()
+    for parent in parents.items_view() { ordered.push(parent.clone()) }
+    ordered.sort()
+    for parent in ordered {
+        if !parent.is_empty() && !plan.final_entities.contains(parent) { continue }
+        let siblings = Map<str, SyncEntity>.new()
+        for key in sorted_keys(plan.final_entities) {
+            let .Some(entity) = plan.final_entities.get_cloned(key) else { continue }
+            if entity.kind == "playlist" && entity.parent == parent { siblings.insert(key.clone(), move entity) }
+        }
+        let order = merged_playlist_order(siblings)
+        for index in 0..order.len() {
+            let .Some(entity) = plan.final_entities.get_cloned(order[index]) else { continue }
+            entity.next = if index + 1 < order.len() { order[index + 1].clone() } else { "" }
+            plan.final_entities.insert(order[index].clone(), move entity)
+        }
+        plan.playlist_orders.insert(parent.clone(), move order)
+    }
+}
+
+/// The stored path of every playlist in a planned hierarchy.
+priv fn planned_paths(entities: std.Map<str, SyncEntity>) -> std.Map<str, str> fails { OperationError } {
+    let paths = Map<str, str>.new()
+    paths.insert("", "")
+    for start in sorted_keys(entities) {
+        let .Some(first) = entities.get_view(start) else { continue }
+        if first.kind != "playlist" { continue }
+        let chain = Vec<SyncEntity>.new()
+        let visiting = Set<str>.new()
+        let key = start.clone()
+        while !paths.contains(key) {
+            let .Some(entity) = entities.get_cloned(key) else { fail OperationError { message: "final playlist parent identity \"$key\" is absent" } }
+            if entity.kind != "playlist" { fail OperationError { message: "final playlist parent identity \"$key\" is absent" } }
+            if !visiting.insert(key.clone()) { fail OperationError { message: "final playlist hierarchy contains a cycle" } }
+            key = entity.parent.clone()
+            chain.push(move entity)
+        }
+        for i in 0..chain.len() {
+            let entity = chain[chain.len() - 1 - i].clone()
+            let above = paths.get_cloned(entity.parent) ?? ""
+            paths.insert(entity.key.clone(), "$above${value_text(entity, "title")};")
+        }
+    }
+    move paths
+}
+
+/// Saved chains as one library records them.
+priv struct SavedTopology {
+    entities: std.Map<str, SyncEntity>
+    predecessors: std.Map<str, Vec<str>>
+}
+
+priv fn saved_topology(entities: std.Map<str, SyncEntity>) -> SavedTopology {
+    let predecessors = Map<str, Vec<str>>.new()
+    for key in sorted_keys(entities) {
+        let .Some(entity) = entities.get_view(key) else { continue }
+        if entity.kind != "smartlist" { continue }
+        let anchor = "${entity.parent}\n${entity.next}"
+        let found = predecessors.get_cloned(anchor) ?? []
+        found.push(key.clone())
+        predecessors.insert(move anchor, move found)
+    }
+    SavedTopology { entities: entities.clone(), predecessors: move predecessors }
+}
+
+priv fn chain_head(topology: SavedTopology, parent: str, next: str) -> str fails { OperationError } {
+    let seen = Set<str>.new()
+    let current = next.clone()
+    loop {
+        let found = topology.predecessors.get_cloned("$parent\n$current") ?? []
+        if found.is_empty() { return move current }
+        if found.len() != 1 { fail OperationError { message: "original saved chain has multiple predecessors" } }
+        if !seen.insert(found[0].clone()) { fail OperationError { message: "original saved chain contains a cycle" } }
+        current = found[0].clone()
+    }
+}
+
+/// The successor a saved row keeps once its anchors have left.
+priv fn smartlist_successor(plan: SyncPlan, origin: SavedTopology, saved: SyncEntity) -> str fails { OperationError } {
+    let next = saved.next.clone()
+    let seen = Set<str>.new()
+    while !next.is_empty() {
+        if !seen.insert(next.clone()) { fail OperationError { message: "saved successor traversal contains a cycle" } }
+        if plan.final_entities.get_cloned(next) is .Some(current) && current.parent == saved.parent && current.kind is "playlist" | "smartlist" {
+            return move next
+        }
+        let .Some(old) = origin.entities.get_cloned(next) else { fail OperationError { message: "saved successor has no unambiguous original sibling identity" } }
+        if old.parent != saved.parent { fail OperationError { message: "saved successor has no unambiguous original sibling identity" } }
+        if old.kind == "smartlist" {
+            next = old.next.clone()
+            continue
+        }
+        if old.kind != "playlist" { fail OperationError { message: "saved successor is not a playlist or Smartlist" } }
+        next = chain_head(origin, saved.parent, old.next)?
+    }
+    ""
+}
+
+priv fn saved_change(entity: SyncEntity) -> SyncChange {
+    SyncChange { entity: "smartlist", id: entity.key.clone(), label: value_text(entity, "title") }
+}
+
+priv fn record_reconnect(mut plan: SyncPlan, updated: SyncEntity) {
+    let change = saved_change(updated)
+    change.action = "update"
+    change.code = "sync_smartlist_reconnected"
+    change.reason = "reconnect saved links to the final destination playlist identities"
+    if !plan.desired.contains(updated.key) {
+        count_sync_change(mut plan, change)
+        plan.report.changes.push(move change)
+    } else {
+        for index in 0..plan.report.changes.len() {
+            if plan.report.changes[index].id == updated.key && plan.report.changes[index].action is "add" | "update" {
+                plan.report.changes[index].code = change.code.clone()
+                plan.report.changes[index].reason = change.reason.clone()
+            }
+        }
+    }
+    plan.desired.insert(updated.key.clone(), updated.clone())
+}
+
+priv fn smartlist_actions(mut plan: SyncPlan, options: SyncOptions) {
+    if options.scope.root {
+        for action in plan.source.smart_actions.clone() {
+            let change = SyncChange { entity: "smartlist", id: "smartlist:${action.uuid}", label: action.name.clone() }
+            if action.omit {
+                change.action = "omit"
+                change.code = "sync_source_smartlist_omitted"
+                change.reason = "omit the unresolved source Smartlist without modifying the source"
+                plan.report.summary.source_smartlists_omitted += 1
+            } else {
+                change.action = "reconnect"
+                change.code = "sync_source_smartlist_reconnected"
+                change.reason = "resolve source Smartlist links from recorded native history without modifying the source"
+                plan.report.summary.source_smartlists_reconnected += 1
+            }
+            plan.report.changes.push(move change)
+        }
+    }
+    for action in plan.destination.smart_actions.clone() {
+        let change = SyncChange { entity: "smartlist", id: "smartlist:${action.uuid}", label: action.name.clone() }
+        if action.omit {
+            change.action = "prepare-remove"
+            change.code = "sync_destination_smartlist_removed"
+            change.reason = "remove the unresolved Smartlist during protected destination preparation"
+            plan.report.summary.destination_smartlists_removed += 1
+        } else {
+            change.action = "prepare-reconnect"
+            change.code = "sync_destination_smartlist_reconnected"
+            change.reason = "reconnect saved links during protected destination preparation"
+            plan.report.summary.destination_smartlists_reconnected += 1
+        }
+        plan.report.changes.push(move change)
+    }
+}
+
+priv fn saved_text(row: SyncRow, column: str, value: str) -> SyncRow { saved_link(row, column, value) }
+
+priv fn plan_sync_smartlists(mut plan: SyncPlan, options: SyncOptions)
+    needs { Store, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error } {
+    plan.final_entities = planned_entities(plan)
+    plan_playlist_orders(mut plan)
+    smartlist_actions(mut plan, options)
+    let planned: Result<std.Map<str, str>, str> = try { Result<std.Map<str, str>, str>.Ok(planned_paths(plan.final_entities)?) } catch {
+        OperationError { message } => Result<std.Map<str, str>, str>.Err(message.clone()),
+    }
+    let paths = match move planned {
+        .Ok(found) => move found,
+        .Err(message) => {
+            sync_conflict(mut plan, SyncChange { entity: "playlist", id: "" }, "sync_playlist_graph_invalid", message)
+            return
+        },
+    }
+    let source_links = saved_topology(plan.source.entities)
+    let destination_links = saved_topology(plan.destination.entities)
+    for key in sorted_keys(plan.final_entities) {
+        let .Some(original) = plan.final_entities.get_cloned(key) else { continue }
+        if original.kind != "smartlist" { continue }
+        let desired = plan.desired.contains(key)
+        let found: Result<str, str> = try {
+            Result<str, str>.Ok(if desired { smartlist_successor(plan, source_links, original)? } else { smartlist_successor(plan, destination_links, original)? })
+        } catch {
+            OperationError { message } => Result<str, str>.Err(message.clone()),
+        }
+        let next = match move found {
+            .Ok(value) => move value,
+            .Err(message) => {
+                sync_conflict(mut plan, saved_change(original), "sync_smartlist_link_unresolved", message)
+                continue
+            },
+        }
+        let .Some(parent) = paths.get_cloned(original.parent) else {
+            sync_conflict(mut plan, saved_change(original), "sync_smartlist_parent_removed", "retained Smartlist parent is absent from the final destination")
+            continue
+        }
+        let updated = original.clone()
+        updated.next = next.clone()
+        updated.values = saved_text(updated.values, "parentPlaylistPath", parent)
+        let next_path = ""
+        let next_uuid = ""
+        if plan.final_entities.get_cloned(next) is .Some(target) {
+            if target.kind == "playlist" { next_path = paths.get_cloned(next) ?? "" }
+            else { next_uuid = value_text(target, "listUuid") }
+        }
+        updated.values = saved_text(updated.values, "nextPlaylistPath", next_path)
+        updated.values = saved_text(updated.values, "nextListUuid", next_uuid)
+        plan.expected_smartlists.insert(key.clone(), updated.clone())
+        plan.final_entities.insert(key.clone(), updated.clone())
+        if go_row(updated.values) != go_row(original.values) || updated.next != original.next { record_reconnect(mut plan, updated) }
+    }
+    check_planned_smartlists(mut plan, paths)?
+    check_smartlist_constraints(mut plan)?
+}
+
+/// Runs the shared link detector over the hierarchy the destination would hold.
+priv fn check_planned_smartlists(mut plan: SyncPlan, paths: std.Map<str, str>) fails { OperationError } {
+    // These handles exist only for this check and are never written.
+    let ids = Map<str, i64>.new()
+    ids.insert("", 0)
+    for key in sorted_map_keys(paths) { if !key.is_empty() { ids.insert(key.clone(), ids.len().to_i64()) } }
+    let inventory = RepairInventory { engine_uuid: plan.destination.uuid.clone() }
+    let titles = Map<str, str>.new()
+    for key in sorted_keys(plan.final_entities) {
+        let .Some(entity) = plan.final_entities.get_cloned(key) else { continue }
+        if entity.kind == "playlist" {
+            inventory.playlists.push(PlaylistNode { id: ids.get_cloned(key) ?? 0, title: value_text(entity, "title"),
+                parent: .Some(ids.get_cloned(entity.parent) ?? 0), next: .None, persisted: .None, edited: "", exported: .None })
+            inventory.paths.push(paths.get_cloned(key) ?? "")
+        }
+        if entity.kind == "smartlist" {
+            titles.insert(value_text(entity, "listUuid"), value_text(entity, "title"))
+            inventory.saved.push(SmartRow { uuid: value_text(entity, "listUuid"), name: value_text(entity, "title"),
+                parent: value_text(entity, "parentPlaylistPath"), next: value_text(entity, "nextPlaylistPath"), next_uuid: value_text(entity, "nextListUuid") })
+        }
+    }
+    for cause in smart_causes(inventory)? {
+        let uuid = if cause.uuid.is_empty() && !cause.members.is_empty() { cause.members[0].clone() } else { cause.uuid.clone() }
+        sync_conflict(mut plan, SyncChange { entity: "smartlist", id: "smartlist:$uuid", label: titles.get_cloned(uuid) ?? "" },
+            "sync_smartlist_graph_invalid", "final destination Smartlist links are invalid: ${cause.kind}")
+    }
+}
+
+/// Inserts the planned rows into an empty copy of the destination table, which
+/// keeps its affinity, collation and constraints.
+priv fn check_smartlist_constraints(mut plan: SyncPlan)
+    needs { Store, std.sys.Process } fails { std.sys.IoError, engine_library.Error } {
+    if plan.expected_smartlists.len() == 0 { return }
+    let columns = Vec<str>.new()
+    for column in plan.destination.columns.get_cloned("Smartlist") ?? [] { if column != "lastEditTime" { columns.push(column.clone()) } }
+    let names = Vec<str>.new()
+    for column in columns { names.push(sync_identifier(column)) }
+    let inserted = Vec<str>.new()
+    for key in sorted_keys(plan.expected_smartlists) {
+        let .Some(entity) = plan.expected_smartlists.get_cloned(key) else { continue }
+        let values = Vec<str>.new()
+        for column in columns { values.push(cell(entity.values, column)) }
+        // Every planned row must survive, whatever conflict policy the table declares.
+        let statement = "INSERT OR ABORT INTO Smartlist (${std.text.join(names, ",")}) VALUES (${std.text.join(values, ",")});"
+        let script = "BEGIN;\n${plan.destination.smartlist_schema};\n${std.text.join(inserted, "\n")}\n$statement\nROLLBACK;\n"
+        let refused = try { let _ = run_sqlite([":memory:"].to_vec(), "", script)?; false } catch {
+            engine_library.Error.Sqlite { message } => {
+                if !message.contains("constraint") { fail engine_library.Error.Sqlite { message: message.clone() } }
+                true
+            },
+            error => fail error,
+        }
+        if refused {
+            sync_conflict(mut plan, saved_change(entity), "sync_smartlist_constraint_conflict",
+                "final Smartlist rows violate destination constraints; check for duplicate names in the same folder")
+        } else {
+            inserted.push(move statement)
+        }
+    }
+}

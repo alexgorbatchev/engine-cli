@@ -1,0 +1,231 @@
+namespace engine_cli
+
+priv fn sync_options(bound: BoundOperation) -> SyncOptions {
+    let options = SyncOptions { source: text_parameter(bound, "source"), destination: text_parameter(bound, "destination"),
+        dry_run: flag_parameter(bound, "dry_run"), mirror: flag_parameter(bound, "mirror"), conflict: text_parameter(bound, "conflict"),
+        exclude: text_parameters(bound, "exclude"), media: text_parameter(bound, "media"), plan_token: text_parameter(bound, "plan_token") }
+    if object_fields(raw_parameter(bound, "scope")) is .Some(scope) {
+        options.scope.root = scope.get_cloned("root") == .Some("true")
+        for item in json_items(scope.get_cloned("playlist_ids") ?? "null") ?? [] { options.scope.playlist_ids.push(json_integer(item) ?? 0) }
+        for item in json_items(scope.get_cloned("playlist_refs") ?? "null") ?? [] { options.scope.playlist_refs.push(json_text(item) ?? "") }
+    }
+    for item in json_items(raw_parameter(bound, "playlist_map")) ?? [] {
+        let .Some(fields) = object_fields(item) else { continue }
+        options.playlist_map.push(SyncMapping { source_id: json_integer(fields.get_cloned("source_id") ?? "null") ?? 0,
+            destination_id: json_integer(fields.get_cloned("destination_id") ?? "null") ?? 0 })
+    }
+    if object_fields(raw_parameter(bound, "conflict_choices")) is .Some(entries) {
+        let choices = Map<str, str>.new()
+        for key in entries.keys_view() { choices.insert(key.clone(), json_text(entries.get_cloned(key) ?? "null") ?? "") }
+        options.conflict_choices = .Some(move choices)
+    }
+    move options
+}
+
+/// A reviewed plan and the destination it was made from.
+priv struct SyncReview { plan: SyncPlan, destination: str }
+
+/// Resolves stable playlist references, the only form a sync accepts.
+priv fn sync_playlist_refs(db: Database, library: str, refs: Vec<str>) -> Vec<i64>
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    for reference in refs {
+        let parts = reference.split(":")
+        if parts.len() != 4 || parts[0] != "eng" || parts[2] != "playlist" || parts[3].is_empty() {
+            fail OperationError { message: "invalid playlist reference" }
+        }
+    }
+    if read_registration(library)?.is_none() { fail OperationError { message: "library is not registered; run library register" } }
+    let index = reference_index(db, library, "playlist")?
+    let ids = Vec<i64>.new()
+    for reference in refs {
+        let .Some(id) = index.get_cloned(reference) else { fail OperationError { message: "reference is missing or belongs to a different library" } }
+        if id <= 0 { fail OperationError { message: "ambiguous entity reference; duplicate native origin identities" } }
+        ids.push(id)
+    }
+    move ids
+}
+
+/// The same comparison for a preview and for the write that follows it.
+priv fn review_sync(requested: SyncOptions) -> SyncReview
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, NativeDiscovery, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let options = requested.clone()
+    let source = read_sync_collection(options.source, true)?
+    if !options.scope.playlist_refs.is_empty() {
+        let db = open_collection(options.source, false)?
+        options.scope.playlist_ids = sorted_ids(sync_playlist_refs(db, options.source, options.scope.playlist_refs)?)
+    }
+    let destination = read_sync_collection(options.destination, true)?
+    let observed = observation_digest(destination)
+    let plan = build_sync_plan(options, move source, move destination)?
+    SyncReview { plan: move plan, destination: move observed }
+}
+
+priv fn sync_stale() -> OperationError { read_refusal("sync_preview_stale", "sync preview is stale; preview again before applying") }
+
+priv fn sync_changes_nothing(plan: SyncPlan) -> bool {
+    if plan.desired.len() > 0 || plan.remove.len() > 0 || plan.copy.len() > 0 || plan.artwork.len() > 0 || !plan.destination.smart_actions.is_empty() { return false }
+    let recorded = peer_baselines(plan.destination.state, plan.source)
+    if recorded.len() != plan.baseline.len() { return false }
+    for key in sorted_map_keys(plan.baseline) {
+        let .Some(planned) = plan.baseline.get_view(key) else { return false }
+        let .Some(saved) = recorded.get_view(key) else { return false }
+        if planned.source != saved.source || planned.destination != saved.destination { return false }
+    }
+    true
+}
+
+priv struct SyncOutcome {
+    result: str
+    history_id: str
+    failure: Option<ApiFailure>
+    repaired: str
+    summary: str
+}
+
+priv fn sync_refused(failure: ApiFailure, result: str = "", summary: str = "") -> SyncOutcome {
+    SyncOutcome { result: result.clone(), history_id: "", failure: .Some(failure.clone()), repaired: "", summary: summary.clone() }
+}
+
+priv fn attempt_sync(requested: SyncOptions, no_backup: bool, origin: WriteOrigin) -> SyncOutcome
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, NativeDiscovery, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, std.Malformed, engine_library.Error } {
+    let options = normalize_sync(requested)?
+    progress_stage("sync.compare", 5.0)
+    let reviewed = review_sync(options)?
+    let plan = reviewed.plan.clone()
+    let report = sync_report_json(plan.report)
+    let summary = std.json.encode(plan.report.summary)
+    if !options.plan_token.is_empty() && options.plan_token != plan.report.plan_token {
+        return sync_refused(command_failure(sync_stale().message), report, summary)
+    }
+    let answered = SyncOutcome { result: report.clone(), history_id: "", failure: .None, repaired: "", summary: summary.clone() }
+    if options.dry_run { return move answered }
+    if !plan.report.applicable {
+        let message = "sync_conflicts: sync has ${plan.report.conflicts.len()} unresolved conflicts; preview and resolve them before applying"
+        return sync_refused(command_failure(message), report, summary)
+    }
+    let lease = lease_intake_replacing(options.destination)?
+    defer std.sys.Fs.close_quiet(move lease)
+    require_desktop_closed(DesktopProbe.status())?
+    if sync_changes_nothing(plan) { return move answered }
+    let write_origin = WriteOrigin { operation: origin.operation.clone(), source: origin.source.clone(), group: origin.group.clone(),
+        files: sync_written_files(plan), no_backup }
+    let expected = reviewed.destination.clone()
+    let write = record_write(options.destination, write_origin) { apply_reviewed_sync(plan, expected) }
+    let applied = plan.report
+    applied.operation_id = write.history_id.clone()
+    let result = sync_report_json(applied)
+    let failure: Option<ApiFailure> = match move write.outcome {
+        .Err(reason) => .Some(move reason),
+        .Ok(_) => .None,
+    }
+    SyncOutcome { result: move result, history_id: write.history_id.clone(), failure: move failure, repaired: write.repaired.clone(), summary: move summary }
+}
+
+/// Runs inside the destination's history entry, after any repair and backup.
+priv fn apply_reviewed_sync(plan: SyncPlan, expected: str) -> Result<str, ApiFailure>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, DesktopProbe, Progress } {
+    try {
+        progress_stage("sync.backup", 20.0)
+        if observation_digest(read_sync_collection(plan.destination.path, false)?) != expected { fail sync_stale() }
+        apply_sync_plan(plan)?
+        Result<str, ApiFailure>.Ok("{}")
+    } catch {
+        OperationError { message } => Result<str, ApiFailure>.Err(command_failure(message)),
+        PublicationWaitCancelled {} => Result<str, ApiFailure>.Err(ApiFailure { code: "cancelled", message: "context canceled" }),
+        std.sys.IoError { kind, path } => Result<str, ApiFailure>.Err(file_failure(kind, path)),
+        std.json.Bad { .. } => Result<str, ApiFailure>.Err(command_failure("saved library data could not be read")),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => Result<str, ApiFailure>.Err(command_failure(message)),
+        engine_library.Error.Collision { path } => Result<str, ApiFailure>.Err(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => Result<str, ApiFailure>.Err(command_failure(operation)),
+    }
+}
+
+/// Runs a sync for the API and keeps its outcome among the recent runs.
+priv fn run_sync(state_path: str, bound: BoundOperation, no_backup: bool) -> SyncOutcome
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe, NativeDiscovery, Progress } {
+    let options = sync_options(bound)
+    let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone() }
+    let started = api_now()
+    let outcome: SyncOutcome = try { attempt_sync(options, no_backup, origin)? } catch {
+        OperationError { message } => sync_refused(command_failure(message)),
+        PublicationWaitCancelled {} => sync_refused(ApiFailure { code: "cancelled", message: "context canceled" }),
+        std.sys.IoError { kind, path } => sync_refused(file_failure(kind, path)),
+        std.json.Bad { .. } | std.Malformed { .. } => sync_refused(command_failure("saved library data could not be read")),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => sync_refused(command_failure(message)),
+        engine_library.Error.Collision { path } => sync_refused(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => sync_refused(command_failure(operation)),
+    }
+    // The run is over either way; a record that cannot be kept does not change it.
+    if !options.dry_run { record_sync_run(state_path, options, started, outcome) ?? () }
+    move outcome
+}
+
+priv fn library_instance(path: str) -> Option<str> needs { Store, std.sys.Fs } {
+    try { Option<str>.Some(sync_instance(path, database_identity(open_collection(path, false)?)?)?.0) } catch {
+        OperationError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => .None,
+        engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } => .None,
+        engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => .None,
+    }
+}
+
+priv const SYNC_RUNS_SCHEMA: str = "CREATE TABLE IF NOT EXISTS sync_runs(
+	id TEXT PRIMARY KEY,
+	source_path TEXT NOT NULL,
+	source_instance TEXT NOT NULL DEFAULT '',
+	destination_path TEXT NOT NULL,
+	destination_instance TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	completed_at TEXT NOT NULL,
+	outcome TEXT NOT NULL CHECK(outcome IN ('succeeded','failed','cancelled')),
+	error_code TEXT NOT NULL DEFAULT '',
+	operation_id TEXT NOT NULL DEFAULT '',
+	mirror INTEGER NOT NULL DEFAULT 0 CHECK(mirror IN (0,1)),
+	scope_root INTEGER NOT NULL DEFAULT 1 CHECK(scope_root IN (0,1)),
+	summary_json TEXT NOT NULL DEFAULT '{}'
+) STRICT;"
+
+priv fn record_sync_run(state_path: str, options: SyncOptions, started: str, outcome: SyncOutcome)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+    fails { OperationError, std.sys.IoError } {
+    let (status, code) = match outcome.failure {
+        .None => ("succeeded", ""),
+        .Some(reason) => (if reason.code == "cancelled" { "cancelled" } else { "failed" }, reason.code.clone()),
+    }
+    let (source, destination) = try { let normal = normalize_sync(options)?; (normal.source.clone(), normal.destination.clone()) } catch {
+        OperationError { .. } | std.sys.IoError { .. } => (options.source.clone(), options.destination.clone()),
+    }
+    let first = (library_instance(source) ?? "")
+    let second = (library_instance(destination) ?? "")
+    let values = Vec<str>.new()
+    for value in [edit_id()?, std.path.normalize(source), move first, std.path.normalize(destination), move second,
+        started.clone(), api_now(), status.clone(), move code, outcome.history_id.clone()] {
+        values.push(engine_library.sql_text(value))
+    }
+    let mirror: i64 = if options.mirror { 1 } else { 0 }
+    let root: i64 = if options.scope.root { 1 } else { 0 }
+    let summary = engine_library.sql_text(if outcome.summary.is_empty() { "{}" } else { outcome.summary })
+    let _ = local_state_transaction(state_path, [SYNC_RUNS_SCHEMA.clone(),
+        "INSERT OR REPLACE INTO sync_runs(id,source_path,source_instance,destination_path,destination_instance,created_at,completed_at,outcome,error_code,operation_id,mirror,scope_root,summary_json) VALUES(${std.text.join(values, ",")},$mirror,$root,$summary);",
+        "DELETE FROM sync_runs WHERE id NOT IN (SELECT id FROM sync_runs ORDER BY completed_at DESC, rowid DESC LIMIT 200);"].to_vec())?
+}
+
+priv fn recent_syncs(state_path: str, bound: BoundOperation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError } {
+    let limit = integer_parameter(bound, "limit")
+    if limit <= 0 || limit > 200 { limit = 50 }
+    let clauses = Vec<str>.new()
+    for (name, column) in [("source", "source"), ("destination", "destination")] {
+        let wanted = text_parameter(bound, name).trim().clone()
+        if wanted.is_empty() { continue }
+        clauses.push("(${column}_path=${engine_library.sql_text(std.path.normalize(wanted))} OR ${column}_instance=${engine_library.sql_text(wanted)})")
+    }
+    let filter = if clauses.is_empty() { "" } else { " WHERE ${std.text.join(clauses, " AND ")}" }
+    let output = local_state_transaction(state_path, [SYNC_RUNS_SCHEMA.clone(),
+        "SELECT json_patch('{}',json_object('id',id,'source_path',source_path,'source_instance',nullif(source_instance,''),'destination_path',destination_path,'destination_instance',nullif(destination_instance,''),'created_at',created_at,'completed_at',completed_at,'outcome',outcome,'error_code',nullif(error_code,''),'operation_id',nullif(operation_id,''),'mirror',json(iif(mirror=1,'true','false')),'scope_root',json(iif(scope_root=1,'true','false')),'summary',CASE WHEN summary_json IN ('','{}') THEN NULL ELSE json(summary_json) END)) FROM sync_runs$filter ORDER BY completed_at DESC, rowid DESC LIMIT $limit;"].to_vec())?
+    let runs = Vec<str>.new()
+    for line in output.lines() { if line.starts_with("{") { runs.push(line.clone()) } }
+    escape_go_json("{\"runs\":[${std.text.join(runs, ",")}]}")
+}

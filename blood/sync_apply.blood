@@ -1,0 +1,474 @@
+namespace engine_cli
+
+/// An expression for the destination row ID an entity has, or receives during this write.
+priv struct SyncIds { known: std.Map<str, i64>, added: std.Set<str> }
+
+priv fn sync_row_id(ids: SyncIds, key: str) -> str {
+    if ids.known.get_cloned(key) is .Some(found) { return "$found" }
+    "(SELECT id FROM temp.sync_id WHERE key=${engine_library.sql_text(key)})"
+}
+
+priv fn insert_row(table: str, row: SyncRow) -> str {
+    let names = Vec<str>.new()
+    let values = Vec<str>.new()
+    for name in sorted_names(row.cells) {
+        names.push(sync_identifier(name))
+        values.push(cell(row, name))
+    }
+    "INSERT INTO ${sync_identifier(table)} (${std.text.join(names, ",")}) VALUES (${std.text.join(values, ",")});"
+}
+
+priv fn update_row(table: str, row: SyncRow, column: str, id: str) -> str {
+    let sets = Vec<str>.new()
+    for name in sorted_names(row.cells) { sets.push("${sync_identifier(name)}=${cell(row, name)}") }
+    "UPDATE ${sync_identifier(table)} SET ${std.text.join(sets, ",")} WHERE ${sync_identifier(column)}=$id;"
+}
+
+priv fn remember_id(key: str) -> str {
+    "INSERT OR REPLACE INTO temp.sync_id VALUES(${engine_library.sql_text(key)},last_insert_rowid());"
+}
+
+priv fn playlist_depth(plan: SyncPlan, key: str) -> u64 {
+    let depth: u64 = 0
+    let current = key.clone()
+    while plan.destination.entities.get_cloned(current) is .Some(entity) && !entity.parent.is_empty() && depth <= plan.destination.entities.len() {
+        depth += 1
+        current = entity.parent.clone()
+    }
+    depth
+}
+
+/// Removed keys of one kind, children before their folders.
+priv fn removed_keys(plan: SyncPlan, kind: str) -> Vec<str> {
+    let found = Vec<(u64, str)>.new()
+    for key in sorted_keys(plan.destination.entities) {
+        if !plan.remove.contains(key) { continue }
+        if plan.destination.entities.get_view(key) is .Some(entity) && entity.kind == kind {
+            found.push((playlist_depth(plan, key), key.clone()))
+        }
+    }
+    let keys = Vec<str>.new()
+    found.sort_by_key(|row| row.0)
+    for i in 0..found.len() { keys.push(found[found.len() - 1 - i].1.clone()) }
+    move keys
+}
+
+priv fn membership_track(plan: SyncPlan, key: str) -> Option<SyncEntity> {
+    if !plan.reused.contains(key) && plan.source.entities.get_cloned(key) is .Some(found) { return .Some(move found) }
+    plan.destination.entities.get_cloned(key)
+}
+
+priv fn moved_from_removed(plan: SyncPlan, key: str) -> Option<SyncEntity> {
+    let .Some(old) = plan.destination.entities.get_cloned(key) else { return .None }
+    if plan.remove.contains(old.parent) { .Some(move old) } else { .None }
+}
+
+priv fn track_statements(plan: SyncPlan, entity: SyncEntity, mut ids: SyncIds, mut statements: Vec<str>) {
+    let values = entity.values.clone()
+    let old = plan.destination.entities.get_view(entity.key)
+    if entity.art is .Some(art) {
+        let matches = "hash IS ${cell(art, "hash")} AND albumArt IS ${cell(art, "albumArt")}"
+        let names = Vec<str>.new()
+        let cells = Vec<str>.new()
+        for name in sorted_names(art.cells) {
+            names.push(sync_identifier(name))
+            cells.push(cell(art, name))
+        }
+        statements.push("INSERT INTO AlbumArt (${std.text.join(names, ",")}) SELECT ${std.text.join(cells, ",")} WHERE NOT EXISTS(SELECT 1 FROM AlbumArt WHERE $matches);")
+        values.cells.insert("albumArtId", "(SELECT id FROM AlbumArt WHERE $matches ORDER BY id LIMIT 1)")
+        values.cells.insert("albumArt", "('image://planck/'||(SELECT id FROM AlbumArt WHERE $matches ORDER BY id LIMIT 1))")
+    } else {
+        values.cells.insert("albumArtId", "NULL")
+        values.cells.insert("albumArt", "'image://planck/0'")
+    }
+    if plan.copy.get_cloned(entity.key) is .Some(target) {
+        values.cells.insert("path", sql_cell(portable_path(target, "${plan.destination.path}/")))
+        values.cells.insert("filename", sql_cell(discovery_name(target)))
+    }
+    if old is .Some(found) {
+        statements.push(update_row("Track", values, "id", "${found.id}"))
+        ids.known.insert(entity.key.clone(), found.id)
+    } else {
+        statements.push(insert_row("Track", values))
+        statements.push(remember_id(entity.key))
+    }
+    // The Engine creates each track's performance row itself.
+    if entity.performance is .Some(performance) {
+        statements.push(update_row("PerformanceData", performance, "trackId", sync_row_id(ids, entity.key)))
+    }
+}
+
+priv fn playlist_statements(plan: SyncPlan, mut ids: SyncIds, mut statements: Vec<str>) fails { OperationError } {
+    let pending = Vec<str>.new()
+    for key in sorted_keys(plan.desired) {
+        if plan.desired.get_view(key) is .Some(entity) && entity.kind == "playlist" { pending.push(key.clone()) }
+    }
+    let written = Set<str>.new()
+    while !pending.is_empty() {
+        let waiting = Vec<str>.new()
+        let advanced = false
+        for key in pending {
+            let .Some(entity) = plan.desired.get_cloned(key) else { continue }
+            let parent_ready = entity.parent.is_empty() || ids.known.contains(entity.parent) || written.contains(entity.parent)
+            if !parent_ready {
+                waiting.push(key.clone())
+                continue
+            }
+            let values = entity.values.clone()
+            values.cells.insert("parentListId", if entity.parent.is_empty() { "0" } else { sync_row_id(ids, entity.parent) })
+            // NULL avoids a transient collision until the order is published.
+            values.cells.insert("nextListId", "NULL")
+            if ids.known.get_cloned(key) is .Some(found) {
+                statements.push(update_row("Playlist", values, "id", "$found"))
+            } else {
+                statements.push(insert_row("Playlist", values))
+                statements.push(remember_id(key))
+                let _ = ids.added.insert(key.clone())
+            }
+            let list = sync_row_id(ids, key)
+            statements.push("DELETE FROM PlaylistEntity WHERE listId=$list;")
+            statements.push("INSERT OR REPLACE INTO temp.sync_id VALUES('@next',0);")
+            let members = members_of(entity)
+            for i in 0..members.len() {
+                let .Some(track) = membership_track(plan, members[members.len() - 1 - i]) else {
+                    fail OperationError { message: "missing playlist track identity" }
+                }
+                statements.push("INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference) VALUES($list,${cell(track.values, "originTrackId")},${cell(track.values, "originDatabaseUuid")},(SELECT id FROM temp.sync_id WHERE key='@next'),0);")
+                statements.push("UPDATE temp.sync_id SET id=last_insert_rowid() WHERE key='@next';")
+            }
+            let _ = written.insert(key.clone())
+            advanced = true
+        }
+        if !advanced { fail OperationError { message: "playlist hierarchy contains a cycle or missing parent" } }
+        pending = move waiting
+    }
+}
+
+/// One refusal inside the write rolls the whole of it back.
+priv fn require_statement(condition: str) -> str { "INSERT INTO temp.sync_check SELECT coalesce(($condition),0);" }
+
+/// The reviewed Smartlists and sibling order must be what the Engine's triggers left.
+priv fn validation_statements(plan: SyncPlan, ids: SyncIds) -> Vec<str> {
+    let statements = Vec<str>.new()
+    statements.push(require_statement("(SELECT COUNT(*) FROM Smartlist)=${plan.expected_smartlists.len()}"))
+    for key in sorted_keys(plan.expected_smartlists) {
+        let .Some(entity) = plan.expected_smartlists.get_cloned(key) else { continue }
+        let conditions = Vec<str>.new()
+        for name in sorted_names(entity.values.cells) { conditions.push("quote(${sync_identifier(name)}) IS ${engine_library.sql_text(cell(entity.values, name))}") }
+        statements.push(require_statement("EXISTS(SELECT 1 FROM Smartlist WHERE ${std.text.join(conditions, " AND ")})"))
+    }
+    for key in sorted_keys(plan.final_entities) {
+        let .Some(entity) = plan.final_entities.get_cloned(key) else { continue }
+        if entity.kind != "playlist" { continue }
+        let parent = if entity.parent.is_empty() { "0" } else { sync_row_id(ids, entity.parent) }
+        let next = if entity.next.is_empty() { "0" } else { sync_row_id(ids, entity.next) }
+        statements.push(require_statement("EXISTS(SELECT 1 FROM Playlist WHERE id=${sync_row_id(ids, key)} AND coalesce(parentListId,0)=$parent AND coalesce(nextListId,0)=$next)"))
+    }
+    move statements
+}
+
+@derive(std.Json)
+priv struct SyncNewId { key: str, id: i64 }
+
+/// Writes the accepted plan to the destination database in one transaction and
+/// answers the row IDs of the playlists it added.
+priv fn write_sync_database(plan: SyncPlan) -> std.Map<str, i64>
+    needs { Progress, Store, std.sys.Process }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let ids = SyncIds { known: Map<str, i64>.new(), added: Set<str>.new() }
+    for key in sorted_keys(plan.destination.entities) {
+        if plan.destination.entities.get_cloned(key) is .Some(entity) && entity.kind is "playlist" | "track" { ids.known.insert(key.clone(), entity.id) }
+    }
+    let statements = Vec<str>.new()
+    statements.push("BEGIN IMMEDIATE;")
+    statements.push("CREATE TEMP TABLE sync_id(key TEXT PRIMARY KEY,id INTEGER);")
+    statements.push("CREATE TEMP TABLE sync_check(ok INTEGER NOT NULL CONSTRAINT sync_validation CHECK(ok=1));")
+    let desired = sorted_keys(plan.desired)
+    for i in 0..desired.len() {
+        let .Some(entity) = plan.desired.get_view(desired[i]) else { continue }
+        if entity.kind != "track" { continue }
+        track_statements(plan, entity, mut ids, mut statements)
+        progress_item("sync.tracks", i + 1, desired.len(), "", 75.0, 88.0)
+    }
+    // Native deletion triggers remove children even when the reviewed plan keeps
+    // them. Detach retained movers before deleting their old parents.
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_view(key) else { continue }
+        if entity.kind == "playlist" && moved_from_removed(plan, key) is .Some(old) {
+            statements.push("UPDATE Playlist SET parentListId=NULL,nextListId=NULL WHERE id=${old.id};")
+        }
+    }
+    for key in removed_keys(plan, "playlist") {
+        let .Some(entity) = plan.destination.entities.get_view(key) else { continue }
+        statements.push("DELETE FROM PlaylistEntity WHERE listId=${entity.id};")
+        statements.push("DELETE FROM Playlist WHERE id=${entity.id};")
+        let _ = ids.known.shift_remove(key)
+    }
+    playlist_statements(plan, mut ids, mut statements)?
+    // NULL parking bypasses the native parent-change trigger; restore its effect.
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_view(key) else { continue }
+        if entity.kind != "playlist" || moved_from_removed(plan, key).is_none() { continue }
+        let id = sync_row_id(ids, key)
+        statements.push("UPDATE Playlist SET isPersisted=1 WHERE id IN (SELECT parentListId FROM PlaylistAllParent WHERE id=$id) AND EXISTS (SELECT 1 FROM Playlist WHERE id=$id AND isPersisted=1);")
+    }
+    for parent in sorted_map_keys(plan.playlist_orders) {
+        let order = plan.playlist_orders.get_cloned(parent) ?? []
+        statements.push("UPDATE Playlist SET nextListId=NULL WHERE parentListId=${if parent.is_empty() { "0" } else { sync_row_id(ids, parent) }};")
+        for i in 0..order.len() {
+            let next = if i + 1 < order.len() { sync_row_id(ids, order[i + 1]) } else { "0" }
+            statements.push("UPDATE Playlist SET nextListId=$next WHERE id=${sync_row_id(ids, order[i])};")
+        }
+    }
+    if plan.desired.contains("preparelist") || plan.remove.contains("preparelist") {
+        statements.push("DELETE FROM PreparelistEntity;")
+        if plan.desired.get_cloned("preparelist") is .Some(prepared) {
+            let members = members_of(prepared)
+            for i in 0..members.len() {
+                let .Some(track) = membership_track(plan, members[i]) else { fail OperationError { message: "missing playlist track identity" } }
+                statements.push("INSERT INTO PreparelistEntity(trackId,trackNumber) VALUES((SELECT id FROM Track WHERE originDatabaseUuid=${cell(track.values, "originDatabaseUuid")} AND originTrackId=${cell(track.values, "originTrackId")}),$i);")
+            }
+        }
+    }
+    for key in removed_keys(plan, "smartlist") {
+        let .Some(entity) = plan.destination.entities.get_view(key) else { continue }
+        statements.push("DELETE FROM Smartlist WHERE listUuid=${cell(entity.values, "listUuid")};")
+    }
+    // Release the nullable link columns before assigning the final graph, so
+    // that two rows can exchange successors.
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_view(key) else { continue }
+        if entity.kind == "smartlist" && plan.destination.entities.contains(key) {
+            statements.push("UPDATE Smartlist SET parentPlaylistPath=NULL,nextPlaylistPath=NULL,nextListUuid=NULL WHERE listUuid=${cell(entity.values, "listUuid")};")
+        }
+    }
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_cloned(key) else { continue }
+        if entity.kind != "smartlist" { continue }
+        statements.push(if plan.destination.entities.contains(key) { update_row("Smartlist", entity.values, "listUuid", cell(entity.values, "listUuid")) }
+            else { insert_row("Smartlist", entity.values) })
+    }
+    for key in removed_keys(plan, "track") {
+        let .Some(entity) = plan.destination.entities.get_view(key) else { continue }
+        statements.push("DELETE FROM PerformanceData WHERE trackId=${entity.id};")
+        statements.push("DELETE FROM PreparelistEntity WHERE trackId=${entity.id};")
+        statements.push("DELETE FROM Track WHERE id=${entity.id};")
+    }
+    for statement in validation_statements(plan, ids) { statements.push(statement.clone()) }
+    statements.push("SELECT key,id FROM temp.sync_id WHERE key!='@next';")
+    statements.push("COMMIT;")
+
+    let database = std.path.join(plan.destination.path, COLLECTION_DATABASE)
+    Store.release(database)
+    let output = try { run_sqlite(["-ifexists", "-nofollow", "--", database.clone()].to_vec(), "", std.text.join(statements, "\n"))? } catch {
+        engine_library.Error.Sqlite { message } => {
+            if message.contains("sync_validation") {
+                fail read_refusal("sync_destination_validation_failed", "destination rows differ from the reviewed plan")
+            }
+            fail engine_library.Error.Sqlite { message: message.clone() }
+        },
+        error => fail error,
+    }
+    let result = Map<str, i64>.new()
+    if output.trim().is_empty() { return move result }
+    for row in std.json.decode<Vec<SyncNewId>>(output)? { result.insert(row.key.clone(), row.id) }
+    move result
+}
+
+/// Copies one file beside its destination and proves it is what was reviewed.
+priv fn stage_media(entity: SyncEntity, target: str) -> str
+    needs { std.sys.Fs, std.sys.Random, Progress } fails { OperationError, std.sys.IoError, PublicationWaitCancelled } {
+    stop_when_cancelled()?
+    let folder = std.path.parent(target) ?? "/"
+    std.sys.Fs.make_dir_all(folder)?
+    let staged = std.path.join(folder, ".engine-sync-${edit_id()?}")
+    errdefer std.sys.Fs.remove(staged) ?? ()
+    let _ = std.sys.Fs.copy_file(entity.file, staged)?
+    let file = std.sys.Fs.open(staged, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Stable)?
+    if file_sha256(staged)? != entity.hash { fail OperationError { message: "source audio changed since preview: ${entity.file}" } }
+    move staged
+}
+
+/// The files the write creates, replaces or deletes, for its history entry.
+priv fn sync_written_files(plan: SyncPlan) -> Vec<str> {
+    let files = [SYNC_STATE.clone()].to_vec()
+    if plan.destination.registry.is_some() { files.push(".engine-cli/identity.json") }
+    let prefix = "${plan.destination.path}/"
+    for target in sorted_keys(plan.artwork) { files.push(portable_path(target, prefix)) }
+    for key in sorted_map_keys(plan.copy) {
+        if plan.desired.contains(key) { files.push(portable_path(plan.copy.get_cloned(key) ?? "", prefix)) }
+    }
+    for path in deleted_media(plan) { files.push(portable_path(path, prefix)) }
+    move files
+}
+
+/// The audio files a mirror deletes.
+priv fn deleted_media(plan: SyncPlan) -> Vec<str> {
+    let result = Vec<str>.new()
+    for key in removed_keys(plan, "track") {
+        let .Some(entity) = plan.destination.entities.get_cloned(key) else { continue }
+        if !entity.hash.is_empty() && !shared_media(plan, key, entity.file) && !result.contains(entity.file) { result.push(entity.file.clone()) }
+    }
+    move result
+}
+
+priv fn require_same_companions(plan: SyncPlan)
+    needs { Store, std.sys.Fs } fails { OperationError } {
+    for collection in [plan.source.clone(), plan.destination.clone()] {
+        if read_tag_store(collection.path)?.raw != collection.tags.raw {
+            fail read_refusal("tag_revision_stale", "companion state changed while applying the sync plan")
+        }
+        if color_revision(read_color_store(collection.path)?.assignments) != color_revision(collection.colors.assignments) {
+            fail read_refusal("color_revision_stale", "companion state changed while applying the sync plan")
+        }
+        if import_revision(read_imports(collection.path)?) != import_revision(collection.imports) {
+            fail read_refusal("import_revision_stale", "import source evidence changed while applying the sync plan")
+        }
+    }
+}
+
+priv fn tag_replacement(state: TagState) -> str {
+    let statements = Vec<str>.new()
+    statements.push("DELETE FROM Assignment;DELETE FROM Value;DELETE FROM Category;")
+    for position in 0..state.categories.len() {
+        let category = state.categories[position].clone()
+        let mode = if category.mode.is_empty() { "multiple" } else { category.mode.clone() }
+        statements.push("INSERT INTO Category(id,name,nameKey,position,mode) VALUES(${engine_library.sql_text(category.id)},${engine_library.sql_text(category.name)},${engine_library.sql_text(folded_name(category.name))},$position,${engine_library.sql_text(mode)});")
+        for place in 0..category.values.len() {
+            let value = category.values[place].clone()
+            statements.push("INSERT INTO Value(id,categoryId,name,nameKey,position) VALUES(${engine_library.sql_text(value.id)},${engine_library.sql_text(category.id)},${engine_library.sql_text(value.name)},${engine_library.sql_text(folded_name(value.name))},$place);")
+        }
+    }
+    for row in state.assignments {
+        statements.push("INSERT INTO Assignment VALUES(${engine_library.sql_text(row.origin_uuid)},${row.origin_track_id},${engine_library.sql_text(row.value_id)});")
+    }
+    std.text.join(statements, "\n")
+}
+
+priv fn publish_companions(plan: SyncPlan)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let library = plan.destination.path.clone()
+    let tags = planned_tags(plan)
+    if tag_revision(tags) != tag_revision(plan.destination.tags.state) {
+        write_tag_store(library, plan.destination.tags, tag_replacement(tags))?
+    }
+    let colors = planned_colors(plan)
+    let before = plan.destination.colors.clone()
+    if color_revision(colors) != color_revision(before.assignments) {
+        let present = before.present || !colors.is_empty()
+        replace_colors(library, before, ColorState { present, assignments: move colors }, edit_id()?)?
+    }
+    let imports = planned_imports(plan)
+    if import_revision(imports) != import_revision(plan.destination.imports) {
+        replace_imports(library, import_revision(plan.destination.imports), imports)?
+    }
+}
+
+/// The destination's record once the write is in place, from the rows the
+/// Engine's triggers left.
+priv fn sync_record_after(plan: SyncPlan, added: std.Map<str, i64>) -> SyncRecord
+    needs { Store, std.sys.Fs, Progress }
+    fails { OperationError, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let state = plan.destination.state.clone()
+    for key in removed_keys(plan, "playlist") {
+        if plan.destination.entities.get_view(key) is .Some(entity) { let _ = state.playlists.shift_remove("${entity.id}") }
+    }
+    for id in plan.destination.playlists.keys() {
+        let key = plan.destination.playlists.get_cloned(id) ?? ""
+        if !plan.remove.contains(key) { state.playlists.insert("$id", move key) }
+    }
+    for key in sorted_map_keys(added) {
+        if plan.desired.get_view(key) is .Some(entity) && entity.kind == "playlist" { state.playlists.insert("${added.get_view(key) ?? 0}", key.clone()) }
+    }
+    let after = read_sync_tables(open_collection(plan.destination.path, false)?, plan.destination.path, Option<SyncRecord>.Some(state.clone()))?
+    read_sync_companions(mut after)?
+    for key in sorted_keys(plan.expected_smartlists) {
+        // The guard already matched the complete rows. Restore their resolved
+        // identities for the recorded baselines.
+        let .Some(saved) = plan.expected_smartlists.get_cloned(key) else { continue }
+        let .Some(entity) = after.entities.get_cloned(key) else { continue }
+        entity.parent = saved.parent.clone()
+        entity.next = saved.next.clone()
+        after.entities.insert(key.clone(), move entity)
+    }
+    let peer = plan.source.instance.clone()
+    let baselines = plan.baseline.clone()
+    for key in sorted_map_keys(plan.baseline) {
+        let .Some(entity) = after.entities.get_cloned(key) else { continue }
+        if is_tag_kind(entity.kind) { continue }
+        if entity.kind == "track" {
+            let (hash, size) = content_of(entity.file)?
+            entity.hash = move hash
+            entity.size = size
+        }
+        let .Some(baseline) = baselines.get_cloned(key) else { continue }
+        baselines.insert(key.clone(), SyncBaseline { source: baseline.source.clone(), destination: entity_fingerprint(entity) })
+    }
+    state.peers.insert(peer.clone(), move baselines)
+    state.revisions.insert(move peer, std.num.max(peer_revision(plan.source.state, plan.destination), peer_revision(plan.destination.state, plan.source)) + 1)
+    move state
+}
+
+/// Publishes the accepted plan inside the destination's history entry.
+priv fn apply_sync_plan(plan: SyncPlan)
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random, DesktopProbe, Progress }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let staged = Map<str, str>.new()
+    defer for target in sorted_map_keys(staged) { std.sys.Fs.remove(staged.get_cloned(target) ?? "") ?? () }
+    let pending = Vec<(str, SyncEntity)>.new()
+    for target in sorted_keys(plan.artwork) {
+        if plan.artwork.get_cloned(target) is .Some(entity) { pending.push((target.clone(), move entity)) }
+    }
+    for key in sorted_keys(plan.desired) {
+        let .Some(entity) = plan.desired.get_cloned(key) else { continue }
+        let target = plan.copy.get_cloned(key) ?? ""
+        if entity.kind == "track" && !target.is_empty() { pending.push((move target, move entity)) }
+    }
+    if !pending.is_empty() {
+        progress_stage("sync.copy", 25.0)
+        for i in 0..pending.len() {
+            staged.insert(pending[i].0.clone(), stage_media(pending[i].1, pending[i].0)?)
+            progress_item("sync.copy", i + 1, pending.len(), "", 25.0, 75.0)
+        }
+    }
+    require_same_companions(plan)?
+    require_desktop_closed(DesktopProbe.status())?
+    progress_stage("sync.write", 75.0)
+    let added = write_sync_database(plan)?
+    progress_stage("sync.finalize", 90.0)
+    // The database is committed. A failure from here on stays recoverable
+    // through the pending history entry.
+    let published: Result<bool, str> = try {
+        for target in sorted_map_keys(staged) {
+            std.sys.Fs.rename(staged.get_cloned(target) ?? "", target)?
+            let _ = staged.shift_remove(target)
+        }
+        for path in deleted_media(plan) {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        }
+        publish_companions(plan)?
+        let state = sync_record_after(plan, added)?
+        if plan.destination.registry is .Some(found) {
+            let registry = found.clone()
+            for id in sorted_map_keys(state.playlists) {
+                let key = state.playlists.get_cloned(id) ?? ""
+                registry.playlists.insert(id.clone(), if key.starts_with("playlist:") { key[9..].clone() } else { key.clone() })
+            }
+            write_edit_status(identity_path(plan.destination.path), std.json.encode(registry))?
+        }
+        let folder = std.path.join(plan.destination.path, ".engine-cli/sync")
+        std.sys.Fs.make_dir_all(folder)?
+        write_edit_status(std.path.join(plan.destination.path, SYNC_STATE), std.json.format_pretty(sync_record_json(state))?)?
+        Result<bool, str>.Ok(true)
+    } catch {
+        OperationError { message } => Result<bool, str>.Err(message.clone()),
+        std.sys.IoError { kind, path } => Result<bool, str>.Err("$path: ${kind.message()}"),
+        std.json.Bad { .. } => Result<bool, str>.Err("saved library data could not be read"),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => Result<bool, str>.Err(message.clone()),
+        error => fail error,
+    }
+    if published is .Err(reason) { fail OperationError { message: "$HALFWAY: $reason" } }
+}

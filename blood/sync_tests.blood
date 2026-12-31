@@ -1,0 +1,90 @@
+namespace engine_cli
+
+/// A collection below `base`, with its audio beside it.
+priv fn sync_library(base: str, titles: Vec<str>) -> str
+    needs { Store, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let root = std.path.join(base, "lib")
+    std.sys.Fs.make_dir_all(std.path.join(root, "Database2"))?
+    let db = created(std.path.join(root, "Database2/m.db"))?
+    for i in 0..titles.len() {
+        std.sys.write_text(std.path.join(base, "$i.wav"), "audio $i")?
+        let _ = engine_library.insert_track(native(db)?, "../$i.wav", "$i.wav", .Some(titles[i].clone()))?
+    }
+    // Both collections know these as the same recordings.
+    transaction(db, "UPDATE Track SET originDatabaseUuid='shared',originTrackId=id;")?
+    root
+}
+
+priv fn sync_body(source: str, destination: str, extra: str) -> str {
+    "{\"source\":${std.json.encode(source)},\"destination\":${std.json.encode(destination)},\"scope\":{\"root\":true}$extra}"
+}
+
+priv fn sync_titles(library: str) -> str
+    needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    query_json(Database { path: std.path.join(library, "Database2/m.db"), writable: false },
+        "SELECT (SELECT group_concat(title,',') FROM Track) AS tracks,(SELECT group_concat(title,',') FROM Playlist) AS playlists;")?
+}
+
+test "a reviewed sync publishes once, repeats without a change, stops on divergence and undoes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-sync")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let source = sync_library(temp.join("from")?, ["\u{2028}One\u{a0}", "Two"])?
+        let destination = sync_library(temp.join("to")?, ["\u{2028}One\u{a0}"])?
+        let _ = test_run(source, "playlist.create", "{\"name\":\"Set\"}")?
+        let _ = test_run(source, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"1\",\"2\"]}")?
+        let revision = json_text(json_member(test_run(source, "track.color.list", "{}")?.0, "revision")) ?? ""
+        let paint = "\"tracks\":[\"1\"],\"color\":\"#FF0000\",\"revision\":\"$revision\""
+        let reviewed_paint = test_run(source, "track.color.batch-update", "{$paint,\"dry_run\":true}")?.0
+        let paint_token = json_text(json_member(reviewed_paint, "plan_token")) ?? ""
+        let _ = test_run(source, "track.color.batch-update", "{$paint,\"plan_token\":\"$paint_token\"}")?
+        assert read_color_store(source)?.assignments.len() == 1
+        // A color of the destination's own has no baseline to prefer it by.
+        let own = json_text(json_member(test_run(destination, "track.color.list", "{}")?.0, "revision")) ?? ""
+        let other = "\"tracks\":[\"1\"],\"color\":\"#00FF00\",\"revision\":\"$own\""
+        let other_token = json_text(json_member(test_run(destination, "track.color.batch-update", "{$other,\"dry_run\":true}")?.0, "plan_token")) ?? ""
+        let _ = test_run(destination, "track.color.batch-update", "{$other,\"plan_token\":\"$other_token\"}")?
+        let before = sync_titles(destination)?
+
+        let (preview, unrecorded) = test_run(destination, "library.sync", sync_body(source, destination, ",\"dry_run\":true"))?
+        assert unrecorded.is_empty() && sync_titles(destination)? == before
+        assert preview.contains("\"applicable\":false")
+        // The color differs with no baseline, and is named by its trimmed track.
+        assert preview.contains("\"entity\":\"color_assignment\"") && preview.contains("\"label\":\"One\"")
+        assert preview.contains("\"source_value\":\"#FF0000\"")
+        assert test_run(destination, "library.sync", sync_body(source, destination, ""))?.0 == "sync_conflicts"
+
+        let choose = ",\"conflict\":\"source\""
+        let (reviewed, _) = test_run(destination, "library.sync", sync_body(source, destination, "$choose,\"dry_run\":true"))?
+        let token = json_text(json_member(reviewed, "plan_token")) ?? ""
+        assert test_run(destination, "library.sync", sync_body(source, destination, "$choose,\"plan_token\":\"old\""))?.0 == "sync_preview_stale"
+        let (applied, history) = test_run(destination, "library.sync", sync_body(source, destination, "$choose,\"plan_token\":\"$token\""))?
+        assert !history.is_empty() && applied.contains("\"operation_id\"")
+        assert sync_titles(destination)?.contains("Two") && sync_titles(destination)?.contains("Set")
+        assert read_color_store(destination)?.assignments.len() == 1
+
+        let (again, repeated) = test_run(destination, "library.sync", sync_body(source, destination, ""))?
+        assert repeated.is_empty() && again.contains("\"applicable\":true") && again.contains("\"changes\":[]")
+
+        let (runs, _) = test_run(destination, "library.sync.recent", "{}")?
+        assert runs.contains("\"outcome\":\"failed\"") && runs.contains("\"error_code\":\"sync_preview_stale\"")
+
+        let _ = test_run(destination, "library.undo", "{\"id\":\"$history\"}")?
+        assert sync_titles(destination)? == before
+        assert read_color_store(destination)?.assignments[0].color == "#00FF00"
+
+        // Against the baseline a sync leaves, edits on both sides diverge.
+        let _ = test_run(destination, "library.sync", sync_body(source, destination, choose))?
+        transaction(open_database(std.path.join(source, "Database2/m.db"), true)?, "UPDATE Track SET title='Left' WHERE id=2;")?
+        transaction(open_database(std.path.join(destination, "Database2/m.db"), true)?, "UPDATE Track SET title='Right' WHERE title='Two';")?
+        let (diverged, _) = test_run(destination, "library.sync", sync_body(source, destination, ",\"dry_run\":true"))?
+        assert diverged.contains("\"code\":\"sync_diverged\"")
+
+        let missing = test_run(destination, "library.sync", sync_body("$base/absent", destination, ""))?.0
+        assert missing == "resource_not_found"
+        let referred = "{\"source\":${std.json.encode(source)},\"destination\":${std.json.encode(destination)},\"scope\":{\"playlist_refs\":[\"Set\"]}}"
+        assert test_run(destination, "library.sync", referred)?.0 == "operation_failed"
+    }
+}

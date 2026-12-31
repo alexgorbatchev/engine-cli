@@ -397,6 +397,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
             return move undone
         },
         "staging.duplicates" => return staged_copies(library, text_parameter(bound, "id"))?,
+        "library.sync.recent" => return recent_syncs(state, bound)?,
         "staging.list" => return escape_go_json(read_staging(library)?),
         "staging.inspect" => return escape_go_json(read_staged_item_json(library, text_parameter(bound, "id"))?),
         "staging.rm" => {
@@ -532,6 +533,22 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
         std.sys.IoError { kind, path } => .Some(file_failure(kind, path)),
     }
     if refused.is_some() { return ApiExecution { result: "", history_id: "", failure: move refused } }
+    if bound.name == "library.sync" {
+        let outcome = run_sync(config.state_path, bound, config.no_backup)
+        if !outcome.repaired.is_empty() {
+            Progress.emit(ProgressStep { kind: "smartlist_repair", phase: REPAIR_APPLY.clone(), percent: 0.0,
+                processed: .None, total: 0, result: outcome.repaired.clone() })
+        }
+        let failure: Option<ApiFailure> = match move outcome.failure {
+            .Some(reason) => {
+                let failed = reason.clone()
+                if failed.result.is_empty() { failed.result = outcome.result.clone() }
+                .Some(move failed)
+            },
+            .None => .None,
+        }
+        return ApiExecution { result: outcome.result.clone(), history_id: outcome.history_id.clone(), failure: move failure }
+    }
     let restoring = !bound.preview && bound.name == "library.restore"
     let creating = bound.name == "library.create"
     let tagging = writes_file_tags(bound.name)

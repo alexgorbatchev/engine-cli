@@ -1,0 +1,120 @@
+namespace engine_cli
+
+/// One reviewed source document, its exact bytes as hex.
+@derive(std.Json)
+priv struct ImportDocument { id: str, xml: str }
+
+/// A document's own track selector and the Engine origin it became.
+@derive(std.Json)
+priv struct ImportTrack { document_id: str, source_id: str, origin_uuid: str, origin_track_id: i64 }
+
+priv struct ImportState { present: bool, documents: Vec<ImportDocument>, tracks: Vec<ImportTrack> }
+
+priv const IMPORT_SCHEMA: str = "CREATE TABLE Metadata(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
+INSERT INTO Metadata VALUES(1,1);
+CREATE TABLE Document(id TEXT PRIMARY KEY NOT NULL,xml BLOB NOT NULL);
+CREATE TABLE Track(documentId TEXT NOT NULL REFERENCES Document(id),sourceId TEXT NOT NULL,
+ originUUID TEXT NOT NULL,originTrackId INTEGER NOT NULL CHECK(originTrackId>0),
+ PRIMARY KEY(documentId,sourceId));
+CREATE INDEX Track_origin ON Track(originUUID,originTrackId);"
+
+priv fn empty_imports() -> ImportState {
+    ImportState { present: false, documents: Vec<ImportDocument>.new(), tracks: Vec<ImportTrack>.new() }
+}
+
+priv fn import_path(library: str) -> str { std.path.join(library, ".engine-cli/imports.db") }
+
+priv fn import_refusal(message: str) -> OperationError { read_refusal("import_store_unavailable", message) }
+
+priv fn document_id(hex: str) -> str {
+    let bytes = try { std.enc.hex_decode_vec(hex)? } catch {
+        std.Malformed {} => Vec<u8>.new(),
+    }
+    std.enc.hex_32(std.crypto.sha256(bytes[..]))
+}
+
+/// Reading never creates or repairs the archive.
+priv fn read_imports(library: str) -> ImportState
+    needs { Store, std.sys.Fs } fails { OperationError } {
+    try {
+        if !real_directory(std.path.join(library, ".engine-cli"), false)? { return empty_imports() }
+        let path = import_path(library)
+        let .Some(info) = stat_if_present(path)? else { return empty_imports() }
+        if info.kind != .File { fail import_refusal("expected a regular source archive") }
+        let db = open_database(path, false)?
+        let version = std.json.decode<Vec<DataRow>>(query_json(db, "SELECT CAST(version AS TEXT) AS data FROM Metadata WHERE id=1;")?)?
+        if version.is_empty() || version[0].data != "1" { fail import_refusal("source archive has an unsupported schema") }
+        let state = ImportState { present: true,
+            documents: std.json.decode<Vec<ImportDocument>>(query_json(db, "SELECT id,hex(xml) AS xml FROM Document ORDER BY id;")?)?,
+            tracks: std.json.decode<Vec<ImportTrack>>(query_json(db,
+                "SELECT documentId AS document_id,sourceId AS source_id,originUUID AS origin_uuid,originTrackId AS origin_track_id FROM Track ORDER BY documentId,sourceId;")?)? }
+        check_imports(state)?
+        move state
+    } catch {
+        OperationError { message } => fail OperationError { message },
+        _ => fail import_refusal("source archive could not be read"),
+    }
+}
+
+priv fn check_imports(state: ImportState) fails { OperationError } {
+    let documents = Set<str>.new()
+    for document in state.documents {
+        if !documents.insert(document.id.clone()) || document.id != document_id(document.xml) {
+            fail import_refusal("source documents contain a duplicate or invalid fingerprint")
+        }
+    }
+    for track in state.tracks {
+        if !documents.contains(track.document_id) || track.source_id.is_empty() || track.origin_uuid.is_empty() || track.origin_track_id <= 0 {
+            fail import_refusal("source mapping has an invalid document or native identity")
+        }
+    }
+}
+
+priv fn sorted_imports(state: ImportState) -> ImportState {
+    let documents = state.documents.clone()
+    documents.sort_by_key(|document| document.id.clone())
+    let tracks = state.tracks.clone()
+    tracks.sort_by_key(|track| (track.document_id.clone(), track.source_id.clone(), track.origin_uuid.clone(), track.origin_track_id))
+    ImportState { present: state.present, documents: move documents, tracks: move tracks }
+}
+
+/// The hash of the released CLI's encoding of the archive.
+priv fn import_revision(state: ImportState) -> str {
+    let documents = Vec<str>.new()
+    for document in state.documents {
+        documents.push("{\"id\":${go_string(document.id)},\"xml\":${go_value("X'${document.xml}'")}}")
+    }
+    let tracks = Vec<str>.new()
+    for track in state.tracks {
+        tracks.push("{\"document_id\":${go_string(track.document_id)},\"source_id\":${go_string(track.source_id)},\"origin_uuid\":${go_string(track.origin_uuid)},\"origin_track_id\":${track.origin_track_id}}")
+    }
+    sha256_hex("{\"documents\":[${std.text.join(documents, ",")}],\"tracks\":[${std.text.join(tracks, ",")}]}")
+}
+
+/// Publishes a complete reviewed archive inside the caller's history entry.
+priv fn replace_imports(library: str, expected: str, next: ImportState)
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, engine_library.Error, std.sys.IoError } {
+    let state = sorted_imports(next)
+    check_imports(state)?
+    let previous = read_imports(library)?
+    if import_revision(previous) != expected { fail read_refusal("import_revision_stale", "source archive changed; review the import again") }
+    if import_revision(state) == expected { return }
+    let _ = real_directory(std.path.join(library, ".engine-cli"), true)?
+    let path = import_path(library)
+    if !previous.present {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        std.sys.Fs.close_quiet(move file)
+    }
+    let statements = Vec<str>.new()
+    statements.push("PRAGMA foreign_keys=ON;")
+    if !previous.present { statements.push(IMPORT_SCHEMA.clone()) }
+    statements.push("DELETE FROM Track;DELETE FROM Document;")
+    for document in state.documents {
+        statements.push("INSERT INTO Document VALUES(${engine_library.sql_text(document.id)},X'${document.xml}');")
+    }
+    for track in state.tracks {
+        statements.push("INSERT INTO Track VALUES(${engine_library.sql_text(track.document_id)},${engine_library.sql_text(track.source_id)},${engine_library.sql_text(track.origin_uuid)},${track.origin_track_id});")
+    }
+    let db = open_database(path, true)?
+    transaction(db, std.text.join(statements, "\n"))?
+}
