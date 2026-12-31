@@ -30,7 +30,7 @@ func TestSmartlistUnprovableHistoricalOrderDoesNotBorrowDeleteUndo(t *testing.T)
 		t.Fatalf("unprovable historical order borrowed deletion: %+v %v", review, err)
 	}
 	result, err := ApplySmartlistRepair(ctx, lib, review.PlanToken, testdesktop.AllowClosed)
-	if err != nil || result.Removed != 1 || result.AmendedDeletes != 0 || result.UndoID != "" {
+	if err != nil || result.Removed != 1 || result.AmendedDeletes != 0 || result.UndoID == "" || result.UndoID == deleted.ID {
 		t.Fatalf("unprovable removal borrowed Undo: %+v %v", result, err)
 	}
 	current, _, err := readSmartlistVersion(ctx, filepath.Join(lib, "Database2", "m.db"), "")

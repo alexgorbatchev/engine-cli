@@ -60,8 +60,8 @@ func TestAutomaticSmartlistJobRetainsRepairOutcome(t *testing.T) {
 				if r["reconnected"] != float64(1) || r["undo_id"] == nil || r["undo_id"] == job["history_id"] {
 					t.Fatalf("repair Undo ownership: %+v", job)
 				}
-			} else if r["removed"] != float64(1) || r["undo_id"] != nil {
-				t.Fatalf("unknown removal borrowed Undo: %+v", r)
+			} else if r["removed"] != float64(1) || r["undo_id"] == nil || r["undo_id"] == job["history_id"] {
+				t.Fatalf("removal Undo ownership: %+v", job)
 			}
 			if shape == "remove success" {
 				if job["state"] != "succeeded" || job["result"].(map[string]any)["title"] != "Requested" || job["history_id"] == nil {
@@ -111,7 +111,7 @@ func TestAutomaticSmartlistJobRetainsRepairAfterCancellation(t *testing.T) {
 	}
 	job := awaitAPIJob(t, s, accepted.ID)
 	repair, ok := job["smartlist_repair"].(map[string]any)
-	if job["state"] != "cancelled" || !ok || repair["applied"] != true || repair["removed"] != float64(1) || repair["undo_id"] != nil {
+	if job["state"] != "cancelled" || !ok || repair["applied"] != true || repair["removed"] != float64(1) || repair["undo_id"] == nil {
 		t.Fatalf("cancelled job lost independent committed repair: %+v", job)
 	}
 	var remaining, requested int

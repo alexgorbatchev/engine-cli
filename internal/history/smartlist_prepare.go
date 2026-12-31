@@ -121,11 +121,8 @@ func (p *smartlistPrepared) stageEntries(ctx context.Context, lib, historyDir, i
 			return err
 		}
 	}
-	if plan.review.Reconnected == 0 {
-		return nil
-	}
-	entry, err := stageSmartlistReconnectEntry(ctx, lib, images, id, previous, plan)
-	if err != nil {
+	entry, err := stageSmartlistRepairEntry(ctx, lib, images, id, previous, plan)
+	if err != nil || entry == nil {
 		return err
 	}
 	p.undoID = entry.ID
@@ -164,32 +161,44 @@ func (p *smartlistPrepared) stageEntry(ctx context.Context, historyDir string, e
 	return nil
 }
 
-func stageSmartlistReconnectEntry(ctx context.Context, lib, images, id string, previous []Entry, plan *smartlistRepairPlan) (*Entry, error) {
+// The repair's own entry covers every reconnected row and every removed row that
+// no earlier deletion owns, so one Undo puts those back as the repair found them.
+// An owned row comes back with its deletion's Undo instead: restoring it here
+// too would leave that Undo in conflict. A repair of only owned rows has no
+// entry of its own and returns nil.
+func stageSmartlistRepairEntry(ctx context.Context, lib, images, id string, previous []Entry, plan *smartlistRepairPlan) (*Entry, error) {
 	target := filepath.Join(lib, "Database2", "m.db")
-	baseline := databaseState{Path: filepath.Join(images, "deletion-baseline.db"), Hash: plan.evidence.hash}
-	var removed []smartlistPatch
+	owned := make(map[string]bool)
+	for _, row := range plan.review.Rows {
+		owned[row.UUID] = row.DeleteEntryID != ""
+	}
+	var excluded []smartlistPatch
 	for _, patch := range plan.links.patches {
-		if patch.after == nil {
-			removed = append(removed, patch)
+		if patch.after == nil && owned[patch.before.UUID] {
+			excluded = append(excluded, patch)
 		}
 	}
-	if len(removed) == 0 {
-		if err := copyDatabase(ctx, target, baseline.Path); err != nil {
+	if len(excluded) == len(plan.links.patches) {
+		return nil, nil
+	}
+	before := databaseState{Path: filepath.Join(images, "before-repair.db"), Hash: plan.evidence.hash}
+	if len(excluded) == 0 {
+		if err := copyDatabase(ctx, target, before.Path); err != nil {
 			return nil, err
 		}
-		if hash, err := fingerprint(ctx, baseline.Path); err != nil || hash != baseline.Hash {
-			return nil, errors.Join(errors.New("reconnect baseline changed"), err)
+		if hash, err := fingerprint(ctx, before.Path); err != nil || hash != before.Hash {
+			return nil, errors.Join(errors.New("repair baseline changed"), err)
 		}
 	} else {
-		hash, err := stageSmartlistRows(ctx, target, baseline.Path, baseline.Hash, removed, func(before, after *db.SmartlistInventory) error {
-			return validateHistoricalSmartlistStage(before, after, removed)
-		})
+		// This image is only the base Undo compares against and is never
+		// published, so rows still damaged in it are expected.
+		hash, err := stageSmartlistRows(ctx, target, before.Path, before.Hash, excluded, func(_, _ *db.SmartlistInventory) error { return nil })
 		if err != nil {
 			return nil, err
 		}
-		baseline.Hash = hash
+		before.Hash = hash
 	}
-	after := databaseState{Path: filepath.Join(images, "reconnected.db")}
+	after := databaseState{Path: filepath.Join(images, "repaired.db")}
 	hash, err := stageSmartlistImage(ctx, target, after.Path, plan.evidence.hash, plan.links.patches)
 	if err != nil {
 		return nil, err
@@ -199,5 +208,5 @@ func stageSmartlistReconnectEntry(ctx context.Context, lib, images, id string, p
 	if len(previous) != 0 {
 		libraryID = previous[0].LibraryID
 	}
-	return &Entry{ID: id, Operation: "library.smartlist-repair.apply", Scope: ScopeCollection, Created: time.Now().UTC(), Library: lib, LibraryID: libraryID, State: "complete", Before: &snapshot{Databases: map[string]databaseState{target: baseline}}, After: &snapshot{Databases: map[string]databaseState{target: after}}}, nil
+	return &Entry{ID: id, Operation: "library.smartlist-repair.apply", Scope: ScopeCollection, Created: time.Now().UTC(), Library: lib, LibraryID: libraryID, State: "complete", Before: &snapshot{Databases: map[string]databaseState{target: before}}, After: &snapshot{Databases: map[string]databaseState{target: after}}}, nil
 }

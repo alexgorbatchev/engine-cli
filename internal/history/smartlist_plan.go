@@ -24,7 +24,7 @@ func classifySmartlistParent(ctx context.Context, evidence *smartlistEvidence, r
 	}
 	decision := &smartlistParentDecision{row: row, remove: true}
 	// Unprovable historical identity is not permission to guess a target. The
-	// accepted repair removes this broken row without creating an Undo entry.
+	// accepted repair removes this broken row; its Undo brings the row back.
 	if err != nil || identity == nil {
 		return decision, nil
 	}

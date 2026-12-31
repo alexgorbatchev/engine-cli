@@ -75,11 +75,17 @@ func planSmartlistRepair(ctx context.Context, lib string) (*smartlistRepairPlan,
 	if err != nil {
 		return nil, err
 	}
-	// The collection snapshot restores each reconnected smart playlist's saved rules
-	// and brings back each one the repair removes.
+	// The repair's own Undo entry restores each reconnected smart playlist's saved
+	// links and brings back each removed one that no earlier deletion owns.
+	orphaned := 0
+	for _, row := range review.Rows {
+		if row.Action == "remove" && row.DeleteEntryID == "" {
+			orphaned++
+		}
+	}
 	review.UndoCoverage = undocoverage.Of(
 		undocoverage.RestoresValues(review.Reconnected, undocoverage.UnitPlaylist),
-		undocoverage.RestoresRemoved(review.Removed, undocoverage.UnitPlaylist),
+		undocoverage.RestoresRemoved(orphaned, undocoverage.UnitPlaylist),
 	)
 	return &smartlistRepairPlan{review: review, evidence: evidence, links: links, amendments: amendments}, nil
 }

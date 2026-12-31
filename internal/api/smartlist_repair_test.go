@@ -74,10 +74,23 @@ func TestSmartlistRepairAPIReviewAndApply(t *testing.T) {
 	if err := d.QueryRow(`SELECT COUNT(*) FROM Smartlist`).Scan(&rows); err != nil || rows != 2 {
 		t.Fatalf("preview changed saved rows: %d %v", rows, err)
 	}
+	older, err := history.Run(context.Background(), lib, "smartlist.rename", history.ScopeCollection, nil, func(ctx context.Context) error {
+		_, err := d.ExecContext(ctx, `UPDATE Smartlist SET title='Renamed healthy list' WHERE listUuid='healthy'`)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, _, err = s.RunOperation(context.Background(), "library.smartlist-repair.preview", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	review = value.(*history.SmartlistRepairReview)
 	job := runAPIJob(t, s, "library.smartlist-repair.apply", string(smartlistRepairBody(t, review.PlanToken)))
 	result := job["result"].(map[string]any)
+	undoID, _ := result["undo_id"].(string)
 	// The job's guard, then the repair's own fresh check before publication.
-	if result["applied"] != true || result["removed"] != float64(1) || result["plan_token"] != review.PlanToken || checks != 2 || job["history_id"] != nil {
+	if result["applied"] != true || result["removed"] != float64(1) || result["plan_token"] != review.PlanToken || checks != 2 || undoID == "" || undoID == older.ID || job["history_id"] != undoID {
 		t.Fatalf("repair result/guard/history: %+v checks=%d", job, checks)
 	}
 	if err := d.QueryRow(`SELECT COUNT(*) FROM Smartlist WHERE listUuid='broken'`).Scan(&rows); err != nil || rows != 0 {
@@ -88,8 +101,8 @@ func TestSmartlistRepairAPIReviewAndApply(t *testing.T) {
 		t.Fatalf("unrelated saved row changed: %q %v", rules, err)
 	}
 	entries, err := history.List(lib)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("unproven removal fabricated Undo: %+v %v", entries, err)
+	if err != nil || len(entries) != 2 || entries[0].ID != undoID {
+		t.Fatalf("repair is not the newest Undo: %+v %v", entries, err)
 	}
 	if _, err := os.Stat(filepath.Join(lib, ".engine-cli", "backups")); !os.IsNotExist(err) {
 		t.Fatalf("generic backup wrapped repair publisher: %v", err)
@@ -97,6 +110,15 @@ func TestSmartlistRepairAPIReviewAndApply(t *testing.T) {
 	value, id, err = s.RunOperation(context.Background(), "library.smartlist-repair.apply", smartlistRepairBody(t, review.PlanToken))
 	if progress.ErrorCode(err) != "smartlist_repair_stale" || value != nil || id != "" {
 		t.Fatalf("stale repair replay: value=%+v id=%q error=%v", value, id, err)
+	}
+	// One Undo, naming no record, reverses the repair and leaves the older change.
+	runAPIJob(t, s, "library.undo", `{}`)
+	var parent, title string
+	if err := d.QueryRow(`SELECT parentPlaylistPath, rules FROM Smartlist WHERE listUuid='broken'`).Scan(&parent, &rules); err != nil || parent != "Missing;" || rules != "retain broken evidence" {
+		t.Fatalf("repair Undo did not restore the removed row: %q %q %v", parent, rules, err)
+	}
+	if err := d.QueryRow(`SELECT title FROM Smartlist WHERE listUuid='healthy'`).Scan(&title); err != nil || title != "Renamed healthy list" {
+		t.Fatalf("repair Undo reverted an older change: %q %v", title, err)
 	}
 }
 

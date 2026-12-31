@@ -97,7 +97,7 @@ func TestSmartlistRepairCLIReviewApplyRecover(t *testing.T) {
 			switch mode {
 			case "json":
 				var result history.SmartlistRepairResult
-				if err := json.Unmarshal([]byte(out), &result); err != nil || !result.Applied || result.Removed != 1 || result.UndoID != "" {
+				if err := json.Unmarshal([]byte(out), &result); err != nil || !result.Applied || result.Removed != 1 || result.UndoID == "" {
 					t.Fatalf("CLI repair result: %+v error=%v output=%s", result, err, out)
 				}
 			case "human":
@@ -119,8 +119,8 @@ func TestSmartlistRepairCLIReviewApplyRecover(t *testing.T) {
 				t.Fatalf("CLI did not actually remove damaged native row: count=%d error=%v", count, err)
 			}
 			entries, err := history.List(lib)
-			if err != nil || len(entries) != 0 {
-				t.Fatalf("unknown orphan removal invented Undo: entries=%d error=%v", len(entries), err)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("orphan removal Undo: entries=%d error=%v", len(entries), err)
 			}
 			out, err = executeSmartlistRepairCLI("-l", lib, "library", "smartlist-repair", "recover", "--json")
 			var recovery history.SmartlistRepairRecovery

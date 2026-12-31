@@ -48,7 +48,8 @@ func TestSmartlistPublicationAmendsOriginalDeleteWithoutChangingOriginalImages(t
 		t.Fatal(err)
 	}
 	result, err := ApplySmartlistRepair(ctx, lib, review.PlanToken, testdesktop.AllowClosed)
-	if err != nil || result == nil || !result.Applied || result.UndoID != "" || result.AmendedDeletes != 1 {
+	// The deletion's Undo owns this row, so the repair records and promises none.
+	if err != nil || result == nil || !result.Applied || result.UndoID != "" || result.AmendedDeletes != 1 || len(result.UndoCoverage.Effects) != 0 {
 		t.Fatalf("deletion repair: %+v %v", result, err)
 	}
 	for _, original := range []databaseState{before, after} {
@@ -65,7 +66,7 @@ func TestSmartlistPublicationAmendsOriginalDeleteWithoutChangingOriginalImages(t
 	}
 }
 
-func TestSmartlistPublicationUnknownRemovalNoUndoAndHealthyNoEnrollment(t *testing.T) {
+func TestSmartlistPublicationUnknownRemovalUndoAndHealthyNoEnrollment(t *testing.T) {
 	ctx := context.Background()
 	lib, database := smartlistHistoryLibrary(t)
 	healthy, err := PreviewSmartlistRepair(ctx, lib)
@@ -90,16 +91,16 @@ func TestSmartlistPublicationUnknownRemovalNoUndoAndHealthyNoEnrollment(t *testi
 		t.Fatalf("stale consent accepted: %+v %v", got, err)
 	}
 	result, err = ApplySmartlistRepair(ctx, lib, review.PlanToken, testdesktop.AllowClosed)
-	if err != nil || !result.Applied || result.UndoID != "" || result.Removed != 1 {
+	if err != nil || !result.Applied || result.UndoID == "" || result.Removed != 1 {
 		t.Fatalf("unknown removal: %+v %v", result, err)
 	}
 	listed, err := List(lib)
-	if err != nil || len(listed) != 0 {
-		t.Fatalf("unknown removal manufactured Undo: %+v %v", listed, err)
+	if err != nil || len(listed) != 1 || listed[0].ID != result.UndoID {
+		t.Fatalf("unknown removal Undo: %+v %v", listed, err)
 	}
 }
 
-func TestSmartlistPublicationReconnectUndoNeverResurrectsUnknownRemoval(t *testing.T) {
+func TestSmartlistPublicationUndoRestoresReconnectAndRemovalTogether(t *testing.T) {
 	ctx := context.Background()
 	lib, database := smartlistHistoryLibrary(t)
 	recordSmartlistMutation(t, lib, database, "playlist.rename", `UPDATE Playlist SET title='Renamed' WHERE id=1`)
@@ -118,7 +119,12 @@ func TestSmartlistPublicationReconnectUndoNeverResurrectsUnknownRemoval(t *testi
 		t.Fatal(err)
 	}
 	current, _, err := readSmartlistVersion(ctx, filepath.Join(lib, "Database2", "m.db"), "")
-	if err != nil || len(current.Saved) != 1 || current.Saved[0].UUID != "saved" || current.Saved[0].ParentPath != "House;" {
-		t.Fatalf("reconnect Undo resurrected unknown removal: %+v %v", current, err)
+	if err != nil || len(current.Saved) != 2 {
+		t.Fatalf("repair Undo did not restore both rows: %+v %v", current, err)
+	}
+	for _, row := range current.Saved {
+		if want := map[string]string{"saved": "House;", "unknown": "Missing;"}[row.UUID]; row.ParentPath != want {
+			t.Fatalf("repair Undo restored %s under %q", row.UUID, row.ParentPath)
+		}
 	}
 }

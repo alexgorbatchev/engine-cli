@@ -8,6 +8,7 @@ import (
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
 	"github.com/alexgorbatchev/engine-cli/internal/testdesktop"
+	"github.com/alexgorbatchev/engine-cli/internal/undocoverage"
 )
 
 func TestSmartlistRepairRemovesUnprovableNativeGraph(t *testing.T) {
@@ -101,7 +102,7 @@ func TestSmartlistRepairRemovesUnprovableNativeGraph(t *testing.T) {
 				}
 			}
 			result, err := ApplySmartlistRepair(ctx, lib, review.PlanToken, testdesktop.AllowClosed)
-			if err != nil || result.Removed != tc.removed || result.AmendedDeletes != tc.amended || result.Reconnected != 0 || result.UndoID != "" {
+			if err != nil || result.Removed != tc.removed || result.AmendedDeletes != tc.amended || result.Reconnected != 0 || result.UndoID == "" {
 				t.Fatalf("unprovable graph apply=%+v error=%v", result, err)
 			}
 			current, _, err := readSmartlistVersion(ctx, source, "")
@@ -130,13 +131,23 @@ func TestSmartlistRepairRemovesUnprovableNativeGraph(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if original == nil {
-				if len(entries) != 0 {
-					t.Fatalf("unproven removal fabricated history: %+v", entries)
+			// Only rows no deletion owns are promised by, and recorded for, the repair's Undo.
+			orphaned := 0
+			for _, row := range review.Rows {
+				if row.DeleteEntryID == "" {
+					orphaned++
 				}
-			} else {
-				if len(entries) != 1 || entries[0].ID != original.ID {
-					t.Fatalf("removal invented separate Undo entry: %+v", entries)
+			}
+			if want := undocoverage.Of(undocoverage.RestoresRemoved(orphaned, undocoverage.UnitPlaylist)); !reflect.DeepEqual(review.UndoCoverage, want) {
+				t.Fatalf("undo coverage=%+v want=%+v", review.UndoCoverage, want)
+			}
+			// Rows no deletion owns get the repair's own Undo entry.
+			if len(entries) == 0 || entries[0].ID != result.UndoID {
+				t.Fatalf("orphaned removal has no Undo entry: %+v", entries)
+			}
+			if original != nil {
+				if len(entries) != 2 || entries[1].ID != original.ID {
+					t.Fatalf("unexpected Undo inventory: %+v", entries)
 				}
 				for _, side := range []*snapshot{original.Before, original.After} {
 					for _, image := range side.Databases {
@@ -149,6 +160,15 @@ func TestSmartlistRepairRemovesUnprovableNativeGraph(t *testing.T) {
 			again, err := PreviewSmartlistRepair(ctx, lib)
 			if err != nil || again.Removed != 0 || again.Reconnected != 0 || again.AmendedDeletes != 0 || len(again.Rows) != 0 {
 				t.Fatalf("repair is not idempotent: %+v %v", again, err)
+			}
+			// The repair's Undo and then the deletion's Undo must both apply.
+			if _, err := Undo(ctx, lib, result.UndoID, UndoOptions{}); err != nil {
+				t.Fatalf("repair Undo: %v", err)
+			}
+			if original != nil {
+				if _, err := Undo(ctx, lib, original.ID, UndoOptions{}); err != nil {
+					t.Fatalf("deletion Undo after repair Undo: %v", err)
+				}
 			}
 		})
 	}

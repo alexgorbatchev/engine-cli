@@ -104,7 +104,7 @@ func TestNativeHandoffRepairRelocationAndUndo(t *testing.T) {
 	for _, f := range m.Fixtures {
 		var id, state string
 		switch f.Name {
-		case "reconnect":
+		case "reconnect", "unknown-removal":
 			id, state = repaired[f.Name].UndoID, "repair-undone"
 		case "original-deletion":
 			id, state = f.EntryID, "original-deletion-undone"

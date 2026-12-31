@@ -23,7 +23,7 @@ func TestSmartlistPreparedMutationRepairsBeforeBackupAndSnapshot(t *testing.T) {
 				if _, err := database.Exec(`UPDATE Smartlist SET parentPlaylistPath='Missing;'`); err != nil {
 					t.Fatal(err)
 				}
-				wantCount = 0
+				wantCount, wantEntries = 0, 2
 			case "reconnect":
 				recordSmartlistMutation(t, lib, database, "playlist.rename", `UPDATE Playlist SET title='Renamed' WHERE id=1`)
 				wantPath, wantEntries = "Renamed;", 3

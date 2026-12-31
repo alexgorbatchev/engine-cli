@@ -178,8 +178,8 @@ func expectedRows(f fixture, expected string) (map[string]image, error) {
 		}
 		return f.BeforeOperation, nil
 	}
-	if expected == "repair-undone" && f.Name != "reconnect" {
-		return nil, errors.New("repair Undo belongs only to reconnect")
+	if expected == "repair-undone" && f.Name != "reconnect" && f.Name != "unknown-removal" {
+		return nil, errors.New("repair Undo belongs only to reconnect and unknown removal")
 	}
 	if expected == "repair-undone" {
 		return result, nil

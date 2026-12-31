@@ -19,7 +19,7 @@ func newSmartlistRepairCommand() *cobra.Command {
 		acquisitionCommand("library.smartlist-repair.recover", "recover", "Roll back an interrupted smart-playlist repair using its retained originals", "", nil),
 	)
 	techCatalog["engine-cli library smartlist-repair preview"] = cobrahelptree.TechInfo{Summary: "Read-only review of native Smartlist repair and original-delete amendments"}
-	techCatalog["engine-cli library smartlist-repair apply"] = cobrahelptree.TechInfo{Summary: "Apply exact reviewed repair with immutable originals and reconnect-only Undo", MutatesDB: true}
+	techCatalog["engine-cli library smartlist-repair apply"] = cobrahelptree.TechInfo{Summary: "Apply exact reviewed repair with immutable originals and its own Undo", MutatesDB: true}
 	techCatalog["engine-cli library smartlist-repair recover"] = cobrahelptree.TechInfo{Summary: "Validate retained originals and all targets, then roll back interrupted repair", MutatesDB: true}
 	return group
 }
