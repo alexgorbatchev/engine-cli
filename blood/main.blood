@@ -751,10 +751,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
         let completion = register_completion(mut app.spec)
         let routed = match command_line_check(tree.routes, tree.operands, std.os.args()) {
             .Refuse { message } => cli_command_kit.Action.Print { response: refused_line(message, std.os.args(), mode) },
-            .GroupHelp { words } => {
-                let asked = words.clone()
-                asked.push("--help")
-                cli_command_kit.parse(app, move asked, mode, help)
+            .Help { path } => cli_command_kit.Action.Print {
+                response: cli_command_kit.success(command_help(path, mode == .Agent) ?? ""),
             },
             .Proceed => cli_command_kit.parse_env(app, mode, help),
         }

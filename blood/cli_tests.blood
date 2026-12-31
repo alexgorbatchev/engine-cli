@@ -468,7 +468,7 @@ test "playlist structure preserves native links, Smartlist paths and revisions" 
         assert try { edit_structure(db, root, test_move_playlist("4", "2", ""), true, true, .Agent)?; false }
             catch { OperationError { message } => message.contains("circular hierarchy"), error => fail error }
         assert try { edit_structure(db, root, test_create_playlist("First", "4", false), true, true, .Agent)?; false }
-            catch { OperationError { message } => message.contains("already exists"), error => fail error }
+            catch { OperationError { message } => message.contains("UNIQUE constraint failed: Playlist.title"), error => fail error }
         transaction(db, "INSERT INTO Smartlist(listUuid,title,parentPlaylistPath,nextPlaylistPath,nextListUuid,rules)
             VALUES ('nullable','Nullable',NULL,NULL,NULL,'{}');")?
         let nullable = query_json(db, "SELECT * FROM Smartlist WHERE listUuid='nullable';")?

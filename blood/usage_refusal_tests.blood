@@ -6,7 +6,7 @@ priv fn checked(line: str) -> str {
     for word in line.split(" ") { if !word.is_empty() { args.push(word.clone()) } }
     match command_line_check(tree.routes, tree.operands, args) {
         .Proceed => "proceed",
-        .GroupHelp { words } => "help ${std.text.join(words, " ")}",
+        .Help { path } => "help $path",
         .Refuse { message } => message.clone(),
     }
 }
@@ -15,6 +15,11 @@ test "a command line is refused in the pinned command's words" {
     for (line, wanted) in [
         ("bogus", "unknown command \"bogus\" for \"engine-cli\""),
         ("track lis", "unknown command \"lis\" for \"engine-cli track\""),
+        ("skill install", "unknown command \"install\" for \"engine-cli skill\""),
+        ("skill --bogus", "unknown flag: --bogus"),
+        ("completion zsh --bogus", "unknown flag: --bogus"),
+        ("completion bash extra", "unknown command \"extra\" for \"engine-cli completion bash\""),
+        ("library prune -h --bogus", "unknown flag: --bogus"),
         ("library sync extra", "unknown command \"extra\" for \"engine-cli library sync\""),
         ("playlist list --limit 2", "unknown flag: --limit"),
         ("playlist list -z", "unknown shorthand flag: 'z' in -z"),
@@ -51,11 +56,20 @@ test "a bare group asks for help and a complete line goes to the parser" {
         ("-l/x playlist list", "proceed"),
         ("--lib-dir=/x library undo", "proceed"),
         ("track rm -- --odd-name", "proceed"),
-        ("track --help", "proceed"),
+        ("track --help", "help track"),
+        ("library prune -h", "help library prune"),
+        ("help library prune", "help library prune"),
+        ("help nope", "help "),
+        ("track rm --help", "help track rm"),
+        ("completion", "help completion"),
+        ("completion tcsh", "help completion"),
+        ("completion bash --help", "help completion bash"),
+        ("skill -h", "help skill"),
+        ("skill", "proceed"),
+        ("completion bash --no-descriptions", "proceed"),
         ("completion zsh", "proceed"),
         ("track tags update --path /a.flac --title L", "proceed"),
         ("library undo", "proceed"),
-        ("skill install", "proceed"),
     ] {
         assert checked(line) == wanted
     }
@@ -65,4 +79,15 @@ test "a refused command line exits as the pinned command does" {
     let refused = cli_command_kit.Response { text: "ERR: unexpected argument 'extra'\n", code: 2 }
     assert usage_exit(move refused).code == 1
     assert usage_exit(cli_command_kit.success("page")).code == 0
+}
+
+test "every registered command has help for people and for agents" {
+    let tree = commands()
+    for route in tree.routes.keys_view() {
+        let .Some(found) = tree.routes.get_view(route) else { continue }
+        // Companion access is not ported and has no command here.
+        let path: str = std.text.replace(found.path, ";", " ")
+        let words = std.text.join(path.split(" ")[1..].to_vec(), " ")
+        assert command_help(words, false).is_some() && command_help(words, true).is_some()
+    }
 }

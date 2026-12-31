@@ -4,8 +4,9 @@ namespace engine_cli
 priv enum CommandLineCheck {
     /// Nothing the pinned command words itself.
     Proceed,
-    /// A command group that was not asked to do anything.
-    GroupHelp { words: Vec<str> },
+    /// Help for the command at `path`: asked for, or given by a command group
+    /// that was not asked to do anything.
+    Help { path: str },
     Refuse { message: str },
 }
 
@@ -15,6 +16,22 @@ priv struct CommandWords {
     operands: Vec<str> = [],
     given: Vec<str> = [],
     problem: Option<str> = .None,
+    /// `-h`, `--help` or the `help` command.
+    help: bool = false,
+    /// The `help` command names a path and ignores the words past it.
+    help_command: bool = false,
+}
+
+/// The commands the toolkit adds, which are not in the registry: `completion`
+/// with its shells, and `skill`.
+priv fn toolkit_line_check(line: CommandWords) -> CommandLineCheck {
+    let path: str = std.text.join(line.words, " ")
+    if line.problem is .Some(problem) { return .Refuse { message: problem.clone() } }
+    if line.help || path == "completion" { return .Help { path } }
+    if !line.operands.is_empty() {
+        return .Refuse { message: "unknown command \"${line.operands[0]}\" for \"engine-cli $path\"" }
+    }
+    .Proceed
 }
 
 /// Groups whose unknown words the pinned command names; the others print help.
@@ -90,17 +107,25 @@ priv fn read_words(routes: Map<cli.CmdId, CompletionRoute>, args: Vec<str>) -> O
             for rest in (at + 1)..args.len() { line.operands.push(args[rest].clone()) }
             break
         }
-        if word == "-h" || word == "--help" || word == "--help-all" || word == "-V" || word == "--version" ||
-            word.starts_with("--completions") { return .None }
+        if word == "--help-all" || word == "-V" || word == "--version" || word.starts_with("--completions") { return .None }
+        if word == "-h" || word == "--help" {
+            line.help = true
+            continue(at + 1)
+        }
         if word.starts_with("-") && word.len() > 1 {
             continue(at + 1 + flag_words(routes, mut line, word, at + 1 < args.len()))
         }
+        let toolkit: str = std.text.join(line.words, " ")
         if descending && child_command(routes, line.route, word) is .Some(child) {
             line.route = child
             line.words.push(word.clone())
+        } else if descending && ((toolkit.is_empty() && word is "completion" | "skill") ||
+            (toolkit == "completion" && completion_shells().contains(word))) {
+            line.words.push(word.clone())
+        } else if toolkit.is_empty() && line.operands.is_empty() && !line.help_command && word == "help" {
+            line.help = true
+            line.help_command = true
         } else {
-            // Commands the toolkit adds are not in the registry.
-            if line.words.is_empty() && word is "completion" | "help" | "skill" { return .None }
             descending = false
             line.operands.push(word.clone())
         }
@@ -121,7 +146,9 @@ priv fn flag_words(routes: Map<cli.CmdId, CompletionRoute>, mut line: CommandWor
                 if more { return 1 }
                 if line.problem.is_none() { line.problem = .Some("flag needs an argument: $name") }
             },
-            .None => if line.problem.is_none() { line.problem = .Some("unknown flag: $name") },
+            .None => if name == "--no-descriptions" && line.words.len() == 2 && line.words[0] == "completion" {
+                return 0
+            } else if line.problem.is_none() { line.problem = .Some("unknown flag: $name") },
         }
         return 0
     }
@@ -152,13 +179,16 @@ priv fn flag_words(routes: Map<cli.CmdId, CompletionRoute>, mut line: CommandWor
 priv fn command_line_check(tree_routes: Map<cli.CmdId, CompletionRoute>, operand_counts: Map<cli.CmdId, (u64, u64)>, args: Vec<str>) -> CommandLineCheck {
     let .Some(line) = read_words(tree_routes, args) else { return .Proceed }
     let path = std.text.join(line.words, " ")
+    if line.help_command { return .Help { path } }
+    if !line.words.is_empty() && line.words[0] is "completion" | "skill" { return toolkit_line_check(line) }
     let called: str = if path.is_empty() { "engine-cli" } else { "engine-cli $path" }
     let group = line.words.is_empty() || has_commands(tree_routes, line.route)
-    if group && !line.operands.is_empty() && names_unknown_words(path) {
+    // Below the root, asking for help outranks a word the group does not know.
+    if group && !line.operands.is_empty() && names_unknown_words(path) && !(line.help && !line.words.is_empty()) {
         return .Refuse { message: "unknown command \"${line.operands[0]}\" for \"$called\"" }
     }
     if line.problem is .Some(problem) { return .Refuse { message: problem.clone() } }
-    if group { return .GroupHelp { words: line.words.clone() } }
+    if group || line.help { return .Help { path } }
 
     let (least, most) = operand_bounds(path, operand_counts.lookup(line.route) ?? (0u64, 0u64))
     let count = line.operands.len()
