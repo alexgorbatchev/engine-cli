@@ -119,6 +119,7 @@ priv const API_CATALOG: str = r#"[{"name":"ai.harness.inspect","mutates":false,"
 {"name":"track.custom-tags.inspect","mutates":false,"effect":"read","parameters":{"track":"string"},"required":["track"]},
 {"name":"track.custom-tags.list","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"track.custom-tags.update","mutates":true,"effect":"collection","parameters":{"revision":"string","track":"string","values":"[]string"},"required":["track","revision","values"],"history_parameters":["group_id","history_source"]},
+{"name":"track.duplicate.inspect","mutates":false,"effect":"read","parameters":{"ids":"[]int64","refs":"[]string"},"required":null},
 {"name":"track.duplicate.list","mutates":false,"effect":"read","parameters":{"type":"string"},"required":null},
 {"name":"track.genre.merge","mutates":true,"effect":"collection","parameters":{"canonical":"string","dry_run":"bool","plan_token":"string","values":"[]string"},"required":["values","canonical"],"limits":{"values":128},"history_parameters":["group_id","history_source"]},
 {"name":"track.grid.update","mutates":true,"effect":"collection","parameters":{"anchors":"[]engine.BeatAnchor","identifier":"string"},"required":["identifier","anchors"],"history_parameters":["group_id","history_source"]},

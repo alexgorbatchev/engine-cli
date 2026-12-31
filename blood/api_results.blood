@@ -266,6 +266,7 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
             else { .Some("id is required") },
         "track.inspect" | "playlist.inspect" => selection_problem(integer_parameters(bound, "ids"), text_parameters(bound, "refs")),
         "session.inspect" => session_parameter_problem(bound),
+        "track.duplicate.inspect" => duplicate_selection_problem(integer_parameters(bound, "ids"), text_parameters(bound, "refs")),
         "session.import" => {
             if session_parameter_problem(bound) is .Some(problem) { return .Some(problem) }
             try { let _ = play_refs(text_parameters(bound, "plays"))?; .None }
@@ -341,6 +342,13 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() && text_parameters(bound, "identifiers").is_empty() { .Some("identifier or identifiers is required") } else { .None },
         _ => .None,
     }
+}
+
+priv fn duplicate_selection_problem(ids: Vec<i64>, refs: Vec<str>) -> Option<str> {
+    if !refs.is_empty() { return selection_problem(ids, refs) }
+    if ids.is_empty() { return .Some("ids must not be empty") }
+    for id in ids { if id <= 0 { return .Some("ids must contain positive track IDs") } }
+    .None
 }
 
 priv fn session_parameter_problem(bound: BoundOperation) -> Option<str> {

@@ -1,0 +1,22 @@
+namespace engine_cli
+
+priv fn copy(id: i64, file_type: str, bitrate: i64, length: i64) -> DuplicateTrack {
+    DuplicateTrack { ref: "", id, title: "Same", color: "", artist: "Artist", album: "", filename: "Copy.mp3", path: "Copy.mp3",
+        length, bitrate, file_bytes: 0, file_type: file_type.clone(), time_last_played: 0, is_played: false,
+        has_cues: false, has_loops: false, playlists: Vec<str>.new() }
+}
+
+test "the copy to keep is decided by the first rule that separates them" {
+    let group = compared_group([copy(2, "mp3", 320, 181), copy(1, "flac", 0, 181)].to_vec())
+    assert group.group_key == "1,2"
+    assert (group.recommended_keep_id ?? 0) == 1
+    assert group.recommended_reason == "FLAC beats MP3 320"
+    assert group.recommended_reason_code == "lossless" && group.clear_cut
+    assert group.match_method == "filename_length"
+}
+
+test "copies alike in every way are left to the user" {
+    let group = compared_group([copy(1, "mp3", 320, 181), copy(2, "mp3", 320, 182)].to_vec())
+    assert group.recommended_keep_id.is_none() && group.recommended_reason_code == "tie"
+    assert group.same_length && !group.clear_cut
+}

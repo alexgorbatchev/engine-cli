@@ -1,0 +1,213 @@
+namespace engine_cli
+
+// What a comparison of copies shows for each track, and which copy of a group
+// is worth keeping.
+
+priv const SAME_LENGTH_SECONDS: f64 = 2.0
+
+/// Every track with its colour, reference, folder, saved timing and plays.
+priv fn compared_tracks(db: Database, library: str) -> Vec<DuplicateTrack>
+    needs { Store, std.sys.Fs }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let (rows, tracks) = duplicate_tracks(db)?
+    let colors = Map<str, str>.new()
+    for color in read_color_store(library)?.assignments {
+        colors.insert("${color.origin_track_id}:${color.origin_uuid}", color.color.clone())
+    }
+    let references = Map<i64, str>.new()
+    for entity in duplicate_entities(db, library)? {
+        if entity.kind == "track" { references.insert(entity.id, entity.ref.clone()) }
+    }
+    let plays = track_plays(library, db)?
+    let found = Vec<DuplicateTrack>.new()
+    for index in 0..tracks.len() {
+        let track = tracks[index].clone()
+        let row = rows[index]
+        track.ref = references.get_cloned(track.id) ?? ""
+        track.color = colors.get_cloned("${row.origin_id}:${row.origin_uuid}") ?? ""
+        track.folder = track_folder(library, track.path)
+        track.has_grid = !row.beat.is_empty()
+        if track.has_cues || track.has_loops || track.has_grid { count_markers(mut track, row)? }
+        if plays is .Some(known) {
+            let played = known.get_cloned(track.id) ?? ApiPlays { count: 0, last: 0 }
+            track.play_count = .Some(played.count)
+            if played.last > 0 { track.last_played = .Some(played.last) }
+        }
+        if track.last_played.is_none() && track.time_last_played > 0 { track.last_played = .Some(track.time_last_played) }
+        found.push(move track)
+    }
+    move found
+}
+
+/// Counts the saved cues and loops. Unreadable performance data leaves only
+/// what the row itself shows.
+priv fn count_markers(mut track: DuplicateTrack, row: DuplicateRow) fails { std.Malformed } {
+    let beat = std.enc.hex_decode_vec(row.beat)?
+    let cues = std.enc.hex_decode_vec(row.cues)?
+    let loops = std.enc.hex_decode_vec(row.loops)?
+    let saved = try djtools.decode_saved_performance(beat[..], cues[..], loops[..])
+    if saved is .Ok(found) {
+        track.cue_count = found.hot_cues.len()
+        track.loop_count = found.loops.len()
+        track.has_cues = track.has_cues || track.cue_count > 0
+        track.has_loops = track.has_loops || track.loop_count > 0
+    }
+}
+
+/// The folder a track is in, as written under the library where it is inside it.
+priv fn track_folder(library: str, path: str) -> str {
+    let clean = path.trim().clone()
+    if clean.is_empty() { return "" }
+    if clean.starts_with("/") {
+        let inside = std.path.relative(library, clean)
+        if !inside.starts_with("..") { clean = move inside }
+    }
+    let folder = try { std.path.parent(std.path.normalize(clean))? } catch { std.NotFound {} => "." }
+    if folder is "." | "/" { "" } else { move folder }
+}
+
+priv fn track_seconds(track: DuplicateTrack) -> f64 {
+    let decoded = track.duration_seconds ?? 0.0
+    if decoded > 0.0 { decoded } else { track.length.to_f64() }
+}
+
+priv fn format_label(track: DuplicateTrack) -> str {
+    let name = std.text.ascii_upper_str(track.file_type.trim())
+    if name.is_empty() {
+        let pieces = track.filename.split(".")
+        if pieces.len() > 1 { name = std.text.ascii_upper_str(pieces.get_cloned(pieces.len() - 1) ?? "") }
+    }
+    if name.is_empty() { name = "Audio" }
+    if !is_lossless(track.file_type) && track.bitrate > 0 { "$name ${track.bitrate}" } else { move name }
+}
+
+priv fn is_lossless(file_type: str) -> bool {
+    std.text.ascii_lower_str(file_type.trim()) is "flac" | "alac" | "wav" | "aiff" | "aif" | "pcm" | "dsf" | "dff" | "ape" | "wv"
+}
+
+priv fn short_duration(seconds: f64) -> str {
+    let total = std.num.max(seconds + 0.5, 0.0).to_u64()
+    let rest = total % 60
+    let padding = if rest < 10 { "0" } else { "" }
+    "${total / 60}:$padding$rest"
+}
+
+/// How much one rule of the keep-the-best chain favours a copy.
+priv fn copy_score(track: DuplicateTrack, rule: str) -> f64 {
+    match rule {
+        "lossless" => if is_lossless(track.file_type) { 1.0 } else { 0.0 },
+        "bitrate" => track.bitrate.to_f64(),
+        "length" => track_seconds(track),
+        "timing" => {
+            let cues = if track.cue_count > 0 { track.cue_count } else if track.has_cues { 1 } else { 0 }
+            let loops = if track.loop_count > 0 { track.loop_count } else if track.has_loops { 1 } else { 0 }
+            let grid = if track.has_grid { 2 } else { 0 }
+            (grid + cues + loops).to_f64()
+        },
+        "rating" => track.rating_stars.to_f64(),
+        "playlists" => track.playlists.len().to_f64(),
+        _ => if track.play_count is .Some(count) { count.to_f64() }
+            else if track.is_played || track.time_last_played > 0 { 1.0 } else { 0.0 },
+    }
+}
+
+priv fn copy_reason(rule: str, winner: DuplicateTrack, loser: DuplicateTrack) -> str {
+    match rule {
+        "lossless" | "bitrate" => "${format_label(winner)} beats ${format_label(loser)}",
+        "length" => "Longer copy (${short_duration(track_seconds(winner))} vs ${short_duration(track_seconds(loser))})",
+        "timing" => "${format_label(winner)} has saved cues, loops or grid",
+        "rating" => "Higher rating (${winner.rating_stars}★)",
+        "playlists" => if winner.playlists.len() == 1 { "In 1 playlist" } else { "In ${winner.playlists.len()} playlists" },
+        _ => "Played more often",
+    }
+}
+
+/// The copy the rules leave alone, with the first rule that separated the
+/// group. A full tie leaves the choice to the user.
+priv fn best_copy(tracks: Vec<DuplicateTrack>) -> (Option<i64>, str, str) {
+    let candidates = Vec<u64>.new()
+    for index in 0..tracks.len() { candidates.push(index) }
+    let code = ""
+    let reason = ""
+    for rule in ["lossless", "bitrate", "length", "timing", "rating", "playlists", "plays"] {
+        let best = copy_score(tracks[candidates[0]], rule)
+        for index in candidates { best = std.num.max(best, copy_score(tracks[index], rule)) }
+        let winners = Vec<u64>.new()
+        let losers = Vec<u64>.new()
+        for index in candidates {
+            let score = copy_score(tracks[index], rule)
+            let wins = if rule == "length" { best - score <= SAME_LENGTH_SECONDS } else { score == best }
+            if wins { winners.push(index) } else { losers.push(index) }
+        }
+        if losers.is_empty() { continue }
+        if code.is_empty() {
+            code = rule.clone()
+            reason = copy_reason(rule, tracks[winners[0]], tracks[losers[0]])
+        }
+        candidates = move winners
+        if candidates.len() == 1 { return (.Some(tracks[candidates[0]].id), move reason, move code) }
+    }
+    (.None, "", "tie")
+}
+
+priv fn compared_group(move tracks: Vec<DuplicateTrack>) -> DuplicateGroup {
+    let ids = Vec<i64>.new()
+    let by_filename = false
+    let filenames = Set<str>.new()
+    let shortest = track_seconds(tracks[0])
+    let longest = shortest
+    for track in tracks {
+        ids.push(track.id)
+        let filename = duplicate_normalized(track.filename)
+        if !filename.is_empty() && track.length > 0 && !filenames.insert("${track.length}:$filename") { by_filename = true }
+        shortest = std.num.min(shortest, track_seconds(track))
+        longest = std.num.max(longest, track_seconds(track))
+    }
+    ids.sort()
+    let listed = Vec<str>.new()
+    for id in ids { listed.push("$id") }
+    let same_length = shortest <= 0.0 && longest <= 0.0 || shortest > 0.0 && longest - shortest <= SAME_LENGTH_SECONDS
+    let (keep, reason, code) = best_copy(tracks)
+    DuplicateGroup {
+        group_key: std.text.join(listed, ","), match_method: if by_filename { "filename_length" } else { "metadata" },
+        same_length, clear_cut: keep.is_some() && same_length, recommended_keep_id: keep,
+        recommended_reason: move reason, recommended_reason_code: move code, tracks: move tracks,
+    }
+}
+
+/// The chosen tracks, each with the playlists that hold it and a hash of its
+/// audio. A choice that stops halfway keeps the tracks already read.
+priv fn inspect_copies(library: str, ids: Vec<i64>, refs: Vec<str>) -> str
+    needs { Store, std.sys.Fs, Progress }
+    fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    let db = open_collection(library, false)?
+    let wanted = ids.clone()
+    if !refs.is_empty() {
+        let known = reference_index(db, library, "track")?
+        wanted = Vec<i64>.new()
+        for reference in refs { wanted.push(reference_id(known, reference)?) }
+    }
+    let tracks = compared_tracks(db, library)?
+    let memberships = duplicate_memberships(db, wanted)?
+    let shown = Vec<DuplicateTrack>.new()
+    for index in 0..wanted.len() {
+        let id = wanted[index]
+        let chosen: Option<DuplicateTrack> = .None
+        for track in tracks { if track.id == id { chosen = .Some(track.clone()) } }
+        let .Some(track) = chosen else {
+            fail StoppedOperation { result: escape_go_json(std.json.encode(shown)), reason: "track ID $id not found in collection" }
+        }
+        track.playlists = memberships.get_cloned(id) ?? Vec<str>.new()
+        let file = if track.path.starts_with("/") { track.path.clone() } else { std.path.join(library, track.path) }
+        track.sha256 = audio_hash(file)
+        shown.push(move track)
+        progress_item("track.duplicate.inspect", index + 1, wanted.len())
+    }
+    escape_go_json(std.json.encode(shown))
+}
+
+/// Empty where the audio cannot be read.
+priv fn audio_hash(path: str) -> str needs { std.sys.Fs, Progress } {
+    let hash = try file_sha256(path)
+    hash.ok().unwrap_or("")
+}

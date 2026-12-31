@@ -294,6 +294,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
         "ai.harness.inspect" => return harnesses_report(),
+        "track.duplicate.inspect" => return inspect_copies(library, integer_parameters(bound, "ids"), text_parameters(bound, "refs"))?,
         "tools.inspect" | "tool.inspect" | "tool.dependencies.inspect" | "ai.list" | "ai.inspect" => return tool_operation(bound)?,
         "track.artwork.probe" => return probe_cover(bound)?,
         "track.artwork.write" => return review_cover_write(library, bound)?,

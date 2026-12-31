@@ -11,22 +11,57 @@ priv struct DuplicateTrack {
     album: str,
     filename: str,
     path: str,
+    @std.Json(omit_empty)
+    folder: str = "",
     length: i64,
+    @std.Json(omit_empty)
+    duration_seconds: Option<f64> = .None,
     bitrate: i64,
     file_bytes: i64,
+    @std.Json(omit_empty)
+    sha256: str = "",
     file_type: str,
+    @std.Json(omit_empty)
+    bpm: Option<f64> = .None,
+    @std.Json(omit_empty)
+    key: Option<i64> = .None,
+    rating_stars: i64 = 0,
+    @std.Json(omit_empty)
+    play_count: Option<i64> = .None,
+    @std.Json(omit_empty)
+    last_played: Option<i64> = .None,
     time_last_played: i64,
     is_played: bool,
+    is_available: bool = true,
+    @std.Json(omit_empty)
+    date_added: Option<i64> = .None,
     has_cues: bool,
     has_loops: bool,
+    has_grid: bool = false,
+    cue_count: u64 = 0,
+    loop_count: u64 = 0,
     playlists: Vec<str>,
 }
 
 @derive(std.Json)
-priv struct DuplicateGroup { tracks: Vec<DuplicateTrack> }
+priv struct DuplicateGroup {
+    group_key: str,
+    match_method: str,
+    same_length: bool,
+    @std.Json(omit_empty)
+    recommended_keep_id: Option<i64> = .None,
+    @std.Json(omit_empty)
+    recommended_reason: str = "",
+    recommended_reason_code: str,
+    clear_cut: bool,
+    tracks: Vec<DuplicateTrack>,
+}
 
 @derive(std.Json)
-priv struct DuplicateRow { data: str, origin_id: i64, origin_uuid: str }
+priv struct DuplicateRow {
+    data: str, origin_id: i64, origin_uuid: str,
+    beat: str, cues: str, loops: str,
+}
 
 @derive(std.Json)
 priv struct DuplicateMembership { track_id: i64, title: str }
@@ -37,6 +72,7 @@ priv struct DuplicateInspection { output: str, error: str }
 priv fn duplicate_tracks(db: Database) -> (Vec<DuplicateRow>, Vec<DuplicateTrack>)
     needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
     let sql = "SELECT COALESCE(t.originTrackId,0) AS origin_id, COALESCE(t.originDatabaseUuid,'') AS origin_uuid,
+        COALESCE(hex(p.beatData),'') AS beat, COALESCE(hex(p.quickCues),'') AS cues, COALESCE(hex(p.loops),'') AS loops,
         json_object('id',t.id,'ref','','title',COALESCE(t.title,''),'color','',
             'artist',COALESCE(t.artist,''),'album',COALESCE(t.album,''),
             'filename',COALESCE(t.filename,''),'path',COALESCE(t.path,''),'length',COALESCE(t.length,0),
@@ -45,6 +81,11 @@ priv fn duplicate_tracks(db: Database) -> (Vec<DuplicateRow>, Vec<DuplicateTrack
             'is_played',json(CASE WHEN t.isPlayed THEN 'true' ELSE 'false' END),
             'has_cues',json(CASE WHEN length(p.quickCues)>0 THEN 'true' ELSE 'false' END),
             'has_loops',json(CASE WHEN length(p.loops)>0 THEN 'true' ELSE 'false' END),
+            'duration_seconds',CASE WHEN t.length>0 THEN t.length END,
+            'bpm',CASE WHEN t.bpmAnalyzed>0 THEN t.bpmAnalyzed WHEN t.bpm>0 THEN t.bpm END,'key',t.key,
+            'rating_stars',CASE WHEN t.rating>0 THEN min(t.rating/20,5) ELSE 0 END,
+            'is_available',json(CASE WHEN COALESCE(t.isAvailable,1) THEN 'true' ELSE 'false' END),
+            'date_added',CASE WHEN COALESCE(t.dateAdded,0)!=0 THEN t.dateAdded END,
             'playlists',json('[]')) AS data
         FROM Track t LEFT JOIN PerformanceData p ON p.trackId=t.id ORDER BY t.id;"
     let rows = std.json.decode<Vec<DuplicateRow>>(query_json(db, sql)?)?
@@ -221,15 +262,7 @@ priv fn duplicate_list(library: str, kind: str, mode: cli_command_kit.Mode, json
         fail OperationError { message: "unknown duplicate type $quoted; use all, metadata, or filename-len" }
     }
     let db = open_collection(library, false)?
-    let (rows, tracks) = duplicate_tracks(db)?
-    let colors = Map<str, str>.new()
-    for color in read_color_store(library)?.assignments {
-        colors.insert("${color.origin_track_id}:${color.origin_uuid}", color.color.clone())
-    }
-    let references = Map<i64, str>.new()
-    for entity in duplicate_entities(db, library)? {
-        if entity.kind == "track" { references.insert(entity.id, entity.ref.clone()) }
-    }
+    let tracks = compared_tracks(db, library)?
     let groups = duplicate_groups(tracks, kind)
     let ids = Vec<i64>.new()
     for group in groups {
@@ -241,13 +274,10 @@ priv fn duplicate_list(library: str, kind: str, mode: cli_command_kit.Mode, json
         let enriched = Vec<DuplicateTrack>.new()
         for index in group {
             let track = tracks[index].clone()
-            let row = rows[index]
-            track.ref = references.get_cloned(track.id) ?? ""
-            track.color = colors.get_cloned("${row.origin_id}:${row.origin_uuid}") ?? ""
             track.playlists = memberships.get_cloned(track.id) ?? Vec<str>.new()
             enriched.push(move track)
         }
-        output.push(DuplicateGroup { tracks: move enriched })
+        output.push(compared_group(move enriched))
     }
     if json { return "${escape_go_json(std.json.encode(output))}\n" }
     let text = std.text.Builder.new()
