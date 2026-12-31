@@ -23,6 +23,12 @@ priv fn undo_coverage(kind: str, count: i64, unit: str) -> str {
     "\"undo_coverage\":${undo_effects([(kind.clone(), count, unit.clone())])}"
 }
 
+/// What one undo does to the library covers a write sets: a replaced cover comes
+/// back, and a cover given to a track that had none is removed.
+priv fn cover_coverage(replaced: i64, added: i64) -> str {
+    "\"undo_coverage\":${undo_effects([("restores_values", replaced, "cover"), ("removes_added", added, "cover")])}"
+}
+
 /// The coverage object for the effects that have something to reverse.
 priv fn undo_effects(effects: [(str, i64, str)]) -> str {
     let shown = Vec<str>.new()

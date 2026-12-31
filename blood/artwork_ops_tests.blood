@@ -35,6 +35,8 @@ test "a file's picture becomes its library cover, the album takes it, and undo r
 
         let (review, none) = test_run(root, "track.artwork.import", "{\"identifiers\":[\"1\",\"2\"],\"dry_run\":true}")?
         assert review.contains("\"changed\":1") && review.contains("\"error_code\":\"file_no_artwork\"") && none.is_empty()
+        // Undo removes a cover given to a track that showed none.
+        assert review.contains("\"effects\":[{\"kind\":\"removes_added\",\"count\":1,\"unit\":\"cover\"}]")
         assert cover_links(db)? == bare
         assert test_run(root, "track.artwork.import", "{\"identifiers\":[\"1\",\"2\"],\"plan_token\":\"stale\"}")?.0 == "artwork_import_plan_stale"
         let token = json_text(json_member(review, "plan_token")) ?? ""

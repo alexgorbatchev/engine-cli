@@ -265,7 +265,8 @@ priv fn review_cover_write(library: str, bound: BoundOperation) -> str
     }
     let size = if picture_header(review.embedded[..]) is .Size { width, height } { "\"result_width\":$width,\"result_height\":$height," } else { "" }
     let token = if writable > 0 { CoverReviews.store(review) } else { "" }
-    let undo = undo_effects([("restores_file_contents", writable.to_i64(), "file"), ("restores_values", collection.to_i64(), "cover")])
+    let undo = undo_effects([("restores_file_contents", writable.to_i64(), "file"), ("restores_values", covers.to_i64(), "cover"),
+        ("removes_added", (collection - covers).to_i64(), "cover")])
     "{\"tracks\":[${std.text.join(shown, ",")}],\"file_replacements\":$files,\"library_replacements\":$covers,\"writable\":$writable,\"includes_collection\":${collection > 0},$size\"can_apply\":${writable > 0},\"plan_token\":\"$token\",\"undo_coverage\":$undo}"
 }
 

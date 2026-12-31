@@ -113,6 +113,8 @@ priv struct AlbumPlan {
     artist: str = ""
     unverified: i64 = 0
     changed: i64 = 0
+    /// The changed tracks that showed no cover.
+    added: i64 = 0
     token: str = ""
     guard: str = ""
     /// The assignments that link a track to the source's cover.
@@ -194,6 +196,7 @@ priv fn plan_album_cover(db: Database, library: str, source_id: i64) -> AlbumPla
         if !((row.art_id ?? 0) == source.art_id && row.art == .Some(uri.clone()) && row.art_source == source.art_source) {
             track.changes.push(FieldChange { field: "artwork", before: current_cover(row), after: "true" })
             plan.changed += 1
+            if row.art_id.is_none() { plan.added += 1 }
         }
         plan.tracks.push(move track)
     }
@@ -208,7 +211,7 @@ priv fn plan_album_cover(db: Database, library: str, source_id: i64) -> AlbumPla
 priv fn album_plan_json(plan: AlbumPlan) -> str {
     let tracks = Vec<str>.new()
     for track in plan.tracks { tracks.push(metadata_track_json(track)) }
-    "{\"tracks\":[${std.text.join(tracks, ",")}],\"unresolved\":[],\"selected_tracks\":${plan.tracks.len()},\"changed_tracks\":${plan.changed},\"changed_fields\":${plan.changed},\"can_apply\":${plan.changed > 0},\"plan_token\":\"${plan.token}\",${undo_coverage("restores_values", plan.changed, "cover")},\"album\":${api_string(plan.album)},\"album_artist\":${api_string(plan.artist)},\"unverified_tracks\":${plan.unverified}}"
+    "{\"tracks\":[${std.text.join(tracks, ",")}],\"unresolved\":[],\"selected_tracks\":${plan.tracks.len()},\"changed_tracks\":${plan.changed},\"changed_fields\":${plan.changed},\"can_apply\":${plan.changed > 0},\"plan_token\":\"${plan.token}\",${cover_coverage(plan.changed - plan.added, plan.added)},\"album\":${api_string(plan.album)},\"album_artist\":${api_string(plan.artist)},\"unverified_tracks\":${plan.unverified}}"
 }
 
 priv fn reviewed_album_plan(db: Database, library: str, bound: BoundOperation) -> AlbumPlan
@@ -279,7 +282,7 @@ priv fn plan_file_cover(db: Database, library: str, identifier: str, mut item: F
     }
     let cover = embedded_cover(path, probe)? ?? fail OperationError { message: "file_no_artwork: the audio file has no embedded cover" }
     item.unchanged = row.art_source == cover.hash
-    item.replaces = !item.unchanged && row.art_id != 0
+    item.replaces = !item.unchanged && row.art_id > 0
     item.observed = "$path:${info.len}:${info.modified.ns}:${row.state}:${cover.hash}"
     item.state = row.state.clone()
     item.cover = .Some(move cover)
@@ -329,7 +332,7 @@ priv fn file_cover_json(item: FileCoverTrack) -> str {
 priv fn file_cover_plan_json(plan: FileCoverPlan) -> str {
     let tracks = Vec<str>.new()
     for item in plan.tracks { tracks.push(file_cover_json(item)) }
-    "{\"tracks\":[${std.text.join(tracks, ",")}],\"changed\":${plan.changed},\"replaced\":${plan.replaced},\"can_apply\":${plan.changed > 0},\"plan_token\":\"${plan.token}\",${undo_coverage("restores_values", plan.changed, "cover")}}"
+    "{\"tracks\":[${std.text.join(tracks, ",")}],\"changed\":${plan.changed},\"replaced\":${plan.replaced},\"can_apply\":${plan.changed > 0},\"plan_token\":\"${plan.token}\",${cover_coverage(plan.replaced, plan.changed - plan.replaced)}}"
 }
 
 priv fn reviewed_file_covers(db: Database, library: str, bound: BoundOperation) -> FileCoverPlan
