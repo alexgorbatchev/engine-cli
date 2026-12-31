@@ -203,6 +203,9 @@ priv fn rk_playlists(node: djtools.RekordboxNode, references: XmlReferences, dep
     let found = Vec<XmlPlaylist>.new()
     for child in node.children {
         if child.name != "NODE" { continue }
+        // The counts are not used, but the released reader refuses one that is not a number.
+        let _ = rk_int(child, "Count")?
+        let _ = rk_int(child, "Entries")?
         let kind = rk_int(child, "Type")?
         let key_type = rk_int(child, "KeyType")?
         let title = rk_text(child, "Name")
@@ -265,6 +268,7 @@ priv fn parse_source(data: [u8]) -> XmlSource fails { OperationError } {
     let references = XmlReferences { by_id: Map<i64, str>.new(), by_location: Map<str, Vec<str>>.new() }
     let tracks = Vec<XmlTrack>.new()
     if collection is .Some(found) {
+        let _ = rk_int(found, "Entries")?
         for node in found.children {
             if node.name != "TRACK" { continue }
             let track = rk_track(node)?

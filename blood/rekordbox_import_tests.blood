@@ -36,3 +36,9 @@ test "a reviewed Rekordbox import writes its tracks and lists once" {
         assert again.contains("\"already_imported\":true") && again.contains("\"status\":\"retained\"")
     }
 }
+
+test "a count that is not a number is refused" {
+    let text = "<DJ_PLAYLISTS Version=\"1.0.0\"><COLLECTION Entries=\"x\"></COLLECTION></DJ_PLAYLISTS>"
+    assert try { let _ = parse_source(std.bytes.of_str(text)[..])?; false }
+        catch { OperationError { message } => message.contains("Entries is not a whole number") }
+}
