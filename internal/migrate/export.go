@@ -190,7 +190,7 @@ func (r *review) exportLibrary() (lib.Library, []PlanEntry) {
 		if entry.Status != StatusReady && entry.Status != StatusPresent {
 			continue
 		}
-		track := r.trackSong(entry.TrackID)
+		track := r.songs[entry.TrackID]
 		if track == nil || seen[track.SongID] {
 			continue
 		}
@@ -206,10 +206,6 @@ func (r *review) exportLibrary() (lib.Library, []PlanEntry) {
 	}
 	library.Smartlists = nil
 	return library, entries
-}
-
-func (r *review) trackSong(trackID int64) *lib.Song {
-	return r.songs[r.songOf[trackID]]
 }
 
 // scopedPlaylists keeps included playlists with their tracks and the folders on

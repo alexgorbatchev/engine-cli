@@ -95,7 +95,7 @@ type scope struct {
 }
 
 type sourceTrack struct {
-	id, songID    int64
+	id            int64
 	title, artist string
 	path          string
 }
@@ -105,9 +105,8 @@ type sourceTrack struct {
 type review struct {
 	plan    *Plan
 	library lib.Library
-	songs   map[int64]*lib.Song
-	// songOf maps each in-scope track to its djtools song.
-	songOf   map[int64]int64
+	// songs is keyed by Track row ID, which djtools also uses as each song's ID.
+	songs    map[int64]*lib.Song
 	scope    scope
 	retained map[int64]bool
 }
@@ -157,7 +156,7 @@ func buildReview(ctx context.Context, opts Options) (*review, error) {
 		song.Path = mediaPath(source, song.Path)
 		songs[int64(song.SongID)] = song
 	}
-	r := &review{library: library, songs: songs, songOf: map[int64]int64{}, scope: s}
+	r := &review{library: library, songs: songs, scope: s}
 	r.plan = &Plan{Source: source, Target: target, XML: filepath.Join(target, "rekordbox.xml"), Name: s.name, Playlists: planTree(observed.tree, observed.members, s), Entries: []PlanEntry{}}
 	byID := make(map[int64]sourceTrack, len(tracks))
 	for _, track := range tracks {
@@ -171,7 +170,7 @@ func buildReview(ctx context.Context, opts Options) (*review, error) {
 	for _, id := range ids {
 		track := byID[id]
 		entry := PlanEntry{TrackID: id, Title: track.title, Artist: track.artist, Path: mediaPath(source, track.path), Status: StatusReady}
-		song := songs[track.songID]
+		song := songs[id]
 		info, statErr := os.Stat(entry.Path)
 		switch {
 		case song != nil && isStreaming(*song):
@@ -193,7 +192,6 @@ func buildReview(ctx context.Context, opts Options) (*review, error) {
 			r.plan.Retained = append(r.plan.Retained, id)
 		}
 		r.plan.Entries = append(r.plan.Entries, entry)
-		r.songOf[id] = track.songID
 	}
 	if err := countPlan(r.plan, target); err != nil {
 		return nil, err
@@ -238,15 +236,15 @@ type sourceObservation struct {
 }
 
 // readSource reads every track's identity and display fields and the playlist
-// tree. djtools keys songs by their origin track when Engine records one, so
-// songID follows it.
+// tree. Tracks are identified by row ID; memberships name a track's origin pair
+// and are resolved to rows here and by djtools alike.
 func readSource(ctx context.Context, source string) (sourceObservation, error) {
 	d, err := db.Open(filepath.Join(source, "Database2", "m.db"), true)
 	if err != nil {
 		return sourceObservation{}, fmt.Errorf("reading source library: %w", err)
 	}
 	defer d.Close()
-	rows, err := d.QueryContext(ctx, `SELECT id,COALESCE(originTrackId,0),COALESCE(title,''),COALESCE(artist,''),COALESCE(path,'') FROM Track ORDER BY id`)
+	rows, err := d.QueryContext(ctx, `SELECT id,COALESCE(title,''),COALESCE(artist,''),COALESCE(path,'') FROM Track ORDER BY id`)
 	if err != nil {
 		return sourceObservation{}, fmt.Errorf("reading source tracks: %w", err)
 	}
@@ -254,11 +252,8 @@ func readSource(ctx context.Context, source string) (sourceObservation, error) {
 	var observed sourceObservation
 	for rows.Next() {
 		var t sourceTrack
-		if err := rows.Scan(&t.id, &t.songID, &t.title, &t.artist, &t.path); err != nil {
+		if err := rows.Scan(&t.id, &t.title, &t.artist, &t.path); err != nil {
 			return sourceObservation{}, fmt.Errorf("reading source track: %w", err)
-		}
-		if t.songID <= 0 {
-			t.songID = t.id
 		}
 		observed.tracks = append(observed.tracks, t)
 	}

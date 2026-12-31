@@ -1,7 +1,7 @@
 github.com/alexgorbatchev/cobra-help-tree/v4 v4.1.1-0.20261225174118-d0a694dbce8a h1:BmlJxPwvZdnHilG7cX33xQ/n1kHTqC8k0TCXjmcQJBk=
 github.com/alexgorbatchev/cobra-help-tree/v4 v4.1.1-0.20261225174118-d0a694dbce8a/go.mod h1:K/HSRWtRRC+5O8FZM/BNfFKShwMlprDlE1SjD6zGQpA=
-github.com/alexgorbatchev/djtools v0.4.1-0.20261225175339-61e09d15f5f1 h1:ZNjlkEo8W06BIIe7rvI9YX7g1THwUbKhyCjhRFW1IWc=
-github.com/alexgorbatchev/djtools v0.4.1-0.20261225175339-61e09d15f5f1/go.mod h1:Ldkpq5tMSee4tzEhGg3mpCpOVYsmhHgIbzl8y2fnK9M=
+github.com/alexgorbatchev/djtools v0.4.1-0.20261231132032-26298d8855c7 h1:ZF+PcE2TQ3pNGFKeEjQvqIUou1dEs1OBmjiojycbkds=
+github.com/alexgorbatchev/djtools v0.4.1-0.20261231132032-26298d8855c7/go.mod h1:Ldkpq5tMSee4tzEhGg3mpCpOVYsmhHgIbzl8y2fnK9M=
 github.com/alexgorbatchev/gochromaprint v1.6.1-0.20261225174451-1963778ba6c8 h1:nQeG0DaopThRnEsSOA3uCC4lJYWXcLwu0xRI9FuAe1o=
 github.com/alexgorbatchev/gochromaprint v1.6.1-0.20261225174451-1963778ba6c8/go.mod h1:WYvKai63xsSw/TJxYc0JUNj4X6LfSYIo06JxY+ItSUw=
 github.com/alexgorbatchev/godeps/v2 v2.0.3-0.20261204215815-5ac649303cfd h1:5EuStU4pYP0DUQ0McQENDUzTa62/lpk4FMxlMmXbnxM=

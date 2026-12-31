@@ -39,4 +39,4 @@ require (
 	modernc.org/memory v1.13.2 // indirect
 )
 
-replace github.com/nateranda/djtools => github.com/alexgorbatchev/djtools v0.4.1-0.20261225175339-61e09d15f5f1
+replace github.com/nateranda/djtools => github.com/alexgorbatchev/djtools v0.4.1-0.20261231132032-26298d8855c7
