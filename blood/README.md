@@ -1,6 +1,6 @@
 # Engine CLI in Blood
 
-This review build targets Engine CLI at `c94473291cf44cf7129c1269c521eb5813742716`, the revision Engine UI uses, and was compared with it on synthetic libraries. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
+This review build targets Engine CLI at `64fcdb125d93f95bca9c5bd521606fa0308a5e08`, the revision Engine UI uses, and was compared with it on synthetic libraries. The build runs native Blood code with SQLite and the pinned Engine Library, DJTools and CLI Command Kit packages. Support is limited to the commands in this document. Use a copy of an Engine library when evaluating the review build.
 
 ## Build
 
@@ -102,7 +102,7 @@ just build
 | `migrate export --source PATH --target FOLDER` | Copies audio and writes Rekordbox XML. Review with `--dry-run`, then apply with `--plan-token`. |
 | `migrate import XML` | Imports a Rekordbox XML playlist tree. Options decide what happens to missing, existing and ambiguous audio. Review with `--dry-run`, then apply with `--plan-token`. |
 | `library fixture capture --before FOLDER --after FOLDER --out-dir FOLDER` | Archives and describes what changed between two offline copies of a library. |
-| `library verify` | Read-only check of the whole collection. Names tracks whose audio is missing, on a volume that is not mounted, unreadable or of another size, missing album art records, unresolved playlist members and empty playlists. `--json` adds counts of external audio, unused artwork, artwork that is not square, fingerprinted tracks and damaged Smartlists. If a table or a playlist cannot be read, the command fails without a report. |
+| `library verify` | Read-only check of the whole collection. Names tracks whose audio is missing, on a volume that is not mounted, unreadable or of another size, missing album art records, unresolved playlist members and empty playlists. `--json` adds counts of external audio, unused artwork, artwork that is not square, fingerprinted tracks, leftover performance and prepare list rows, and damaged Smartlists. If a table or a playlist cannot be read, the command fails without a report. |
 | `library discover [PATH...]` | Finds libraries at the supplied roots and their `Engine Library` and `Music/Engine Library` paths. With no roots, checks Music and the attached local drives on macOS and Windows. Elsewhere, pass paths to check attached drives. Reads database headers and registration metadata. Remembers found paths in the local state database, selectable with `--state-db`. Supports `--json`. |
 | `library preferences list` | Lists known paths, sidebar names, visibility, retirement, and registration status. Supports `--json` and `--state-db`. |
 | `library preferences update <path>` | Changes the local sidebar name or visibility. Use `--name NAME`, `--hidden`, or `--hidden=false`. Supports `--json` and `--state-db`. |
@@ -350,7 +350,7 @@ The custom tags, color, cues and beat grid of a removed track go with it. Undo r
 
 `track relocate --from OLD --to NEW` replaces a path prefix and accepts Windows and Unix paths on either side. `--search-root FOLDER` looks for files that are missing at their stored path, by name and size. Limit both with `--tracks`. A review marks new paths without a file (`not_found`) or with a file of another size (`size_differs`), and applying that review skips them unless you add `--include TRACK`. A search that finds several files which fit equally well marks the track `ambiguous` and always skips it. `--exclude TRACK` leaves out a track. Without a review, a prefix is replaced for every matching track.
 
-Review any of the three with `--dry-run` and apply exactly that review with `--plan-token TOKEN`. The target revision offers these reviews, and searching a folder, only in its API. It can leave the beat grid and cues of a removed track in the performance database, and it cannot undo a change of only upper and lower case in a file name.
+Review any of the three with `--dry-run` and apply exactly that review with `--plan-token TOKEN`. The target revision offers these reviews, and searching a folder, only in its API. It cannot undo a change of only upper and lower case in a file name.
 
 ## Track colors
 
