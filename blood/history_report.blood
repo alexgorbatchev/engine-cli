@@ -29,8 +29,10 @@ priv fn located_snapshot(library: str, saved: HistorySnapshot) -> HistorySnapsho
     let result = HistorySnapshot {}
     for path in saved.databases.keys() {
         let database = saved.databases.get_cloned(path) ?? SavedDatabase {}
-        result.databases.insert(located_path(library, path), SavedDatabase {
-            snapshot: if database.snapshot.is_empty() { "" } else { located_path(library, database.snapshot) }, hash: database.hash.clone() })
+        // A queue database that was absent names the library itself.
+        let snapshot = if !database.snapshot.is_empty() { located_path(library, database.snapshot) }
+            else if queue_database(path) { library.clone() } else { "" }
+        result.databases.insert(located_path(library, path), SavedDatabase { snapshot: move snapshot, hash: database.hash.clone() })
     }
     for path in saved.files.keys() { result.files.insert(located_path(library, path), saved.files.get_cloned(path) ?? SavedFile {}) }
     move result

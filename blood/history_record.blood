@@ -189,10 +189,8 @@ priv fn finish_entry(library: str, history: str, mut entry: HistoryEntry, outcom
 }
 
 priv fn same_snapshot(before: HistorySnapshot, after: HistorySnapshot) -> bool {
-    if before.databases.len() != after.databases.len() || before.files.len() != after.files.len() { return false }
-    for path in before.databases.keys() {
-        if (before.databases.get_cloned(path) ?? SavedDatabase {}).hash != (after.databases.get_cloned(path) ?? SavedDatabase {}).hash { return false }
-    }
+    // A database recorded as absent matches one that is not recorded.
+    if before.files.len() != after.files.len() || !changed_databases(before, after).is_empty() { return false }
     changed_files(before, after).is_empty()
 }
 
