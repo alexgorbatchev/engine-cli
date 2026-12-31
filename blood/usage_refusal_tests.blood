@@ -1,0 +1,61 @@
+namespace engine_cli
+
+priv fn checked(line: str) -> str {
+    let tree = commands()
+    let args = Vec<str>.new()
+    for word in line.split(" ") { if !word.is_empty() { args.push(word.clone()) } }
+    match command_line_check(tree.routes, tree.operands, args) {
+        .Proceed => "proceed",
+        .GroupHelp { words } => "help ${std.text.join(words, " ")}",
+        .Refuse { message } => message.clone(),
+    }
+}
+
+test "a command line is refused in the pinned command's words" {
+    for (line, wanted) in [
+        ("bogus", "unknown command \"bogus\" for \"engine-cli\""),
+        ("track lis", "unknown command \"lis\" for \"engine-cli track\""),
+        ("library sync extra", "unknown command \"extra\" for \"engine-cli library sync\""),
+        ("playlist list --limit 2", "unknown flag: --limit"),
+        ("playlist list -z", "unknown shorthand flag: 'z' in -z"),
+        ("playlist list --lib-dir", "flag needs an argument: --lib-dir"),
+        ("playlist list -l", "flag needs an argument: 'l' in -l"),
+        ("track inspect", "accepts between 1 and 500 arg(s), received 0"),
+        ("track rm --lib-dir /x", "requires at least 1 arg(s), only received 0"),
+        ("playlist track move 1 2", "requires at least 3 arg(s), only received 2"),
+        ("playlist export 1 2", "accepts at most 1 arg(s), received 2"),
+        ("playlist rename 1", "accepts 2 arg(s), received 1"),
+        ("track cue clear 1", "required flag(s) \"revision\", \"slot\" not set"),
+        ("track duplicate merge 1 2", "at least one of the flags in the group [keep keep-ref] is required"),
+        ("track duplicate scan --refs a --ids 1", "if any flags in the group [ids refs] are set none of the others can be; [ids refs] were all set"),
+        ("library fixture capture", "required flag(s) \"after\", \"before\", \"out-dir\" not set"),
+        ("track upgrade 1 --keep-timing --clear-timing", "if any flags in the group [keep-timing clear-timing] are set none of the others can be; [clear-timing keep-timing] were all set"),
+        ("library sync --root", "proceed"),
+        ("library sync --from /a --root", "if any flags in the group [from to] are set they must all be set; missing [to]"),
+    ] {
+        assert checked(line) == wanted
+    }
+}
+
+test "a bare group asks for help and a complete line goes to the parser" {
+    for (line, wanted) in [
+        ("", "help "),
+        ("track", "help track"),
+        ("intake watch nonsense", "help intake watch"),
+        ("-l /x library fixture", "help library fixture"),
+        ("-l/x playlist list", "proceed"),
+        ("--lib-dir=/x library undo", "proceed"),
+        ("track rm -- --odd-name", "proceed"),
+        ("track --help", "proceed"),
+        ("completion zsh", "proceed"),
+        ("skill install", "proceed"),
+    ] {
+        assert checked(line) == wanted
+    }
+}
+
+test "a refused command line exits as the pinned command does" {
+    let refused = cli_command_kit.Response { text: "ERR: unexpected argument 'extra'\n", code: 2 }
+    assert usage_exit(move refused).code == 1
+    assert usage_exit(cli_command_kit.success("page")).code == 0
+}

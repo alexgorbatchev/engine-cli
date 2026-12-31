@@ -1,0 +1,212 @@
+namespace engine_cli
+
+/// What the command line needs before it reaches the parser.
+priv enum CommandLineCheck {
+    /// Nothing the pinned command words itself.
+    Proceed,
+    /// A command group that was not asked to do anything.
+    GroupHelp { words: Vec<str> },
+    Refuse { message: str },
+}
+
+priv struct CommandWords {
+    route: cli.CmdId = cli.ROOT_CMD,
+    words: Vec<str> = [],
+    operands: Vec<str> = [],
+    given: Vec<str> = [],
+    problem: Option<str> = .None,
+}
+
+/// Groups whose unknown words the pinned command names; the others print help.
+priv fn names_unknown_words(path: str) -> bool {
+    path is "" | "library" | "library entity" | "migrate" | "playlist" | "playlist track" | "session" |
+        "staging" | "track" | "track artwork" | "track duplicate"
+}
+
+/// Flags the pinned command refuses to run without, in the order it names them.
+priv fn required_flags(path: str) -> Vec<str> {
+    match path {
+        "library fixture capture" => ["after", "before", "out-dir"].to_vec(),
+        "playlist reorder" => ["drop", "rows"].to_vec(),
+        "playlist move" => ["to"].to_vec(),
+        "track relocate" => ["from", "to"].to_vec(),
+        "track cue set" => ["color", "position", "revision", "slot"].to_vec(),
+        "track cue clear" => ["revision", "slot"].to_vec(),
+        "intake import" => ["plan-token"].to_vec(),
+        "intake watch add" | "intake watch enable" | "intake watch disable" | "intake watch remove" => ["revision"].to_vec(),
+        "tools dependencies install" | "tools dependencies update" => ["dependencies"].to_vec(),
+        _ => Vec<str>.new(),
+    }
+}
+
+/// How many arguments a command takes where its declaration cannot say.
+priv fn operand_bounds(path: str, declared: (u64, u64)) -> (u64, u64) {
+    match path {
+        "playlist inspect" | "track inspect" | "track analyze" | "track batch capitalize" |
+        "track batch find-replace" | "track batch update" => (1u64, 500u64),
+        "library undo" | "library discover" => (0u64, std.u64.MAX),
+        "track suggest" | "track transform" => (0u64, 500u64),
+        _ => declared,
+    }
+}
+
+priv fn flag_kind(routes: Map<cli.CmdId, CompletionRoute>, route: cli.CmdId, spelled: str) -> Option<CompletionKind> {
+    for id in [route, cli.ROOT_CMD] {
+        if routes.get_view(id) is .Some(found) {
+            for item in found.items { if item.word == spelled && item.kind is .Flag | .Option { return .Some(item.kind) } }
+        }
+    }
+    .None
+}
+
+priv fn child_command(routes: Map<cli.CmdId, CompletionRoute>, parent: cli.CmdId, word: str) -> Option<cli.CmdId> {
+    let .Some(route) = routes.get_view(parent) else { return .None }
+    let wanted = "${route.path};$word"
+    for id in routes.keys_view() {
+        if routes.get_view(id) is .Some(child) && child.path == wanted { return .Some(id) }
+    }
+    .None
+}
+
+priv fn has_commands(routes: Map<cli.CmdId, CompletionRoute>, id: cli.CmdId) -> bool {
+    let .Some(route) = routes.get_view(id) else { return false }
+    for item in route.items { if item.kind is .Command { return true } }
+    false
+}
+
+/// Reads the words as the pinned parser does: the command path first, then
+/// every flag against that command. `.None` leaves the line to the parser.
+priv fn read_words(routes: Map<cli.CmdId, CompletionRoute>, args: Vec<str>) -> Option<CommandWords> {
+    let line = CommandWords {}
+    let descending = true
+    loop (at: u64 = 0) {
+        if at >= args.len() { break }
+        let word = args[at].clone()
+        if word == "--" {
+            for rest in (at + 1)..args.len() { line.operands.push(args[rest].clone()) }
+            break
+        }
+        if word == "-h" || word == "--help" || word == "--help-all" || word == "-V" || word == "--version" ||
+            word.starts_with("--completions") { return .None }
+        if word.starts_with("-") && word.len() > 1 {
+            continue(at + 1 + flag_words(routes, mut line, word, at + 1 < args.len()))
+        }
+        if descending && child_command(routes, line.route, word) is .Some(child) {
+            line.route = child
+            line.words.push(word.clone())
+        } else {
+            // Commands the toolkit adds are not in the registry.
+            if line.words.is_empty() && word is "completion" | "help" | "skill" { return .None }
+            descending = false
+            line.operands.push(word.clone())
+        }
+        continue(at + 1)
+    }
+    .Some(move line)
+}
+
+/// Records one flag word and returns how many following words it takes.
+priv fn flag_words(routes: Map<cli.CmdId, CompletionRoute>, mut line: CommandWords, word: str, more: bool) -> u64 {
+    if word.starts_with("--") {
+        let assigned = try { word.find("=")? }
+        let name: str = if assigned is .Ok(end) { word[0..end].clone() } else { word.clone() }
+        match flag_kind(routes, line.route, name) {
+            .Some(kind) => {
+                line.given.push(name[2..name.len()].clone())
+                if !(kind is .Option) || assigned.is_ok() { return 0 }
+                if more { return 1 }
+                if line.problem.is_none() { line.problem = .Some("flag needs an argument: $name") }
+            },
+            .None => if line.problem.is_none() { line.problem = .Some("unknown flag: $name") },
+        }
+        return 0
+    }
+    // Shorthands may be joined, and a value may follow its letter directly.
+    loop (at: u64 = 1) {
+        if at >= word.len() { return 0 }
+        let end = word.floor_char_boundary(at + 1)
+        let next = if end > at { end } else { word.len() }
+        let letter = word[at..next]
+        match flag_kind(routes, line.route, "-$letter") {
+            .Some(kind) if kind is .Option => {
+                if next < word.len() { return 0 }
+                if more { return 1 }
+                if line.problem.is_none() { line.problem = .Some("flag needs an argument: '$letter' in -$letter") }
+                return 0
+            },
+            .Some(_) => continue(next),
+            .None => {
+                if line.problem.is_none() { line.problem = .Some("unknown shorthand flag: '$letter' in $word") }
+                return 0
+            },
+        }
+    }
+    0
+}
+
+/// What the pinned command says about a line before it opens anything.
+priv fn command_line_check(tree_routes: Map<cli.CmdId, CompletionRoute>, operand_counts: Map<cli.CmdId, (u64, u64)>, args: Vec<str>) -> CommandLineCheck {
+    let .Some(line) = read_words(tree_routes, args) else { return .Proceed }
+    let path = std.text.join(line.words, " ")
+    let called: str = if path.is_empty() { "engine-cli" } else { "engine-cli $path" }
+    let group = line.words.is_empty() || has_commands(tree_routes, line.route)
+    if group && !line.operands.is_empty() && names_unknown_words(path) {
+        return .Refuse { message: "unknown command \"${line.operands[0]}\" for \"$called\"" }
+    }
+    if line.problem is .Some(problem) { return .Refuse { message: problem.clone() } }
+    if group { return .GroupHelp { words: line.words.clone() } }
+
+    let (least, most) = operand_bounds(path, operand_counts.lookup(line.route) ?? (0u64, 0u64))
+    let count = line.operands.len()
+    if count < least || count > most {
+        let message: str = if most == 0 { "unknown command \"${line.operands[0]}\" for \"$called\"" }
+            else if least == most { "accepts $least arg(s), received $count" }
+            else if most == std.u64.MAX { "requires at least $least arg(s), only received $count" }
+            else if least == 0 { "accepts at most $most arg(s), received $count" }
+            else { "accepts between $least and $most arg(s), received $count" }
+        return .Refuse { message }
+    }
+    let missing = Vec<str>.new()
+    for name in required_flags(path) { if !line.given.contains(name) { missing.push("\"$name\"") } }
+    if !missing.is_empty() {
+        return .Refuse { message: "required flag(s) ${std.text.join(missing, ", ")} not set" }
+    }
+    if flag_group_problem(path, line.given) is .Some(message) { return .Refuse { message: message.clone() } }
+    .Proceed
+}
+
+/// Flags that need or exclude each other.
+priv fn flag_group_problem(path: str, given: Vec<str>) -> Option<str> {
+    let needed: Vec<str> = match path {
+        "library sync" => ["root", "playlist-id", "playlist-ref"].to_vec(),
+        "track duplicate merge" => ["keep", "keep-ref"].to_vec(),
+        _ => Vec<str>.new(),
+    }
+    if path == "library sync" && given.contains("from") != given.contains("to") {
+        let absent = if given.contains("from") { "to" } else { "from" }
+        return .Some("if any flags in the group [from to] are set they must all be set; missing [$absent]")
+    }
+    if !needed.is_empty() {
+        let present = false
+        for name in needed { if given.contains(name) { present = true } }
+        if !present { return .Some("at least one of the flags in the group [${std.text.join(needed, " ")}] is required") }
+    }
+    for group in exclusive_groups(path) {
+        let set = Vec<str>.new()
+        for name in group.split(" ") { if given.contains(name) { set.push(name.clone()) } }
+        if set.len() < 2 { continue }
+        set.sort()
+        return .Some("if any flags in the group [$group] are set none of the others can be; [${std.text.join(set, " ")}] were all set")
+    }
+    .None
+}
+
+priv fn exclusive_groups(path: str) -> Vec<str> {
+    match path {
+        "library sync" => ["root playlist-id playlist-ref"].to_vec(),
+        "track upgrade" => ["keep-timing clear-timing"].to_vec(),
+        "track duplicate scan" => ["ids refs"].to_vec(),
+        "track duplicate merge" => ["keep keep-ref", "performance-from performance-from-ref"].to_vec(),
+        _ => Vec<str>.new(),
+    }
+}

@@ -17,6 +17,8 @@ priv struct CompletionRoute {
 priv struct Commands {
     spec: cli.Spec,
     routes: Map<cli.CmdId, CompletionRoute> = Map.new(),
+    /// Fewest and most arguments each command takes.
+    operands: Map<cli.CmdId, (u64, u64)> = Map.new(),
 }
 
 priv fn subcommand(mut tree: Commands, parent: cli.CmdId, name: str, description: str) -> cli.CmdId {

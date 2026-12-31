@@ -375,13 +375,9 @@ priv fn commands() -> Commands {
     tree
 }
 
-/// The pinned command ends every refused `api serve` call with 1, which a
-/// program starting the server can tell from other commands' usage errors.
-priv fn serve_usage_exit(move response: cli_command_kit.Response, args: Vec<str>) -> cli_command_kit.Response {
-    if response.code != 2 { return move response }
-    for index in 1..args.len() {
-        if args[index - 1] == "api" && args[index] == "serve" { response.code = 1 }
-    }
+/// The pinned command exits 1 for every refused command line.
+priv fn usage_exit(move response: cli_command_kit.Response) -> cli_command_kit.Response {
+    if response.code == 2 { response.code = 1 }
     move response
 }
 
@@ -435,6 +431,13 @@ priv fn operands(mut tree: Commands, cmd: cli.CmdId, name: str, label: str, coun
     let _ = cli.arg(mut tree.spec, cmd, name.clone(), count, cli.Attrs {
         role: .Positional { value_name: label.clone() },
     })
+    let (least, most) = tree.operands.lookup(cmd) ?? (0u64, 0u64)
+    let bounds = match count {
+        .One => (least + 1, if most == std.u64.MAX { most } else { most + 1 }),
+        .Maybe => (least, if most == std.u64.MAX { most } else { most + 1 }),
+        _ => (least + 1, std.u64.MAX),
+    }
+    let _ = tree.operands.insert(cmd, bounds)
 }
 
 priv fn value(matches: cli.Matches, cmd: cli.CmdId, name: str) -> str {
@@ -725,105 +728,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
             skill: .Some(cli_command_kit.SkillSource { repository: "alexgorbatchev/engine-cli", branch: "main" }),
         })?
         let completion = register_completion(mut app.spec)
-        let action = cli_command_kit.parse_env(app, mode, help)
-        let routed = match move action {
-            .Domain { matches } if matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD)).is_empty() =>
-                cli_command_kit.parse(app, ["--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                matches.spec.command_name(group) == "ai" &&
-                    matches.spec.command_name(cli.chosen(matches, group)).is_empty()
-            } => cli_command_kit.parse(app, ["ai", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let name = matches.spec.command_name(group)
-                (name == "tool" || name == "tools") &&
-                    matches.spec.command_name(cli.chosen(matches, group)).is_empty()
-            } => {
-                let name = matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD))
-                cli_command_kit.parse(app, [name.to_owned(), "--help"].to_vec(), mode, help)
+        let routed = match command_line_check(tree.routes, tree.operands, std.os.args()) {
+            .Refuse { message } => cli_command_kit.Action.Print { response: cli_command_kit.Response {
+                text: if mode == .Agent { "ERR: $message\n" } else { "[ERROR] $message\n" }, code: 1 } },
+            .GroupHelp { words } => {
+                let asked = words.clone()
+                asked.push("--help")
+                cli_command_kit.parse(app, move asked, mode, help)
             },
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "tool" && matches.spec.command_name(command) == "dependencies" &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["tool", "dependencies", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                (matches.spec.command_name(group) is "session" | "staging" | "mix" | "api") &&
-                    matches.spec.command_name(cli.chosen(matches, group)).is_empty()
-            } => {
-                let name = matches.spec.command_name(cli.chosen(matches, cli.ROOT_CMD))
-                cli_command_kit.parse(app, [name.to_owned(), "--help"].to_vec(), mode, help)
-            },
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "tag" && matches.spec.command_name(command).is_empty()
-            } => cli_command_kit.parse(app, ["tag", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                let subject = matches.spec.command_name(command)
-                matches.spec.command_name(group) == "tag" && (subject is "category" | "value" | "playlist") &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let subject = matches.spec.command_name(cli.chosen(matches, group))
-                cli_command_kit.parse(app, ["tag", subject.to_owned(), "--help"].to_vec(), mode, help)
-            },
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "track" && matches.spec.command_name(command) == "custom-tags" &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["track", "custom-tags", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "track" && matches.spec.command_name(command) == "tags" &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["track", "tags", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                let subject = matches.spec.command_name(command)
-                matches.spec.command_name(group) == "track" && (subject == "color" || subject == "duplicate") &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let subject = matches.spec.command_name(cli.chosen(matches, group))
-                cli_command_kit.parse(app, ["track", subject.to_owned(), "--help"].to_vec(), mode, help)
-            },
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "entity" &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["library", "entity", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "tag-copies" &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["library", "tag-copies", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "preferences" &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["library", "preferences", "--help"].to_vec(), mode, help),
-            .Domain { matches } if {
-                let group = cli.chosen(matches, cli.ROOT_CMD)
-                let command = cli.chosen(matches, group)
-                matches.spec.command_name(group) == "library" && matches.spec.command_name(command) == "media" &&
-                    matches.spec.command_name(cli.chosen(matches, command)).is_empty()
-            } => cli_command_kit.parse(app, ["library", "media", "--help"].to_vec(), mode, help),
-            other => move other,
+            .Proceed => cli_command_kit.parse_env(app, mode, help),
         }
         match move routed {
-            .Print { response } => serve_usage_exit(move response, std.os.args()),
+            .Print { response } => usage_exit(move response),
             .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
             .Domain { matches } => {
                 let domain = cli.chosen(matches, cli.ROOT_CMD)

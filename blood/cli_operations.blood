@@ -203,7 +203,6 @@ priv fn operand_number(text: str) -> i64 fails { OperationError } {
 /// The parameters of an operation command. What was not given is left out.
 priv fn operation_command_parameters(matches: cli.Matches, leaf: cli.CmdId, command: OperationCommand) -> str
     fails { OperationError } {
-    check_operation_flags(matches, leaf, command.operation)?
     if command.operation == "library.sync" { return sync_parameters(matches, leaf)? }
     if command.operation == "track.duplicate.merge" { return merge_parameters(matches, leaf)? }
     let members = Vec<str>.new()
@@ -260,46 +259,6 @@ priv fn operation_command_parameters(matches: cli.Matches, leaf: cli.CmdId, comm
 }
 
 priv fn has_flag(matches: cli.Matches, leaf: cli.CmdId, name: str) -> bool { !cli.texts(matches, leaf, name).is_empty() }
-
-/// The command words' rules that the pinned command enforces before the
-/// operation runs: required flags and flags that exclude or need each other.
-priv fn check_operation_flags(matches: cli.Matches, leaf: cli.CmdId, operation: str) fails { OperationError } {
-    match operation {
-        "library.fixture.capture" => {
-            let missing = Vec<str>.new()
-            for name in ["after", "before", "out-dir"] { if !has_flag(matches, leaf, name) { missing.push("\"$name\"") } }
-            if !missing.is_empty() { fail OperationError { message: "required flag(s) ${std.text.join(missing, ", ")} not set" } }
-        },
-        "library.sync" => {
-            if has_flag(matches, leaf, "from") != has_flag(matches, leaf, "to") {
-                let absent = if has_flag(matches, leaf, "from") { "to" } else { "from" }
-                fail OperationError { message: "if any flags in the group [from to] are set they must all be set; missing [$absent]" }
-            }
-            let chosen = Vec<str>.new()
-            for name in ["playlist-id", "playlist-ref", "root"] { if has_flag(matches, leaf, name) { chosen.push(name.clone()) } }
-            if chosen.is_empty() { fail OperationError { message: "at least one of the flags in the group [root playlist-id playlist-ref] is required" } }
-            if chosen.len() > 1 { fail exclusive_flags("root playlist-id playlist-ref", chosen) }
-        },
-        "track.upgrade" if has_flag(matches, leaf, "keep-timing") && has_flag(matches, leaf, "clear-timing") =>
-            fail exclusive_flags("keep-timing clear-timing", ["clear-timing", "keep-timing"].to_vec()),
-        "track.duplicate.scan" if has_flag(matches, leaf, "ids") && has_flag(matches, leaf, "refs") =>
-            fail exclusive_flags("ids refs", ["ids", "refs"].to_vec()),
-        "track.duplicate.merge" => {
-            if has_flag(matches, leaf, "keep") && has_flag(matches, leaf, "keep-ref") { fail exclusive_flags("keep keep-ref", ["keep", "keep-ref"].to_vec()) }
-            if has_flag(matches, leaf, "performance-from") && has_flag(matches, leaf, "performance-from-ref") {
-                fail exclusive_flags("performance-from performance-from-ref", ["performance-from", "performance-from-ref"].to_vec())
-            }
-            if !has_flag(matches, leaf, "keep") && !has_flag(matches, leaf, "keep-ref") {
-                fail OperationError { message: "at least one of the flags in the group [keep keep-ref] is required" }
-            }
-        },
-        _ => {},
-    }
-}
-
-priv fn exclusive_flags(group: str, set: Vec<str>) -> OperationError {
-    OperationError { message: "if any flags in the group [$group] are set none of the others can be; [${std.text.join(set, " ")}] were all set" }
-}
 
 priv fn listed_numbers(given: Vec<str>, flag_name: str) -> Vec<i64> fails { OperationError } {
     let numbers = Vec<i64>.new()

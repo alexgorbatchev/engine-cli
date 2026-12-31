@@ -16,27 +16,12 @@ priv fn parsed_parameters(move words: Vec<str>) -> str fails { OperationError } 
     fail OperationError { message: "not an operation command" }
 }
 
-priv fn flag_refusal(move words: Vec<str>) -> str {
-    try { let _ = parsed_parameters(move words)? } catch { OperationError { message } => return message.clone() }
-    ""
-}
-
 test "sync and merge command lines become their operation parameters" {
     assert parsed_parameters(["library", "sync", "--from", "/a", "--to", "/b", "--playlist-id", "1,2", "--map-playlist", "1:3", "--dry-run"].to_vec())?
         == "{\"scope\":{\"playlist_ids\":[1,2]},\"source\":\"/a\",\"destination\":\"/b\",\"playlist_map\":[{\"source_id\":1,\"destination_id\":3}],\"dry_run\":true}"
     assert parsed_parameters(["track", "duplicate", "merge", "2", "3", "--keep", "1"].to_vec())? == "{\"remove\":[2,3],\"keep\":1}"
     assert parsed_parameters(["track", "upgrade", "7", "--min-bandwidth-khz", "17.5", "--keep-timing"].to_vec())?
         == "{\"identifier\":\"7\",\"keep_timing\":true,\"min_bandwidth_khz\":17.5}"
-}
-
-test "flag rules are refused in the pinned command's words" {
-    assert flag_refusal(["library", "sync", "--root"].to_vec()) == ""
-    assert flag_refusal(["library", "sync", "--from", "/a", "--root"].to_vec())
-        == "if any flags in the group [from to] are set they must all be set; missing [to]"
-    assert flag_refusal(["track", "duplicate", "merge", "2"].to_vec()) == "at least one of the flags in the group [keep keep-ref] is required"
-    assert flag_refusal(["library", "fixture", "capture"].to_vec()) == "required flag(s) \"after\", \"before\", \"out-dir\" not set"
-    assert flag_refusal(["track", "upgrade", "1", "--keep-timing", "--clear-timing"].to_vec())
-        == "if any flags in the group [keep-timing clear-timing] are set none of the others can be; [clear-timing keep-timing] were all set"
 }
 
 test "duplicate merge, upgrade and export results print as the pinned commands print them" {
