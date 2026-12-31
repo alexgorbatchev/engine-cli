@@ -221,3 +221,41 @@ test "a watched folder queues quiet audio and follows it under a new name" {
         assert queue_rows(root)?.len() == 1
     }
 }
+
+test "a restore brings back the queue paused and watching suspended, and undoes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-intake-restore")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let root = std.path.join(base, "library")
+        let folder = std.path.join(base, "watched")
+        for made in [root.clone(), std.path.join(root, "Database2"), folder.clone()] { std.sys.Fs.create_dir_mode(made, 0o700)? }
+        let _ = created(std.path.join(root, "Database2/m.db"))?
+        let _ = test_run(root, "intake.pause", "{}")?
+        for name in ["one", "two"] { std.sys.write_text(std.path.join(base, "$name.wav"), "audio $name")? }
+        let _ = test_run(root, "intake.watch.add", "{\"path\":${std.json.encode(folder)},\"revision\":0}")?
+        let _ = test_run(root, "intake.enqueue", "{\"paths\":[${std.json.encode(std.path.join(base, "one.wav"))}]}")?
+        let _ = test_run(root, "intake.resume", "{}")?
+        let (saved, _) = test_run(root, "library.backup", "{}")?
+        let start = saved.find("\"path\":\"")? + 8
+        let backup = saved[start..saved.find_from("\"", start)?].clone()
+        let _ = test_run(root, "intake.enqueue", "{\"paths\":[${std.json.encode(std.path.join(base, "two.wav"))}]}")?
+
+        let (_, history) = test_run(root, "library.restore", "{\"path\":${std.json.encode(backup)}}")?
+        assert !history.is_empty()
+        assert queue_rows(root)?.len() == 1
+        assert test_run(root, "intake.list", "{}")?.0.contains("\"control\":{\"paused\":true,\"reason\":\"restored\"}")
+        assert test_run(root, "intake.watch.list", "{}")?.0.contains("\"suspended\":true,\"reason\":\"restored\"")
+        assert test_run(root, "intake.watch.reconcile", "{}")?.0 == "watch_suspended"
+
+        let (undone, _) = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+        assert undone.contains("\"undo_of\":\"$history\"")
+        assert queue_rows(root)?.len() == 2
+        assert test_run(root, "intake.list", "{}")?.0.contains("\"reason\":\"restored\"")
+        let (listed, _) = test_run(root, "intake.watch.list", "{}")?
+        assert listed.contains("\"suspended\":true")
+        let at = listed.find("\"revision\":")? + 11
+        let revision = listed[at..listed.find_from(",", at)?].clone()
+        assert test_run(root, "intake.watch.activate", "{\"revision\":$revision}")?.0.contains("\"suspended\":false")
+    }
+}

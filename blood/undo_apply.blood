@@ -80,7 +80,7 @@ priv fn capture_interrupted(library: str, history: str, entry: HistoryEntry, sig
 
 /// Carries out a plan inside its own history entry.
 priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntry, signals: std.sys.SignalWatcher)
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     let objects = std.path.join(session.history, "objects")
     let _ = real_directory(objects, true)?
@@ -112,7 +112,9 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
     write_history_entry(session.history, entry)?
     let outcome: Result<str, ApiFailure> = try {
         restore_files(session, plan, mut entry, signals)?
-        restore_databases(session, plan)?
+        if plan.images.keys().any({ path => queue_database(path) }) {
+            restore_queue_databases(session, plan, signals)?
+        } else { restore_databases(session, plan)? }
         .Ok("")
     } catch {
         OperationError { message } => .Err(command_failure(message)),
@@ -130,6 +132,25 @@ priv fn record_undo(session: UndoSession, plan: UndoPlan, mut entry: HistoryEntr
         if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
         fail OperationError { message: if reason.code == "operation_failed" { reason.message.clone() } else { "${reason.code}: ${reason.message}" } }
     }
+}
+
+/// Puts databases back while no queue worker or folder scan can use them, and
+/// leaves a replaced queue paused and its watched folders suspended.
+priv fn restore_queue_databases(session: UndoSession, plan: UndoPlan, signals: std.sys.SignalWatcher)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
+    fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
+    let lease = lease_intake_replacing(session.library)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let held = lock_intake_state(session.library, signals)?
+    defer std.sys.IoChild.abort(move held)
+    let queue = plan.images.get_cloned(".engine-cli/intake.db") ?? ""
+    let watch = plan.images.get_cloned(".engine-cli/watch.db") ?? ""
+    require_queue_images(queue, watch)?
+    let revision = fence_watch(session.library, watch)?
+    restore_databases(session, plan)?
+    if !queue.is_empty() { mark_queue_restored(session.library)? }
+    mark_watch_restored(session.library, revision)?
+    release_publication_lock(mut held)?
 }
 
 /// Puts files back in three steps: what a moved file covered at its old name,
@@ -177,6 +198,10 @@ priv fn restore_databases(session: UndoSession, plan: UndoPlan)
         } else if live.is_empty() {
             snapshot_database(image, database)?
         } else {
+            if queue_database(path) {
+                replace_database(session.sqlite, database, image)?
+                continue
+            }
             let changes = diff_databases(session.sqlite, live, image)?
             if changes.wide { replace_database(session.sqlite, database, image)? } else { replace_rows(session.sqlite, database, DatabaseImages { current: move live, restored: move image }, changes)? }
         }

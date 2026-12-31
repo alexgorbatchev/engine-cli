@@ -32,7 +32,7 @@ priv fn verified_database_image(library: str, id: str, after: bool, image: Saved
     move path
 }
 
-priv fn library_databases(library: str) -> Vec<str>
+priv fn library_databases(library: str, queues: bool = false) -> Vec<str>
     needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
     let paths = Vec<str>.new()
     for section in ["", "Database2"] {
@@ -56,8 +56,9 @@ priv fn library_databases(library: str) -> Vec<str>
             if info.kind != .File {
                 fail OperationError { message: "Cannot capture non-regular companion database: $path" }
             }
-            // Intake and watch journals survive ordinary collection undo.
-            if name is "intake.db" | "watch.db" { continue }
+            // Intake and watch journals survive ordinary collection undo. A
+            // restore replaces them, so it keeps both.
+            if name is "intake.db" | "watch.db" && !queues { continue }
             paths.push(std.path.join(".engine-cli", name))
         }
     }
@@ -69,14 +70,14 @@ priv fn library_databases(library: str) -> Vec<str>
 /// the history lock. Only the first can still be refused because Engine DJ runs. A copy equal to its database in `known` takes
 /// the hash recorded there.
 priv fn capture_databases(library: str, id: str, phase: str, signals: std.sys.SignalWatcher,
-        known: std.Map<str, SavedDatabase> = std.Map<str, SavedDatabase>.new())
+        known: std.Map<str, SavedDatabase> = std.Map<str, SavedDatabase>.new(), queues: bool = false)
     -> std.Map<str, SavedDatabase>
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, std.json.Bad, engine_library.Error } {
     if !valid_staged_id(id) { fail OperationError { message: "Invalid staging history ID." } }
     check_publication_signal(signals)?
     if phase == "before" { require_desktop_closed(DesktopProbe.status())? }
-    let paths = library_databases(library)?
+    let paths = library_databases(library, names_queues(known) || phase == "before" && queues)?
     let .Some(history) = storage(library, "history", false)? else {
         fail OperationError { message: "Cannot open the library history directory." }
     }
@@ -138,3 +139,11 @@ priv fn same_bytes(left: str, right: str) -> bool needs { std.sys.Fs } fails { s
         if read == 0 { return true }
     }
 }
+
+priv const QUEUE_DATABASES: [str; 2] = [".engine-cli/intake.db", ".engine-cli/watch.db"]
+
+/// The queue and watch databases belong to the collection only for the
+/// operations that replace them.
+priv fn queue_database(path: str) -> bool { discovery_name(path) is "intake.db" | "watch.db" }
+
+priv fn names_queues(saved: std.Map<str, SavedDatabase>) -> bool { saved.contains(QUEUE_DATABASES[0].clone()) }

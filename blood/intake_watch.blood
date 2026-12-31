@@ -405,3 +405,92 @@ priv fn watch_add(library: str, path: str, recursive: bool, revision: i64, signa
     require_watchable(library, canonical)?
     change_watch(library, revision, .Add { path: move canonical, identity: move identity, recursive }, signals)?
 }
+
+/// Takes a library's queue path alone, to replace its storage. A worker holds
+/// it only briefly, so this waits for one to let go.
+priv fn lease_intake_replacing(library: str) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock } fails { OperationError, std.sys.IoError } {
+    for _ in 0..150 {
+        let held: Option<std.os.Fd> = try { .Some(lease_intake(library, true)?) } catch {
+            OperationError { message } => {
+                if watch_failure_code(message) != "intake_replacing" { fail OperationError { message: message.clone() } }
+                .None
+            },
+            error => fail error,
+        }
+        match move held {
+            .Some(fd) => return move fd,
+            .None => std.sys.Clock.sleep(std.time.millis(100)),
+        }
+    }
+    lease_intake(library, true)?
+}
+
+priv fn watch_revision(path: str) -> i64
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if path.is_empty() || !regular_watch_file(path)? { return 0 }
+    let db = open_database(path, false)?
+    require_watch_header(db)?
+    let rows = std.json.decode<Vec<WatchControlRow>>(query_json(db, "SELECT revision,reason FROM WatchControl WHERE id=1;")?)?
+    match rows.get_view(0) { .Some(row) => row.revision, .None => 0 }
+}
+
+/// Outdates every copy of the watched folders before a queue or watch database
+/// is replaced by `image`. Even a replacement that stops halfway then leaves
+/// watching suspended. The caller holds the queue's state.
+priv fn fence_watch(library: str, image: str) -> i64
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let floor = std.num.max(watch_revision(image)?, watch_revision(watch_path(library))?)
+    advance_authority(library, floor, true)?
+}
+
+/// Pauses a queue that was just replaced, whose paths may be another machine's.
+priv fn mark_queue_restored(library: str)
+    needs { Store, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, engine_library.Error } {
+    if intake_enrolled(library)? { set_intake_control(intake_database(library)?, "restored")? }
+}
+
+priv fn mark_watch_restored(library: str, revision: i64)
+    needs { Store, std.sys.Fs, std.sys.Process } fails { OperationError, std.sys.IoError, engine_library.Error } {
+    if regular_watch_file(watch_path(library))? {
+        transaction(watch_database(library)?, "UPDATE WatchControl SET revision=$revision,reason='restored' WHERE id=1;")?
+    }
+}
+
+/// A backup's queue and watched folders must be readable and belong together
+/// before either replaces a live one. Either path is empty when the backup has
+/// none.
+priv fn require_queue_images(queue: str, watch: str)
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    if !queue.is_empty() {
+        let db = open_database(queue, false)?
+        let header = std.json.decode<Vec<IntakeHeader>>(query_json(db, "SELECT application_id AS application,user_version AS version,0 AS tables FROM pragma_application_id,pragma_user_version;")?)?
+        if !(header.get_view(0) is .Some(found) && found.application == INTAKE_APPLICATION && found.version >= 1 && found.version <= INTAKE_VERSION) {
+            fail backup_unavailable("not a supported Engine intake database")
+        }
+        let _ = query_json(db, "SELECT $INTAKE_COLUMNS FROM Item LIMIT 0;")?
+    }
+    if watch.is_empty() { return }
+    let db = open_database(watch, false)?
+    require_watch_header(db)?
+    if query_json(db, "PRAGMA foreign_key_check;")? != "[]" { fail backup_unavailable("watched-folder image has an orphaned journal record") }
+    if query_json(db, "SELECT 1 AS broken FROM WatchHandoff h JOIN WatchVersion v ON v.id=h.version_id
+        WHERE h.source_identity<>v.identity OR h.source_size<>v.size OR h.source_modified<>v.modified LIMIT 1;")? != "[]" {
+        fail backup_unavailable("watched-folder image native version and receipt disagree")
+    }
+    let links = std.json.decode<Vec<WatchLink>>(query_json(db, "SELECT item_id,source_path,source_identity,source_size,source_modified
+        FROM WatchHandoff WHERE item_id IS NOT NULL ORDER BY version_id;")?)?
+    if links.is_empty() { return }
+    if queue.is_empty() { fail backup_unavailable("linked watched-folder image requires its queue image") }
+    let items = open_database(queue, false)?
+    for link in links {
+        if query_json(items, "SELECT 1 AS present FROM Item WHERE id=${link.item_id}
+            AND source_path=${engine_library.sql_text(link.source_path)} AND source_identity=${engine_library.sql_text(link.source_identity)}
+            AND source_size=${link.source_size} AND source_modified=${link.source_modified};")? == "[]" {
+            fail backup_unavailable("watched-folder receipt differs from its immutable queue item")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct WatchLink { item_id: i64, source_path: str, source_identity: str, source_size: i64, source_modified: i64 }

@@ -171,12 +171,15 @@ priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) 
     needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Clock, DesktopProbe }
     fails { OperationError, std.sys.IoError, std.json.Bad } {
     let library = std.sys.Fs.resolve(folder)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
     let plan = plan_restore(library, path)?
     if !token.is_empty() && restore_plan_token(plan, library_history(library)?)? != token { fail restore_plan_stale() }
-    if plan.enrolled.contains("intake.db") || plan.enrolled.contains("watch.db") || plan.stores.any({ store => store.name is "intake.db" | "watch.db" && !store.source.is_empty() }) {
-        fail OperationError { message: "This library or backup holds an intake queue or watched folders. Restore it with the released Engine CLI." }
-    }
+    // No queue worker or folder scan may run while their storage is replaced.
+    let lease = lease_intake_replacing(library)?
+    defer std.sys.Fs.close_quiet(move lease)
     let recorded = origin.clone()
+    recorded.queues = true
     for section in plan.sections {
         if section.databases { continue }
         for entry in section.entries { if entry.kind != .Dir { recorded.files.push("Artwork/${entry.name}") } }
@@ -195,7 +198,13 @@ priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) 
             std.json.Bad { .. } => return .Err(command_failure("saved library data could not be read")),
         }
         let reason = try {
+            let held = lock_intake_state(library, signals)?
+            defer std.sys.IoChild.abort(move held)
+            let revision = fence_watch(library, store_source(plan, "watch.db"))?
             install_backup(library, plan)?
+            if !store_source(plan, "intake.db").is_empty() { mark_queue_restored(library)? }
+            mark_watch_restored(library, revision)?
+            release_publication_lock(mut held)?
             return .Ok("null")
         } catch {
             OperationError { message } => message.clone(),
@@ -204,9 +213,16 @@ priv fn restore_backup(folder: str, path: str, token: str, origin: WriteOrigin) 
             engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => message.clone(),
             engine_library.Error.Collision { path: at } => "$at already exists",
             engine_library.Error.Cleanup { operation, .. } => operation.clone(),
+            std.json.Bad { .. } => "saved library data could not be read",
         }
         .Err(ApiFailure { code: HALFWAY, message: "the restore stopped after it changed some files; inspect it and use library undo --force to recover: $reason" })
     }
+}
+
+/// The backup's copy of a companion store, or empty when it has none.
+priv fn store_source(plan: RestorePlan, name: str) -> str {
+    for store in plan.stores { if store.name == name { return store.source.clone() } }
+    ""
 }
 
 /// Reads every database of the backup through before one replaces a live file.
@@ -235,6 +251,11 @@ priv fn check_restore_sources(plan: RestorePlan)
             results.len() == 1 && results[0].get_cloned("quick_check") == .Some("ok")
         } catch { engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } | engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => false, error => fail error }
         if !sound { fail backup_unavailable("$copy is damaged") }
+    }
+    try { require_queue_images(store_source(plan, "intake.db"), store_source(plan, "watch.db"))? } catch {
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => fail backup_unavailable(message),
+        engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => fail backup_unavailable("the queue snapshot could not be read"),
+        error => fail error,
     }
 }
 

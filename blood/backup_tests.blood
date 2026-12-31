@@ -126,9 +126,6 @@ test "a restore refuses damaged backups, live links and a running Desktop before
             assert restore_refusal(root, made.path, "")?.contains("non-regular file")
             assert library_history(root)?.is_empty()
             assert engine_library.track_json(native(library.db)?, library.track)?.contains("Current")
-            std.sys.Fs.remove(std.path.join(root, "Artwork/cover"))?
-            write_store(root, "intake.db", "queue")?
-            assert restore_refusal(root, made.path, "")?.contains("intake queue")
         }
     }
 }

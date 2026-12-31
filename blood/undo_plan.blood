@@ -115,12 +115,6 @@ priv fn select_undo_entry(entries: Vec<HistoryEntry>, id: str) -> HistoryEntry f
 /// Refuses records that hold more than this build can put back.
 priv fn require_supported_undo(entry: HistoryEntry) fails { OperationError } {
     if !entry.relocation_from.is_empty() { fail OperationError { message: "operation ${entry.id} moved the library; undo it with the released Engine CLI" } }
-    for state in [entry.before.clone(), entry.after.clone() ?? HistorySnapshot {}].to_vec() {
-        for path in state.databases.keys() {
-            // A restore names both even when the library never had them.
-            if discovery_name(path) is "intake.db" | "watch.db" && !(state.databases.get_cloned(path) ?? SavedDatabase {}).hash.is_empty() { fail OperationError { message: "operation ${entry.id} replaced the intake queue; undo it with the released Engine CLI" } }
-        }
-    }
 }
 
 /// Rows can be left out of the collection only.
@@ -157,7 +151,7 @@ priv fn open_undo_session(library: str, history: str, work: str, entries: Vec<Hi
         let after = entry.after.clone() ?? HistorySnapshot {}
         if entry.after.is_none() {
             let paths = entry.before.databases.keys()
-            if entry.scope != "files" { for path in library_databases(library)? { if !paths.contains(path) { paths.push(path.clone()) } } }
+            if entry.scope != "files" { for path in library_databases(library, names_queues(entry.before.databases))? { if !paths.contains(path) { paths.push(path.clone()) } } }
             for path in paths {
                 let image = live_image(library, work, path, latest.get_cloned(path) ?? SavedDatabase {}, sqlite, signals)?
                 if !image.snapshot.is_empty() { after.databases.insert(path.clone(), image.clone()) }
@@ -167,7 +161,12 @@ priv fn open_undo_session(library: str, history: str, work: str, entries: Vec<Hi
             entry.after = .Some(after.clone())
         }
         let databases = Vec<TargetDatabase>.new()
-        for path in changed_databases(entry.before, after) {
+        let changed = changed_databases(entry.before, after)
+        // The queue and its watched folders only ever go back together.
+        if changed.any({ path => queue_database(path) }) {
+            for path in QUEUE_DATABASES { if !changed.contains(path) { changed.push(path.clone()) } }
+        }
+        for path in changed {
             if !live.contains(path) { live.insert(path.clone(), live_image(library, work, path, latest.get_cloned(path) ?? SavedDatabase {}, sqlite, signals)?) }
             databases.push(target_database(library, entry, path, after, sqlite, signals)?)
         }
@@ -190,7 +189,8 @@ priv fn target_database(library: str, entry: HistoryEntry, path: str, after: His
     let before = if was.hash.is_empty() { "" } else { verified_database_image(library, entry.id, false, was, sqlite, signals)? }
     let left = if now.hash.is_empty() { "" } else if now.snapshot.starts_with("/") { now.snapshot.clone() }
         else { verified_database_image(library, entry.id, true, now, sqlite, signals)? }
-    let changes: Option<DatabaseDiff> = if before.is_empty() || left.is_empty() { .None } else { .Some(diff_databases(sqlite, before, left)?) }
+    // The queue databases are only ever replaced whole.
+    let changes: Option<DatabaseDiff> = if before.is_empty() || left.is_empty() || queue_database(path) { .None } else { .Some(diff_databases(sqlite, before, left)?) }
     TargetDatabase { path: path.clone(), before: move before, before_hash: was.hash.clone(), after: move left, after_hash: now.hash.clone(), changes: move changes }
 }
 

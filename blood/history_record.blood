@@ -10,6 +10,8 @@ priv struct WriteOrigin {
     /// Files other than databases the write can change, relative to the library.
     files: Vec<str> = []
     no_backup: bool = false
+    /// The write replaces the incoming queue and watched folders as well.
+    queues: bool = false
     /// `files` for a write that changes no database. It needs no closed Engine
     /// DJ, no backup and no copies of the databases.
     scope: str = "collection"
@@ -135,7 +137,16 @@ priv fn begin_entry(library: str, history: str, entries: Vec<HistoryEntry>, orig
             entry.before.files.insert(relative.clone(), move saved)
         }
     }
-    if entry.scope == "collection" { entry.before.databases = capture_databases(library, entry.id, "before", signals, latest_images(entries))? }
+    if entry.scope == "collection" {
+        let known = latest_images(entries)
+        // Images left by a replacement say nothing about an ordinary write.
+        if !origin.queues { for path in QUEUE_DATABASES { let _ = known.remove(path.clone()) } }
+        entry.before.databases = capture_databases(library, entry.id, "before", signals, known, origin.queues)?
+        if origin.queues {
+            // Both are recorded even when the library never had them.
+            for path in QUEUE_DATABASES { if !entry.before.databases.contains(path) { entry.before.databases.insert(path.clone(), SavedDatabase {}) } }
+        }
+    }
     write_history_entry(history, entry)?
     move entry
 }
