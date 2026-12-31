@@ -209,18 +209,34 @@ priv const BROKEN_REFERENCE: str = "undo_would_break_reference:"
 @derive(std.Json)
 priv struct ReferringTable { name: str }
 
-/// Stops the transaction when a row refers to one that is gone. Each table
-/// that refers to another has its own check, so the refusal names it.
-priv fn reference_check(sqlite: str, database: str) -> str
+/// Statements that stop an undo leaving a row refer to one that is gone:
+/// `noted` runs before the rows change and `checked` after.
+priv struct ReferenceChecks {
+    noted: str
+    checked: str
+}
+
+/// A reference that dangles already, now or before the change being undone, is
+/// not damage: libraries carry such rows. Each table that refers to another has
+/// its own check, so the refusal names it.
+priv fn reference_check(sqlite: str, database: str) -> ReferenceChecks
     needs { std.sys.Process } fails { OperationError, std.sys.IoError, std.json.Bad } {
     let found = database_undo_sql(sqlite, database, "SELECT name FROM sqlite_schema WHERE type='table' AND sql LIKE '%REFERENCES%' ORDER BY name;", false)?
-    let checks = Vec<str>.new()
+    let noted = Vec<str>.new()
+    let checked = Vec<str>.new()
     for table in std.json.decode<Vec<ReferringTable>>(if found.trim().is_empty() { "[]" } else { found.trim().clone() })? {
-        let scratch = "undo_reference_check_${checks.len()}"
-        checks.push("CREATE TEMP TABLE $scratch(ok INTEGER NOT NULL CONSTRAINT ${fingerprint_identifier("$BROKEN_REFERENCE${table.name}")} CHECK(ok=1));
-            INSERT INTO temp.$scratch SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check(${engine_library.sql_text(table.name)}));")
+        let index = noted.len()
+        let name = engine_library.sql_text(table.name)
+        let dangling = "undo_dangling_$index"
+        let scratch = "undo_reference_check_$index"
+        noted.push("CREATE TEMP TABLE $dangling AS
+            SELECT 'main' AS side,\"rowid\" AS row,parent,fkid,count(*) AS total FROM pragma_foreign_key_check($name,'main') GROUP BY 2,3,4
+            UNION ALL SELECT 'original',\"rowid\",parent,fkid,count(*) FROM pragma_foreign_key_check($name,'original') GROUP BY 2,3,4;")
+        checked.push("CREATE TEMP TABLE $scratch(ok INTEGER NOT NULL CONSTRAINT ${fingerprint_identifier("$BROKEN_REFERENCE${table.name}")} CHECK(ok=1));
+            INSERT INTO temp.$scratch SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check($name,'main') f GROUP BY f.\"rowid\",f.parent,f.fkid
+                HAVING count(*)>coalesce((SELECT max(d.total) FROM temp.$dangling d WHERE d.row IS f.\"rowid\" AND d.parent IS f.parent AND d.fkid IS f.fkid),0));")
     }
-    std.text.join(checks, "\n")
+    ReferenceChecks { noted: std.text.join(noted, "\n"), checked: std.text.join(checked, "\n") }
 }
 
 /// The table a failed reference check names.
@@ -255,8 +271,9 @@ priv fn restore_rows(sqlite: str, image: str, original: str, tables: Map<str, St
     run_restoration(sqlite, image, "${database_undo_attach(original, "original")}
         PRAGMA foreign_keys=OFF;
         BEGIN IMMEDIATE;
+        ${references.noted}
         ${restoration_sql(tables, plan)?}
-        $references
+        ${references.checked}
         COMMIT;")?
 }
 
@@ -291,8 +308,9 @@ priv fn replace_rows(sqlite: str, path: str, images: DatabaseImages, changes: Da
         CREATE TEMP TABLE undo_check(ok INTEGER NOT NULL CONSTRAINT library_changed CHECK(ok=1));
         ${database_undo_check_schema("recorded")}
         ${std.text.join(checks, "\n")}
+        ${references.noted}
         ${restoration_sql(changes.tables, plan)?}
         ${std.text.join(results, "\n")}
-        $references
+        ${references.checked}
         COMMIT;")?
 }

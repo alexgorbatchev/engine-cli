@@ -334,3 +334,21 @@ test "a track that differs only in bookkeeping is not a changed track" {
         assert changed.len() == 1 && changed.contains(2)
     }
 }
+
+test "an undo is refused only for a reference it would newly leave dangling" {
+    provide { std.sys.Host, DesktopProbe.Closed, std.os.Libc, LiveStore("sqlite3") } {
+        let scratch = std.r#test.TempDir.with_prefix("engine-cli-undo-reference")?
+        defer std.r#test.TempDir.close(move scratch)?
+        let root = std.sys.Fs.resolve(scratch.path())?
+        let db = undo_library(root)?
+        let id = recorded_change(root, "track.update", "INSERT INTO AlbumArt(id,hash,albumArt) VALUES(50,'added',x'00');")
+        undo_test_sql(sqlite_program(), db.path, "UPDATE Track SET albumArtId=50 WHERE id=2;")?
+        try { let _ = undo_all(root, UndoRequest { ids: [id.clone()].to_vec() })?; assert false } catch {
+            OperationError { message } => assert message == "undo would break a reference in Track",
+            error => fail error,
+        }
+        undo_test_sql(sqlite_program(), db.path, "UPDATE Track SET albumArtId=999 WHERE id=2;")?
+        let _ = undo_all(root, UndoRequest { ids: [id.clone()].to_vec() })?
+        assert query_json(db, "SELECT count(*) AS total FROM AlbumArt WHERE id=50;")? == "[{\"total\":0}]"
+    }
+}

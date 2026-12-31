@@ -76,6 +76,9 @@ priv struct Audit {
     unusedArtworkCount: u64 = 0
     unusedArtworkBytes: i64 = 0
     nonSquareArtCount: u64 = 0
+    /// Performance data and prepare list rows of tracks that no longer exist,
+    /// which library prune removes.
+    leftoverRowCount: u64 = 0
     fingerprintedCount: u64 = 0
     smartlistDamageCount: u64 = 0
     issues: Option<Vec<Issue>> = .None
@@ -387,6 +390,7 @@ priv fn audit_library(db: Database, named: str) -> Audit
     let (unused, unused_bytes) = unused_artwork(library, artwork, used, mut hashes)
     audit.unusedArtworkCount = unused
     audit.unusedArtworkBytes = unused_bytes
+    audit.leftoverRowCount = leftover_rows(db)?.len()
     progress_stage("verify.memberships", 70.0)
     let orphans = std.json.decode<Vec<Orphan>>(query_json(db, "SELECT e.id,e.listId AS list,e.trackId AS track FROM PlaylistEntity e
         WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.originTrackId=e.trackId AND t.originDatabaseUuid=e.databaseUuid) ORDER BY e.rowid;")?)?

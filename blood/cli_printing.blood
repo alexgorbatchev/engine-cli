@@ -213,8 +213,10 @@ priv fn operation_text(operation: str, result: str, agent: bool) -> Option<str> 
         "library.prune" => {
             let rows = printed_number(at, "deletedDbRows")?
             let files = printed_number(at, "deletedDiskFiles")?
-            .Some(if agent { "status: complete\ndeleted_db_rows: $rows\ndeleted_disk_files: $files\n" }
-                else { "Library Prune Complete!\n  Deleted DB Rows:    $rows\n  Deleted Disk Files: $files\n" })
+            let performance = printed_number(at, "deletedPerformanceRows")?
+            let prepare = printed_number(at, "deletedPrepareRows")?
+            .Some(if agent { "status: complete\ndeleted_db_rows: $rows\ndeleted_disk_files: $files\ndeleted_performance_rows: $performance\ndeleted_prepare_rows: $prepare\n" }
+                else { "Library Prune Complete!\n  Deleted DB Rows:    $rows\n  Deleted Disk Files: $files\n  Deleted Leftover Performance Rows: $performance\n  Deleted Leftover Prepare Entries:  $prepare\n" })
         },
         "track.artwork.normalize" => {
             let total = printed_number(at, "totalTracks")?

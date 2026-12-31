@@ -49,7 +49,7 @@ priv fn operation_commands() -> Vec<OperationCommand> {
         ("track artwork embed", "track.artwork.embed", "identifiers:tracks", "artwork:text path:text paths:list staging-id:text staging-ids:list auto-install:bool", "Embed artwork in audio files"),
         ("track artwork normalize", "track.artwork.normalize", "", "", "Crop album covers to square"),
         ("track suggest", "track.suggest", "tracks:many", "auto-install:bool effort:text harness:text harness-config-file:text harness-config-mode:text harness-home-dir:text model:text playlists:list thinking:text timeout:text", "Suggest metadata fixes"),
-        ("library prune", "library.prune", "", "", "Clean up unused cover art"),
+        ("library prune", "library.prune", "", "", "Clean up unused cover art and data left by removed tracks"),
         ("playlist tree", "playlist.tree", "", "", "Show playlists, folders and smart playlists together"),
         ("track upgrade", "track.upgrade", "identifier:text", "query:text keep-timing:bool clear-timing:bool sources:text skip-verify:bool skip-metadata:bool no-cache:bool auto-install:bool min-bandwidth-khz:decimal confirm-fingerprint:bool js-runtime:text selection-token:text candidate-url:text", "Fetch replacement audio while keeping track information and playlists"),
         ("track duplicate merge", "track.duplicate.merge", "ids:many", "keep:number performance-from:number keep-ref:text performance-from-ref:text", "Merge selected duplicates into a keeper, retaining audio files"),

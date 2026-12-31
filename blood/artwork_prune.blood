@@ -1,15 +1,21 @@
 namespace engine_cli
 
-// Removing the covers nothing shows: stored rows no track points at, and files
-// in the artwork folder that match no cover in use.
+// Removing what nothing uses: stored covers no track points at, files in the
+// artwork folder that match no cover in use, and the performance data and
+// prepare list rows of tracks that no longer exist.
 
 priv const PRUNE: str = "library.prune"
 
 /// One unused row, or one unused file.
 priv struct UnusedCover {
+    /// "db_row", "cache_file", "performance_data" or "prepare_entry".
+    kind: str
     id: str
     /// Zero for a file in the artwork folder.
     art: i64 = 0
+    /// The removed track a leftover row belonged to, and that row's key.
+    track: i64 = 0
+    row: i64 = 0
     name: str = ""
     label: str
     hash: str = ""
@@ -69,7 +75,7 @@ priv fn find_unused(db: Database, library: str) -> UnusedCovers
         }
         let label = if row.hash.is_empty() { "Unused database cover" }
             else { "Unused cover (${row.hash[0..row.hash.floor_char_boundary(std.num.min(8u64, row.hash.len()))]})" }
-        found.rows.push(UnusedCover { id: "art:${row.id}", art: row.id, label, hash: row.hash.clone(), size: row.size,
+        found.rows.push(UnusedCover { kind: "db_row", id: "art:${row.id}", art: row.id, label, hash: row.hash.clone(), size: row.size,
             data: std.enc.hex_decode_vec(row.image)? })
     }
     for entry in artwork_files(library)? {
@@ -80,7 +86,35 @@ priv fn find_unused(db: Database, library: str) -> UnusedCovers
         if names.contains(std.text.ascii_lower_str(stem)) { continue }
         let path = std.path.join(std.path.join(library, "Artwork"), entry.name)
         let size = if stat_if_present(path)? is .Some(stat) { stat.len } else { 0u64 }
-        found.files.push(UnusedCover { id: "file:${entry.name}", name: entry.name.clone(), label: entry.name.clone(), size })
+        found.files.push(UnusedCover { kind: "cache_file", id: "file:${entry.name}", name: entry.name.clone(), label: entry.name.clone(), size })
+    }
+    move found
+}
+
+@derive(std.Json)
+priv struct LeftoverRow { row: i64, track: i64, size: u64 }
+
+/// Rows left behind for tracks that no longer exist: the table, the column that
+/// names its rows, and the kind of prune item each is. Older libraries may lack
+/// a table.
+priv const LEFTOVER_TABLES: [(str, str, str); 2] = [("PerformanceData", "trackId", "performance_data"), ("PreparelistEntity", "id", "prepare_entry")]
+
+priv fn leftover_rows(db: Database) -> Vec<UnusedCover> needs { Store } fails { std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let found = Vec<UnusedCover>.new()
+    for (table, key, kind) in LEFTOVER_TABLES {
+        if query_json(db, "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name=${engine_library.sql_text(table)};")? == "[]" { continue }
+        let sizes = Vec<str>.new()
+        for column in std.json.decode<Vec<DatabaseUndoColumn>>(query_json(db,
+            "SELECT name,pk,hidden FROM pragma_table_xinfo(${engine_library.sql_text(table)}) ORDER BY cid;")?)? {
+            let name = fingerprint_identifier(column.name)
+            sizes.push("CASE typeof($name) WHEN 'blob' THEN length($name) ELSE 0 END")
+        }
+        for row in std.json.decode<Vec<LeftoverRow>>(query_json(db, "SELECT $key AS row,trackId AS track,${std.text.join(sizes, "+")} AS size
+            FROM $table WHERE trackId IS NOT NULL AND trackId NOT IN (SELECT id FROM Track) ORDER BY $key;")?)? {
+            let (id, label) = if kind == "performance_data" { ("performance:${row.row}", "Performance data of removed track ${row.track}") }
+                else { ("prepare:${row.row}", "Prepare list entry of removed track ${row.track}") }
+            found.push(UnusedCover { kind: kind.clone(), id, track: row.track, row: row.row, label, size: row.size })
+        }
     }
     move found
 }
@@ -98,6 +132,7 @@ priv fn plan_prune(db: Database, library: str, exclude: Vec<str>) -> PrunePlan
     let plan = PrunePlan {}
     for item in found.rows { plan.items.push(item.clone()) }
     for item in found.files { plan.items.push(item.clone()) }
+    for item in leftover_rows(db)? { plan.items.push(item.clone()) }
     plan.items.sort_by(|left, right| left.id.cmp(right.id))
     let keys = Vec<str>.new()
     for index in 0..plan.items.len() {
@@ -115,17 +150,18 @@ priv fn prune_plan_json(library: str, plan: PrunePlan) -> str
     defer { std.sys.Fs.remove_tree(work) ?? () }
     let input = std.path.join(work, "cover")
     let items = Vec<str>.new()
-    let (included, rows, files) = (0u64, 0i64, 0i64)
+    let (included, rows, leftovers, files) = (0u64, 0i64, 0i64, 0i64)
     let (total_bytes, included_bytes) = (0u64, 0u64)
     for item in plan.items {
-        let data = if item.art > 0 { item.data.clone() }
+        let data = if item.kind != "cache_file" { item.data.clone() }
             else { try { std.sys.Fs.read(std.path.join(std.path.join(library, "Artwork"), item.name))? } catch { std.sys.IoError { .. } => [] } }
         let preview = if picture_header(data[..]) is .Size { width, height } && width > 0 && height > 0 {
             std.sys.Fs.write(input, data)?
             cover_preview(input, preview_filter(width, height))
         } else { "" }
-        let members = ["\"id\":${api_string(item.id)},\"kind\":\"${if item.art > 0 { "db_row" } else { "cache_file" }}\""].to_vec()
+        let members = ["\"id\":${api_string(item.id)},\"kind\":\"${item.kind}\""].to_vec()
         if item.art > 0 { members.push("\"art_id\":${item.art}") }
+        if item.track != 0 { members.push("\"track_id\":${item.track}") }
         if !item.name.is_empty() { members.push("\"filename\":${api_string(item.name)}") }
         members.push("\"label\":${api_string(item.label)}")
         if !item.hash.is_empty() { members.push("\"hash\":${api_string(item.hash)}") }
@@ -137,11 +173,15 @@ priv fn prune_plan_json(library: str, plan: PrunePlan) -> str
         if !item.excluded {
             included += 1
             included_bytes += item.size
-            if item.art > 0 { rows += 1 } else { files += 1 }
+            match item.kind {
+                "db_row" => rows += 1,
+                "cache_file" => files += 1,
+                _ => leftovers += 1,
+            }
         }
     }
     let count = plan.items.len()
-    let undo = undo_effects([("restores_removed", rows, "image"), ("restores_deleted_files", files, "file")])
+    let undo = undo_effects([("restores_removed", rows, "image"), ("restores_removed", leftovers, "row"), ("restores_deleted_files", files, "file")])
     "{\"total_count\":$count,\"included_count\":$included,\"excluded_count\":${count - included},\"total_bytes\":$total_bytes,\"included_bytes\":$included_bytes,\"items\":[${std.text.join(items, ",")}],\"plan_token\":\"${plan.token}\",\"undo_coverage\":$undo}"
 }
 
@@ -178,6 +218,28 @@ priv fn delete_rows(library: str, ids: Vec<i64>)
         "DELETE FROM AlbumArt WHERE id IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}));", stale)?
 }
 
+/// Removes leftover rows, none whose track exists again, and returns how many
+/// of each table went.
+priv fn delete_leftovers(library: str, items: Vec<UnusedCover>) -> (u64, u64)
+    needs { Store, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error } {
+    let (performance, prepare) = (0u64, 0u64)
+    let statements = Vec<str>.new()
+    for (table, key, kind) in LEFTOVER_TABLES {
+        let ids = Vec<i64>.new()
+        for item in items { if item.kind == kind { ids.push(item.row) } }
+        if ids.is_empty() { continue }
+        if kind == "performance_data" { performance = ids.len() } else { prepare = ids.len() }
+        statements.push("DELETE FROM $table WHERE $key IN (SELECT value FROM json_each(${engine_library.sql_text(std.json.encode(ids))}))
+            AND trackId NOT IN (SELECT id FROM Track);")
+    }
+    if !statements.is_empty() {
+        let stale = OperationError { message: "prune_plan_stale: unused artwork changed since prune was reviewed" }
+        checked_transaction(library, "1", std.text.join(statements, " "), stale)?
+    }
+    (performance, prepare)
+}
+
 priv fn apply_prune(db: Database, library: str, bound: BoundOperation) -> str
     needs { Store, Progress, std.sys.Fs, std.sys.Process, std.sys.Signals, DesktopProbe }
     fails { OperationError, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
@@ -190,11 +252,16 @@ priv fn apply_prune(db: Database, library: str, bound: BoundOperation) -> str
     require_desktop_closed(DesktopProbe.status())?
     let ids = Vec<i64>.new()
     let names = Vec<str>.new()
+    let leftovers = Vec<UnusedCover>.new()
     let bytes = 0u64
     for item in plan.items {
         if item.excluded { continue }
         bytes += item.size
-        if item.art > 0 { ids.push(item.art) } else { names.push(item.name.clone()) }
+        match item.kind {
+            "db_row" => ids.push(item.art),
+            "cache_file" => names.push(item.name.clone()),
+            _ => leftovers.push(item.clone()),
+        }
     }
     let rows = ids.len()
     delete_rows(library, ids)?
@@ -202,9 +269,11 @@ priv fn apply_prune(db: Database, library: str, bound: BoundOperation) -> str
         progress_stage("artwork.prune.cache", 75.0)
         remove_covers(library, names, "artwork.prune.cache.items", 75.0)?
     }
-    if !reviewed { return "{\"deletedDbRows\":$rows,\"deletedDiskFiles\":$files}" }
-    let unchanged = if rows == 0 && files == 0 { ",\"unchanged\":true" } else { "" }
-    "{\"deletedDbRows\":$rows,\"deletedDiskFiles\":$files,\"deletedBytes\":$bytes$unchanged}"
+    let (performance, prepare) = delete_leftovers(library, leftovers)?
+    let counts = "\"deletedDbRows\":$rows,\"deletedDiskFiles\":$files,\"deletedPerformanceRows\":$performance,\"deletedPrepareRows\":$prepare"
+    if !reviewed { return "{$counts}" }
+    let unchanged = if rows == 0 && files == 0 && performance == 0 && prepare == 0 { ",\"unchanged\":true" } else { "" }
+    "{$counts,\"deletedBytes\":$bytes$unchanged}"
 }
 
 priv fn run_prune(library: str, bound: BoundOperation) -> str
