@@ -381,7 +381,7 @@ priv fn refused_line(message: str, args: Vec<str>, mode: cli_command_kit.Mode) -
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let response = cli_command_kit.Response { text: if mode == .Agent { "ERR: $message\n" } else { "[ERROR] $message\n" }, code: 1 }
     if !args.contains("--progress-json") { return move response }
-    provide { CliProgress(ProgressFormat.Lines, new_job_id() ?? "", BatchRecords.Held) } {
+    provide { CliProgress(ProgressFormat.Lines, new_job_id() ?? "", BatchRecords.Held, mode == .Agent) } {
         progress_finished(move response, "", ProgressFormat.Lines)
     }
 }
@@ -775,7 +775,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Pr
                     else if enabled(matches, selected_operation(matches).1, "json") { BatchRecords.Json }
                     else if mode == .Agent { BatchRecords.AgentText }
                     else { BatchRecords.Text }
-                provide { CliProgress(format, new_job_id() ?? "", records) } {
+                provide { CliProgress(format, new_job_id() ?? "", records, mode == .Agent) } {
                     if !phase.is_empty() { progress_mark("phase_start", phase) }
                     let answered = try {
                         provide { std.tasks.PoolTasks, NativeDiscovery, NativeBrowse, NativeProcesses } { domain_response(app, matches, tree.routes, completion, mode, help)? }

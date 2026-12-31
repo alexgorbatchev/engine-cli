@@ -209,6 +209,11 @@ priv fn operation_command_parameters(matches: cli.Matches, leaf: cli.CmdId, comm
     if command.operation == "track.add" && !cli.texts(matches, leaf, "bpm-range").is_empty() && !enabled(matches, leaf, "analyze") {
         fail OperationError { message: "choose --analyze to use a BPM range" }
     }
+    // Refused before anything is written, the safety backup included.
+    if command.operation == "track.add" && enabled(matches, leaf, "analyze") {
+        let range = cli.texts(matches, leaf, "bpm-range")
+        if !range.is_empty() && analysis_minimum(range[range.len() - 1]).is_none() { fail OperationError { message: ANALYSIS_RANGES } }
+    }
     if !command.operand.is_empty() {
         let parts = command.operand.split(":")
         let name = parts[0].clone()

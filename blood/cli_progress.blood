@@ -42,7 +42,7 @@ priv fn reports_progress(group: str) -> bool { group is "library" | "playlist" |
 /// Progress of one command on stderr. Percentages never go back, only a
 /// completed command reaches 100 and nothing follows its final event. The
 /// terminal ends a command with a signal.
-priv layer CliProgress(format: ProgressFormat, job: str, records: BatchRecords): Progress needs { std.sys.Stdio, std.sys.Clock } {
+priv layer CliProgress(format: ProgressFormat, job: str, records: BatchRecords, agent: bool): Progress needs { std.sys.Stdio, std.sys.Clock } {
     let sequence: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let reached: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -69,11 +69,17 @@ priv layer CliProgress(format: ProgressFormat, job: str, records: BatchRecords):
         }
         std.sys.Stdio.write_err_bytes_no_sigpipe(line) ?? ()
     }
-    /// A refresh names its safety copy before it starts to scan.
+    /// A refresh and a prune name their safety copy before they start to work,
+    /// and a prune then says what it is about to do.
     fn backup_saved(operation: str, path: str) {
-        if operation != "library.refresh" { return }
-        let label = if format is .Agent { "backup_snapshot: " } else { "Created automated backup snapshot at " }
-        std.sys.Stdio.write_err_bytes_no_sigpipe("$label$path\n") ?? ()
+        if !(operation is "library.refresh" | "library.prune") { return }
+        if !path.is_empty() {
+            let label = if agent { "backup_snapshot: " } else { "Created automated backup snapshot at " }
+            std.sys.Stdio.write_err_bytes_no_sigpipe("$label$path\n") ?? ()
+        }
+        if operation == "library.prune" && !agent {
+            std.sys.Stdio.write_err_bytes_no_sigpipe("Pruning unused album artwork and data left by removed tracks...\n") ?? ()
+        }
     }
     fn cancelled() -> bool { false }
     fn watching() -> bool { !(format is .Silent) }

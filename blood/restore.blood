@@ -320,6 +320,12 @@ priv fn restore_command(library: str, matches: cli.Matches, command: cli.CmdId, 
         return if json { restore_review_json(review) } else { restore_review_text(review) }
     }
     let write = restore_backup(library, path, token, WriteOrigin { operation: "library.restore", no_backup })?
+    let (from, to) = (cli_command_kit.display_message(path), cli_command_kit.display_message(library))
+    if !write.backup.is_empty() {
+        let saved = cli_command_kit.display_message(write.backup)
+        std.sys.Stdio.eprintln(if mode == .Agent { "safety_backup: $saved" } else { "Saved pre-restore safety backup to $saved" })
+    }
+    if mode != .Agent { std.sys.Stdio.eprintln("Restoring library from $from to $to...") }
     if write.outcome is .Err(reason) {
         if reason.code == "cancelled" { fail PublicationWaitCancelled {} }
         let recovery = if reason.code == HALFWAY { "\noperation_id: ${write.history_id}" } else { "" }
@@ -329,11 +335,6 @@ priv fn restore_command(library: str, matches: cli.Matches, command: cli.CmdId, 
         let parts = ["\"status\":\"success\"", "\"restored_from\":${api_string(path)}", "\"target_dir\":${api_string(library)}", "\"operation_id\":\"${write.history_id}\""].to_vec()
         push_text(mut parts, "safety_backup", write.backup)
         return "{${std.text.join(parts, ",")}}"
-    }
-    let (from, to) = (cli_command_kit.display_message(path), cli_command_kit.display_message(library))
-    if !write.backup.is_empty() {
-        let saved = cli_command_kit.display_message(write.backup)
-        std.sys.Stdio.eprintln(if mode == .Agent { "safety_backup: $saved" } else { "Saved pre-restore safety backup to $saved" })
     }
     if mode == .Agent { return "status: success\nrestored_from: $from\ntarget_dir: $to\noperation_id: ${write.history_id}" }
     "Library Restored Successfully!\n  Restored From: $from\n  Target Library: $to\noperation_id: ${write.history_id}"

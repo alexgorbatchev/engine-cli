@@ -118,7 +118,7 @@ priv fn record_holding_locks(folder: str, library: str, history: str, origin: Wr
         if !repaired.is_empty() { entries = history_entries(history)? }
     }
     let backup = if origin.no_backup || files_only { "" } else { automatic_backup(folder, signals)? }
-    if !backup.is_empty() { Progress.backup_saved(origin.operation, cli_command_kit.display_message(backup)) }
+    Progress.backup_saved(origin.operation, cli_command_kit.display_message(backup))
     let entry = begin_entry(library, history, entries, origin, signals)?
     let receipts = writer_receipts(library)?
     let outcome = run()
