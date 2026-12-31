@@ -30,13 +30,23 @@ func RelocatePath(stored, oldPrefix, newPrefix string) (string, string, bool, er
 	}
 	fromWindows := relocationWindowsPath(oldPrefix)
 	toWindows := relocationWindowsPath(newPrefix)
-	if !strings.ContainsAny(newPrefix, `/\:`) {
+	bareDestination := !strings.ContainsAny(newPrefix, `/\:`)
+	if bareDestination {
 		toWindows = fromWindows
 	}
 	from := relocationDirectory(relocationSlashes(oldPrefix, fromWindows))
 	to := relocationDirectory(relocationSlashes(newPrefix, toWindows))
+	// A bare destination names no separator, so it keeps the one the source
+	// prefix uses, or else the one the stored path uses.
+	style := newPrefix
+	if bareDestination {
+		style = oldPrefix
+		if !strings.ContainsAny(style, `/\`) {
+			style = stored
+		}
+	}
 	separator := "/"
-	if toWindows && !strings.Contains(newPrefix, "/") {
+	if toWindows && !strings.Contains(style, "/") {
 		separator = `\`
 	}
 	normalized := relocationSlashes(stored, fromWindows)
