@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/alexgorbatchev/engine-cli/internal/db"
@@ -79,11 +80,20 @@ type PruneOptions struct {
 	PlanToken string   `json:"plan_token"`
 }
 
+// Prune item kinds. The leftover kinds are rows of tracks that no longer exist.
+const (
+	PruneKindCover       = "db_row"
+	PruneKindCacheFile   = "cache_file"
+	PruneKindPerformance = "performance_data"
+	PruneKindPrepare     = "prepare_entry"
+)
+
 // PrunePlanItem describes one unused database row or cached artwork file.
 type PrunePlanItem struct {
 	ID        string `json:"id"`
 	Kind      string `json:"kind"`
 	ArtID     int64  `json:"art_id,omitempty"`
+	TrackID   int64  `json:"track_id,omitempty"`
 	Filename  string `json:"filename,omitempty"`
 	Label     string `json:"label"`
 	Hash      string `json:"hash,omitempty"`
@@ -336,7 +346,8 @@ func ApplyNormalize(ctx context.Context, database *sql.DB, artCacheDir string, o
 	return result, nil
 }
 
-// PlanPrune lists every unreferenced AlbumArt DB row and orphaned cache image with sizes and previews.
+// PlanPrune lists every unreferenced AlbumArt DB row and orphaned cache image with sizes and previews,
+// and every performance data or prepare list row of a track that no longer exists.
 func PlanPrune(ctx context.Context, database *sql.DB, artCacheDir string, opts PruneOptions) (*PrunePlan, error) {
 	if database == nil {
 		return nil, fmt.Errorf("database cannot be nil")
@@ -438,6 +449,16 @@ func PlanPrune(ctx context.Context, database *sql.DB, artCacheDir string, opts P
 		}
 	}
 
+	leftovers, err := db.LeftoverTrackRows(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range leftovers {
+		item := leftoverItem(row)
+		item.Excluded = excluded[item.ID]
+		items = append(items, item)
+	}
+
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
 	plan := &PrunePlan{
 		TotalCount: len(items),
@@ -499,10 +520,47 @@ func ApplyPrune(ctx context.Context, database *sql.DB, artCacheDir string, opts 
 			}
 			result.DeletedDiskFiles++
 			result.DeletedBytes += item.SizeBytes
+		case PruneKindPerformance, PruneKindPrepare:
+			if err := db.DeleteLeftoverTrackRow(ctx, database, leftoverRow(item)); err != nil {
+				return nil, err
+			}
+			result.count(item.Kind)
+			result.DeletedBytes += item.SizeBytes
 		}
 	}
-	result.Unchanged = result.DeletedDBRows == 0 && result.DeletedDiskFiles == 0
+	result.Unchanged = result.PruneReport == PruneReport{}
 	return result, nil
+}
+
+func leftoverItem(row db.LeftoverTrackRow) PrunePlanItem {
+	item := PrunePlanItem{TrackID: row.TrackID, SizeBytes: row.Bytes}
+	if row.Table == db.PerformanceDataTable {
+		item.Kind, item.ID = PruneKindPerformance, fmt.Sprintf("performance:%d", row.ID)
+		item.Label = fmt.Sprintf("Performance data of removed track %d", row.TrackID)
+		return item
+	}
+	item.Kind, item.ID = PruneKindPrepare, fmt.Sprintf("prepare:%d", row.ID)
+	item.Label = fmt.Sprintf("Prepare list entry of removed track %d", row.TrackID)
+	return item
+}
+
+// leftoverRow is the row a leftover item names; its ID follows the item's prefix.
+func leftoverRow(item PrunePlanItem) db.LeftoverTrackRow {
+	row := db.LeftoverTrackRow{Table: db.PreparelistTable, TrackID: item.TrackID}
+	if item.Kind == PruneKindPerformance {
+		row.Table = db.PerformanceDataTable
+	}
+	_, number, _ := strings.Cut(item.ID, ":")
+	row.ID, _ = strconv.ParseInt(number, 10, 64)
+	return row
+}
+
+func (r *PruneReport) count(kind string) {
+	if kind == PruneKindPerformance {
+		r.DeletedPerformanceRows++
+		return
+	}
+	r.DeletedPrepareRows++
 }
 
 func cropToSquareJPEG(data []byte) ([]byte, error) {
@@ -630,18 +688,21 @@ func normalizeUndoCoverage(items []NormalizePlanItem) undocoverage.Coverage {
 	return undocoverage.Of(undocoverage.RestoresValues(stored, undocoverage.UnitCover), undocoverage.RestoresFileContents(cached))
 }
 
-// pruneUndoCoverage states what one Undo of a reviewed prune does: removed image rows
-// come back from the collection snapshot, and history keeps every deleted cache file.
+// pruneUndoCoverage states what one Undo of a reviewed prune does: removed image and
+// leftover track rows come back from the collection snapshot, and history keeps every deleted cache file.
 func pruneUndoCoverage(items []PrunePlanItem) undocoverage.Coverage {
-	rows, files := 0, 0
+	images, leftovers, files := 0, 0, 0
 	for _, it := range items {
 		switch {
 		case it.Excluded:
-		case it.Kind == "cache_file":
+		case it.Kind == PruneKindCacheFile:
 			files++
+		case it.Kind == PruneKindCover:
+			images++
 		default:
-			rows++
+			leftovers++
 		}
 	}
-	return undocoverage.Of(undocoverage.RestoresRemoved(rows, undocoverage.UnitImage), undocoverage.RestoresDeletedFiles(files))
+	return undocoverage.Of(undocoverage.RestoresRemoved(images, undocoverage.UnitImage),
+		undocoverage.RestoresRemoved(leftovers, undocoverage.UnitRow), undocoverage.RestoresDeletedFiles(files))
 }

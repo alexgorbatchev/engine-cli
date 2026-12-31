@@ -22,7 +22,7 @@ Reference for contributors changing CLI commands, HTTP operations, or collection
 - **Refresh on-disk metadata:** `bin/engine-cli library refresh`
 - **Sync libraries:** `bin/engine-cli library sync --from <path> --to <path> (--playlist-ref <ref> | --playlist-id <id> | --root) [--dry-run]` (see [Storage, history, and sync contracts](storage-and-recovery-contracts.md#library-sync)).
 - **Register library identity:** `bin/engine-cli library register [--new-copy] [--json]`; list opaque references with `library entity list --json`.
-- **Prune orphaned artwork:** `bin/engine-cli library prune`
+- **Prune unused artwork and leftover track rows:** `bin/engine-cli library prune`
 - **Inspect undo history:** `bin/engine-cli library history`
 - **Undo an operation:** `bin/engine-cli library undo [id...] [--dry-run] [--exclude <entity>] [--keep-later] [--plan-token <token>] [--force]`. Review with `--dry-run` (changes with current and restored values, later edits named with the change that made them, and a plan token), then apply the same IDs with `--plan-token` to keep those later edits. HTTP `library.undo` shares the contract; its dry run is a read. Several IDs undo together as one operation. While an entry is pending (interrupted), every other undo, dry runs and `--force` included, fails with `history_recovery_required`; the newest pending entry's `--dry-run` reviews its recovery as a read and `--force` with its plan token applies it. `library.undo.status` reports whether a reviewed plan token was applied.
 

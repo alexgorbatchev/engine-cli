@@ -53,6 +53,8 @@ A result or `operation_id` output failure can occur after a durable change. Insp
 
 - `engine-cli library prune`
 
+  Deletes unused artwork rows and cache files, and the `PerformanceData` and `PreparelistEntity` rows of tracks that no longer exist. It applies at once; for a preview, use the HTTP `library.prune` dry run. `library undo` restores what it removed.
+
 - `engine-cli library refresh`
 
 - `engine-cli library register`. Flags: `--json` (bool, default `false`); `--new-copy` (bool, default `false`).

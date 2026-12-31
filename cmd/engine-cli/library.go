@@ -28,7 +28,7 @@ func newLibraryCommand() *cobra.Command {
   - Use 'engine-cli library refresh' to synchronize on-disk metadata tags with database.
   - Use 'engine-cli library backup [path]' to create or list backup snapshots.
   - Use 'engine-cli library restore <path>' to restore from a backup snapshot.
-  - Use 'engine-cli library prune' to delete orphaned artwork rows and cache files.`,
+  - Use 'engine-cli library prune' to delete orphaned artwork rows, cache files and data left by removed tracks.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return cmd.Help()
@@ -423,8 +423,9 @@ Arguments:
 func newLibraryPruneCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "prune",
-		Short: "Clean up unused cover art and reclaim disk space",
-		Long: `Scan your collection to find and delete old, unneeded cover art records and cached thumbnail files that are no longer used by any songs in your library.
+		Short: "Clean up unused cover art and data left by removed tracks",
+		Long: `Scan your collection to find and delete old, unneeded cover art records and cached thumbnail files that are no longer used by any songs in your library. Also deletes performance data and prepare list
+entries left behind by tracks that no longer exist.
 
 Automatically saves a safety backup of your library before applying changes unless --no-backup is specified.`,
 		Example: `  engine-cli library prune
@@ -460,7 +461,7 @@ Automatically saves a safety backup of your library before applying changes unle
 			artCacheDir := filepath.Join(libDirFlag, "Artwork")
 
 			if !agent.IsAgentMode() {
-				if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Pruning orphaned album artwork records and stale cache files..."); err != nil {
+				if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Pruning unused album artwork and data left by removed tracks..."); err != nil {
 					return err
 				}
 			}
@@ -473,12 +474,16 @@ Automatically saves a safety backup of your library before applying changes unle
 				result = fmt.Appendln(result, "status: complete")
 				result = fmt.Appendf(result, "deleted_db_rows: %d\n", report.DeletedDBRows)
 				result = fmt.Appendf(result, "deleted_disk_files: %d\n", report.DeletedDiskFiles)
+				result = fmt.Appendf(result, "deleted_performance_rows: %d\n", report.DeletedPerformanceRows)
+				result = fmt.Appendf(result, "deleted_prepare_rows: %d\n", report.DeletedPrepareRows)
 				return nil
 			}
 
 			result = fmt.Appendln(result, "Library Prune Complete!")
 			result = fmt.Appendf(result, "  Deleted DB Rows:    %d\n", report.DeletedDBRows)
 			result = fmt.Appendf(result, "  Deleted Disk Files: %d\n", report.DeletedDiskFiles)
+			result = fmt.Appendf(result, "  Deleted Leftover Performance Rows: %d\n", report.DeletedPerformanceRows)
+			result = fmt.Appendf(result, "  Deleted Leftover Prepare Entries:  %d\n", report.DeletedPrepareRows)
 
 			return nil
 		},

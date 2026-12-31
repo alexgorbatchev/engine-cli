@@ -51,6 +51,7 @@ const (
 	UnitPath        Unit = "path"
 	UnitCover       Unit = "cover"
 	UnitImage       Unit = "image"
+	UnitRow         Unit = "row"
 	UnitPlaylist    Unit = "playlist"
 	UnitFingerprint Unit = "fingerprint"
 	UnitFile        Unit = "file"

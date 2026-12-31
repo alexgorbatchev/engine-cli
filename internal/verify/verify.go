@@ -60,18 +60,21 @@ type VerifyReport struct {
 	TotalPlaylists int `json:"totalPlaylists"`
 	// MissingOnDiskCount counts absent files only. Audio on a volume that is not
 	// mounted and audio that cannot be opened have their own counts.
-	MissingOnDiskCount   int     `json:"missingOnDiskCount"`
-	NotMountedCount      int     `json:"volumeNotMountedCount"`
-	UnreadableCount      int     `json:"audioUnreadableCount"`
-	BytesMismatchCount   int     `json:"bytesMismatchCount"`
-	MissingArtCount      int     `json:"missingArtCount"`
-	OrphanedCount        int     `json:"orphanedCount"`
-	EmptyPlaylistCount   int     `json:"emptyPlaylistCount"`
-	ExternalMediaCount   int     `json:"externalMediaCount"`
-	ExternalMediaBytes   int64   `json:"externalMediaBytes"`
-	UnusedArtworkCount   int     `json:"unusedArtworkCount"`
-	UnusedArtworkBytes   int64   `json:"unusedArtworkBytes"`
-	NonSquareArtCount    int     `json:"nonSquareArtCount"`
+	MissingOnDiskCount int   `json:"missingOnDiskCount"`
+	NotMountedCount    int   `json:"volumeNotMountedCount"`
+	UnreadableCount    int   `json:"audioUnreadableCount"`
+	BytesMismatchCount int   `json:"bytesMismatchCount"`
+	MissingArtCount    int   `json:"missingArtCount"`
+	OrphanedCount      int   `json:"orphanedCount"`
+	EmptyPlaylistCount int   `json:"emptyPlaylistCount"`
+	ExternalMediaCount int   `json:"externalMediaCount"`
+	ExternalMediaBytes int64 `json:"externalMediaBytes"`
+	UnusedArtworkCount int   `json:"unusedArtworkCount"`
+	UnusedArtworkBytes int64 `json:"unusedArtworkBytes"`
+	NonSquareArtCount  int   `json:"nonSquareArtCount"`
+	// LeftoverRowCount counts the performance data and prepare list rows of tracks
+	// that no longer exist, which library prune removes.
+	LeftoverRowCount     int     `json:"leftoverRowCount"`
 	FingerprintedCount   int     `json:"fingerprintedCount"`
 	SmartlistDamageCount int     `json:"smartlistDamageCount"`
 	Issues               []Issue `json:"issues"`
@@ -206,6 +209,11 @@ func VerifyLibrary(ctx context.Context, database *sql.DB, musicBaseDir string) (
 
 	unusedArtCount, unusedArtBytes := countUnusedArtwork(albumArtRecords, referencedArtIDs, referencedHashes, filepath.Join(musicBaseDir, "Artwork"))
 
+	leftovers, err := db.LeftoverTrackRows(ctx, database)
+	if err != nil {
+		return nil, incompleteVerification(err)
+	}
+
 	// Check orphaned playlist entities
 	progress.Stage(ctx, "verify.memberships", 70)
 	orphans, err := orphanedMemberships(ctx, database)
@@ -269,6 +277,7 @@ func VerifyLibrary(ctx context.Context, database *sql.DB, musicBaseDir string) (
 		UnusedArtworkCount:   unusedArtCount,
 		UnusedArtworkBytes:   unusedArtBytes,
 		NonSquareArtCount:    nonSquareArt,
+		LeftoverRowCount:     len(leftovers),
 		FingerprintedCount:   fingerprintedCount,
 		SmartlistDamageCount: smartlistDamageCount,
 		Issues:               issues,

@@ -51,6 +51,9 @@ type NormalizeReport struct {
 type PruneReport struct {
 	DeletedDBRows    int `json:"deletedDbRows"`
 	DeletedDiskFiles int `json:"deletedDiskFiles"`
+	// The leftover rows of tracks that no longer exist.
+	DeletedPerformanceRows int `json:"deletedPerformanceRows"`
+	DeletedPrepareRows     int `json:"deletedPrepareRows"`
 }
 
 // NormalizeArtwork inspects all tracks, extracts embedded artwork, normalizes non-square images to 1:1 square,
@@ -329,7 +332,8 @@ func NormalizeArtwork(ctx context.Context, database *sql.DB, musicBaseDir, artCa
 	return report, ctx.Err()
 }
 
-// PruneArtwork deletes unreferenced AlbumArt table rows and orphaned disk thumbnails.
+// PruneArtwork deletes unreferenced AlbumArt table rows, orphaned disk thumbnails, and the
+// performance data and prepare list rows of tracks that no longer exist.
 func PruneArtwork(ctx context.Context, database *sql.DB, artCacheDir string) (*PruneReport, error) {
 	progress.Stage(ctx, "artwork.prune", 10)
 	if err := ctx.Err(); err != nil {
@@ -418,10 +422,25 @@ func PruneArtwork(ctx context.Context, database *sql.DB, artCacheDir string) (*P
 		}
 	}
 
-	return &PruneReport{
+	report := &PruneReport{
 		DeletedDBRows:    deletedRows,
 		DeletedDiskFiles: deletedFiles,
-	}, nil
+	}
+	leftovers, err := db.LeftoverTrackRows(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range leftovers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		item := leftoverItem(row)
+		if err := db.DeleteLeftoverTrackRow(ctx, database, row); err != nil {
+			return nil, err
+		}
+		report.count(item.Kind)
+	}
+	return report, nil
 }
 
 func existsDir(p string) bool {

@@ -1390,7 +1390,7 @@ Each effect is derived from what the write's history entry records, and the coun
 | `restores_file_contents` | Puts back the bytes of files the write overwrote in place | Each file's bytes, preserved before the write |
 | `moves_files_back` | Moves moved or renamed files, or a moved library folder, back | Recorded moves and library relocation |
 
-`unit` is a stable singular noun to pluralize: `track`, `path` (a stored track path), `cover`, `image`, `playlist`, `fingerprint`, `file`, `value`, `tag` (a custom-tag assignment), `category` or `library`. One kind can appear with several units, for example a sync that removes added tracks and added playlists.
+`unit` is a stable singular noun to pluralize: `track`, `path` (a stored track path), `cover`, `image`, `playlist`, `fingerprint`, `file`, `value`, `tag` (a custom-tag assignment), `category`, `row` (performance data or a prepare list entry of a removed track) or `library`. One kind can appear with several units, for example a sync that removes added tracks and added playlists.
 
 `scope` follows from the effects: `collection` when Undo changes only databases and companion stores, `files` when it changes only files, `both`, or `none` when the plan changes nothing or the write records no history. `single_record` is true when applying the plan records exactly one history entry, so one Undo reverses every listed effect. A client that splits a run into batches sends one request per batch and gets one history entry per batch; each batch's `undo_coverage` counts that batch only. Tie the batches together with `group_id` and undo them with one `library.undo` that lists every entry in `ids`.
 
@@ -1405,7 +1405,7 @@ Each effect is derived from what the write's history entry records, and the coun
 | `track.artwork.write` | `files` or `both` | `restores_file_contents` file; for collection tracks, `restores_values` cover where one is replaced and `removes_added` cover where there was none |
 | `track.artwork.import`, `track.artwork.apply-album` | `collection` | `restores_values` cover for replaced covers; `removes_added` cover for tracks that had none |
 | `track.artwork.normalize` | `collection`, `files` or `both` | `restores_values` cover for stored covers; `restores_file_contents` file for cached images |
-| `library.prune` | `collection`, `files` or `both` | `restores_removed` image; `restores_deleted_files` file for cached images |
+| `library.prune` | `collection`, `files` or `both` | `restores_removed` image; `restores_removed` row; `restores_deleted_files` file for cached images |
 | `library.tag-copies.repair` | `both` | `restores_deleted_files` file (each copy and older copy); `restores_file_contents` file (an original the copy replaced); `deletes_created_files` file (a copy saved under a free original name); `restores_values` path |
 | `library.media.aggregate` | `both` | Copy: `deletes_created_files` file. Move: `moves_files_back` file, or `restores_deleted_files` file when an identical copy was already in place. Both: `restores_values` path |
 | `library.move` | `both` | `moves_files_back` library; `restores_values` path |
@@ -1478,9 +1478,9 @@ Fields marked `?` are optional. Playlist identifiers are positive numeric IDs en
 | --- | --- |
 | `migrate.export` | `source?`, `target?`, `playlists?`, `tracks?`, `name?`, `dry_run?`, `plan_token?`, `resume?`; defaults to configured library, `./rekordbox` and the whole library; see Rekordbox export |
 | `migrate.import` | `path`, `name`, `parent?`, `unique_name?`, `missing_media?`, `conflicts?`, `ambiguous?`, `allow_unsupported?`, `dry_run?`, `plan_token?`; see the reviewed Rekordbox import contract below |
-| `library.verify` | `{}`; returns health counts, per-issue metadata (`volume`, `folderPrefix`, `trackTitle`, `trackArtist`, `playlistTitle`, `playlistParent`), external media/unused artwork/non-square/fingerprint/smartlist summary counts, and ignores non-empty playlist folders |
+| `library.verify` | `{}`; returns health counts, per-issue metadata (`volume`, `folderPrefix`, `trackTitle`, `trackArtist`, `playlistTitle`, `playlistParent`), external media/unused artwork/non-square/fingerprint/smartlist summary counts, `leftoverRowCount` (performance data and prepare list rows of removed tracks, removed by `library.prune`; they do not make a library unhealthy), and ignores non-empty playlist folders |
 | `library.refresh` | `identifiers?`, `playlist?`, `policy?` (`fill_empty` or `replace`), `replace_fields?`, `exclude?` (`[{track_id, field}]`), `dry_run?`, `plan_token?`; stale token fails with `refresh_plan_stale` |
-| `library.prune` | `exclude?`, `dry_run?`, `plan_token?`; dry run lists every unused DB row and cache image with byte sizes and thumbnail previews; stale token fails with `prune_plan_stale` |
+| `library.prune` | `exclude?`, `dry_run?`, `plan_token?`; dry run lists every unused DB row and cache image with byte sizes and thumbnail previews (`kind` `db_row` or `cache_file`), and every `PerformanceData` and `PreparelistEntity` row whose track no longer exists (`kind` `performance_data` or `prepare_entry`, with `track_id`); IDs from any kind can be excluded; the result counts `deletedDbRows`, `deletedDiskFiles`, `deletedPerformanceRows` and `deletedPrepareRows`; stale token fails with `prune_plan_stale` |
 | `library.sync` | `source`, `destination`, `scope`, `playlist_map?`, `dry_run?`, `mirror?`, `conflict?`, `conflict_choices?`, `exclude?`, `media?`, `plan_token?` |
 | `library.sync.recent` | `source?`, `destination?`, `limit?` |
 | `library.backup` | `out_dir?`, `label?`, `reason?`; see labelled backups and restore review |

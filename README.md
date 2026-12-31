@@ -13,7 +13,7 @@ For agent usage, run `engine-cli skill` for installation instructions or read th
 - Manages nested playlists and folders with creation, deletion, moving, saved sibling ordering, and track membership control. Use `playlist move <id> --to <parent-id> --before <sibling-id>` to choose a position, or omit `--before` to append.
 - **Suggests metadata fixes:** Reviews selected tracks or playlists with your chosen AI model and returns title/artist corrections for approval, preserving the collection and audio files.
 - Extracts and center-crops embedded album artwork to 1:1 square (1400x1400) for crisp jog wheel and media player displays.
-- Prunes unreferenced artwork database records and stale thumbnail cache files to reclaim storage space.
+- Prunes unreferenced artwork database records, stale thumbnail cache files, and the performance data and prepare list rows of tracks that no longer exist.
 - Synchronizes on-disk audio metadata tags and file sizes with database track records.
 - Creates timestamped backup snapshots of collection databases and artwork caches with one-command restore, including committed database changes still in SQLite's write-ahead log (WAL).
 - Manages library-local custom tag categories and multiple named values per track, separately from embedded audio-file tags. Custom assignments follow native Engine origin identities and participate in backup, restore, undo, library moves, and reviewed library synchronization.

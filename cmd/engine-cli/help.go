@@ -96,8 +96,8 @@ var techCatalog = cobrahelptree.TechCatalog{
 		AutoBackup:  true,
 	},
 	"engine-cli library prune": {
-		Summary:     "Delete unreferenced AlbumArt table records and orphaned disk cache files",
-		Description: "Deletes rows in AlbumArt table not referenced by any Track.albumArtId and deletes unreferenced .jpg files in Artwork/ cache directory.",
+		Summary:     "Delete unused artwork and data left by removed tracks",
+		Description: "Deletes rows in AlbumArt table not referenced by any Track.albumArtId deletes unreferenced .jpg files in Artwork/ cache directory, and deletes PerformanceData and PreparelistEntity rows whose trackId names no Track.",
 		MutatesDB:   true,
 		AutoBackup:  true,
 	},
