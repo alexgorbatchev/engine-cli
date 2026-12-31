@@ -164,7 +164,7 @@ priv fn accepts_type(kind: str, raw: str) -> bool {
         return true
     }
     match kind {
-        "string" => json_text(raw).is_some(),
+        "string" | "artwork.Shape" => json_text(raw).is_some(),
         "bool" => raw == "true" || raw == "false",
         "int" | "int64" => json_integer(raw).is_some(),
         "float64" => json_number(raw).is_some(),
@@ -175,7 +175,7 @@ priv fn accepts_type(kind: str, raw: str) -> bool {
 priv fn type_label(kind: str) -> str {
     let name = if kind.starts_with("*") { kind[1..kind.len()] } else { kind }
     match name {
-        "string" => "a string", "bool" => "true or false", "int" | "int64" => "an integer",
+        "string" | "artwork.Shape" => "a string", "bool" => "true or false", "int" | "int64" => "an integer",
         "float64" => "a number", "[]uint8" => "base64 text", "[]string" => "a list of strings", "[]int" | "[]int64" => "a list of integers",
         _ => if name.starts_with("[]") { "a list of objects" } else { "an object" },
     }
@@ -239,6 +239,7 @@ priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8
     if operation_problem(bound) is .Some(problem) { fail move problem }
     for key in spec.required.clone() ?? [] { require_parameter(bound, key)? }
     if writes_file_tags(bound.name) { bound.effect = tag_effect(bound) }
+    if bound.name == "track.artwork.write" && !bound.preview { bound.effect = cover_token_effect(text_parameter(bound, "plan_token")) }
     // A dry run only reads, so it never waits behind writes.
     if bound.preview { bound.effect = "read" }
     bound.writes = bound.effect != "read" || bound.name == "library.backup"

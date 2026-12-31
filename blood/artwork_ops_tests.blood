@@ -88,3 +88,28 @@ test "embedding a cover needs a picture and one selection, and never installs to
     assert refusal("track.artwork.embed", "{\"artwork\":\"cover.png\"}") == "invalid_parameters"
     assert refusal("track.artwork.embed", "{\"artwork\":\"cover.png\",\"identifier\":\"1\",\"auto_install\":true}") == "tool_install_failed"
 }
+
+test "a cover write is reviewed with a picture, a shape and one kind of target, and applied by token alone" {
+    let review = "{\"artwork_path\":\"c.png\",\"shape\":\"pad\",\"identifiers\":[\"1\"],\"dry_run\":true}"
+    assert refusal("track.artwork.write", review) == ""
+    assert refusal("track.artwork.write", "{\"plan_token\":\"files\"}") == ""
+    assert refusal("track.artwork.write", "{}") == "invalid_parameters"
+    assert refusal("track.artwork.write", "{\"plan_token\":\"t\",\"shape\":\"crop\"}") == "invalid_parameters"
+    assert refusal("track.artwork.write", std.text.replace(review, "pad", "round")) == "invalid_parameters"
+    assert refusal("track.artwork.write", std.text.replace(review, "\"identifiers\":[\"1\"]", "\"identifiers\":[\"1\"],\"paths\":[\"/a.mp3\"]")) == "invalid_parameters"
+}
+
+test "a padded or kept picture makes a square library cover, and keep leaves the file's proportions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-cover-shape")?
+        defer std.r#test.TempDir.close(move temp)?
+        let picture = temp.join("wide.png")?
+        let _ = audio_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=blue:size=96x64", "-frames:v", "1", picture.clone()].to_vec(), "making a cover", 1024)?
+        let data = std.sys.Fs.read(picture)?
+        for (shape, width, height) in [("crop", 1400u64, 1400u64), ("pad", 1400u64, 1400u64), ("keep", 96u64, 64u64)] {
+            let (cover, embedded) = prepare_file_cover(data[..], shape)?
+            assert picture_header(cover.image[..]) is .Size { width: across, height: down } && across == 1400 && down == 1400
+            assert picture_header(embedded[..]) is .Size { width: across, height: down } && across == width && down == height
+        }
+    }
+}

@@ -118,7 +118,8 @@ priv fn tag_track(mut run: TagRun, selector: str, values: TagValues, dry: bool, 
     let .Some(copy) = made else { return }
     let probe = probe_tagged(copy.path)?
     require_engine_audio(copy.path, probe)?
-    let cover = if values.lookup || !values.artwork.is_empty() { embedded_cover(copy.path, probe)? } else { Option<PreparedCover>.None }
+    let cover = if values.library_cover is .Some(made) { Option<PreparedCover>.Some(made.clone()) }
+        else if values.lookup || !values.artwork.is_empty() { embedded_cover(copy.path, probe)? } else { Option<PreparedCover>.None }
     require_desktop_closed(DesktopProbe.status())?
     let .Some(open) = run.open.clone() else { return }
     if !track.origin_database.is_empty() && track.origin_track > 0 {

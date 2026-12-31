@@ -122,7 +122,7 @@ priv fn folder_export_request(bound: BoundOperation) -> FolderExportRequest fail
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks }
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks }
     fails { OperationError, StoppedOperation, PublicationWaitCancelled, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed, djtools.Error } {
     let token = text_parameter(bound, "plan_token")
     let dry = bound.preview
@@ -132,6 +132,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "library.folders" | "library.files" => return list_folder(library, bound)?,
         "system.volumes" => return volumes_json()?,
         "track.artwork.probe" => return probe_cover(bound)?,
+        "track.artwork.write" => return review_cover_write(library, bound)?,
         "track.tags.inspect" => return inspect_file_tags(library, bound)?,
         "library.preferences.list" => return preference_listings(state, .None, .None, .None)?,
         "library.preferences.update" => {
@@ -285,7 +286,7 @@ priv fn stopped_failure(result: str, reason: str) -> ApiFailure {
 /// Runs one operation. A write that can change the collection runs inside a
 /// history entry, whose ID belongs on the job.
 priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation) -> ApiExecution
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks } {
     let bound = requested.clone()
     let refused: Option<ApiFailure> = try { prepare_operation(mut bound)?; .None } catch {
         OperationError { message } => .Some(command_failure(message)),
@@ -294,10 +295,12 @@ priv fn run_operation(library: str, config: ApiConfig, requested: BoundOperation
     if refused.is_some() { return ApiExecution { result: "", history_id: "", failure: move refused } }
     let restoring = !bound.preview && bound.name == "library.restore"
     let tagging = writes_file_tags(bound.name)
-    let recorded = restoring || (!bound.preview && (tagging || records_collection(bound.name)))
+    let covering = !bound.preview && bound.name == "track.artwork.write"
+    let recorded = restoring || covering || (!bound.preview && (tagging || records_collection(bound.name)))
     let origin = WriteOrigin { operation: bound.name.clone(), source: bound.source.clone(), group: bound.group.clone(), no_backup: config.no_backup }
     let write = if restoring { attempt_restore(library, bound, origin) }
         else if tagging { run_file_tags(library, bound, origin, .Agent) }
+        else if covering { run_cover_write(library, bound, origin) }
         else if recorded && is_checked(bound.name) && checked_operation(library, config, bound) is .Err(reason) {
             RecordedWrite { outcome: .Err(reason.clone()), history_id: "" }
         }
@@ -330,13 +333,13 @@ priv fn attempt_restore(library: str, bound: BoundOperation, origin: WriteOrigin
 
 /// Only the checks an operation makes before a backup or a history entry is made.
 priv fn checked_operation(library: str, config: ApiConfig, bound: BoundOperation) -> Result<str, ApiFailure>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks } {
     attempt_operation(library, config, bound, true, true)
 }
 
 /// Runs an operation, or only the checks it makes before anything is written.
 priv fn attempt_operation(library: str, config: ApiConfig, bound: BoundOperation, no_backup: bool, checking: bool = false) -> Result<str, ApiFailure>
-    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, std.tasks.Tasks } {
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.ProcSys, DesktopProbe, NativeDiscovery, Progress, AnalysisReviews, CoverReviews, std.tasks.Tasks } {
     let answer: Result<str, ApiFailure> = try {
         if checking {
             check_operation(library, config.state_path, bound)?

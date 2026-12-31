@@ -1,0 +1,371 @@
+namespace engine_cli
+
+// Writing a chosen picture into audio files: one request reviews it against
+// the files, and a second writes exactly what was reviewed.
+
+priv const COVER_WRITE: str = "track.artwork.write"
+priv const COVER_REVIEW_NS: i64 = 900_000_000_000
+priv const COVER_REVIEWS_KEPT: u64 = 16
+
+/// One file a review names, and what it holds now.
+priv struct CoverTarget {
+    identifier: str
+    track: i64 = 0
+    staging_id: str = ""
+    title: str = ""
+    path: str = ""
+    file_cover: bool = false
+    width: i64 = 0
+    height: i64 = 0
+    library_cover: bool = false
+    error: str = ""
+    code: str = ""
+    /// The audio file, how it looked, and the track row that named it.
+    audio: str = ""
+    seen: AudioSeen = AudioSeen { dev: 0, inode: 0, inode_hi: 0, length: 0, modified_ns: 0 }
+    row: str = ""
+}
+
+/// A reviewed write: the files, and the two pictures made for them.
+priv struct CoverReview {
+    tracks: Vec<CoverTarget>
+    cover: PreparedCover
+    embedded: Vec<u8>
+}
+
+priv struct KeptCoverReview { token: str, made_ns: i64, review: CoverReview }
+
+priv shareable service CoverReviews {
+    fn lookup(token: str) -> Option<CoverReview>
+    /// Keeps a review and answers the token that applies it.
+    fn store(review: CoverReview) -> str
+    fn discard(token: str)
+}
+
+/// Keeps the newest reviews for a quarter of an hour.
+priv layer KeptCoverReviews: CoverReviews needs { std.sys.Clock, std.sys.Random } {
+    let reviews: std.sync.Mutex<Vec<KeptCoverReview>> = std.sync.Mutex.new([])
+    defer drop_cover_reviews(move reviews)
+
+    fn lookup(token: str) -> Option<CoverReview> {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Mutex.with(reviews, { mut kept =>
+            for entry in kept {
+                if entry.token == token && now - entry.made_ns < COVER_REVIEW_NS { return .Some(entry.review.clone()) }
+            }
+            .None
+        })
+    }
+
+    fn store(review: CoverReview) -> str {
+        let now = std.sys.Clock.wall().ns
+        let made = new_job_id() ?? return ""
+        let token = "${cover_review_effect(review)}.$made"
+        std.sync.Mutex.with(reviews, { mut kept =>
+            let current = Vec<KeptCoverReview>.new()
+            for entry in kept { if now - entry.made_ns < COVER_REVIEW_NS { current.push(entry.clone()) } }
+            while current.len() >= COVER_REVIEWS_KEPT { let _ = current.try_remove(0) }
+            current.push(KeptCoverReview { token: token.clone(), made_ns: now, review: review.clone() })
+            kept = move current
+        })
+        move token
+    }
+
+    fn discard(token: str) {
+        std.sync.Mutex.with(reviews, { mut kept =>
+            let current = Vec<KeptCoverReview>.new()
+            for entry in kept { if entry.token != token { current.push(entry.clone()) } }
+            kept = move current
+        })
+    }
+}
+
+/// What a review's write changes, as the targets it can write tell.
+priv fn cover_review_effect(review: CoverReview) -> str {
+    let loose = false
+    for target in review.tracks {
+        if !target.error.is_empty() { continue }
+        if target.track > 0 { return "collection" }
+        loose = loose || target.staging_id.is_empty()
+    }
+    if loose { "filesystem" } else { "staging" }
+}
+
+/// The effect an apply's token names. The write itself trusts only the review.
+priv fn cover_token_effect(token: str) -> str {
+    if token.starts_with("filesystem.") { "filesystem" } else if token.starts_with("staging.") { "staging" } else { "collection" }
+}
+
+priv fn drop_cover_reviews(move reviews: std.sync.Mutex<Vec<KeptCoverReview>>) {
+    let _ = std.sync.Mutex.into_inner(move reviews)
+}
+
+priv fn cover_review_stale() -> ApiFailure {
+    command_failure("file_cover_plan_stale: the cover review expired or a target changed; review the cover again")
+}
+
+/// Refuses a tag-track that cannot put a prepared picture into a file.
+priv fn require_prepared_embed(mode: cli_command_kit.Mode) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { OperationError } {
+    let (tool, found) = inspect_tool_requirement("tag-track", mode)
+    if !tool.satisfied { fail OperationError { message: coded_message(tool.error_code, tool.error) } }
+    let .Some(executable) = found else { fail OperationError { message: "tool_unavailable: Could not resolve tag-track" } }
+    let command = std.sys.command(executable)
+    command.args = ["artwork", "embed", "--help"].to_vec()
+    command.timeout_ns = TAG_READ_NS
+    let answer = try { std.sys.run_bytes(command, 65536)? } catch {
+        std.sys.IoError { kind, .. } => fail OperationError { message: "Could not run tag-track: ${kind.message()}" },
+    }
+    if !std.text.from_utf8_lossy(answer.stdout.view_of()).contains("--prepared-artwork") {
+        fail OperationError { message: "tool_outdated: tag-track cannot embed prepared covers; update it with `engine-cli tool upgrade tag-track`" }
+    }
+}
+
+/// What a review remembers about a track, to notice a later edit.
+priv fn cover_row(library: str, id: i64) -> Option<TaggedTrack>
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    tagged_track(open_collection(library, false)?, library, "$id")?
+}
+
+priv fn has_library_cover(library: str, id: i64) -> bool
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    query_json(open_collection(library, false)?, "SELECT 1 AS found FROM Track WHERE id=$id AND albumArtId>0;")? != "[]"
+}
+
+/// Finds the file a selector names and reads what it holds.
+priv fn observe_cover_target(library: str, source: MediaSource, item: str, owners: AudioOwners, mode: cli_command_kit.Mode, mut target: CoverTarget)
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    match source {
+        .Library => {
+            if !has_collection(library) { fail OperationError { message: "library_not_found: a library is required to write covers for collection tracks" } }
+            let db = open_collection(library, false)?
+            let .Some(track) = tagged_track(db, library, item)? else { fail OperationError { message: "not_found: track ${std.json.encode(item)} not found" } }
+            target.track = track.id
+            target.title = track.title.clone()
+            target.path = track.path.clone()
+            target.audio = std.sys.Fs.resolve(track_audio(library, track)?)?
+        },
+        .Staging => {
+            if !valid_staged_id(item) { fail OperationError { message: "invalid staged item ID" } }
+            let .Some(root) = storage(library, "staging", false)? else { fail std.sys.io(.NotFound, std.path.join(library, ".engine-cli/staging")) }
+            target.audio = checked_staged_audio(root, read_staged_item(root, item)?)?
+            target.staging_id = item.clone()
+            target.path = target.audio.clone()
+        },
+        .Path => {
+            require_audio_file(item)?
+            target.audio = std.sys.Fs.resolve(item)?
+            target.path = item.clone()
+            let key = audio_key(target.audio) ?? ""
+            if owners.tracks.get_cloned(key) is .Some(track) { target.track = track.id }
+            else if owners.staged.get_cloned(key) is .Some(id) { target.staging_id = move id }
+        },
+    }
+    let .Some(seen) = observed_audio(target.audio) else { fail OperationError { message: "the audio file is a link or is not a regular file" } }
+    target.seen = seen
+    if target.track > 0 {
+        let row = cover_row(library, target.track)? ?? fail OperationError { message: "not_found: track not found" }
+        if source == .Path { target.title = row.title.clone() }
+        target.row = std.json.encode(row)
+        target.library_cover = has_library_cover(library, target.track)?
+    }
+    let answer = inspect_tags(target.audio, mode)
+    if !answer.message.is_empty() { fail OperationError { message: coded_message(answer.code, answer.message) } }
+    let found = if answer.result.results is .Some(files) && !files.is_empty() { files[0].inspection.clone() } else { Option<EmbeddedInspection>.None }
+    let .Some(inspection) = found else { fail OperationError { message: "tag-track returned no inspection" } }
+    if !unchanged_target(library, target)? { fail OperationError { message: "file_cover_plan_stale: the cover review expired or a target changed; review the cover again" } }
+    if target.title.is_empty() { target.title = inspection.title.clone() }
+    target.file_cover = inspection.has_artwork
+    target.width = inspection.artwork_width ?? 0
+    target.height = inspection.artwork_height ?? 0
+}
+
+/// Whether a target's file and track row are still as observed.
+priv fn unchanged_target(library: str, target: CoverTarget) -> bool
+    needs { Store, std.sys.Fs } fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad, std.Malformed } {
+    if observed_audio(target.audio) != .Some(target.seen) { return false }
+    if target.track == 0 { return true }
+    let .Some(row) = cover_row(library, target.track)? else { return false }
+    std.json.encode(row) == target.row
+}
+
+priv fn cover_target_json(target: CoverTarget) -> str {
+    let members = ["\"identifier\":${api_string(target.identifier)}"].to_vec()
+    if target.track > 0 { members.push("\"track_id\":${target.track}") }
+    for (name, text) in [("staging_id", target.staging_id.clone()), ("title", target.title.clone()), ("path", target.path.clone())] {
+        if !text.is_empty() { members.push("\"$name\":${api_string(text)}") }
+    }
+    members.push("\"file_cover\":${target.file_cover}")
+    if target.width != 0 { members.push("\"file_cover_width\":${target.width}") }
+    if target.height != 0 { members.push("\"file_cover_height\":${target.height}") }
+    members.push("\"library_cover\":${target.library_cover}")
+    for (name, text) in [("error", target.error.clone()), ("error_code", target.code.clone())] {
+        if !text.is_empty() { members.push("\"$name\":${api_string(text)}") }
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+/// The picture a request sends, or the one it names by path or address.
+priv fn requested_cover(bound: BoundOperation) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    if bound.image is .Some(image) && !image.is_empty() { return image.clone() }
+    let path = text_parameter(bound, "artwork_path").trim().clone()
+    let url = text_parameter(bound, "artwork_url").trim().clone()
+    let data = if path.is_empty() { fetch_image(url)? } else { read_named_image(path)? }
+    let mime = cover_mime(data[..]) ?? ""
+    if mime is "" | "image/webp" { fail OperationError { message: "invalid_artwork: choose a PNG, JPEG, or GIF image no larger than 40 megapixels" } }
+    move data
+}
+
+/// Observes every named file and prepares the picture once.
+priv fn review_cover_write(library: str, bound: BoundOperation) -> str
+    needs { Store, CoverReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let data = requested_cover(bound)?
+    let mode = cli_command_kit.Mode.Agent
+    require_prepared_embed(mode)?
+    let selected = requested_media(bound)?
+    let (cover, embedded) = prepare_file_cover(data[..], text_parameter(bound, "shape"))?
+    let owners = audio_owners(library)?
+    let review = CoverReview { tracks: [], cover: move cover, embedded: move embedded }
+    let seen = Set<str>.new()
+    let shown = Vec<str>.new()
+    let (writable, files, covers, collection) = (0u64, 0u64, 0u64, 0u64)
+    let total = selected.items.len()
+    for index in 0..total {
+        let item = selected.items[index].clone()
+        let target = CoverTarget { identifier: item.clone(), path: if selected.source == .Path { item.clone() } else { "" },
+            staging_id: if selected.source == .Staging { item.clone() } else { "" } }
+        let failure = try {
+            observe_cover_target(library, selected.source, item, owners, mode, mut target)?
+            if !seen.insert("${target.seen.dev}:${target.seen.inode_hi}:${target.seen.inode}") {
+                fail OperationError { message: "this audio file is already represented by another track in the review" }
+            }
+            Option<ApiFailure>.None
+        } catch {
+            OperationError { message } => .Some(command_failure(message)),
+            std.sys.IoError { kind, path } => .Some(file_failure(kind, path)),
+            engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Some(command_failure(message)),
+            engine_library.Error.Collision { path } => .Some(command_failure("$path already exists")),
+            engine_library.Error.Cleanup { operation, .. } => .Some(command_failure(operation)),
+            std.json.Bad { .. } | std.Malformed { .. } => .Some(command_failure("saved library data could not be read")),
+        }
+        if failure is .Some(reason) {
+            target.error = reason.message.clone()
+            target.code = reason.code.clone()
+        } else {
+            writable += 1
+            if target.track > 0 { collection += 1 }
+            if target.file_cover { files += 1 }
+            if target.library_cover { covers += 1 }
+        }
+        shown.push(cover_target_json(target))
+        review.tracks.push(move target)
+        progress_item(COVER_WRITE, index + 1, total)
+    }
+    let size = if picture_header(review.embedded[..]) is .Size { width, height } { "\"result_width\":$width,\"result_height\":$height," } else { "" }
+    let token = if writable > 0 { CoverReviews.store(review) } else { "" }
+    let undo = undo_effects([("restores_file_contents", writable.to_i64(), "file"), ("restores_values", collection.to_i64(), "cover")])
+    "{\"tracks\":[${std.text.join(shown, ",")}],\"file_replacements\":$files,\"library_replacements\":$covers,\"writable\":$writable,\"includes_collection\":${collection > 0},$size\"can_apply\":${writable > 0},\"plan_token\":\"$token\",\"undo_coverage\":$undo}"
+}
+
+/// Refuses a write before anything is saved for it.
+priv fn check_cover_write(library: str, review: CoverReview) -> Result<(), ApiFailure>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        require_prepared_embed(.Agent)?
+        for target in review.tracks {
+            if target.error.is_empty() && !unchanged_target(library, target)? { return .Err(cover_review_stale()) }
+        }
+        .Ok(())
+    } catch {
+        OperationError { message } => .Err(command_failure(message)),
+        std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Err(command_failure(message)),
+        engine_library.Error.Collision { path } => .Err(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => .Err(command_failure(operation)),
+        std.json.Bad { .. } | std.Malformed { .. } => .Err(command_failure("saved library data could not be read")),
+    }
+}
+
+/// Writes the reviewed picture into each file, and as the library cover of
+/// every collection track among them.
+priv fn write_reviewed_covers(library: str, review: CoverReview) -> str
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe }
+    fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let work = private_workspace("cover-write")?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let picture = std.path.join(work, "prepared-cover.jpg")
+    std.sys.Fs.write(picture, review.embedded)?
+    let values = TagValues { artwork: picture.clone(), cover_only: true, prepared: true, library_cover: .Some(review.cover.clone()) }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let run = open_tag_run(library, false, .Agent)?
+    let total = 0u64
+    for target in review.tracks { if target.error.is_empty() { total += 1 } }
+    let shown = Vec<str>.new()
+    let ids = Vec<i64>.new()
+    let (succeeded, failed) = (0u64, 0u64)
+    file_written(COVER_WRITE, 0, total, 0)
+    for target in review.tracks {
+        if !target.error.is_empty() { continue }
+        if asked_to_stop(signals)? { fail StoppedOperation { result: cover_write_json("cancelled", ids, shown, succeeded, failed, total), reason: "" } }
+        let (source, item) = if target.track > 0 { (MediaSource.Library, "${target.track}") }
+            else if !target.staging_id.is_empty() { (MediaSource.Staging, target.staging_id.clone()) }
+            else { (MediaSource.Path, target.audio.clone()) }
+        let written = target.clone()
+        let outcome = tag_media(mut run, source, item, values, false)
+        if outcome is .Ok(_) {
+            succeeded += 1
+            if written.track > 0 { ids.push(written.track) }
+        }
+        if outcome is .Err(reason) {
+            failed += 1
+            written.error = reason.message.clone()
+            written.code = reason.code.clone()
+        }
+        shown.push(cover_target_json(written))
+        file_written(COVER_WRITE, succeeded + failed, total, succeeded)
+        if outcome is .Err(reason) && reason.code == HALFWAY {
+            fail StoppedOperation { result: cover_write_json(batch_status(succeeded, failed), ids, shown, succeeded, failed, total), reason: "$HALFWAY: ${reason.message}" }
+        }
+    }
+    let result = cover_write_json(batch_status(succeeded, failed), ids, shown, succeeded, failed, total)
+    if failed == total { fail StoppedOperation { result, reason: all_failed(failed) } }
+    move result
+}
+
+priv fn cover_write_json(status: str, ids: Vec<i64>, files: Vec<str>, succeeded: u64, failed: u64, total: u64) -> str {
+    "{\"status\":\"$status\",\"track_ids\":${std.json.encode(ids)},\"files\":[${std.text.join(files, ",")}],\"succeeded\":$succeeded,\"failed\":$failed,\"total\":$total}"
+}
+
+/// Applies a review. A write that reaches no collection file is recorded on its
+/// own, without a backup and while Engine DJ may run.
+priv fn run_cover_write(library: str, bound: BoundOperation, origin: WriteOrigin) -> RecordedWrite
+    needs { Store, CoverReviews, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    let token = text_parameter(bound, "plan_token")
+    let .Some(review) = CoverReviews.lookup(token) else { return RecordedWrite { outcome: .Err(cover_review_stale()), history_id: "" } }
+    if check_cover_write(library, review) is .Err(refused) { return RecordedWrite { outcome: .Err(refused.clone()), history_id: "" } }
+    let write = origin.clone()
+    let reaches = false
+    for target in review.tracks { reaches = reaches || (target.error.is_empty() && target.track > 0) }
+    write.scope = if reaches { "collection" } else { "files" }
+    write.stages = true
+    record_write(library, write) {
+        CoverReviews.discard(token)
+        attempt_cover_write(library, review)
+    }
+}
+
+priv fn attempt_cover_write(library: str, review: CoverReview) -> Result<str, ApiFailure>
+    needs { Store, Progress, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Random, std.sys.Clock, DesktopProbe } {
+    try { .Ok(write_reviewed_covers(library, review)?) } catch {
+        OperationError { message } => .Err(command_failure(message)),
+        StoppedOperation { result, reason } => .Err(stopped_failure(result, reason)),
+        std.sys.IoError { kind, path } => .Err(file_failure(kind, path)),
+        engine_library.Error.Invalid { message } | engine_library.Error.Sqlite { message } => .Err(command_failure(message)),
+        engine_library.Error.Collision { path } => .Err(command_failure("$path already exists")),
+        engine_library.Error.Cleanup { operation, .. } => .Err(command_failure(operation)),
+        std.json.Bad { .. } => .Err(command_failure("saved library data could not be read")),
+    }
+}

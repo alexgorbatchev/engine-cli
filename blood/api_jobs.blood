@@ -171,7 +171,7 @@ priv fn board_submit(mut board: ApiBoard, move request: ApiSubmission) -> ApiAcc
     let writes = operation.writes
     let weight = job_weight(operation)
     let observed = !operation.preview && (operation.effect == "collection" || operation.effect == "filesystem")
-    let counted = if operation.name == "track.tags.edit" && !operation.preview { ",\"files_written\":0" } else { "" }
+    let counted = if operation.name is "track.tags.edit" | "track.artwork.write" && !operation.preview { ",\"files_written\":0" } else { "" }
     let job = ApiJob {
         library: move library, request_id: move request_id,
         // The observation ID cannot be used to fetch or cancel the job.
