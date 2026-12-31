@@ -292,6 +292,7 @@ priv fn commands() -> Commands {
     let _ = cli.default_sub(mut tree.spec, entity, "")
     let entity_list = subcommand(mut tree, entity, "list", "List stable track and playlist references")
     flag(mut tree, entity_list, "json", "Return entity references as JSON")
+    let _ = subcommand(mut tree, library, "refresh", "Update track info from the audio files on disk")
     let verify = subcommand(mut tree, library, "verify", "Audit audio paths, artwork and playlist membership")
     let backup = subcommand(mut tree, library, "backup", "Save Engine databases and artwork to a snapshot")
     operands(mut tree, backup, "path", "PATH", .Maybe)
@@ -601,6 +602,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
             edit_grid(db, library, target, request, enabled(matches, leaf, "dry-run"), no_backup, enabled(matches, leaf, "json"))?
         },
         ("track", "batch") => fail OperationError { message: "Choose track batch update, find-replace, capitalize, or transform" },
+        ("library", "refresh") => refresh_command(library, mode)?,
         ("library", "verify") => {
             media_phase(mode, "library.verify", "phase_start")?
             let audit = provide { TextProgress(mode) } { verify_library(db, library)? }

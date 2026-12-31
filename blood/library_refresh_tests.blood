@@ -1,0 +1,36 @@
+namespace engine_cli
+
+test "a reviewed refresh applies only the reviewed changes and one undo restores them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-refresh")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.create_dir_mode(temp.join("Database2")?, 0o700)?
+        std.sys.Fs.create_dir_mode(temp.join("Music")?, 0o700)?
+        std.sys.Fs.write(temp.join("one.wav")?, std.bytes.of_str("12345"))?
+        std.sys.Fs.write(temp.join("Music/b.MP3")?, std.bytes.of_str("x"))?
+        std.sys.Fs.write(temp.join("Music/notes.txt")?, std.bytes.of_str("x"))?
+        let db = created(temp.join("Database2/m.db")?)?
+        let track = engine_library.insert_track(native(db)?, "one.wav", "one.wav", .Some("One"))?
+        let _ = engine_library.insert_track(native(db)?, "gone.wav", "gone.wav", .Some("Gone"))?
+
+        let review = test_run(root, "library.refresh", "{\"dry_run\":true}")?.0
+        assert review.contains("\"change_count\":1,\"included_count\":1") && review.contains("\"missing_count\":1")
+        assert review.contains("\"field\":\"file_bytes\",\"before\":\"0\",\"after\":\"5\"")
+        assert test_run(root, "library.refresh", "{\"plan_token\":\"stale\"}")?.0 == "refresh_plan_stale"
+        let left_out = test_run(root, "library.refresh", "{\"dry_run\":true,\"exclude\":[{\"track_id\":$track,\"field\":\"file_bytes\"}]}")?.0
+        assert left_out.contains("\"included_count\":0,\"excluded_count\":1")
+
+        let token = json_text(json_member(review, "plan_token")) ?? ""
+        let (applied, history) = test_run(root, "library.refresh", "{\"plan_token\":\"$token\"}")?
+        assert applied.contains("\"updatedCount\":1") && applied.contains("\"track_ids\":[$track],\"changes_applied\":1")
+        let size = "SELECT fileBytes AS n FROM Track WHERE id=$track;"
+        assert query_json(db, size)? == "[{\"n\":5}]"
+        let _ = test_run(root, "library.undo", "{\"id\":\"$history\"}")?
+        assert query_json(db, size)? != "[{\"n\":5}]"
+
+        let direct = test_run(root, "library.refresh", "{}")?.0
+        assert direct.contains("\"missingCount\":1,\"unindexedCount\":1,\"unindexedPaths\":[\"Music/b.MP3\"]")
+        assert test_run(root, "library.refresh", "{\"playlist\":\"Evening\"}")?.0 == "operation_failed"
+    }
+}
