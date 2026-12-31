@@ -1,0 +1,485 @@
+namespace engine_cli
+
+// Applies a reviewed Rekordbox export: copies the audio, keeps a resumable
+// state file beside it and publishes the XML. The source library is only read.
+
+priv const EXPORT_PATH_BYTES: u64 = 255
+
+@derive(std.Json)
+priv struct CopyState {
+    sourcePath: str = ""
+    targetLocation: str = ""
+    status: str = ""
+    size: i64 = 0
+    @std.Json(omit_empty)
+    errorMsg: str = ""
+    @std.Json(omit_empty)
+    error_code: str = ""
+    lastUpdated: str = "0001-01-01T00:00:00Z"
+}
+
+@derive(std.Json)
+priv struct CopyStateFile { tracks: Option<std.Map<str, CopyState>> = .None }
+
+@derive(std.Json)
+priv struct TrackFailure {
+    @std.Json(omit_empty)
+    track_id: Option<i64>
+    @std.Json(omit_empty)
+    title: str
+    @std.Json(omit_empty)
+    artist: str
+    source: str
+    error: str
+    @std.Json(omit_empty)
+    error_code: str
+}
+
+priv struct ExportMapping { song_id: i64, source: str, target: str, size: i64 }
+
+priv struct ExportReport {
+    total: u64 = 0
+    copied: u64 = 0
+    existing: u64 = 0
+    failed: u64 = 0
+    unavailable: u64 = 0
+    left_out: Vec<PlanEntry> = []
+    failures: Vec<TrackFailure> = []
+    resume: Option<ExportResume> = .None
+}
+
+@derive(std.Json)
+priv struct CopyStatus {
+    source: str
+    target: str
+    track: u64
+    total_tracks: u64
+    copied_bytes: i64
+    total_bytes: i64
+    exported_bytes: i64
+    export_bytes: i64
+}
+
+@derive(Copy)
+priv struct CopyPosition { index: u64, total: u64, done: i64, all: i64 }
+
+priv enum CopyOutcome { Synced, Skipped, Unavailable, Stopped, Failed { code: str, message: str } }
+
+/// The extension of the last element, dot included, as Go reads it.
+priv fn go_extension(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2 { return "" }
+    ".${parts.get_cloned(parts.len() - 1) ?? ""}"
+}
+
+priv fn cut_name(name: str, limit: u64) -> str {
+    if name.len() <= limit { return name.clone() }
+    name[0..std.text.floor_char_boundary(name, limit)].clone()
+}
+
+/// Where a source file goes. Its folders under `Music` are kept, and a digest
+/// of its own path keeps equal names apart.
+priv fn export_target(source: str, target: str) -> str {
+    let cleaned = std.path.normalize(source)
+    let base = try { std.path.file_name(cleaned)? } catch { std.NotFound {} => cleaned.clone() }
+    let ext = go_extension(base)
+    let name = base[0..base.len() - ext.len()].clone()
+    let digest = sha256_hex(cleaned)
+    let suffix = "-${digest[0..16]}$ext"
+    let room = if suffix.len() < 255 { 255 - suffix.len() } else { 1 }
+    let filename = "${cut_name(name, room)}$suffix"
+    let parts = cleaned.split("/Music/")
+    let folder = if parts.len() > 1 {
+        let below = "Music/${std.text.join(parts.slice(1, parts.len()), "/Music/")}"
+        export_parent(below)
+    } else { "." }
+    let contents = std.path.join(target, "Contents")
+    let full = if folder == "." { std.path.join(contents, filename) } else { std.path.join(std.path.join(contents, folder), filename) }
+    if full.len() <= EXPORT_PATH_BYTES { return move full }
+    // Flatten long folder hierarchies, keeping the source identity suffix.
+    let music = std.path.join(contents, "Music")
+    let flat = std.path.join(music, filename)
+    if flat.len() <= EXPORT_PATH_BYTES { return move flat }
+    if music.len() + 1 + suffix.len() < EXPORT_PATH_BYTES {
+        return std.path.join(music, "${cut_name(name, EXPORT_PATH_BYTES - music.len() - 1 - suffix.len())}$suffix")
+    }
+    move flat
+}
+
+priv fn check_mappings(mappings: Vec<ExportMapping>, streaming: Set<i64>) fails { OperationError } {
+    let seen = Map<str, str>.new()
+    for mapping in mappings {
+        if streaming.contains(mapping.song_id) { continue }
+        let key = std.text.ascii_lower_str(std.path.normalize(mapping.target))
+        if seen.get_view(key) is .Some(other) {
+            if other != mapping.source {
+                fail OperationError { message: "sources ${std.json.encode(other)} and ${std.json.encode(mapping.source)} share destination ${std.json.encode(mapping.target)}" }
+            }
+        }
+        seen.insert(key, mapping.source.clone())
+    }
+}
+
+priv fn same_content(source: str, destination: str, size: i64) -> bool
+    needs { Progress, std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    let .Some(info) = followed_entry(destination) else { return false }
+    if info.kind != .File { fail OperationError { message: "destination ${std.json.encode(destination)} is not a regular file" } }
+    if info.len.to_i64() != size { return false }
+    file_sha256(source)? == file_sha256(destination)?
+}
+
+priv fn export_stopped(signals: std.sys.SignalWatcher) -> bool
+    needs { Progress, std.sys.Signals } fails { std.sys.IoError } {
+    Progress.cancelled() || std.sys.Signals.try_recv(signals)?.is_some()
+}
+
+priv fn copy_progress(mapping: ExportMapping, at: CopyPosition, copied: i64) needs { Progress } {
+    let fraction = if mapping.size > 0 { copied.to_f64() / mapping.size.to_f64() } else { 0.0 }
+    let status = CopyStatus { source: mapping.source.clone(), target: mapping.target.clone(), track: at.index + 1,
+        total_tracks: at.total, copied_bytes: copied, total_bytes: mapping.size, exported_bytes: at.done + copied,
+        export_bytes: at.all }
+    Progress.emit(ProgressStep { kind: "progress", phase: "migrate.copy",
+        percent: 10.0 + 85.0 * (at.index.to_f64() + fraction) / at.total.to_f64(), processed: .None, total: 0, result: "",
+        metadata: escape_go_json(std.json.encode(status)) })
+}
+
+/// Writes a complete, flushed file and renames it into place.
+priv fn publish_audio(mapping: ExportMapping, at: CopyPosition, signals: std.sys.SignalWatcher) -> CopyOutcome
+    needs { Progress, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Random }
+    fails { OperationError, std.sys.IoError } {
+    let folder = export_parent(mapping.target)
+    std.sys.Fs.make_dir_all(folder)?
+    let input = std.sys.Fs.open(mapping.source, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move input)
+    let started = std.sys.Fs.stat_fd(input)?
+    let temp = std.path.join(folder, ".audio-${edit_id()?}.tmp")
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move output)
+    let published = false
+    defer {
+        if !published { std.sys.Fs.remove(temp)? }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let written: i64 = 0
+    let reported: i64 = 0
+    loop {
+        if export_stopped(signals)? { return .Stopped }
+        let count = std.sys.Fs.read_some_max(input, mut bytes, 1_048_576)?
+        if count == 0 { break }
+        std.sys.Fs.write_all(output, bytes.view_of())?
+        std.bytes.Bytes.clear(mut bytes)
+        written += count.to_i64()
+        let now = std.sys.Clock.wall().ns
+        if now - reported >= 100_000_000 || written == mapping.size {
+            reported = now
+            copy_progress(mapping, at, written)
+        }
+    }
+    let latest = std.sys.Fs.stat_fd(input)?
+    if written != started.len.to_i64() || latest.len != started.len || latest.modified.ns != started.modified.ns {
+        fail OperationError { message: "source changed while copying ${std.json.encode(mapping.source)}" }
+    }
+    std.sys.set_file_mode(output, 0o644)?
+    std.sys.Fs.sync(output, .Stable)?
+    std.sys.Fs.rename(temp, mapping.target)?
+    published = true
+    .Synced
+}
+
+priv fn copy_track(mapping: ExportMapping, streaming: bool, at: CopyPosition, signals: std.sys.SignalWatcher) -> CopyOutcome
+    needs { Progress, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Random } {
+    if streaming { return .Unavailable }
+    let .Some(info) = followed_entry(mapping.source) else { return .Unavailable }
+    if info.kind != .File {
+        return .Failed { code: "operation_failed", message: "source ${std.json.encode(mapping.source)} is not a regular file" }
+    }
+    try {
+        if same_content(mapping.source, mapping.target, info.len.to_i64())? { return .Skipped }
+        publish_audio(mapping, at, signals)?
+    } catch {
+        OperationError { message } => {
+            let failure = command_failure(message)
+            CopyOutcome.Failed { code: failure.code.clone(), message: failure.message.clone() }
+        },
+        std.sys.IoError { kind, path } => {
+            let failure = file_failure(kind, path)
+            CopyOutcome.Failed { code: failure.code.clone(), message: failure.message.clone() }
+        },
+    }
+}
+
+/// Publishes metadata through a unique temporary file beside it.
+priv fn publish_metadata(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let folder = export_parent(path)
+    std.sys.Fs.make_dir_all(folder)?
+    let temp = std.path.join(folder, ".metadata-${edit_id()?}.tmp")
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move output)
+    let published = false
+    defer {
+        if !published { std.sys.Fs.remove(temp)? }
+    }
+    std.sys.Fs.write_all(output, std.bytes.of_str(text))?
+    std.sys.set_file_mode(output, 0o644)?
+    std.sys.Fs.rename(temp, path)?
+    published = true
+}
+
+priv fn load_copy_state(path: str) -> Map<str, CopyState> needs { std.sys.Fs } fails { OperationError } {
+    let states = Map<str, CopyState>.new()
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return move states,
+        std.sys.IoError { kind, .. } => fail OperationError { message: "reading sync state file: open $path: ${kind.message()}" },
+        std.Malformed { .. } => fail OperationError { message: "unmarshaling sync state: invalid text" },
+    }
+    let stored = try { std.json.decode<CopyStateFile>(text)? } catch {
+        std.json.Bad { .. } => fail OperationError { message: "unmarshaling sync state: invalid JSON" },
+    }
+    if stored.tracks is .Some(tracks) {
+        for name in tracks.keys() {
+            let state = tracks.get_cloned(name) ?? CopyState {}
+            // A copy that was in flight starts over.
+            if state.status == "Copying" { state.status = "Pending" }
+            states.insert(name.clone(), move state)
+        }
+    }
+    move states
+}
+
+priv fn save_copy_state(path: str, states: Map<str, CopyState>)
+    needs { std.sys.Fs, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let names = Vec<str>.new()
+    for name in states.keys_view() { names.push(name.clone()) }
+    names.sort()
+    let entries = Vec<str>.new()
+    for name in names {
+        entries.push("${std.json.encode(name)}:${std.json.encode(states.get_cloned(name) ?? CopyState {})}")
+    }
+    let compact = escape_go_json("{\"tracks\":{${std.text.join(entries, ",")}}}")
+    let text = try { std.json.format_pretty(compact)? } catch {
+        std.json.Bad { .. } => fail OperationError { message: "marshaling sync state: invalid JSON" },
+    }
+    publish_metadata(path, text)?
+}
+
+priv fn set_copy_state(mut states: Map<str, CopyState>, mapping: ExportMapping, status: str, code: str, message: str)
+    needs { std.sys.Clock } {
+    let state = states.get_cloned(mapping.source) ?? CopyState {}
+    state.sourcePath = mapping.source.clone()
+    state.targetLocation = mapping.target.clone()
+    state.status = status.clone()
+    state.size = mapping.size
+    state.lastUpdated = api_now()
+    state.errorMsg = message.clone()
+    state.error_code = code.clone()
+    states.insert(mapping.source.clone(), move state)
+}
+
+/// Keeps included playlists with their tracks and the folders on their way,
+/// emptied, so the tree keeps its shape and nothing else is written.
+priv fn scoped_playlists(playlists: Vec<SongPlaylist>, scope: MigrateScope) -> Vec<SongPlaylist> {
+    let kept = Vec<SongPlaylist>.new()
+    for playlist in playlists {
+        let subs = scoped_playlists(playlist.subs, scope)
+        let included = scope_includes(scope, playlist.id)
+        if !included && subs.is_empty() { continue }
+        let songs = if included { playlist.songs.clone() } else { Vec<i64>.new() }
+        kept.push(SongPlaylist { id: playlist.id, name: playlist.name.clone(), songs: move songs, subs: move subs })
+    }
+    move kept
+}
+
+priv fn available_playlists(playlists: Vec<SongPlaylist>, available: Set<i64>) -> Vec<SongPlaylist> {
+    let kept = Vec<SongPlaylist>.new()
+    for playlist in playlists {
+        let songs = Vec<i64>.new()
+        for id in playlist.songs { if available.contains(id) { songs.push(id) } }
+        kept.push(SongPlaylist { id: playlist.id, name: playlist.name.clone(), songs: move songs,
+            subs: available_playlists(playlist.subs, available) })
+    }
+    move kept
+}
+
+/// Writes the XML for the songs whose copies exist and returns its digest.
+priv fn publish_xml(path: str, songs: Vec<Song>, mappings: Vec<ExportMapping>, playlists: Vec<SongPlaylist>,
+        mut included: Set<i64>, retained: Set<i64>) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { OperationError, std.sys.IoError } {
+    let written = Vec<Song>.new()
+    let locations = Vec<str>.new()
+    let available = Set<i64>.new()
+    for index in 0..songs.len() {
+        let song_id = songs[index].song_id
+        if !included.contains(song_id) { continue }
+        let target = mappings[index].target.clone()
+        let regular = followed_entry(target) is .Some(info) && info.kind == .File
+        if !regular {
+            if retained.contains(song_id) { fail resume_refused("a previously exported track disappeared from the destination") }
+            let _ = included.remove(song_id)
+            continue
+        }
+        locations.push(file_uri(target))
+        written.push(songs[index].clone())
+        available.insert(song_id)
+    }
+    let document = rekordbox_document(written, locations, available_playlists(playlists, available))
+    publish_metadata(path, document)?
+    sha256_hex(document)
+}
+
+priv fn report_json(plan: ExportPlan, report: ExportReport) -> str {
+    let fields = ["\"source\":${std.json.encode(plan.source)}", "\"target\":${std.json.encode(plan.target)}",
+        "\"xml\":${std.json.encode(plan.xml)}"].to_vec()
+    if !plan.name.is_empty() { fields.push("\"name\":${std.json.encode(plan.name)}") }
+    fields.push("\"total\":${report.total},\"exported\":${report.copied + report.existing},\"copied\":${report.copied}")
+    fields.push("\"existing\":${report.existing},\"failed\":${report.failed},\"unavailable\":${report.unavailable}")
+    fields.push("\"playlists\":${plan.playlist_count},\"left_out\":${std.json.encode(report.left_out)}")
+    if !report.failures.is_empty() { fields.push("\"failures\":${std.json.encode(report.failures)}") }
+    if report.resume is .Some(resume) { fields.push("\"resume\":${std.json.encode(resume)}") }
+    escape_go_json("{${std.text.join(fields, ",")}}")
+}
+
+/// Exports the reviewed tracks. A stopped or partly failed export still
+/// publishes what it copied and reports how to continue.
+priv fn apply_export(options: MigrateOptions) -> str
+    needs { Store, Progress, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Random, NativeDiscovery }
+    fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let reviewed = review_rekordbox(options)?
+    let plan = reviewed.plan
+    if (options.resume is .Some(_) || !options.plan_token.is_empty()) && options.plan_token != plan.plan_token {
+        fail export_refused("migrate_export_plan_stale", "the library or scope changed since the export was reviewed")
+    }
+    if plan.export_count <= plan.retained.len() {
+        fail export_refused("migrate_export_nothing", "nothing in this scope can be exported")
+    }
+    if plan.free_bytes is .Some(free) {
+        if plan.copy_bytes > free {
+            fail export_refused("migrate_export_space", "the export needs ${plan.copy_bytes} bytes; the destination has $free free")
+        }
+    }
+    let songs = Vec<Song>.new()
+    let entries = Vec<PlanEntry>.new()
+    let mappings = Vec<ExportMapping>.new()
+    let streaming = Set<i64>.new()
+    let seen = Set<i64>.new()
+    let song_ids = Vec<i64>.new()
+    let report = ExportReport {}
+    for entry in plan.entries {
+        if entry.status != "ready" && entry.status != "present" {
+            report.left_out.push(entry.clone())
+            continue
+        }
+        let .Some(song_id) = reviewed.song_of.lookup(entry.track_id) else { continue }
+        let .Some(at) = reviewed.songs.lookup(song_id) else { continue }
+        if !seen.insert(song_id) { continue }
+        let song = reviewed.library.songs[at].clone()
+        let source = stored_media_path(plan.source, song.row.path)
+        let size = if followed_entry(source) is .Some(info) { info.len.to_i64() } else { song.row.file_bytes }
+        if streaming_song(song.row) { streaming.insert(song_id) }
+        mappings.push(ExportMapping { song_id, source: source.clone(), target: export_target(source, plan.target), size })
+        songs.push(move song)
+        entries.push(entry.clone())
+        song_ids.push(song_id)
+    }
+    let playlists = if reviewed.scope.tracks is .Some(_) {
+        [SongPlaylist { id: 0, name: reviewed.scope.name.clone(), songs: song_ids.clone(), subs: [] }].to_vec()
+    } else { scoped_playlists(reviewed.library.playlists, reviewed.scope) }
+    check_mappings(mappings, streaming)?
+    let included = Set<i64>.new()
+    let retained = Set<i64>.new()
+    for index in 0..mappings.len() {
+        if !reviewed.retained.contains(entries[index].track_id) { continue }
+        let mapping = mappings[index]
+        let same = if followed_entry(mapping.source) is .Some(info) {
+            try { same_content(mapping.source, mapping.target, info.len.to_i64())? } catch {
+                OperationError { .. } | std.sys.IoError { .. } => false,
+            }
+        } else { false }
+        if !same { fail resume_refused("a previously exported track changed at the destination") }
+        included.insert(mapping.song_id)
+        retained.insert(mapping.song_id)
+    }
+    if included.len() != reviewed.retained.len() { fail resume_refused("the previously exported tracks changed in the source library") }
+    let state_path = std.path.join(plan.target, ".sync_state.json")
+    let states = load_copy_state(state_path)?
+    std.sys.Fs.make_dir_all(plan.target)?
+    report.total = mappings.len()
+    report.existing = included.len()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let failures = Vec<str>.new()
+    let cancelled = false
+    let done: i64 = 0
+    let next = mappings.len()
+    for index in 0..mappings.len() {
+        let mapping = mappings[index]
+        if included.contains(mapping.song_id) {
+            done += mapping.size
+            continue
+        }
+        if export_stopped(signals)? {
+            next = index
+            cancelled = true
+            break
+        }
+        let at = CopyPosition { index, total: mappings.len(), done, all: plan.export_bytes }
+        let entry = entries[index]
+        let outcome = copy_track(mapping, streaming.contains(mapping.song_id), at, signals)
+        if outcome is .Stopped {
+            next = index
+            cancelled = true
+            set_copy_state(mut states, mapping, "Pending", "", "")
+            break
+        }
+        done += mapping.size
+        match outcome {
+            .Synced => {
+                set_copy_state(mut states, mapping, "Synced", "", "")
+                report.copied += 1
+                included.insert(mapping.song_id)
+            },
+            .Skipped => {
+                set_copy_state(mut states, mapping, "Skipped", "", "")
+                report.existing += 1
+                included.insert(mapping.song_id)
+            },
+            .Unavailable => {
+                set_copy_state(mut states, mapping, "Unavailable", "", "")
+                report.unavailable += 1
+                report.failures.push(TrackFailure { track_id: .Some(entry.track_id), title: entry.title.clone(),
+                    artist: entry.artist.clone(), source: mapping.source.clone(),
+                    error: "the audio file is no longer available", error_code: "media_unavailable" })
+            },
+            .Failed { code, message } => {
+                set_copy_state(mut states, mapping, "Failed", code, message)
+                report.failed += 1
+                report.failures.push(TrackFailure { track_id: .Some(entry.track_id), title: entry.title.clone(),
+                    artist: entry.artist.clone(), source: mapping.source.clone(), error: message.clone(), error_code: code.clone() })
+                failures.push("$code: $message")
+            },
+            .Stopped => {},
+        }
+        save_copy_state(state_path, states)?
+        progress_item("migrate.copy", index + 1, mappings.len())
+    }
+    progress_stage("migrate.xml", 98.0)
+    save_copy_state(state_path, states)?
+    check_resume_destination(plan.xml, options.resume)?
+    let fingerprint = publish_xml(plan.xml, songs, mappings, playlists, mut included, retained)?
+    if next < mappings.len() {
+        let resume = ExportResume { target: plan.target.clone(), fingerprint: move fingerprint }
+        for index in 0..mappings.len() {
+            if included.contains(mappings[index].song_id) { resume.retained.push(entries[index].track_id) }
+            else if index >= next { resume.remaining.push(entries[index].track_id) }
+        }
+        if !resume.remaining.is_empty() { report.resume = .Some(move resume) }
+    }
+    let result = report_json(plan, report)
+    if cancelled { fail StoppedOperation { result: move result, reason: "" } }
+    if failures.get_cloned(0) is .Some(first) {
+        let rest = Vec<str>.new()
+        for index in 1..failures.len() { rest.push(command_failure(failures[index]).message.clone()) }
+        let reason = if rest.is_empty() { first.clone() } else { "$first\n${std.text.join(rest, "\n")}" }
+        fail StoppedOperation { result: move result, reason: move reason }
+    }
+    move result
+}

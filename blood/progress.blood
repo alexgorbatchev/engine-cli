@@ -12,6 +12,8 @@ priv struct ProgressStep {
     result: str
     /// Files a write has changed so far, for phases that count them.
     files_written: Option<u64> = .None
+    /// Extra facts about the step as a JSON object, or an empty string.
+    metadata: str = ""
 }
 
 /// Where an operation reports its progress and learns that it should stop.

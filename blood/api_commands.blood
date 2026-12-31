@@ -271,6 +271,21 @@ priv fn folder_export_request(bound: BoundOperation) -> FolderExportRequest fail
         skip_unavailable: flag_parameter(bound, "skip_unavailable"), resume_names: text_parameters(bound, "resume_names") }
 }
 
+/// Reviews or applies a Rekordbox export of the named or served library.
+priv fn rekordbox_export(library: str, bound: BoundOperation) -> str
+    needs { Store, Progress, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Random, NativeDiscovery }
+    fails { OperationError, StoppedOperation, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let source = text_parameter(bound, "source")
+    let saved = raw_parameter(bound, "resume")
+    let options = MigrateOptions { source: if source.is_empty() { library.clone() } else { move source },
+        target: text_parameter(bound, "target"), playlists: text_parameters(bound, "playlists"),
+        tracks: text_parameters(bound, "tracks"), name: text_parameter(bound, "name"),
+        plan_token: text_parameter(bound, "plan_token"),
+        resume: if saved == "null" { .None } else { .Some(std.json.decode<ExportResume>(saved)?) } }
+    if bound.preview { return plan_json(review_rekordbox(options)?.plan) }
+    apply_export(options)?
+}
+
 /// Runs the command behind one operation. A write's result names its history
 /// record as `undo_id`.
 priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: bool) -> str
@@ -398,6 +413,7 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         },
         "staging.duplicates" => return staged_copies(library, text_parameter(bound, "id"))?,
         "library.sync.recent" => return recent_syncs(state, bound)?,
+        "migrate.export" => return rekordbox_export(library, bound)?,
         "staging.list" => return escape_go_json(read_staging(library)?),
         "staging.inspect" => return escape_go_json(read_staged_item_json(library, text_parameter(bound, "id"))?),
         "staging.rm" => {

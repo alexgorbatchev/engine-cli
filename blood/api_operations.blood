@@ -143,6 +143,7 @@ priv fn parameter_members(kind: str) -> Vec<(str, str)> {
             ("fill_blank_tags", "bool")].to_vec(),
         "smartlist.Rule" => [("original_index", "*int"), ("filter", "string"), ("condition", "string"), ("value", "string"), ("upper", "string")].to_vec(),
         "api.mixTrackCandidate" => [("selection_token", "string"), ("candidate_url", "string")].to_vec(),
+        "migrate.Resume" => [("target", "string"), ("remaining", "[]int64"), ("retained", "[]int64"), ("fingerprint", "string")].to_vec(),
         "track.LookupTagPick" => [("track_id", "int64"), ("album", "*string"), ("genre", "*string"), ("year", "*int64")].to_vec(),
         "track.BatchTrackEdit" => [("identifier", "string"), ("fields", "track.MetadataFields"), ("baseline", "*track.MetadataFields")].to_vec(),
         _ => [],
@@ -288,6 +289,7 @@ priv fn bind_operation(spec: OperationSpec, document: str, upload: Option<Vec<u8
     // A dry run only reads, so it never waits behind writes.
     if bound.preview { bound.effect = "read" }
     bound.writes = bound.effect != "read" || bound.name == "library.backup"
+        || (bound.name == "migrate.export" && !bound.preview)
         || (bound.name == "playlist.export" && !bound.preview)
     move bound
 }

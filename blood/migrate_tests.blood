@@ -1,0 +1,46 @@
+namespace engine_cli
+
+priv fn export_body(out: str, extra: str) -> str { "{\"target\":${std.json.encode(out)}$extra}" }
+
+test "a reviewed Rekordbox export copies once, names every track and stops on a changed source" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, DesktopProbe.Closed, NativeDiscovery, std.os.Libc, LiveStore("sqlite3") } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-export")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = std.sys.Fs.resolve(temp.path())?
+        let library = sync_library(base, ["One <1> & \"x\"", "Two", "Gone"])?
+        std.sys.Fs.remove(std.path.join(base, "2.wav"))?
+        // Tracks without a saved performance row are not damaged ones.
+        transaction(open_database(std.path.join(library, "Database2/m.db"), true)?, "DELETE FROM PerformanceData;")?
+        let _ = test_run(library, "playlist.create", "{\"name\":\"Set\"}")?
+        let _ = test_run(library, "playlist.track.add", "{\"playlist\":\"1\",\"tracks\":[\"2\",\"1\"]}")?
+        let out = std.path.join(base, "out")
+        let xml = std.path.join(out, "rekordbox.xml")
+
+        let (preview, unrecorded) = test_run(library, "migrate.export", export_body(out, ",\"dry_run\":true"))?
+        assert unrecorded.is_empty() && !std.sys.Fs.exists(out)?
+        assert preview.contains("\"export_count\":2") && preview.contains("\"left_out_count\":1")
+        assert preview.contains("\"status\":\"unavailable\"")
+        let token = json_text(json_member(preview, "plan_token")) ?? ""
+
+        let (applied, history) = test_run(library, "migrate.export", export_body(out, ",\"plan_token\":\"$token\""))?
+        assert history.is_empty()
+        assert applied.contains("\"copied\":2") && applied.contains("\"failed\":0")
+        let written = std.sys.Fs.read_text(xml)?
+        assert written.contains("<COLLECTION Entries=\"2\">") && written.contains("Name=\"One &lt;1&gt; &amp; &#34;x&#34;\"")
+        // The playlist keeps its saved order.
+        assert written.contains("<NODE Type=\"1\" Name=\"Set\" Entries=\"2\" KeyType=\"0\">\n        <TRACK Key=\"2\"></TRACK>\n        <TRACK Key=\"1\"></TRACK>")
+        let copy = export_target(std.path.join(base, "0.wav"), out)
+        assert std.sys.Fs.read_text(copy)? == "audio 0"
+
+        let (again, _) = test_run(library, "migrate.export", export_body(out, ""))?
+        assert again.contains("\"copied\":0") && again.contains("\"existing\":2")
+        assert std.sys.Fs.read_text(xml)? == written
+
+        std.sys.write_text(std.path.join(base, "0.wav"), "other audio")?
+        assert test_run(library, "migrate.export", export_body(out, ",\"plan_token\":\"$token\""))?.0 == "migrate_export_plan_stale"
+        let changed = ",\"resume\":{\"target\":${std.json.encode(out)},\"remaining\":[1],\"retained\":[],\"fingerprint\":\"x\"}"
+        assert test_run(library, "migrate.export", export_body(out, changed))?.0 == "migrate_export_resume_changed"
+        assert test_run(library, "migrate.export", export_body(out, ",\"tracks\":[\"1\"]"))?.0 == "migrate_export_scope"
+        assert test_run(library, "migrate.export", export_body(out, ",\"tracks\":[\"3\"],\"name\":\"x\""))?.0 == "migrate_export_nothing"
+    }
+}

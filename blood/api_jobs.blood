@@ -204,6 +204,7 @@ priv fn job_event(mut job: ApiJob, id: str, now: str, kind: str, failure: Option
         if done.files_written is .Some(written) { job.counted = "$details,\"files_written\":$written" }
     }
     if !job.counted.is_empty() { details = job.counted.clone() }
+    if step is .Some(done) && !done.metadata.is_empty() { details.push(",\"metadata\":${done.metadata}") }
     if step is .Some(done) && !done.result.is_empty() { details.push(",\"result\":${done.result}") }
     if kind == "complete" { job.percent = 100.0 }
     let json = "{\"job_id\":${api_string(id)},\"sequence\":${job.sequence},\"timestamp\":${api_string(now)},\"type\":\"$kind\",\"phase\":${api_string(phase)},\"percent\":${std.json.encode(job.percent)}$details"

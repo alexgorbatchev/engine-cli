@@ -1,0 +1,199 @@
+namespace engine_cli
+
+// The Rekordbox XML an export publishes, byte for byte as the released
+// exporter's encoder writes it.
+
+/// Go's shortest `g` form of a number.
+priv fn go_decimal(value: f64) -> str {
+    if value == 0.0 { return "0" }
+    let plain = verification_decimal(value, true)
+    let negative = plain.starts_with("-")
+    let body = if negative { plain[1..].clone() } else { plain.clone() }
+    // Outside this range the released encoder switches to an exponent.
+    let magnitude = value.abs()
+    if magnitude >= 0.0001 && magnitude < 1000000.0 { return move plain }
+    let digits = ""
+    let point = 0i64
+    let seen_point = false
+    let started = false
+    for c in std.text.chars(body) {
+        let code: u32 = c
+        if code == 46 { seen_point = true; continue }
+        if code == 48 && !started {
+            if seen_point { point -= 1 }
+            continue
+        }
+        started = true
+        if !seen_point { point += 1 }
+        std.text.push_char(mut digits, c)
+    }
+    loop {
+        if digits.len() <= 1 || !digits.ends_with("0") { break }
+        digits = digits[0..digits.len() - 1].clone()
+    }
+    let exponent = point - 1
+    let mantissa = if digits.len() == 1 { digits.clone() } else { "${digits[0..1]}.${digits[1..]}" }
+    let size = if exponent < 0 { -exponent } else { exponent }
+    let pad = if size < 10 { "0" } else { "" }
+    "${if negative { "-" } else { "" }}${mantissa}e${if exponent < 0 { "-" } else { "+" }}$pad$size"
+}
+
+priv fn xml_escape(text: str, mut out: str) {
+    for c in std.text.chars(text) {
+        let code: u32 = c
+        if code == 34 { out.push("&#34;") }
+        else if code == 39 { out.push("&#39;") }
+        else if code == 38 { out.push("&amp;") }
+        else if code == 60 { out.push("&lt;") }
+        else if code == 62 { out.push("&gt;") }
+        else if code == 9 { out.push("&#x9;") }
+        else if code == 10 { out.push("&#xA;") }
+        else if code == 13 { out.push("&#xD;") }
+        else if code < 32 || code == 0xFFFE || code == 0xFFFF { out.push("\u{FFFD}") }
+        else { std.text.push_char(mut out, c) }
+    }
+}
+
+priv fn xml_attribute(name: str, value: str, mut out: str) {
+    out.push(" $name=\"")
+    xml_escape(value, mut out)
+    out.push("\"")
+}
+
+priv fn xml_text(name: str, value: str, mut out: str) {
+    if !value.is_empty() { xml_attribute(name, value, mut out) }
+}
+
+priv fn xml_count(name: str, value: i64, mut out: str) {
+    if value != 0 { xml_attribute(name, "$value", mut out) }
+}
+
+priv fn xml_number(name: str, value: f64, mut out: str) {
+    if value != 0.0 { xml_attribute(name, go_decimal(value), mut out) }
+}
+
+priv const TONALITIES: [str; 24] = ["8B", "8A", "9B", "9A", "10B", "10A", "11B", "11A", "12B", "12A", "1B", "1A",
+    "2B", "2A", "3B", "3A", "4B", "4A", "5B", "5A", "6B", "6A", "7B", "7A"]
+
+priv fn xml_rating(rating: i64) -> i64 {
+    if rating == 20 || rating == 40 || rating == 60 || rating == 80 || rating == 100 { return rating / 20 * 51 }
+    if rating > 0 && rating <= 5 { return rating * 51 }
+    if rating > 0 && rating <= 255 { return rating }
+    0
+}
+
+/// The URI naming a copied file, escaped as Go's `url.URL` escapes a path.
+priv fn file_uri(path: str) -> str {
+    let digits = std.bytes.of_str("0123456789ABCDEF")
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://localhost")
+    for byte in std.bytes.of_str(path) {
+        let safe = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') ||
+            byte == '-' || byte == '_' || byte == '.' || byte == '~' || byte == '$' || byte == '&' || byte == '+' ||
+            byte == ',' || byte == '/' || byte == ':' || byte == ';' || byte == '=' || byte == '@'
+        if safe { out.push_byte(byte) } else {
+            out.push_byte('%')
+            out.push_byte(digits[(byte / 16).to_u64()])
+            out.push_byte(digits[(byte % 16).to_u64()])
+        }
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => path.clone() }
+}
+
+priv fn xml_mark(name: str, kind: i64, start: f64, end: f64, number: i64, mut out: str) {
+    out.push("\n      <POSITION_MARK")
+    xml_attribute("Name", name, mut out)
+    xml_attribute("Type", "$kind", mut out)
+    xml_attribute("Start", go_decimal(start), mut out)
+    xml_number("End", end, mut out)
+    xml_attribute("Num", "$number", mut out)
+    out.push("></POSITION_MARK>")
+}
+
+priv fn xml_track(song: Song, location: str, mut out: str) {
+    let row = song.row.clone()
+    let offset = if row.file_type == "mp3" { 0.05 } else { 0.0 }
+    let bpm = row.bpm.to_f64()
+    if bpm <= 0.0 && row.bpm_analyzed > 0.0 { bpm = row.bpm_analyzed }
+    else if bpm <= 0.0 && !song.grid.is_empty() { if song.grid[0].bpm > 0.0 { bpm = song.grid[0].bpm } }
+    out.push("\n    <TRACK")
+    xml_attribute("TrackID", "${song.song_id}", mut out)
+    xml_text("Name", row.title, mut out)
+    xml_text("Artist", row.artist, mut out)
+    xml_text("Composer", row.composer, mut out)
+    xml_text("Album", row.album, mut out)
+    xml_text("Genre", row.genre, mut out)
+    xml_text("Kind", row.file_type, mut out)
+    xml_count("Size", row.file_bytes, mut out)
+    xml_number("TotalTime", row.length.to_f64(), mut out)
+    xml_count("Year", row.year, mut out)
+    xml_number("AverageBpm", bpm, mut out)
+    xml_text("DateModified", row.modified, mut out)
+    xml_text("DateAdded", row.added, mut out)
+    xml_count("BitRate", row.bitrate, mut out)
+    xml_number("SampleRate", song.sample_rate, mut out)
+    xml_text("Comments", row.comment, mut out)
+    xml_count("PlayCount", song.play_count, mut out)
+    xml_text("LastPlayed", song.last_played, mut out)
+    xml_count("Rating", xml_rating(row.rating), mut out)
+    xml_text("Location", location, mut out)
+    xml_text("Remixer", row.remixer, mut out)
+    if row.key >= 0 && row.key < 24 { xml_attribute("Tonality", TONALITIES[row.key.to_u64()], mut out) }
+    xml_text("Label", row.label, mut out)
+    out.push(">")
+    for marker in song.grid {
+        out.push("\n      <TEMPO")
+        xml_attribute("Inizio", go_decimal(marker.start + offset), mut out)
+        xml_attribute("Bpm", go_decimal(marker.bpm), mut out)
+        xml_attribute("Metro", "4/4", mut out)
+        xml_attribute("Battito", "${marker.beat + 1}", mut out)
+        out.push("></TEMPO>")
+    }
+    xml_mark("", 0, song.cue + offset, 0.0, -1, mut out)
+    for cue in song.cues { xml_mark(cue.name, 0, cue.offset + offset, 0.0, cue.position - 1, mut out) }
+    for marked in song.loops { xml_mark(marked.name, 4, marked.start + offset, marked.end + offset, marked.position - 1, mut out) }
+    out.push("\n    </TRACK>")
+}
+
+priv fn xml_members(name: str, songs: Vec<i64>, indent: str, mut out: str) {
+    out.push("\n$indent<NODE Type=\"1\"")
+    xml_attribute("Name", name, mut out)
+    xml_count("Entries", songs.len().to_i64(), mut out)
+    out.push(" KeyType=\"0\">")
+    for id in songs { out.push("\n$indent  <TRACK Key=\"$id\"></TRACK>") }
+    if !songs.is_empty() { out.push("\n$indent") }
+    out.push("</NODE>")
+}
+
+/// A playlist with playlists inside is a folder; its own tracks become a list
+/// of the same name placed first.
+priv fn xml_node(playlist: SongPlaylist, indent: str, mut out: str) {
+    if playlist.subs.is_empty() {
+        xml_members(playlist.name, playlist.songs, indent, mut out)
+        return
+    }
+    let own: u64 = if playlist.songs.is_empty() { 0 } else { 1 }
+    out.push("\n$indent<NODE Type=\"0\"")
+    xml_attribute("Name", playlist.name, mut out)
+    xml_count("Count", (playlist.subs.len() + own).to_i64(), mut out)
+    out.push(" KeyType=\"0\">")
+    let inner = "$indent  "
+    if own == 1 { xml_members(playlist.name, playlist.songs, inner, mut out) }
+    for sub in playlist.subs { xml_node(sub, inner, mut out) }
+    out.push("\n$indent</NODE>")
+}
+
+priv fn rekordbox_document(songs: Vec<Song>, locations: Vec<str>, playlists: Vec<SongPlaylist>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DJ_PLAYLISTS Version=\"1.0.0\">\n"
+    out.push("  <PRODUCT Name=\"djtools\" Version=\"0.1\" Company=\"djtools\"></PRODUCT>\n  <COLLECTION Entries=")
+    out.push("\"${songs.len()}\">")
+    for index in 0..songs.len() { xml_track(songs[index], locations[index], mut out) }
+    if !songs.is_empty() { out.push("\n  ") }
+    out.push("</COLLECTION>\n  <PLAYLISTS>\n    <NODE Type=\"0\" Name=\"ROOT\"")
+    xml_count("Count", playlists.len().to_i64(), mut out)
+    out.push(" KeyType=\"0\">")
+    for playlist in playlists { xml_node(playlist, "      ", mut out) }
+    if !playlists.is_empty() { out.push("\n    ") }
+    out.push("</NODE>\n  </PLAYLISTS>\n</DJ_PLAYLISTS>")
+    move out
+}

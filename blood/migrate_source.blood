@@ -1,0 +1,424 @@
+namespace engine_cli
+
+// The collection as a Rekordbox export reads it: every track with its saved
+// performance, and the playlist tree. It follows the released exporter's
+// reader, including which saved data it silently leaves out.
+
+@derive(std.Json)
+priv struct SongRow {
+    id: i64
+    origin: i64
+    title: str
+    artist: str
+    composer: str
+    album: str
+    genre: str
+    file_type: str
+    file_bytes: i64
+    length: i64
+    year: i64
+    bpm: i64
+    bpm_analyzed: f64
+    added: str
+    modified: str
+    bitrate: i64
+    comment: str
+    rating: i64
+    path: str
+    remixer: str
+    key: i64
+    label: str
+    streaming: str
+    uri: str
+}
+
+@derive(Copy)
+priv struct GridMarker { start: f64, bpm: f64, beat: i64 }
+priv struct SongCue { name: str, position: i64, offset: f64 }
+priv struct SongLoop { name: str, position: i64, start: f64, end: f64 }
+
+priv struct Song {
+    row: SongRow
+    /// The origin track's ID when Engine records one, else the track's own.
+    song_id: i64
+    corrupt: bool = false
+    sample_rate: f64 = 0.0
+    grid: Vec<GridMarker> = []
+    cue: f64 = 0.0
+    cues: Vec<SongCue> = []
+    loops: Vec<SongLoop> = []
+    play_count: i64 = 0
+    last_played: str = ""
+}
+
+/// `songs` of a playlist are the local track IDs its members name.
+priv struct SongPlaylist { id: i64, name: str, songs: Vec<i64>, subs: Vec<SongPlaylist> }
+
+priv struct SongLibrary { songs: Vec<Song>, playlists: Vec<SongPlaylist> }
+
+@derive(std.Json)
+priv struct ColumnName { name: str }
+
+@derive(std.Json)
+priv struct PerformanceRow { track: i64, missing_beat: i64, beat: str, cues: str, loops: str }
+
+@derive(std.Json)
+priv struct HistoryPlays { id: Option<i64>, plays: i64, last_played: Option<str> }
+
+@derive(std.Json)
+priv struct SongPlaylistRow { id: i64, title: Option<str>, parent: Option<i64>, next: Option<i64> }
+
+@derive(std.Json, Copy)
+priv struct SongEntityRow { id: Option<i64>, list: Option<i64>, track: Option<i64>, next: Option<i64> }
+
+priv fn table_columns(db: Database, table: str) -> Set<str>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let columns = Set<str>.new()
+    let rows = std.json.decode<Vec<ColumnName>>(query_json(db,
+        "SELECT name FROM pragma_table_info(${engine_library.sql_text(table)});")?)?
+    for row in move rows { columns.insert(row.name.clone()) }
+    move columns
+}
+
+/// A stored date as the export writes it: nothing for the epoch, and the first
+/// day of year one for a track that has none.
+priv fn export_date_sql(value: str) -> str {
+    "(SELECT CASE WHEN v IS NULL THEN '0001-01-01' WHEN v=0 THEN '' ELSE COALESCE(strftime('%Y-%m-%d',v,'unixepoch'),'') END
+        FROM (SELECT CASE WHEN typeof($value) IN ('integer','real') THEN CAST($value AS INTEGER) ELSE unixepoch($value) END AS v))"
+}
+
+priv fn text_column(columns: Set<str>, name: str) -> str {
+    if columns.contains(name) { "CAST(COALESCE($name,'') AS TEXT)" } else { "''" }
+}
+
+priv fn number_column(columns: Set<str>, name: str) -> str {
+    if columns.contains(name) { "COALESCE(CAST($name AS INTEGER),0)" } else { "0" }
+}
+
+priv fn song_rows(db: Database) -> Vec<SongRow>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let columns = table_columns(db, "Track")?
+    let analyzed = if columns.contains("bpmAnalyzed") { "COALESCE(CAST(bpmAnalyzed AS REAL),0.0)" } else { "0.0" }
+    let fields = [
+        "id", "${number_column(columns, "originTrackId")} AS origin", "${text_column(columns, "title")} AS title",
+        "${text_column(columns, "artist")} AS artist", "${text_column(columns, "composer")} AS composer",
+        "${text_column(columns, "album")} AS album", "${text_column(columns, "genre")} AS genre",
+        "${text_column(columns, "fileType")} AS file_type", "${number_column(columns, "fileBytes")} AS file_bytes",
+        "${number_column(columns, "length")} AS length", "${number_column(columns, "year")} AS year",
+        "${number_column(columns, "bpm")} AS bpm", "$analyzed AS bpm_analyzed", "${export_date_sql("dateAdded")} AS added",
+        "${export_date_sql("lastEditTime")} AS modified", "${number_column(columns, "bitrate")} AS bitrate",
+        "${text_column(columns, "comment")} AS comment", "${number_column(columns, "rating")} AS rating",
+        "${text_column(columns, "path")} AS path", "${text_column(columns, "remixer")} AS remixer",
+        "${number_column(columns, "key")} AS key", "${text_column(columns, "label")} AS label",
+        "${text_column(columns, "streamingSource")} AS streaming", "${text_column(columns, "uri")} AS uri",
+    ].to_vec()
+    std.json.decode<Vec<SongRow>>(query_json(db, "SELECT ${std.text.join(fields, ",")} FROM Track ORDER BY id;")?)?
+}
+
+priv fn saved_bytes(hex: str) -> Vec<u8> {
+    try { std.enc.hex_decode_vec(hex)? } catch { std.Malformed {} => Vec<u8>.new() }
+}
+
+priv fn unpacked(blob: [u8]) -> Option<Vec<u8>> {
+    if blob.len() < 5 { return .None }
+    try { Option<Vec<u8>>.Some(djtools.q_uncompress(blob)?) } catch { djtools.Error.Invalid { .. } => .None }
+}
+
+priv fn beat_of_bar(beat: i64) -> i64 { ((beat % 4) + 4) % 4 }
+
+priv fn song_grid(rate: f64, anchors: Vec<djtools.BeatAnchor>) -> Vec<GridMarker> {
+    let grid = Vec<GridMarker>.new()
+    for index in 1..anchors.len() {
+        let from = anchors[index - 1]
+        let span = anchors[index].sample - from.sample
+        let bpm = if span > 0.0 { rate * 60.0 * from.beats_until_next.to_f64() / span } else { 0.0 }
+        grid.push(GridMarker { start: from.sample / rate, bpm, beat: beat_of_bar(from.beat) })
+    }
+    let bpm = if grid.is_empty() { 0.0 } else { grid[0].bpm }
+    if bpm > 0.0 {
+        let length = 60.0 / bpm
+        let start = grid[0].start
+        let beat = grid[0].beat
+        loop {
+            if start >= 0.0 { break }
+            start += length
+            beat = (beat + 1) % 4
+        }
+        grid[0].start = start
+        grid[0].beat = beat
+    }
+    move grid
+}
+
+/// One saved slot: a length-prefixed name and a record of `width` bytes.
+priv struct SavedSlot { name: str, record: u64, end: u64 }
+
+priv fn saved_slot(raw: [u8], at: u64, width: u64) -> Option<SavedSlot> {
+    if at >= raw.len() { return .None }
+    let record = at + 1 + raw[at].to_u64()
+    if record + width > raw.len() { return .None }
+    let name = try { std.text.from_utf8(raw[at + 1..record].to_vec())? } catch { std.Malformed { .. } => return .None }
+    .Some(SavedSlot { name: move name, record, end: record + width })
+}
+
+priv struct EngineCues { cues: Vec<SongCue>, main: f64 }
+
+/// Hot cues and the cue Engine first detected, or nothing for a damaged list.
+priv fn saved_cues(raw: [u8], rate: f64) -> Option<EngineCues> {
+    if raw.len() < 8 || std.bytes.load_u64_be(raw, 0) != 8 { return .None }
+    let at: u64 = 8
+    let cues = Vec<SongCue>.new()
+    for position in 1..=8 {
+        let .Some(slot) = saved_slot(raw, at, 12) else { return .None }
+        at = slot.end
+        let sample = std.f64.from_bits(std.bytes.load_u64_be(raw, slot.record))
+        if !sample.is_finite() || (sample < 0.0 && sample != -1.0) || !(sample / rate).is_finite() { return .None }
+        if sample == -1.0 { continue }
+        cues.push(SongCue { name: slot.name.clone(), position: position.to_i64(), offset: sample / rate })
+    }
+    if raw.len() - at != 17 { return .None }
+    let current = std.f64.from_bits(std.bytes.load_u64_be(raw, at)) / rate
+    let original = std.f64.from_bits(std.bytes.load_u64_be(raw, at + 9)) / rate
+    if !current.is_finite() || !original.is_finite() { return .None }
+    .Some(EngineCues { cues: move cues, main: original })
+}
+
+priv fn saved_loops(raw: [u8], rate: f64) -> Option<Vec<SongLoop>> {
+    if raw.len() < 8 || std.bytes.load_u64_le(raw, 0) != 8 { return .None }
+    let at: u64 = 8
+    let loops = Vec<SongLoop>.new()
+    for position in 1..=8 {
+        let .Some(slot) = saved_slot(raw, at, 22) else { return .None }
+        at = slot.end
+        let start = std.f64.from_bits(std.bytes.load_u64_le(raw, slot.record))
+        let end = std.f64.from_bits(std.bytes.load_u64_le(raw, slot.record + 8))
+        if !start.is_finite() || !end.is_finite() { return .None }
+        if start == -1.0 && end == -1.0 { continue }
+        if start < 0.0 || end <= start || !(start / rate).is_finite() || !(end / rate).is_finite() { return .None }
+        loops.push(SongLoop { name: slot.name.clone(), position: position.to_i64(), start: start / rate, end: end / rate })
+    }
+    if at != raw.len() { return .None }
+    .Some(move loops)
+}
+
+priv fn apply_performance(mut song: Song, row: PerformanceRow) {
+    let beat = saved_bytes(row.beat)
+    if beat.is_empty() && row.missing_beat == 1 {
+        song.corrupt = true
+        return
+    }
+    let grid: Option<djtools.BeatData> = if beat.len() < 5 { .None } else {
+        try { Option<djtools.BeatData>.Some(djtools.decode_beat_data(beat[..])?) } catch { djtools.Error.Invalid { .. } => .None }
+    }
+    song.sample_rate = 44100.0
+    if grid is .Some(data) {
+        song.sample_rate = data.sample_rate
+        song.grid = song_grid(data.sample_rate, data.default_grid)
+    }
+    let cues = saved_bytes(row.cues)
+    if unpacked(cues[..]) is .Some(raw) {
+        if saved_cues(raw[..], song.sample_rate) is .Some(saved) {
+            song.cue = saved.main
+            song.cues = saved.cues.clone()
+        }
+    }
+    let loops = saved_bytes(row.loops)
+    if !loops.is_empty() {
+        if saved_loops(loops[..], song.sample_rate) is .Some(saved) { song.loops = move saved }
+    }
+}
+
+priv fn read_performance(db: Database, mut songs: Vec<Song>, index: Map<i64, u64>, rows: Vec<SongRow>)
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let columns = table_columns(db, "PerformanceData")?
+    if !columns.contains("trackId") || !columns.contains("beatData") || !columns.contains("quickCues") || !columns.contains("loops") { return }
+    let saved = std.json.decode<Vec<PerformanceRow>>(query_json(db, "SELECT trackId AS track, beatData IS NULL AS missing_beat,
+        hex(beatData) AS beat, hex(quickCues) AS cues, hex(loops) AS loops FROM PerformanceData ORDER BY trackId;")?)?
+    let by_track = Map<i64, PerformanceRow>.new()
+    for row in move saved { by_track.insert(row.track, move row) }
+    for row in rows {
+        let found = index.lookup(row.id) ?? (if row.origin > 0 { index.lookup(row.origin) ?? std.u64.MAX } else { std.u64.MAX })
+        if found == std.u64.MAX { continue }
+        let .Some(performance) = by_track.get_view(row.id) else { continue }
+        apply_performance(mut songs[found], performance)
+    }
+}
+
+/// Plays by origin track, or nothing when the history cannot be read.
+priv fn saved_plays(path: str) -> Option<Vec<HistoryPlays>> needs { Store, std.sys.Fs } fails { std.json.Bad } {
+    try {
+        let db = open_database(path, false)?
+        Option<Vec<HistoryPlays>>.Some(std.json.decode<Vec<HistoryPlays>>(query_json(db, "SELECT Track.originTrackId AS id,
+            COUNT(HistorylistEntity.trackId) AS plays, ${export_date_sql("MAX(HistorylistEntity.startTime)")} AS last_played
+            FROM Track JOIN HistorylistEntity ON Track.id=HistorylistEntity.trackId
+            GROUP BY Track.originTrackId ORDER BY Track.originTrackId;")?)?)
+    } catch {
+        engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } | std.sys.IoError { .. } => .None,
+        engine_library.Error.Collision { .. } | engine_library.Error.Cleanup { .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Play counts from the players' history, when the library keeps one.
+priv fn read_plays(source: str, mut songs: Vec<Song>, index: Map<i64, u64>)
+    needs { Store, std.sys.Fs } fails { std.json.Bad } {
+    let path = std.path.join(std.path.join(source, "Database2"), "hm.db")
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let .Some(rows) = saved_plays(path)? else { return }
+    for row in rows {
+        let .Some(id) = row.id else { continue }
+        let .Some(found) = index.lookup(id) else { continue }
+        songs[found].play_count = row.plays
+        songs[found].last_played = row.last_played.clone().unwrap_or("")
+    }
+}
+
+/// Siblings in their linked order; a chain that does not reach them all keeps
+/// the order they were read in.
+priv fn linked_playlists(move level: Vec<SongPlaylistRow>) -> Vec<SongPlaylistRow> {
+    let named = Set<i64>.new()
+    for row in level {
+        let next = row.next ?? 0
+        if next != 0 { named.insert(next) }
+    }
+    let at = Map<i64, u64>.new()
+    let head: Option<i64> = .None
+    for index in 0..level.len() {
+        at.insert(level[index].id, index)
+        if head is .None && !named.contains(level[index].id) { head = .Some(level[index].id) }
+    }
+    let .Some(first) = head else { return move level }
+    let sorted = Vec<SongPlaylistRow>.new()
+    let current = first
+    for _ in 0..level.len() {
+        let .Some(index) = at.lookup(current) else { break }
+        sorted.push(level[index].clone())
+        current = level[index].next ?? 0
+    }
+    if sorted.len() < level.len() { return move level }
+    move sorted
+}
+
+/// The members of each list, followed link by link from every entry nothing
+/// points to.
+priv fn playlist_songs(entities: Vec<SongEntityRow>) -> Map<i64, Vec<i64>> {
+    let by_id = Map<i64, u64>.new()
+    let pointed = Set<i64>.new()
+    let readable = Vec<SongEntityRow>.new()
+    for row in entities {
+        if row.id is .None || row.list is .None || row.track is .None || row.next is .None { continue }
+        by_id.insert(row.id ?? 0, readable.len())
+        if (row.next ?? 0) != 0 { pointed.insert(row.next ?? 0) }
+        readable.push(row)
+    }
+    let songs = Map<i64, Vec<i64>>.new()
+    let started = false
+    for row in readable { if !pointed.contains(row.id ?? 0) { started = true } }
+    for row in readable {
+        if started && pointed.contains(row.id ?? 0) { continue }
+        let list = row.list ?? 0
+        let members = songs.remove(list) ?? Vec<i64>.new()
+        members.push(row.track ?? 0)
+        if started {
+            let next = row.next ?? 0
+            for _ in 0..readable.len() {
+                let .Some(index) = by_id.lookup(next) else { break }
+                if next == 0 { break }
+                members.push(readable[index].track ?? 0)
+                next = readable[index].next ?? 0
+            }
+        }
+        songs.insert(list, move members)
+    }
+    move songs
+}
+
+priv fn playlist_nodes(parent: i64, children: Map<i64, Vec<SongPlaylistRow>>, songs: Map<i64, Vec<i64>>,
+        orders: Map<i64, u64>, depth: u64) -> Vec<SongPlaylist> {
+    let nodes = Vec<SongPlaylist>.new()
+    if depth > 128 { return move nodes }
+    let level = children.get_cloned(parent) ?? Vec<SongPlaylistRow>.new()
+    level.sort_by() { left, right => (orders.lookup(left.id) ?? 0).cmp(orders.lookup(right.id) ?? 0) }
+    for row in level {
+        nodes.push(SongPlaylist { id: row.id, name: row.title.clone().unwrap_or(""),
+            songs: songs.get_cloned(row.id) ?? Vec<i64>.new(),
+            subs: playlist_nodes(row.id, children, songs, orders, depth + 1) })
+    }
+    move nodes
+}
+
+/// The released reader orders each depth of the tree as one chain, so siblings
+/// of different folders take their positions from the whole level.
+priv fn song_playlists(db: Database) -> Vec<SongPlaylist>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<SongPlaylistRow>>(query_json(db, "SELECT id, CAST(title AS TEXT) AS title,
+        parentListId AS parent, nextListId AS next FROM Playlist ORDER BY id;")?)?
+    if rows.is_empty() { return [] }
+    for row in rows { if row.title is .None { return [] } }
+    let entities = std.json.decode<Vec<SongEntityRow>>(query_json(db,
+        "SELECT id, listId AS list, trackId AS track, nextEntityId AS next FROM PlaylistEntity ORDER BY listId;")?)?
+    let songs = playlist_songs(entities)
+    let children = Map<i64, Vec<SongPlaylistRow>>.new()
+    let orders = Map<i64, u64>.new()
+    let parents = Set<i64>.new()
+    parents.insert(0)
+    let waiting = move rows
+    let position: u64 = 0
+    loop {
+        let level = Vec<SongPlaylistRow>.new()
+        let later = Vec<SongPlaylistRow>.new()
+        for row in move waiting {
+            if parents.contains(row.parent ?? 0) { level.push(move row) } else { later.push(move row) }
+        }
+        if level.is_empty() { break }
+        parents = Set<i64>.new()
+        let ordered = linked_playlists(move level)
+        for row in ordered {
+            parents.insert(row.id)
+            orders.insert(row.id, position)
+            position += 1
+            let parent = row.parent ?? 0
+            let siblings = children.remove(parent) ?? Vec<SongPlaylistRow>.new()
+            siblings.push(row.clone())
+            children.insert(parent, move siblings)
+        }
+        waiting = move later
+    }
+    playlist_nodes(0, children, songs, orders, 0)
+}
+
+priv fn without_songs(playlists: Vec<SongPlaylist>, dropped: Set<i64>) -> Vec<SongPlaylist> {
+    let kept = Vec<SongPlaylist>.new()
+    for playlist in playlists {
+        let songs = Vec<i64>.new()
+        for id in playlist.songs { if !dropped.contains(id) { songs.push(id) } }
+        kept.push(SongPlaylist { id: playlist.id, name: playlist.name.clone(), songs: move songs,
+            subs: without_songs(playlist.subs, dropped) })
+    }
+    move kept
+}
+
+priv fn read_song_library(source: str) -> SongLibrary
+    needs { Store, std.sys.Fs } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let db = open_database(std.path.join(source, "Database2/m.db"), false)?
+    let rows = song_rows(db)?
+    let songs = Vec<Song>.with_capacity(rows.len())
+    let index = Map<i64, u64>.new()
+    for row in rows {
+        let song_id = if row.origin > 0 { row.origin } else { row.id }
+        index.insert(song_id, songs.len())
+        songs.push(Song { row: row.clone(), song_id })
+    }
+    read_performance(db, mut songs, index, rows)?
+    read_plays(source, mut songs, index)?
+    let playlists = try { song_playlists(db)? } catch {
+        engine_library.Error.Invalid { .. } | engine_library.Error.Sqlite { .. } => Vec<SongPlaylist>.new(),
+        _ => ?,
+    }
+    let dropped = Set<i64>.new()
+    let kept = Vec<Song>.new()
+    for song in move songs {
+        if song.corrupt { dropped.insert(song.song_id) } else { kept.push(move song) }
+    }
+    SongLibrary { songs: move kept, playlists: without_songs(playlists, dropped) }
+}

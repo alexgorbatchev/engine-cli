@@ -1,0 +1,427 @@
+namespace engine_cli
+
+// Reviews a Rekordbox export: which tracks and playlists it would carry, what
+// it would copy, and a token that binds apply to what was reviewed. Nothing
+// is written.
+
+@derive(std.Json)
+priv struct ExportResume {
+    target: str = ""
+    remaining: Vec<i64> = []
+    retained: Vec<i64> = []
+    fingerprint: str = ""
+}
+
+priv struct MigrateOptions {
+    source: str
+    target: str
+    playlists: Vec<str>
+    tracks: Vec<str>
+    name: str
+    plan_token: str
+    resume: Option<ExportResume>
+}
+
+@derive(std.Json)
+priv struct PlanEntry {
+    track_id: i64
+    title: str
+    artist: str
+    path: str
+    size: i64
+    status: str
+}
+
+@derive(std.Json)
+priv struct PlanPlaylist {
+    id: i64
+    title: str
+    track_count: u64
+    included: bool
+    children: Vec<PlanPlaylist>
+}
+
+priv struct ExportPlan {
+    source: str
+    target: str
+    xml: str
+    xml_exists: bool = false
+    name: str = ""
+    playlists: Vec<PlanPlaylist> = []
+    entries: Vec<PlanEntry> = []
+    export_count: u64 = 0
+    present_count: u64 = 0
+    left_out_count: u64 = 0
+    export_bytes: i64 = 0
+    present_bytes: i64 = 0
+    copy_bytes: i64 = 0
+    playlist_count: u64 = 0
+    free_bytes: Option<i64> = .None
+    can_apply: bool = false
+    plan_token: str = ""
+    retained: Vec<i64> = []
+}
+
+/// No scope exports the whole library.
+priv struct MigrateScope {
+    playlists: Option<Set<i64>> = .None
+    tracks: Option<Vec<i64>> = .None
+    name: str = ""
+}
+
+priv struct SourceTrack { id: i64, song_id: i64, title: str, artist: str, path: str }
+
+priv struct SourcePlaylist { id: i64, title: str, members: Vec<i64>, children: Vec<SourcePlaylist> }
+
+priv struct ExportReviewed {
+    plan: ExportPlan
+    library: SongLibrary
+    /// The position of each song in the library.
+    songs: Map<i64, u64>
+    /// The song each in-scope track plays.
+    song_of: Map<i64, i64>
+    scope: MigrateScope
+    retained: Set<i64>
+}
+
+@derive(std.Json)
+priv struct SourceTrackRow { id: i64, origin: i64, title: str, artist: str, path: str }
+
+@derive(std.Json, Copy)
+priv struct SourceMemberRow { entity: i64, next: i64, track: Option<i64> }
+
+priv fn export_refused(code: str, message: str) -> OperationError { OperationError { message: "$code: $message" } }
+
+priv fn resume_refused(message: str) -> OperationError { export_refused("migrate_export_resume_changed", message) }
+
+/// What `os.Stat` answers: the entry a path leads to, through any links.
+priv fn followed_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(real)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn stored_media_path(library: str, path: str) -> str {
+    if path.is_empty() { return "" }
+    if std.path.is_abs_in(std.path.host_flavor(), path) { std.path.normalize(path) }
+    else { std.path.normalize(std.path.join(library, path)) }
+}
+
+priv fn export_locations(options: MigrateOptions) -> (str, str)
+    needs { std.sys.Fs } fails { OperationError, std.sys.IoError } {
+    if options.source.is_empty() { fail OperationError { message: "source Engine DJ library is required" } }
+    let source = absolute_path(options.source)?
+    let target = absolute_path(if options.target.is_empty() { "rekordbox" } else { options.target.clone() })?
+    let database = std.path.join(source, "Database2/m.db")
+    let .Some(info) = followed_entry(database) else {
+        fail export_refused("resource_not_found", "reading source library: stat $database: no such file or directory")
+    }
+    if info.kind != .File { fail OperationError { message: "source Database2/m.db must be a regular database file" } }
+    (move source, move target)
+}
+
+priv fn source_tracks(db: Database) -> Vec<SourceTrack>
+    needs { Store } fails { engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<SourceTrackRow>>(query_json(db, "SELECT id, COALESCE(originTrackId,0) AS origin,
+        CAST(COALESCE(title,'') AS TEXT) AS title, CAST(COALESCE(artist,'') AS TEXT) AS artist,
+        CAST(COALESCE(path,'') AS TEXT) AS path FROM Track ORDER BY id;")?)?
+    let tracks = Vec<SourceTrack>.new()
+    for row in move rows {
+        tracks.push(SourceTrack { id: row.id, song_id: if row.origin <= 0 { row.id } else { row.origin },
+            title: row.title.clone(), artist: row.artist.clone(), path: row.path.clone() })
+    }
+    move tracks
+}
+
+/// A playlist's tracks in their saved order. A member that names no track of
+/// this library stops the export, as the released reader does.
+priv fn source_members(db: Database, playlist: i64, title: str) -> Vec<i64>
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    let rows = std.json.decode<Vec<SourceMemberRow>>(query_json(db, "SELECT e.id AS entity, COALESCE(e.nextEntityId,0) AS next, t.id AS track
+        FROM PlaylistEntity e LEFT JOIN Track t ON t.originTrackId=e.trackId AND t.originDatabaseUuid=e.databaseUuid
+        WHERE e.listId=$playlist ORDER BY e.id,t.id;")?)?
+    let links = Map<i64, i64>.new()
+    let tracks = Map<i64, i64>.new()
+    for row in rows {
+        let .Some(track) = row.track else {
+            fail OperationError { message: "reading playlist ${std.json.encode(title)}: scanning playlist track: sql: Scan error on column index 3, name \"playOrder\": converting NULL to int64 is unsupported" }
+        }
+        if links.contains(row.entity) {
+            fail export_refused("playlist_membership_order_invalid", "reading playlist ${std.json.encode(title)}: membership origin resolves ambiguously")
+        }
+        links.insert(row.entity, row.next)
+        tracks.insert(row.entity, track)
+    }
+    let order = order_membership_links(links)?
+    let members = Vec<i64>.new()
+    for entity in order { if tracks.lookup(entity) is .Some(track) { members.push(track) } }
+    move members
+}
+
+priv fn source_playlists(db: Database, parent: i64, depth: u64) -> Vec<SourcePlaylist>
+    needs { Store } fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad } {
+    if depth > 128 { fail OperationError { message: "reading source playlists: playlist hierarchy exceeds 128 levels" } }
+    let nodes = Vec<SourcePlaylist>.new()
+    for row in child_playlists(db, parent)? {
+        let title = row.title.clone().unwrap_or("")
+        let members = source_members(db, row.id, title)?
+        nodes.push(SourcePlaylist { id: row.id, title: move title, members: move members,
+            children: source_playlists(db, row.id, depth + 1)? })
+    }
+    move nodes
+}
+
+priv fn playlist_ids(nodes: Vec<SourcePlaylist>, mut known: Set<i64>) {
+    for node in nodes {
+        known.insert(node.id)
+        playlist_ids(node.children, mut known)
+    }
+}
+
+priv fn scope_number(text: str) -> Option<i64> {
+    try { Option<i64>.Some(std.num.parse_i64(text)?) } catch { std.Malformed {} | std.Overflow {} => .None }
+}
+
+priv fn scope_refused(message: str) -> OperationError { export_refused("migrate_export_scope", message) }
+
+priv fn export_scope(options: MigrateOptions, tracks: Vec<SourceTrack>, tree: Vec<SourcePlaylist>) -> MigrateScope
+    fails { OperationError } {
+    if !options.playlists.is_empty() && !options.tracks.is_empty() { fail scope_refused("choose playlists or tracks, not both") }
+    let name = go_trim(options.name)
+    if !options.tracks.is_empty() {
+        if name.is_empty() { fail scope_refused("name the playlist a track export creates") }
+        let known = Set<i64>.new()
+        for track in tracks { known.insert(track.id) }
+        let seen = Set<i64>.new()
+        let chosen = Vec<i64>.new()
+        for value in options.tracks {
+            let id = scope_number(value) ?? -1
+            if !known.contains(id) { fail scope_refused("a selected track is not in the source library") }
+            if seen.insert(id) { chosen.push(id) }
+        }
+        return MigrateScope { tracks: .Some(move chosen), name: move name }
+    }
+    if !name.is_empty() { fail scope_refused("a name applies only to a track export") }
+    if options.playlists.is_empty() { return MigrateScope {} }
+    let known = Set<i64>.new()
+    playlist_ids(tree, mut known)
+    let chosen = Set<i64>.new()
+    for value in options.playlists {
+        let id = scope_number(value) ?? -1
+        if !known.contains(id) { fail scope_refused("a selected playlist is not in the source library") }
+        chosen.insert(id)
+    }
+    MigrateScope { playlists: .Some(move chosen) }
+}
+
+priv fn scope_includes(scope: MigrateScope, id: i64) -> bool {
+    if scope.playlists is .Some(chosen) { return chosen.contains(id) }
+    scope.tracks is .None
+}
+
+priv fn plan_tree(nodes: Vec<SourcePlaylist>, scope: MigrateScope) -> Vec<PlanPlaylist> {
+    let playlists = Vec<PlanPlaylist>.new()
+    for node in nodes {
+        playlists.push(PlanPlaylist { id: node.id, title: node.title.clone(), track_count: node.members.len(),
+            included: scope.tracks is .None && scope_includes(scope, node.id), children: plan_tree(node.children, scope) })
+    }
+    move playlists
+}
+
+priv fn member_tracks(nodes: Vec<SourcePlaylist>, scope: MigrateScope, mut seen: Set<i64>, mut ids: Vec<i64>) {
+    for node in nodes {
+        if scope_includes(scope, node.id) {
+            for id in node.members { if seen.insert(id) { ids.push(id) } }
+        }
+        member_tracks(node.children, scope, mut seen, mut ids)
+    }
+}
+
+/// In-scope tracks once each: the selection in its order, the included
+/// playlists' tracks in tree order, or every track of the library.
+priv fn scoped_tracks(tracks: Vec<SourceTrack>, tree: Vec<SourcePlaylist>, scope: MigrateScope) -> Vec<i64> {
+    if scope.tracks is .Some(chosen) { return chosen.clone() }
+    let ids = Vec<i64>.new()
+    if scope.playlists is .None {
+        for track in tracks { ids.push(track.id) }
+        return move ids
+    }
+    let seen = Set<i64>.new()
+    member_tracks(tree, scope, mut seen, mut ids)
+    move ids
+}
+
+/// A resumed export keeps the original order, restricted to the reviewed
+/// remainder and the audio the stopped XML already names.
+priv fn resume_scope(scope: Vec<i64>, resume: ExportResume) -> (Vec<i64>, Set<i64>) fails { OperationError } {
+    let ids = Set<i64>.new()
+    let retained = Set<i64>.new()
+    for id in resume.remaining { ids.insert(id) }
+    for id in resume.retained {
+        if ids.contains(id) { fail resume_refused("a track cannot be both remaining and previously exported") }
+        retained.insert(id)
+        ids.insert(id)
+    }
+    let ordered = Vec<i64>.new()
+    for id in scope { if ids.contains(id) { ordered.push(id) } }
+    if resume.remaining.is_empty() || ordered.len() != ids.len() { fail resume_refused("the original export scope changed") }
+    (move ordered, move retained)
+}
+
+priv fn check_resume_destination(xml: str, resume: Option<ExportResume>)
+    needs { Progress, std.sys.Fs } fails { OperationError } {
+    let .Some(saved) = resume else { return }
+    let hash = try { Option<str>.Some(file_sha256(xml)?) } catch { std.sys.IoError { .. } => .None }
+    if hash != .Some(saved.fingerprint.clone()) {
+        fail resume_refused("the destination's Rekordbox XML changed since this export stopped")
+    }
+}
+
+priv fn streaming_song(row: SongRow) -> bool {
+    if !row.streaming.is_empty() { return true }
+    for prefix in ["youtube:", "tidal:", "soundcloud:", "beatport:"] {
+        if row.uri.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn count_plan(mut plan: ExportPlan) needs { std.sys.Fs, NativeDiscovery } {
+    for entry in plan.entries {
+        if entry.status == "ready" {
+            plan.export_count += 1
+            plan.export_bytes += entry.size
+            plan.copy_bytes += entry.size
+        } else if entry.status == "present" {
+            plan.export_count += 1
+            plan.present_count += 1
+            plan.export_bytes += entry.size
+            plan.present_bytes += entry.size
+        } else {
+            plan.left_out_count += 1
+        }
+    }
+    plan.playlist_count = included_playlists(plan.playlists.clone())
+    if !plan.name.is_empty() { plan.playlist_count = 1 }
+    if followed_entry(plan.xml) is .Some(info) { plan.xml_exists = info.kind == .File }
+    // A destination the export will create still reports its volume's space.
+    let folder = plan.target.clone()
+    loop {
+        if followed_entry(folder) is .Some(info) { if info.kind == .Dir { break } }
+        let parent = export_parent(folder)
+        if parent == folder { break }
+        folder = move parent
+    }
+    if free_bytes(folder) is .Some(free) {
+        plan.free_bytes = .Some(std.num.min(free, 1u64 << 62).to_i64())
+    }
+    plan.can_apply = plan.export_count > 0 && (plan.free_bytes is .None || plan.copy_bytes <= (plan.free_bytes ?? 0))
+}
+
+priv fn included_playlists(nodes: Vec<PlanPlaylist>) -> u64 {
+    let count: u64 = 0
+    for node in nodes {
+        if node.included { count += 1 }
+        count += included_playlists(node.children)
+    }
+    count
+}
+
+/// Binds the scope and every in-scope source file's identity. The destination
+/// stays out: present tracks count as ready, and free space is ignored.
+priv fn export_plan_token(plan: ExportPlan, resume: Option<ExportResume>) -> str needs { std.sys.Fs } {
+    let parts = [std.json.encode(plan.source), std.json.encode(plan.target), std.json.encode(plan.name),
+        std.json.encode(plan.playlists)].to_vec()
+    for entry in plan.entries {
+        let status = if entry.status == "present" { "ready" } else { entry.status.clone() }
+        let modified = if followed_entry(entry.path) is .Some(info) { info.modified.ns } else { 0 }
+        parts.push("${entry.track_id}|${std.json.encode(entry.path)}|$status|${entry.size}|$modified")
+    }
+    if resume is .Some(saved) { parts.push(std.json.encode(saved)) }
+    sha256_hex(std.text.join(parts, "\n"))
+}
+
+priv fn review_rekordbox(options: MigrateOptions) -> ExportReviewed
+    needs { Store, Progress, std.sys.Fs, NativeDiscovery }
+    fails { OperationError, std.sys.IoError, engine_library.Error, std.json.Bad } {
+    let (source, target) = export_locations(options)?
+    if options.resume is .Some(saved) {
+        if saved.target != target { fail resume_refused("continue the export at its original destination") }
+    }
+    let xml = std.path.join(target, "rekordbox.xml")
+    check_resume_destination(xml, options.resume)?
+    progress_stage("migrate.read", 1.0)
+    let db = open_database(std.path.join(source, "Database2/m.db"), false)?
+    let tracks = source_tracks(db)?
+    let tree = source_playlists(db, 0, 0)?
+    // The export reader drops tracks without beat data, so the tree and
+    // memberships come from the database and dropped tracks stay listed.
+    let library = read_song_library(source)?
+    let scope = export_scope(options, tracks, tree)?
+    let songs = Map<i64, u64>.new()
+    for index in 0..library.songs.len() { songs.insert(library.songs[index].song_id, index) }
+    let plan = ExportPlan { source: source.clone(), target: target.clone(), xml: move xml, name: scope.name.clone(),
+        playlists: plan_tree(tree, scope) }
+    let by_id = Map<i64, u64>.new()
+    for index in 0..tracks.len() { by_id.insert(tracks[index].id, index) }
+    let ids = scoped_tracks(tracks, tree, scope)
+    let retained = Set<i64>.new()
+    if options.resume is .Some(saved) {
+        let (ordered, kept) = resume_scope(ids, saved)?
+        ids = move ordered
+        retained = move kept
+    }
+    let song_of = Map<i64, i64>.new()
+    for id in ids {
+        let .Some(at) = by_id.lookup(id) else { continue }
+        let track = tracks[at]
+        let entry = PlanEntry { track_id: id, title: track.title.clone(), artist: track.artist.clone(),
+            path: stored_media_path(source, track.path), size: 0, status: "ready" }
+        let found = songs.lookup(track.song_id)
+        let info = followed_entry(entry.path)
+        let regular = info is .Some(file) && file.kind == .File
+        let size = if info is .Some(file) { file.len.to_i64() } else { 0 }
+        let streaming = if found is .Some(position) { streaming_song(library.songs[position].row) } else { false }
+        if streaming {
+            entry.status = "streaming"
+        } else if !regular {
+            entry.status = "unavailable"
+        } else if found is .None {
+            entry.status = "no_beat_data"
+            entry.size = size
+        } else {
+            entry.size = size
+            if followed_entry(export_target(entry.path, target)) is .Some(existing) {
+                if existing.kind == .File && existing.len.to_i64() == size { entry.status = "present" }
+            }
+        }
+        if retained.contains(id) {
+            if entry.status != "present" { fail resume_refused("a previously exported track is no longer present at the destination") }
+            plan.retained.push(id)
+        }
+        plan.entries.push(move entry)
+        song_of.insert(id, track.song_id)
+    }
+    count_plan(mut plan)
+    if options.resume is .Some(_) { plan.can_apply = plan.can_apply && plan.export_count > plan.retained.len() }
+    plan.plan_token = export_plan_token(plan, options.resume)
+    ExportReviewed { plan: move plan, library: move library, songs: move songs, song_of: move song_of,
+        scope: move scope, retained: move retained }
+}
+
+priv fn plan_json(plan: ExportPlan) -> str {
+    let fields = ["\"source\":${std.json.encode(plan.source)}", "\"target\":${std.json.encode(plan.target)}",
+        "\"xml\":${std.json.encode(plan.xml)}", "\"xml_exists\":${plan.xml_exists}"].to_vec()
+    if !plan.name.is_empty() { fields.push("\"name\":${std.json.encode(plan.name)}") }
+    let free = if plan.free_bytes is .Some(value) { "$value" } else { "null" }
+    fields.push("\"playlists\":${std.json.encode(plan.playlists)}")
+    fields.push("\"entries\":${std.json.encode(plan.entries)}")
+    fields.push("\"track_count\":${plan.entries.len()},\"playlist_count\":${plan.playlist_count}")
+    fields.push("\"export_count\":${plan.export_count},\"present_count\":${plan.present_count},\"left_out_count\":${plan.left_out_count}")
+    fields.push("\"export_bytes\":${plan.export_bytes},\"present_bytes\":${plan.present_bytes},\"copy_bytes\":${plan.copy_bytes}")
+    fields.push("\"free_bytes\":$free,\"can_apply\":${plan.can_apply},\"plan_token\":\"${plan.plan_token}\"")
+    fields.push("\"undo_coverage\":${undo_effects([])}")
+    if !plan.retained.is_empty() { fields.push("\"retained\":${std.json.encode(plan.retained)}") }
+    escape_go_json("{${std.text.join(fields, ",")}}")
+}
