@@ -48,6 +48,9 @@ priv struct SessionPlayRow {
 
 @derive(std.Json)
 priv struct SessionPlay {
+    /// Set only in a review of chosen plays, which can span sessions.
+    @std.Json(omit_empty)
+    session_id: Option<i64>
     position: u64
     title: str
     artist: str
@@ -261,7 +264,7 @@ priv fn session_plays(tracks: Vec<ImportTrackRow>, rows: str) -> Vec<SessionPlay
         let resolved = resolve_play(library, std.json.decode<SessionTrack>(row.identity)?)?
         let played_at: Option<i64> = if row.untimed == 1 { .None } else { history_time(seconds) }
         let position = plays.len() + 1
-        plays.push(SessionPlay { position, title: row.title.clone(), artist: row.artist.clone(),
+        plays.push(SessionPlay { session_id: .None, position, title: row.title.clone(), artist: row.artist.clone(),
             length: history_optional_int(row.length)?, played_at, track_id: if resolved is .Some(track_id) && track_id != 0 { .Some(track_id) } else { .None },
             status: if resolved is .Some(_) { "available" } else { "missing" } })
     }

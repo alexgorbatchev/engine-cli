@@ -114,6 +114,7 @@ priv fn commands() -> Commands {
     operands(mut tree, import_session, "id", "id", .One)
     option(mut tree, import_session, "name", "", "Name for the new playlist; defaults to the session title")
     option(mut tree, import_session, "parent", "", "Destination parent playlist ID or reference")
+    repeat_option(mut tree, import_session, "play", "Select a play as session:position; repeat in playlist order")
     option(mut tree, import_session, "plan-token", "", "Apply the exact reviewed plan")
     flag(mut tree, import_session, "skip-missing", "Explicitly omit plays missing from the library")
     flag(mut tree, import_session, "dry-run", "Review without changing the collection")
@@ -334,6 +335,11 @@ priv fn commands() -> Commands {
     tree
 }
 
+/// No `--play` imports the whole session.
+priv fn session_play_flags(move flags: Vec<str>) -> Option<Vec<str>> {
+    if flags.is_empty() { .None } else { .Some(move flags) }
+}
+
 priv fn option(mut tree: Commands, cmd: cli.CmdId, name: str, short: str, help: str) {
     let _ = cli.arg(mut tree.spec, cmd, name.clone(), .Maybe, cli.Attrs {
         role: .Option { short: short.clone(), long: name.clone(), value_name: "VALUE", last_wins: true },
@@ -502,6 +508,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, recorded: bool = f
         ("session", "import") => import_session(db, library, SessionImportRequest {
             id: session_id(value(matches, command, "id"))?, name: value(matches, command, "name"),
             parent: value(matches, command, "parent"), skip_missing: enabled(matches, command, "skip-missing"),
+            plays: session_play_flags(move cli.texts(matches, command, "play")),
         }, enabled(matches, command, "dry-run"), value(matches, command, "plan-token"), no_backup, json)?,
         ("playlist", "list") => playlist_tree(db, mode)?,
         ("playlist", "inspect") => inspect(db, ids_from(cli.texts(matches, command, "id"))?, true, json)?,

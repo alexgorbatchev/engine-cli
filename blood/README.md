@@ -37,7 +37,7 @@ just build
 | `playlist rename ID NAME` | Renames a playlist or folder, keeps its links and moves the Smartlists saved below it. |
 | `session list` | Lists played sessions newest first. With `--json`, `available:false` indicates missing history or missing native history tables. |
 | `session inspect ID` | Reads every play in order, including repeats and plays with no corresponding collection track. Use `--json` for raw Unix timestamps and track IDs. |
-| `session import ID` | Reviews a new playlist from played tracks. Repeat the preview options with `--plan-token` to apply. |
+| `session import ID [--play SESSION:POSITION]...` | Reviews a new playlist from played tracks: the whole session, or the chosen plays in the order given, also from other sessions. Repeat the preview options with `--plan-token` to apply. |
 | `staging list` | Lists staged tracks and mixes in creation order, oldest first. Supports `--json`. |
 | `staging inspect ID` | Reads a staged track or mix, including the ordered children of a mix. Supports `--json`. |
 | `staging rm ID...` | Removes the selected staged tracks and mixes. Removing a mix also removes its staged children. A queue-owned item blocks the whole request. Use `library history` to find its operation ID. |
@@ -249,7 +249,7 @@ Differences from the target revision:
 
 - The catalog lists only operations that work in this build. Others answer 404 as unknown operations. Routes for intake, upgrades, browsing and companion access also answer 404.
 - Some commands have no operation yet. `track.duplicate.inspect`, `track.tags.lookup` and the acquisition commands are not offered yet.
-- These parameters are refused as unknown fields: `report_id` for `track.batch.update`, because this build saves no suggestion reports; `plays` for `session.import`; and `analyze` and `bpm_range` for `staging.import`.
+- These parameters are refused as unknown fields: `report_id` for `track.batch.update`, because this build saves no suggestion reports; and `analyze` and `bpm_range` for `staging.import`.
 - `library.restore` refuses a library or a backup that holds an intake queue or watched folders. It checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.artwork.normalize` applies only a reviewed plan, or one with exclusions. It refuses the unreviewed request, which the target revision runs by reading every audio file again.
 - `track.tags.edit`, `track.tags.update` and `track.artwork.embed` refuse `auto_install: true` with `tool_install_failed`. They do not pass on the progress steps of `tag-track`.

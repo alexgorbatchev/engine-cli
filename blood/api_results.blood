@@ -256,8 +256,12 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
     match bound.name {
         "system.check" => unknown_check(text_parameters(bound, "checks")),
         "track.inspect" | "playlist.inspect" => selection_problem(integer_parameters(bound, "ids"), text_parameters(bound, "refs")),
-        "session.inspect" | "session.import" =>
-            if integer_parameter(bound, "session") <= 0 { .Some("session must be a positive history session ID") } else { .None },
+        "session.inspect" => session_parameter_problem(bound),
+        "session.import" => {
+            if session_parameter_problem(bound) is .Some(problem) { return .Some(problem) }
+            try { let _ = play_refs(text_parameters(bound, "plays"))?; .None }
+                catch { OperationError { message } => .Some(std.text.strip_prefix(message, "session_import_unresolved: ") ?? message.clone()) }
+        },
         "track.update" => metadata_edit_problem(bound),
         "track.batch.update" => metadata_batch_problem(bound),
         "track.metadata.lookup" => tag_lookup_problem(bound),
@@ -320,6 +324,10 @@ priv fn parameter_problem(bound: BoundOperation) -> Option<str> {
         "playlist.rm" => if text_parameter(bound, "identifier").trim().is_empty() && text_parameters(bound, "identifiers").is_empty() { .Some("identifier or identifiers is required") } else { .None },
         _ => .None,
     }
+}
+
+priv fn session_parameter_problem(bound: BoundOperation) -> Option<str> {
+    if integer_parameter(bound, "session") <= 0 { .Some("session must be a positive history session ID") } else { .None }
 }
 
 priv fn artwork_identifiers_problem(identifiers: Vec<str>) -> Option<str> {

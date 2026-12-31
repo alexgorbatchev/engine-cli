@@ -242,7 +242,8 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         },
         "session.import" => {
             let result = import_session(db, library, SessionImportRequest { id: integer_parameter(bound, "session"), name: text_parameter(bound, "name"),
-                parent: text_parameter(bound, "parent"), skip_missing: flag_parameter(bound, "skip_missing") }, dry, token, no_backup, true)?
+                parent: text_parameter(bound, "parent"), skip_missing: flag_parameter(bound, "skip_missing"),
+                plays: if raw_parameter(bound, "plays") == "null" { .None } else { .Some(text_parameters(bound, "plays")) } }, dry, token, no_backup, true)?
             if dry { extended_object(result, undo_coverage("removes_added", 1, "playlist")) } else { move result }
         },
         _ => read_operation(library, bound)?,

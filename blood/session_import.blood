@@ -1,12 +1,35 @@
 namespace engine_cli
 
-priv struct SessionImportRequest { id: i64, name: str, parent: str, skip_missing: bool }
+/// `plays` names the exact ordered selection as `session:position` pairs. Without
+/// it the whole session is imported.
+priv struct SessionImportRequest { id: i64, name: str, parent: str, skip_missing: bool, plays: Option<Vec<str>> = .None }
 
 @derive(std.Json)
 priv struct SessionImportPlan {
     session: i64, session_title: str, name: str, parent_id: i64, skip_missing: bool,
     entries: Vec<SessionPlay>, track_ids: Vec<i64>, duplicate_count: u64, missing_count: u64,
     can_apply: bool, plan_token: str,
+    @std.Json(omit_empty)
+    plays: Vec<str>,
+}
+
+@derive(Copy)
+priv struct PlayRef { session: i64, position: u64 }
+
+priv fn play_refs(plays: Vec<str>) -> Vec<PlayRef> fails { OperationError } {
+    let refs = Vec<PlayRef>.new()
+    let seen = Set<str>.new()
+    for play in plays {
+        let parts = play.split(":")
+        let session = if parts.len() == 2 { json_integer(parts[0]) ?? 0 } else { 0 }
+        let position = if parts.len() == 2 { json_integer(parts[1]) ?? 0 } else { 0 }
+        if session <= 0 || position <= 0 {
+            fail session_import_error("unresolved", "selected plays must be positive session:position pairs")
+        }
+        if !seen.insert("$session:$position") { fail session_import_error("unresolved", "select each recorded play only once") }
+        refs.push(PlayRef { session, position: position.to_u64() })
+    }
+    move refs
 }
 
 priv struct SessionImportReview {
@@ -84,45 +107,97 @@ priv fn review_session_import(db: Database, library: str, request: SessionImport
             origins.insert(key.clone(), (origins.get_cloned(key) ?? 0) + 1)
         }
     }
-    let entries = Vec<SessionPlay>.new()
+    let chosen: Option<Vec<PlayRef>> = if request.plays is .Some(plays) { .Some(play_refs(plays)?) } else { .None }
+    let entries = session_plays(rows, snapshot.plays)?
+    let loaded = Set<i64>.new()
+    loaded.insert(summary.id)
+    let extra = Vec<str>.new()
+    if chosen is .Some(refs) {
+        for index in 0..entries.len() {
+            let play = entries[index].clone()
+            play.session_id = .Some(summary.id)
+            entries[index] = move play
+        }
+        // The other sessions follow in the order the selection first names them.
+        for reference in refs {
+            if !loaded.insert(reference.session) { continue }
+            let other = session_snapshot(history, reference.session)?
+            extra.push(other.summary.clone())
+            extra.push(other.plays.clone())
+            for entry in session_plays(rows, other.plays)? {
+                let play = entry.clone()
+                play.session_id = .Some(reference.session)
+                entries.push(move play)
+            }
+        }
+    }
     let tracks = Vec<ImportTrackRow>.new()
     let ids = Vec<i64>.new()
     let seen = Set<i64>.new()
     let duplicates = 0u64
     let missing = 0u64
-    for entry in session_plays(rows, snapshot.plays)? {
-        let play = entry.clone()
-        if play.track_id is .Some(id) && identities.get_cloned(id) is .Some(track) {
-            if seen.insert(id) {
-                let path = track.path.clone().unwrap_or("")
-                let raw_id = track.origin_track_id
-                let resolved_id = raw_id.unwrap_or(id)
-                let uuid = track.origin_database_uuid.clone().unwrap_or(destination.revision.uuid.clone())
-                let expected = if raw_id.is_some() { 1 } else { 0 }
-                if path.is_empty() || paths.get_cloned(path) != .Some(1) ||
-                    raw_id.is_some() != track.origin_database_uuid.is_some() || resolved_id <= 0 || uuid.is_empty() ||
-                    (origins.get_cloned("$resolved_id:$uuid") ?? 0) != expected {
-                    fail session_import_error("target", "track $id has an ambiguous saved path or origin")
-                }
-                tracks.push(track.clone())
-                ids.push(id)
-            } else {
-                play.status = "duplicate"
-                duplicates += 1
-            }
+    let places = Map<str, u64>.new()
+    for index in 0..entries.len() {
+        let play = entries[index].clone()
+        if play.track_id is .Some(id) && identities.contains(id) {
+            if chosen.is_some() { play.status = "excluded" }
         } else {
             play.status = "missing"
             play.track_id = .None
             missing += 1
         }
-        entries.push(move play)
+        places.insert("${play.session_id ?? summary.id}:${play.position}", index)
+        entries[index] = move play
     }
+    // The playlist takes the chosen plays in the order given, else the session's.
+    let order = Vec<u64>.new()
+    let applicable = true
+    if chosen is .Some(refs) {
+        for reference in refs {
+            let .Some(index) = places.get_cloned("${reference.session}:${reference.position}") else {
+                fail session_import_error("stale", "a selected play is no longer in the session")
+            }
+            order.push(index)
+        }
+        applicable = !refs.is_empty()
+    } else {
+        for index in 0..entries.len() { order.push(index) }
+    }
+    for index in order {
+        let play = entries[index].clone()
+        let .Some(id) = play.track_id else {
+            if chosen.is_some() { applicable = false }
+            continue
+        }
+        let track = identities.get_cloned(id) ?? { fail session_import_error("target", "track $id is no longer in the library") }
+        if seen.insert(id) {
+            let path = track.path.clone().unwrap_or("")
+            let raw_id = track.origin_track_id
+            let resolved_id = raw_id.unwrap_or(id)
+            let uuid = track.origin_database_uuid.clone().unwrap_or(destination.revision.uuid.clone())
+            let expected = if raw_id.is_some() { 1 } else { 0 }
+            if path.is_empty() || paths.get_cloned(path) != .Some(1) ||
+                raw_id.is_some() != track.origin_database_uuid.is_some() || resolved_id <= 0 || uuid.is_empty() ||
+                (origins.get_cloned("$resolved_id:$uuid") ?? 0) != expected {
+                fail session_import_error("target", "track $id has an ambiguous saved path or origin")
+            }
+            tracks.push(track.clone())
+            ids.push(id)
+            if chosen.is_some() { play.status = "available" }
+        } else {
+            play.status = "duplicate"
+            duplicates += 1
+            if chosen.is_some() { applicable = false }
+        }
+        entries[index] = move play
+    }
+    if chosen.is_none() { applicable = missing == 0 || request.skip_missing }
     let plan = SessionImportPlan { session: summary.id, session_title: summary.title.clone(),
         name, parent_id: parent, skip_missing: request.skip_missing, entries, track_ids: ids,
         duplicate_count: duplicates, missing_count: missing,
-        can_apply: !tracks.is_empty() && (missing == 0 || request.skip_missing), plan_token: "" }
+        can_apply: !tracks.is_empty() && applicable, plan_token: "", plays: request.plays.clone() ?? [] }
     let fingerprint = std.json.encode(["session.import", library.clone(), snapshot.summary.clone(),
-        snapshot.plays.clone(), std.json.encode(plan), std.json.encode(tracks),
+        snapshot.plays.clone(), std.json.encode(extra), std.json.encode(plan), std.json.encode(tracks),
         destination.revision.uuid.clone()].to_vec())
     plan.plan_token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(fingerprint)[..]))
     require_repair_clear(library)?
@@ -146,11 +221,15 @@ priv fn session_import_preview(plan: SessionImportPlan, json: bool) -> str needs
     "New playlist ${std.json.encode(plan.name)} from ${std.json.encode(plan.session_title)}: ${plan.track_ids.len()} tracks, ${plan.duplicate_count} repeated plays omitted, ${plan.missing_count} missing tracks.\n${session_table(table, 4)}\n$next"
 }
 
-priv fn check_session_import_plan(plan: SessionImportPlan, token: str) fails { OperationError } {
+priv fn check_session_import_plan(plan: SessionImportPlan, chosen: bool, token: str) fails { OperationError } {
     if token.is_empty() || token != plan.plan_token {
         fail session_import_error("stale", "review the played session again before creating its playlist")
     }
-    if !plan.can_apply { fail session_import_error("unresolved", "review skipping tracks that are no longer in the library") }
+    if !plan.can_apply {
+        let reason = if chosen { "select one available play per track and review again" }
+            else { "review skipping tracks that are no longer in the library" }
+        fail session_import_error("unresolved", reason)
+    }
 }
 
 priv fn import_session(db: Database, library: str, request: SessionImportRequest,
@@ -160,7 +239,7 @@ priv fn import_session(db: Database, library: str, request: SessionImportRequest
     if dry_run { return session_import_preview(review_session_import(db, library, request)?.plan, json) }
     require_desktop_closed(DesktopProbe.status())?
     let first = review_session_import(db, library, request)?
-    check_session_import_plan(first.plan, token)?
+    check_session_import_plan(first.plan, request.plays.is_some(), token)?
     let history = storage(library, "blood-history", true)?.unwrap_or("")
     let lock = lock_edits(history)?
     defer std.sys.Fs.Lock.release(move lock)
@@ -168,7 +247,7 @@ priv fn import_session(db: Database, library: str, request: SessionImportRequest
     if !no_backup { snapshot_edit(db, library, id)? }
     let writer = open_collection(library, true)?
     let review = review_session_import(db, library, request)?
-    check_session_import_plan(review.plan, token)?
+    check_session_import_plan(review.plan, request.plays.is_some(), token)?
     require_desktop_closed(DesktopProbe.status())?
     let plan = review.plan
     let playlist = commit_reviewed_import(writer, history, id, review.destination, review.tracks)?

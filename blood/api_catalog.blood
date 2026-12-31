@@ -29,7 +29,7 @@ priv const API_CATALOG: str = r#"[{"name":"library.backup","mutates":false,"effe
 {"name":"playlist.track.move","mutates":true,"effect":"collection","parameters":{"from":"string","to":"string","tracks":"[]string"},"required":["from","to","tracks"],"limits":{"tracks":500},"history_parameters":["group_id","history_source"]},
 {"name":"playlist.track.rm","mutates":true,"effect":"collection","parameters":{"playlist":"string","tracks":"[]string"},"required":["playlist","tracks"],"limits":{"tracks":500},"history_parameters":["group_id","history_source"]},
 {"name":"playlist.tree","mutates":false,"effect":"read","parameters":{},"required":null},
-{"name":"session.import","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","name":"string","parent":"string","plan_token":"string","session":"int64","skip_missing":"bool"},"required":["session"],"history_parameters":["group_id","history_source"]},
+{"name":"session.import","mutates":true,"effect":"collection","parameters":{"dry_run":"bool","name":"string","parent":"string","plan_token":"string","plays":"[]string","session":"int64","skip_missing":"bool"},"required":["session"],"history_parameters":["group_id","history_source"]},
 {"name":"session.inspect","mutates":false,"effect":"read","parameters":{"session":"int64"},"required":["session"]},
 {"name":"session.list","mutates":false,"effect":"read","parameters":{},"required":null},
 {"name":"smartlist.catalog","mutates":false,"effect":"read","parameters":{},"required":null},
