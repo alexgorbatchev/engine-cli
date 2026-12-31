@@ -443,7 +443,10 @@ priv fn run_command(library: str, state: str, bound: BoundOperation, no_backup: 
         "track.add" => added_tracks(library, bound, no_backup)?,
         "track.analyze" => analysis_operation(db, library, bound, no_backup)?,
         "library.verify" => escape_go_json(std.json.encode(verify_library(db, library)?)),
-        "track.cue.inspect" => inspect_cues(db, cue_track(db, library, bound)?.id, true)?,
+        "track.cue.inspect" => try { inspect_cues(db, cue_track(db, library, bound)?.id, true)? } catch {
+            djtools.Error.Invalid { message } => fail OperationError { message: "invalid_saved_performance: $message" },
+            error => fail error,
+        },
         "track.cue.set" | "track.cue.clear" => {
             let request = cue_request(bound)
             if request.slot < 1 || request.slot > 8 || request.revision.is_empty() {

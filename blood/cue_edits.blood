@@ -196,6 +196,9 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         dry_run: bool, no_backup: bool, json: bool) -> str
     needs { Store, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, DesktopProbe }
     fails { OperationError, engine_library.Error, std.sys.IoError, std.json.Bad, std.Malformed, djtools.Error } {
+    // A stale revision is reported before anything about what the row holds.
+    let seen = cue_storage(db, target.id, has_performance_table(db)?)?
+    if edit.revision != cue_revision(target.id, seen)? { fail cue_conflict() }
     let row = cue_read_for_write(db, target.id)?
     let revision = cue_revision(target.id, row)?
     if edit.revision != revision { fail cue_conflict() }
@@ -206,7 +209,10 @@ priv fn edit_cue(db: Database, library: str, target: CueTarget, edit: CueEdit,
         // Saved-marker decoding skips the Qt header check when there are no markers.
         let _ = djtools.q_uncompress(beat[..])?
     }
-    let _ = decode_cues(row)?
+    try { let _ = decode_cues(row)? } catch {
+        djtools.Error.Invalid { message } => fail OperationError { message: "invalid_saved_performance: $message" },
+        error => fail error,
+    }
     let encoded = if edit.cue is .Some(marker) {
         if !marker.offset.is_finite() || marker.offset < 0.0 || !timing.sample_limit.is_finite()
             || timing.sample_limit <= 0.0 || marker.offset > timing.sample_limit / timing.sample_rate {
