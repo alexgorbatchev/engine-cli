@@ -34,7 +34,7 @@ just build
 | `playlist track add ID\|REF TRACK...` | Append tracks in request order. Existing members stay where they are. |
 | `playlist track rm ID\|REF TRACK...` | Remove direct memberships and retain the tracks in the collection. |
 | `playlist track move SOURCE DESTINATION TRACK...` | Remove from the source and append to the destination. If the destination already contains a track, keep its existing position. |
-| `playlist rename ID NAME` | Renames a playlist or folder and keeps its links. Refuses any collection with saved Smartlists because their stored paths may need to change. |
+| `playlist rename ID NAME` | Renames a playlist or folder, keeps its links and moves the Smartlists saved below it. |
 | `session list` | Lists played sessions newest first. With `--json`, `available:false` indicates missing history or missing native history tables. |
 | `session inspect ID` | Reads every play in order, including repeats and plays with no corresponding collection track. Use `--json` for raw Unix timestamps and track IDs. |
 | `session import ID` | Reviews a new playlist from played tracks. Repeat the preview options with `--plan-token` to apply. |
@@ -220,6 +220,7 @@ Operations take the parameter names that the target revision documents. Review o
 | --- | --- |
 | Library | `library.backup`, `library.backups`, `library.discover`, `library.entity.list`, `library.files`, `library.folders`, `library.history`, `library.preferences.list`, `library.preferences.update`, `library.register`, `library.restore`, `library.undo`, `library.undo.status`, `library.verify`, `system.check`, `system.volumes` |
 | Playlists | `playlist.list`, `playlist.tree`, `playlist.inspect`, `playlist.analysis.status`, `playlist.create`, `playlist.rename`, `playlist.move`, `playlist.rm`, `playlist.reorder`, `playlist.import`, `playlist.export`, `playlist.track.add`, `playlist.track.rm`, `playlist.track.move` |
+| Smartlists | `smartlist.catalog`, `smartlist.get`, `smartlist.tracks`, `smartlist.create`, `smartlist.update`, `smartlist.rename`, `smartlist.move`, `smartlist.rm`, `smartlist.convert.preview`, `smartlist.convert` |
 | Tracks | `track.list`, `track.inspect`, `track.analysis.status`, `track.analyze`, `track.update`, `track.batch.update`, `track.batch.find-replace`, `track.batch.capitalize`, `track.batch.transform`, `track.genre.merge`, `track.tags.inspect`, `track.tags.lookup`, `track.tags.edit`, `track.tags.update`, `track.metadata.lookup`, `track.metadata.lookup-apply`, `track.rm`, `track.move`, `track.relocate`, `track.duplicate.list` |
 | Covers | `track.artwork.probe`, `track.artwork.apply-album`, `track.artwork.import`, `track.artwork.embed`, `track.artwork.write`, `track.artwork.normalize` |
 | Cues, grids and colors | `track.grid.update`, `track.cue.inspect`, `track.cue.set`, `track.cue.clear`, `track.color.list`, `track.color.inspect`, `track.color.update`, `track.color.batch-update`, `track.color.reconcile` |
@@ -227,6 +228,8 @@ Operations take the parameter names that the target revision documents. Review o
 | Sessions and staging | `session.list`, `session.inspect`, `session.import`, `staging.list`, `staging.inspect`, `staging.import`, `staging.rm` |
 
 `track.metadata.lookup` looks up the album, genre and year of up to 500 tracks, or of one playlist, through `tag-track` without writing anything. A match counts only when it names the same title and artist. `track.metadata.lookup-apply` saves the picked values after a review with `dry_run`; it keeps filled fields unless `replace_existing` is set, and one undo restores them. `track.tags.lookup` shows what an online match would write into audio files.
+
+The `smartlist.*` operations list the rule fields, create, read, edit, order and remove Smartlists, list the tracks they match and copy one into an ordinary playlist after a review. `POST /v1/smartlists/preview` counts the matches of rules that are still being edited. Rules saved by another program that cannot be edited exactly are shown read-only. Matching counts appear in `playlist.tree`. Renaming, moving or removing a Smartlist keeps its rules as saved, and every write can be undone.
 
 `track.update` accepts the `revision` of an earlier read as `expected_revision`, and `track.batch.update` accepts `expected_revisions`, a map from track ID to revision. Each revision is compared before the edit and again inside the transaction that saves it. When a track has changed or is missing, the edit saves nothing and fails with `track_changed_since_view`.
 
@@ -256,7 +259,7 @@ Differences from the target revision:
 - Membership edits apply to all requested tracks or none. The target revision keeps the tracks that succeed.
 - Every edit of a rating also updates the playlists kept by tags. The target revision skips this for a rating that belongs to a single track of a batch and for a rating sent with an uploaded cover.
 - Covers are made with FFmpeg, so their bytes and hashes differ from those of the target revision. An unreadable image is reported before a missing track. An upload that is too large is refused before its track is looked up.
-- Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`. `playlist.tree` lists Smartlists without `trackCount`.
+- Playlist edits do not remove broken Smartlists, so they never return `smartlist_repair`.
 - The tracks of a playlist kept by tags are read-only, as at the target revision. They follow tag, color and rating edits.
 - Cancelling stops a queued job or a read. A write that has started finishes, and its job reports what it saved. Writes of file tags stop between files, as at the target revision.
 - `track.rm` removes all requested tracks or none, and accepts a track named twice. The target revision keeps the removals that succeed.
