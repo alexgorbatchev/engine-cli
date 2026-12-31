@@ -173,12 +173,23 @@ func importCollectionPaths(ctx context.Context, d db.Querier, root string) (map[
 
 func matchImportEntries(plan *ImportPlan, byPath map[string][]ImportEntry) {
 	seen := make(map[int64]bool)
+	// Built only when a spelling does not match, because it reads every collection path from disk.
+	var byFile map[string][]ImportEntry
 	for i := range plan.Entries {
 		entry := &plan.Entries[i]
-		matches := byPath[entry.Path]
 		info, statErr := os.Stat(entry.Path)
+		exists := statErr == nil && info.Mode().IsRegular()
+		matches := byPath[entry.Path]
+		if exists && len(matches) == 0 {
+			if byFile == nil {
+				byFile = importPhysicalPaths(byPath)
+			}
+			if physical, err := filepath.EvalSymlinks(entry.Path); err == nil {
+				matches = byFile[physical]
+			}
+		}
 		switch {
-		case statErr != nil || !info.Mode().IsRegular():
+		case !exists:
 			entry.Status = importMissing
 		case len(matches) == 0:
 			entry.Status = importUnregistered
@@ -202,6 +213,18 @@ func matchImportEntries(plan *ImportPlan, byPath map[string][]ImportEntry) {
 		}
 	}
 	plan.CanApply = len(plan.TrackIDs) > 0 && (plan.SkipMissing || plan.UnresolvedCount == 0)
+}
+
+// importPhysicalPaths indexes the collection by the file each path reaches, so that a playlist written through a
+// symbolic link, or a collection opened through one, still names the same tracks.
+func importPhysicalPaths(byPath map[string][]ImportEntry) map[string][]ImportEntry {
+	byFile := make(map[string][]ImportEntry, len(byPath))
+	for path, tracks := range byPath {
+		if physical, err := filepath.EvalSymlinks(path); err == nil {
+			byFile[physical] = append(byFile[physical], tracks...)
+		}
+	}
+	return byFile
 }
 
 func importFingerprint(ctx context.Context, d db.Executor, root string, plan *ImportPlan, source []byte) (string, error) {
