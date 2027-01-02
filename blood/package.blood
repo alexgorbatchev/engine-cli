@@ -14,11 +14,11 @@ Package {
         Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "7a144e22ca913e7a6fb1d06fb2f4bf7fffd5889f" } }
         Dep { name: "engine_library", source: .Git {
             url: "https://github.com/alexgorbatchev/engine-library-blood.git",
-            rev: "e191bb0713d1a47014fdab38a6ac97d15b1a5b26",
+            rev: "2b8762e966ef1305a57935e2aa2e8f6fa272b483",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "djtools", source: .Git {
             url: "https://github.com/alexgorbatchev/djtools-blood.git",
-            rev: "ef7c368c02121f07450970b2071f00003f5bdf45",
+            rev: "cd2a3cf7797ea81ade0abc06b447857f8db0082e",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "cli_command_kit", source: .Git {
             url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git",

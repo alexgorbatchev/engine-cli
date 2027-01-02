@@ -83,7 +83,7 @@ test "one batch combines shared and own values, leaves out tracks and shows what
 
         let write = metadata_write(root, "track.batch.update", "$members,\"plan_token\":\"$token\"")?
         assert write_problem(write) == "" && write.outcome.clone().ok() is .Some(result) && result.starts_with("{\"track_ids\":[1,2],\"changed_fields\":4,\"tracks\":[{\"track_id\":1,")
-        assert stored_fields(root, "COALESCE(genre,'-'),rating,COALESCE(key,'-')")? == "Own/40/0 /50/- /-"
+        assert stored_fields(root, "COALESCE(NULLIF(genre,''),'-'),rating,COALESCE(key,'-')")? == "Own/40/0 -/50/- -/-"
         // The reviewed edit is spent. An edit that changes nothing is recorded too.
         assert failure_code(metadata_write(root, "track.batch.update", "$members,\"plan_token\":\"$token\"")?) == "metadata_edit_stale"
         let again = metadata_write(root, "track.batch.update", "\"identifiers\":[\"1\"],\"genre\":\"Own\"")?

@@ -68,8 +68,8 @@ Lock {
       name: "djtools"
       url: "https://github.com/alexgorbatchev/djtools-blood.git"
       version: "0.1.0"
-      commit: "ef7c368c02121f07450970b2071f00003f5bdf45"
-      hash: "blake3:5089556a3e1ab36173eb1670b016ebd6c775d45e4e2a3a6750f24eca985b6875"
+      commit: "cd2a3cf7797ea81ade0abc06b447857f8db0082e"
+      hash: "blake3:e9c6720b62b30346563ba120a97ad2a37db60366556e11f3cc90bce932c2e326"
       deps: ["audio_metadata", "engine_library", "xml"]
       caps: [.Clock, .Env, .Fs, .Process, .Random]
     }
@@ -77,8 +77,8 @@ Lock {
       name: "engine_library"
       url: "https://github.com/alexgorbatchev/engine-library-blood.git"
       version: "0.1.0"
-      commit: "e191bb0713d1a47014fdab38a6ac97d15b1a5b26"
-      hash: "blake3:d07f6d9a124343319eaec139e24c48ddfcde0ec8cad3d2eefb08d21179516521"
+      commit: "2b8762e966ef1305a57935e2aa2e8f6fa272b483"
+      hash: "blake3:581f4c09ceb1f53e609d52123f19e562036dd0ca3b2b869a46d090720cb4fbf7"
       deps: ["audio_metadata"]
       caps: [.Clock, .Env, .Fs, .Process, .Random]
     }

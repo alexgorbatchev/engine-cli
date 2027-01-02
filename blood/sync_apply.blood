@@ -260,7 +260,7 @@ priv fn write_sync_database(plan: SyncPlan) -> std.Map<str, i64>
 
     let database = std.path.join(plan.destination.path, COLLECTION_DATABASE)
     Store.release(database)
-    let output = try { run_sqlite(["-ifexists", "-nofollow", "--", database.clone()].to_vec(), "", std.text.join(statements, "\n"))? } catch {
+    let output = try { run_sqlite(["-nofollow", "--", database.clone()].to_vec(), "", std.text.join(statements, "\n"))? } catch {
         engine_library.Error.Sqlite { message } => {
             if message.contains("sync_validation") {
                 fail read_refusal("sync_destination_validation_failed", "destination rows differ from the reviewed plan")

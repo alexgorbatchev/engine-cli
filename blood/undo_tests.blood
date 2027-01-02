@@ -2,7 +2,7 @@ namespace engine_cli
 
 priv fn undo_test_sql(sqlite: str, path: str, sql: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(sqlite)
-    command.args = ["-noinit", "-batch", "-bail", "--", path.clone(), sql.clone()]
+    command.args = ["-init", "/dev/null", "-batch", "-bail", "--", path.clone(), sql.clone()]
     let result = std.sys.run_bytes(command, 4096)?
     assert result.status is .Code { code: 0 }
 }

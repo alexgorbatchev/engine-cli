@@ -129,7 +129,7 @@ test "the import writer opens its locks below a linked folder" {
         std.sys.write_text(staging_import_receipt_path(history, entry), staging_import_receipt(entry))?
         let _ = created(std.path.join(real, "m.db"))?
         let command = std.sys.command(sqlite_program())
-        command.args = ["-noinit", "-batch", "-bail", "-ifexists", "-nofollow", "--", std.path.join(real, "m.db")]
+        command.args = ["-init", "/dev/null", "-batch", "-bail", "-nofollow", "--", std.path.join(real, "m.db")]
         let script = "${staging_admission_sql(history, std.path.join(linked, "staging"), entry)?}SELECT 'admitted';"
         let child = std.sys.spawn_stdin(command)?
         try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str(script)[..])? } catch {

@@ -229,7 +229,7 @@ priv fn replace_database(sqlite: str, path: str, image: str) needs { std.sys.Fs,
     let folder = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound {} => fail std.sys.io(.NotFound, path) }
     let command = std.sys.command(sqlite)
     command.timeout_ns = 120_000_000_000
-    command.args = ["-noinit", "-batch", "-bail", "-ifexists", "-nofollow", "-cmd", ".timeout 5000", "--", std.path.join(std.sys.Fs.resolve(folder)?, discovery_name(path)),
+    command.args = ["-init", "/dev/null", "-batch", "-bail", "-nofollow", "-cmd", ".timeout 5000", "--", std.path.join(std.sys.Fs.resolve(folder)?, discovery_name(path)),
         ".restore ${std.json.encode(image)}"].to_vec()
     let result = std.sys.run_bytes(command, 4096)?
     if !(result.status is .Code { code: 0 }) {

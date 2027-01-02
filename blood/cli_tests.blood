@@ -1356,7 +1356,7 @@ test "history reads wait for SQLite publication and keep clean libraries unenrol
         std.sys.Fs.create_dir_mode(temp.join(".engine-cli/history")?, 0o700)?
         let lock_path = std.path.join(root, ".engine-cli/history/lock.db")
         let command = std.sys.command(sqlite_program())
-        command.args = ["-noinit", "-batch", "-bail", "--", lock_path.clone()]
+        command.args = ["-init", "/dev/null", "-batch", "-bail", "--", lock_path.clone()]
         let publisher = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
         defer std.sys.IoChild.abort(move publisher)
         let start = std.bytes.of_str("BEGIN IMMEDIATE;\n.print held\n")
@@ -1600,7 +1600,7 @@ test "staging database capture keeps committed WAL and only enrolled database im
             command.args = ["-batch", "-bail", std.path.join(library, relative), "VACUUM;"]
             assert std.sys.run_bytes(command, 4096)?.status is .Code { code: 0 }
         }
-        command.args = ["-noinit", "-batch", "-bail", "--", path.clone()]
+        command.args = ["-init", "/dev/null", "-batch", "-bail", "--", path.clone()]
         let writer = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
         defer std.sys.IoChild.abort(move writer)
         let initial = std.bytes.of_str(".output /dev/null\nPRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;

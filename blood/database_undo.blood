@@ -22,7 +22,7 @@ priv fn database_undo_sql(sqlite: str, image: str, sql: str, write: bool) -> str
     needs { std.sys.Process } fails { std.sys.IoError, OperationError } {
     let command = std.sys.command(sqlite)
     command.timeout_ns = 120_000_000_000
-    command.args = ["-noinit", "-batch", "-bail", "-json", "-ifexists", "-nofollow"].to_vec()
+    command.args = ["-init", "/dev/null", "-batch", "-bail", "-json", "-nofollow"].to_vec()
     if write {
         command.args.push("-cmd")
         command.args.push(".dbconfig enable_trigger off")

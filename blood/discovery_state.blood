@@ -75,7 +75,7 @@ priv fn local_state_transaction(selected: str, statements: Vec<str>) -> str
         PRAGMA user_version=1;"
     let body = std.text.join(statements, "\n")
     let cmd = std.sys.command(sqlite_program())
-    cmd.args = ["-noinit", "-batch", "-bail", "-safe", "-nofollow",
+    cmd.args = ["-init", "/dev/null", "-batch", "-bail", "-safe", "-nofollow",
         "-cmd", ".timeout 5000", path].to_vec()
     cmd.timeout_ns = 10000000000
     // The statements go through stdin: a saved report outgrows an argument list.

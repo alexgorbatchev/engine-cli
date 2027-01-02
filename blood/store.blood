@@ -99,7 +99,7 @@ priv fn read_connected(mut open: Vec<Connection>, sqlite: str, path: str, sql: s
 priv fn start_connection(sqlite: str, path: str) -> std.sys.PipeChild
     needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(sqlite)
-    command.args = ["-noinit", "-batch", "-bail", "-json", "-cmd", ".timeout 5000", "-safe", "-ifexists", "-nofollow",
+    command.args = ["-init", "/dev/null", "-batch", "-bail", "-json", "-cmd", ".timeout 5000", "-safe", "-nofollow",
         "-readonly", "--", path.clone()].to_vec()
     std.sys.spawn_stdin(command)?
 }
@@ -158,7 +158,7 @@ priv fn transaction(db: Database, sql: str)
     needs { Store, std.sys.Process } fails { engine_library.Error, std.sys.IoError } {
     if !db.writable { fail engine_library.Error.Invalid { message: "database is read-only" } }
     Store.release(db.path)
-    let _ = run_sqlite(["-safe", "-ifexists", "-nofollow", "--", db.path.clone()].to_vec(), "",
+    let _ = run_sqlite(["-safe", "-nofollow", "--", db.path.clone()].to_vec(), "",
         "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;\n$sql\nCOMMIT;\n")?
 }
 
@@ -167,7 +167,7 @@ priv fn run_sqlite(options: Vec<str>, folder: str, input: str) -> str
     let command = std.sys.command(Store.program())
     command.cwd = folder.clone()
     command.timeout_ns = STORE_TIMEOUT_NS
-    command.args = ["-noinit", "-batch", "-bail", "-json", "-cmd", ".timeout 5000"].to_vec()
+    command.args = ["-init", "/dev/null", "-batch", "-bail", "-json", "-cmd", ".timeout 5000"].to_vec()
     for option in options { command.args.push(option.clone()) }
     let child = std.sys.spawn_stdin(command)?
     try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str("$input\n")[..])? } catch {
@@ -202,7 +202,7 @@ priv fn snapshot_databases(copies: Vec<DatabaseCopy>, folder: str)
         if std.sys.Fs.lstat(source)?.kind != .File {
             fail engine_library.Error.Invalid { message: "expected an existing regular database file" }
         }
-        script.push(".open --readonly --ifexists --nofollow ${shell_argument(std.sys.Fs.resolve(source)?)?}\n.timeout 5000\n$opened")
+        script.push(".open --readonly --nofollow ${shell_argument(std.sys.Fs.resolve(source)?)?}\n.timeout 5000\n$opened")
         script.push(".backup database$i\n.open --readonly database$i\n$opened\nPRAGMA quick_check;")
         for line in ["[{\"opened\":1}]", "[{\"opened\":1}]", "[{\"quick_check\":\"ok\"}]"] { expected.push(line.clone()) }
     }

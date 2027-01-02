@@ -229,7 +229,7 @@ priv fn fixture_snapshot(out: str, side: str, image: FixtureImage) -> Map<str, V
         let folder = export_parent(destination)
         private_folders(folder)?
         let copy = std.path.join(working, file.path)
-        let checked = run_sqlite(["-safe", "-ifexists", "-nofollow", "--", copy.clone()].to_vec(), "", "PRAGMA integrity_check;")?
+        let checked = run_sqlite(["-safe", "-nofollow", "--", copy.clone()].to_vec(), "", "PRAGMA integrity_check;")?
         if checked.trim() != "[{\"integrity_check\":\"ok\"}]" {
             fail fixture_refused("invalid_input", "working database integrity check refused: ${checked.trim()}")
         }

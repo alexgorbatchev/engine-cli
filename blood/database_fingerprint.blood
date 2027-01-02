@@ -96,8 +96,8 @@ priv fn fingerprint_read_tables(sqlite: str, path: str, sql: str, widths: Vec<u6
     fails { OperationError, std.sys.IoError, PublicationWaitCancelled } {
     check_publication_signal(signals)?
     let command = std.sys.command(sqlite)
-    command.args = ["-noinit", "-batch", "-bail", "-list", "-separator", ",", "-cmd", ".timeout 5000",
-        "-safe", "-ifexists", "-nofollow", "-readonly", "--", path.clone(), sql.clone()]
+    command.args = ["-init", "/dev/null", "-batch", "-bail", "-list", "-separator", ",", "-cmd", ".timeout 5000",
+        "-safe", "-nofollow", "-readonly", "--", path.clone(), sql.clone()]
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
     options.own_group = true

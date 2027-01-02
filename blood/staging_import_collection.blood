@@ -169,7 +169,7 @@ priv fn publish_staged_import_track(db: Database, history: str, root: str, entry
         COMMIT;\n"
     let command = std.sys.command(sqlite_program())
     command.timeout_ns = 120_000_000_000
-    command.args = ["-noinit", "-batch", "-bail", "-json", "-ifexists", "-nofollow", "-cmd", ".timeout 5000",
+    command.args = ["-init", "/dev/null", "-batch", "-bail", "-json", "-nofollow", "-cmd", ".timeout 5000",
         "--", db.path.clone()]
     check_publication_signal(signals)?
     require_desktop_closed(DesktopProbe.status())?

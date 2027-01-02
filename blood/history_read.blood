@@ -121,7 +121,7 @@ priv fn start_publication_attempt(path: str, wait: bool = true) -> std.sys.IoChi
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let sql = std.sys.command(sqlite_program())
     let timeout = if wait { ".timeout 250" } else { ".timeout 0" }
-    sql.args = ["-noinit", "-batch", "-bail", "-nofollow", "-cmd", timeout, "--", path.clone()]
+    sql.args = ["-init", "/dev/null", "-batch", "-bail", "-nofollow", "-cmd", timeout, "--", path.clone()]
     std.sys.spawn_io(sql, std.sys.SpawnOptions.piped())?
 }
 
