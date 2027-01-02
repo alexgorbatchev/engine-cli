@@ -270,7 +270,7 @@ Collection writes run one at a time across all open libraries, in the order they
 
 Differences from the target revision:
 
-- There is no companion access for remote devices yet: `api companion` and its routes are not wired, and those routes answer 404 as unknown operations do. The remote-companion protocol surface is ported and tested separately — browser pairing codes and grants, name normalization, device-request signing and refusal codes, and the companion grant's operation allowlist — but the live commands and their HTTP/relay server are still ahead.
+- There is no companion access for remote devices yet: `api companion` and its routes are not wired, and those routes answer 404 as unknown operations do. The remote-companion surface is ported and tested separately — browser pairing codes and grants, name normalization, device-request signing and refusal codes, the companion grant's operation allowlist (including the `allow_fetch` mix scope), and the live device enrollment client (enroll, poll, approve, status, set libraries, cancel and remove against the account service, signed with Ed25519 through AWS-LC) — but the live commands and their HTTP/relay server are still ahead.
 - `library.restore` checks the backup's databases for damage before the first change. A cancelled restore that has started still finishes, where the target revision stops and needs a recovery.
 - `track.tags.edit`, `track.tags.update` and `track.artwork.embed` accept `auto_install: true`, which installs `tag-track` first when it is missing or outdated.
 - `track.tags.update` also tags a track whose path is a link, by writing the file the link names. The target revision refuses it.
@@ -428,7 +428,7 @@ Runtime checks exercised the actual released Go executable and the Blood build o
 
 ## Released commands still missing
 
-`api companion`, `api companion remote` and `api companion version`, which give remote devices access to the server. Their protocol surface — browser pairing codes and grants, the name/device signing and refusal codes, the companion grant's operation allowlist, and the control-line protocol — is ported under guarded native tests, but the commands themselves and their loopback/relay server are not yet wired.
+`api companion`, `api companion remote` and `api companion version`, which give remote devices access to the server. Their protocol surface — browser pairing codes and grants, the name/device signing and refusal codes, the companion grant's operation allowlist (including the `allow_fetch` mix scope), the control-line protocol, and the live device enrollment client (enroll, poll, approve, status, set libraries, cancel and remove, signed with Ed25519 through AWS-LC) — is ported under guarded native tests, but the commands themselves and their loopback/relay server are not yet wired.
 
 ## Commands that submit an API operation
 

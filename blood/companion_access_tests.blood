@@ -38,3 +38,23 @@ test "a companion may undo only its own finished changes" {
     assert !companion_undoable("mix.fetch", "running")
     assert !companion_undoable("track.list", "succeeded")
 }
+
+test "a grant refuses parameters the operation did not offer" {
+    let fetch = BrowserAccess { library_key: "k", allow_edits: true, allow_fetch: true }
+    let .Some(fetch_fields) = companion_operation_fields("mix.fetch", fetch) else { assert false; return }
+    // The field list always allows its own parameters; `auto_install: false` stays in scope.
+    assert companion_refusal("mix.fetch", fetch_fields, "{\"candidate_url\":\"u\",\"auto_install\":false}").is_none()
+    // A field the operation never offers is refused.
+    let .Some(read_fields) = companion_operation_fields("track.list", fetch) else { assert false; return }
+    assert companion_refusal("track.list", read_fields, "{\"identifier\":\"1\"}").is_some()
+    // A malformed document is refused.
+    assert companion_refusal("mix.fetch", fetch_fields, "not json").is_some()
+    // A top-level destination playlist is refused.
+    let .Some(create_fields) = companion_operation_fields("playlist.create", fetch) else { assert false; return }
+    assert companion_refusal("playlist.create", create_fields, "{\"name\":\"N\",\"parent\":\"1\"}").is_some()
+    assert companion_refusal("playlist.create", create_fields, "{\"name\":\"N\"}").is_none()
+    // A numeric track identifier is required inside the offered fields.
+    let .Some(update_fields) = companion_operation_fields("track.update", fetch) else { assert false; return }
+    assert companion_refusal("track.update", update_fields, "{\"identifier\":\"abc\"}").is_some()
+    assert companion_refusal("track.update", update_fields, "{\"identifier\":\"7\",\"rating_stars\":2}").is_none()
+}

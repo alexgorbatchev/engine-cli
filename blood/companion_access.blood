@@ -53,3 +53,33 @@ priv fn companion_undoable(operation: str, state: str) -> bool {
         _ => false,
     }
 }
+
+/// Why a submitted operation's parameters are unavailable to a grant, or `None`
+/// when the grant allows them. `document` is the compact request object; `fields`
+/// is the grant-scoped parameter list for `name`.
+priv fn companion_refusal(name: str, fields: Vec<str>, document: str) -> Option<str> {
+    let .Some(params) = object_fields(document) else { return .Some("provide a JSON object") }
+    for (field, value) in params.entries() {
+        // The web app states that it installs nothing; no other value is in scope.
+        if field == "auto_install" && name.starts_with("mix.") && value == "false" { continue }
+        if !fields.contains(field) { return .Some("parameter is unavailable to this grant: $field") }
+    }
+    match name {
+        "playlist.inspect" | "smartlist.get" | "smartlist.tracks" | "mix.candidates" | "mix.inspect" | "mix.fetch" => .None,
+        "playlist.create" => {
+            let parent = params.get_view("parent")
+            if parent is .Some(value) && value != "\"\"" { return .Some("create the playlist at the top level") }
+            .None
+        },
+        "track.update" => {
+            let identifier = match params.get_cloned("identifier") {
+                .Some(text) => json_text(text) ?? "",
+                .None => "",
+            }
+            let id = try { std.num.parse_u64(identifier)? } catch { std.Malformed { .. } | std.Overflow {} => return .Some("provide a numeric track identifier") }
+            if id == 0 { return .Some("provide a numeric track identifier") }
+            .None
+        },
+        _ => .None,
+    }
+}
