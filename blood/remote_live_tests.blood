@@ -1,0 +1,93 @@
+namespace engine_cli
+
+/// Decodes a raw URL-safe base64 string (no padding) back to bytes.
+priv fn url_safe_decode(text: str) -> Vec<u8> {
+    try { std.enc.base64_decode_vec_with(std.bytes.of_str(text), std.enc.Base64.Url, std.enc.Base64Mode.Lenient)? } catch { std.Malformed { .. } => [] }
+}
+
+test "remote access enrolls, polls, approves, reports, changes and removes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-remote")?
+        defer std.r#test.TempDir.close(move temp)?
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), crypto.Unaudited, LiveRemoteAccess("https://engine.example", temp.path()) } {
+            http.ClientStubCtrl.on_post("/api/device/v1/challenge", 200, "{\"challenge\":\"c1\"}")
+            http.ClientStubCtrl.on_post("/api/device/v1/enrollments", 200, "{\"enrollment_id\":\"e1\",\"code\":\"ABCD 1234\",\"expires_at\":\"2026-01-03T00:00:00Z\"}")
+            http.ClientStubCtrl.on_post("/api/device/v1/enrollments/status", 200, "{\"state\":\"claimed\",\"account\":{\"id\":\"a1\",\"name\":\"Alex\",\"email\":\"a@e.example\",\"email_verified\":true,\"provider\":\"google\"}}")
+            http.ClientStubCtrl.on_post("/api/device/v1/enrollments/approve", 200, "{\"device_id\":\"d1\"}")
+            http.ClientStubCtrl.on_post("/api/device/v1/self", 200, "{\"device_id\":\"d1\",\"name\":\"Laptop\",\"account\":{\"id\":\"a1\",\"name\":\"Alex\",\"email\":\"a@e.example\",\"email_verified\":true,\"provider\":\"google\"},\"libraries\":[{\"key\":\"lib1\",\"name\":\"Engine Library\",\"allow_edits\":true}]}")
+            http.ClientStubCtrl.on_post("/api/device/v1/libraries", 200, "{}")
+            http.ClientStubCtrl.on_post("/api/device/v1/revoke", 200, "{}")
+
+            // Before enrollment nothing is shared, and the credential file is absent.
+            let .Ok(off) = RemoteAccess.status() else { assert false; return }
+            assert off.state == "off"
+            assert !(std.sys.Fs.exists(remote_state_path(temp.path(), "https://engine.example")) ?? false)
+
+            let .Ok(enrollment) = RemoteAccess.enroll("My Laptop") else { assert false; return }
+            assert enrollment.code == "ABCD 1234"
+            assert enrollment.browser_url == "https://engine.example/remote/enroll#ABCD+1234"
+
+            let .Ok(claimed) = RemoteAccess.poll() else { assert false; return }
+            assert claimed.state == "claimed"
+            let .Some(account) = claimed.account else { assert false; return }
+            assert account.id == "a1"
+
+            let .Ok(on) = RemoteAccess.approve("a1", [RemoteLibrary { key: "lib1", name: "Engine Library", allow_edits: true }].to_vec()) else {
+                assert false
+                return
+            }
+            assert on.state == "on" && on.reachable
+            assert on.libraries.len() == 1 && on.libraries[0].key == "lib1"
+
+            let .Ok(reported) = RemoteAccess.status() else { assert false; return }
+            assert reported.state == "on" && reported.reachable
+            assert reported.name == "Laptop"
+
+            let _ = RemoteAccess.set_libraries([RemoteLibrary { key: "lib1", name: "Engine Library", allow_edits: false }].to_vec())
+
+            let .Ok(told) = RemoteAccess.remove() else { assert false; return }
+            assert told
+            assert !(std.sys.Fs.exists(remote_state_path(temp.path(), "https://engine.example")) ?? false)
+        }
+    }
+}
+
+test "the device request headers sign the pinned message with Ed25519" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), crypto.Unaudited } {
+        http.ClientStubCtrl.on_post("/api/device/v1/challenge", 200, "{\"challenge\":\"abc\"}")
+        let seed: [u8; 32] = [0u8; 32]
+        for index in 0..32 { seed[index] = (index * 7).to_u8() }
+        let body = "{}"
+        let .Ok(headers) = device_headers("https://engine.example", "/api/device/v1/self", std.bytes.of_str(body)[..], seed) else {
+            assert false
+            return
+        }
+        assert headers.len() == 3
+        assert headers[0].0 == "Engine-Device-Key"
+        assert headers[1].0 == "Engine-Device-Challenge" && headers[1].1 == "abc"
+        assert headers[2].0 == "Engine-Device-Signature"
+        let public = url_safe_decode(headers[0].1)
+        let signature = url_safe_decode(headers[2].1)
+        assert public.len() == 32 && signature.len() == 64
+        let message = signed_message(SignedRequest {
+            origin: "https://engine.example", method: "POST", path: "/api/device/v1/self", challenge: "abc", body: std.bytes.of_str(body),
+        })
+        let key: [u8; 32] = [0u8; 32]
+        for index in 0..32 { key[index] = public[index] }
+        let sig: [u8; 64] = [0u8; 64]
+        for index in 0..64 { sig[index] = signature[index] }
+        assert crypto.ed25519.PublicKey.new(key).verify(std.bytes.of_str(message), crypto.ed25519.Signature.new(sig))
+    }
+}
+
+test "an unenrolled computer refuses to poll or set libraries" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-cli-remote-refusal")?
+        defer std.r#test.TempDir.close(move temp)?
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), crypto.Unaudited, LiveRemoteAccess("https://engine.example", temp.path()) } {
+            assert RemoteAccess.poll().is_err()
+            assert RemoteAccess.set_libraries([RemoteLibrary { key: "k", name: "n", allow_edits: true }].to_vec()).is_err()
+            assert RemoteAccess.approve("a1", [RemoteLibrary { key: "k", name: "n", allow_edits: true }].to_vec()).is_err()
+        }
+    }
+}

@@ -1,0 +1,386 @@
+namespace engine_cli
+
+// The live remote access client: enrolls this computer with the service, keeps
+// the credential and approvals its owner gave here, and answers the requests
+// those approvals allow.
+
+/// The credential file for one origin, beside the state database. Its name is the
+/// first 16 bytes of the origin's SHA-256, as the Go build writes it.
+priv fn remote_state_path(state_dir: str, origin: str) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(origin))[..16])
+    std.path.join(std.path.join(state_dir, "remote-access"), "$digest.json")
+}
+
+/// A device-service origin is an exact HTTPS origin, or plain HTTP served on
+/// this computer for development.
+priv fn device_origin_ok(origin: str) -> bool {
+    if !valid_origin(origin) { return false }
+    if origin.starts_with("https://") { return true }
+    let host = origin[7..origin.len()]
+    let name = host_name(host)
+    name == "localhost" || name == "127.0.0.1"
+}
+
+/// Encodes a seed the way the Go build's JSON does (standard base64).
+priv fn seed_encode(seed: [u8; 32]) -> str { std.enc.base64_str(seed[..], std.enc.Base64.Standard) }
+
+/// Decodes a saved seed, or `None` when it is not exactly 32 bytes.
+priv fn seed_decode(text: str) -> Option<[u8; 32]> {
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => return .None }
+    if bytes.len() != 32 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for index in 0..32 { out[index] = bytes[index] }
+    .Some(out)
+}
+
+/// The service-facing name of each approved library, without its path.
+priv fn remote_labelled(libraries: Vec<RemoteLibrary>) -> Vec<RemoteLibrary> {
+    let result = Vec<RemoteLibrary>.new()
+    for library in libraries {
+        result.push(RemoteLibrary { key: library.key.clone(), name: remote_label(library.name, "Engine Library"), allow_edits: library.allow_edits })
+    }
+    move result
+}
+
+/// The account-service replies.
+@derive(std.Json)
+priv struct DeviceChallenge { challenge: str = "" }
+
+@derive(std.Json)
+priv struct DeviceSelf {
+    device_id: str = "",
+    name: str = "",
+    @std.Json(omit_empty) account: Option<RemoteAccount> = .None,
+    @std.Json(omit_empty) libraries: Vec<RemoteLibrary> = [],
+}
+
+@derive(std.Json)
+priv struct DeviceBegun {
+    enrollment_id: str = "",
+    code: str = "",
+    expires_at: str = "",
+}
+
+@derive(std.Json)
+priv struct DevicePoll {
+    state: str = "",
+    @std.Json(omit_empty) account: Option<RemoteAccount> = .None,
+}
+
+@derive(std.Json)
+priv struct DeviceApprove { device_id: str = "" }
+
+/// The base-64 URL encoding the service headers carry, without padding.
+priv fn url_safe(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad) }
+
+/// The nonce the service signs a request with, or the refusal of one network hop.
+priv fn device_challenge(origin: str) -> Result<str, str> needs { http.Client } {
+    let response = try { http.Client.post("$origin/api/device/v1/challenge", http.ClientBody.Empty)? } catch { _ => return .Err(FAILURE_UNREACHABLE) }
+    if !response.is_ok() { return .Err(remote_refusal(response.status, response.bytes())) }
+    let issued = try { std.json.decode<DeviceChallenge>(std.text.from_utf8_lossy(response.bytes()))? } catch { std.json.Bad { .. } => return .Err(FAILURE_UNREACHABLE) }
+    .Ok(issued.challenge)
+}
+
+/// The three signed-request headers, or a failure code. Signing uses AWS-LC.
+priv fn device_headers(origin: str, path: str, body: [u8], seed: [u8; 32]) -> Result<Vec<(str, str)>, str>
+    needs { http.Client, crypto.Crypto } {
+    let challenge = device_challenge(origin)?
+    let message = signed_message(SignedRequest {
+        origin: origin.clone(), method: "POST", path: path.clone(), challenge: challenge.clone(), body: body.to_vec(),
+    })
+    let signer: crypto.ed25519.SecretKey = crypto.ed25519.SecretKey.new(seed)
+    defer crypto.ed25519.SecretKey.wipe(move signer)
+    let public_key = try { crypto.ed25519.SecretKey.public_key(signer)? } catch { _ => return .Err(FAILURE_UNREACHABLE) }
+    let signature = try { crypto.ed25519.SecretKey.sign(signer, std.bytes.of_str(message))? } catch { _ => return .Err(FAILURE_UNREACHABLE) }
+    .Ok([
+        ("Engine-Device-Key", url_safe(crypto.ed25519.PublicKey.to_bytes(public_key)[..])),
+        ("Engine-Device-Challenge", challenge.clone()),
+        ("Engine-Device-Signature", url_safe(crypto.ed25519.Signature.to_bytes(signature)[..])),
+    ].to_vec())
+}
+
+/// One signed POST to the service. Returns a buffered response and a stable
+/// failure code otherwise.
+priv fn device_post(origin: str, action: str, body: str, seed: [u8; 32]) -> Result<http.ClientResponse, str>
+    needs { http.Client, crypto.Crypto } {
+    let path = "/api/device/v1/$action"
+    let headers = device_headers(origin, path, std.bytes.of_str(body), seed)?
+    let options = http.RequestOptions { headers: move headers, max_response_bytes: .Some(MAX_REPLY) }
+    let response = try { http.Client.post("$origin$path", http.ClientBody.Json { data: body.clone() }, options)? } catch { _ => return .Err(FAILURE_UNREACHABLE) }
+    .Ok(response)
+}
+
+/// Loads the saved credential, or `None` when none exists.
+priv fn load_remote(path: str, origin: str) -> Result<Option<RemoteSaved>, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(.None),
+        std.sys.IoError { .. } => return .Err(FAILURE_UNREADABLE_STATE),
+    }
+    let state = try { std.json.decode<RemoteSaved>(std.text.from_utf8_lossy(data[..]))? } catch { std.json.Bad { .. } => return .Err(FAILURE_UNREADABLE_STATE) }
+    if state.origin != origin.clone() || seed_decode(state.seed).is_none() { return .Err(FAILURE_UNREADABLE_STATE) }
+    .Ok(.Some(state))
+}
+
+/// Persists the credential atomically, creating its directory first.
+priv fn save_remote(path: str, state: RemoteSaved) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return .Err(FAILURE_STATE_UNWRITABLE) } }
+    let body = std.bytes.of_str(std.json.encode(state))
+    try { std.sys.Fs.write_atomic(path, body[..])? } catch { std.sys.IoError { .. } => return .Err(FAILURE_STATE_UNWRITABLE) }
+    .Ok(())
+}
+
+/// Forgets the credential and stops sharing.
+priv fn forget_remote(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .Ok(()) }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return .Err(FAILURE_STATE_UNWRITABLE) }
+    .Ok(())
+}
+
+/// The volatile part of one computer's relationship with the service.
+priv struct RemotePending {
+    enrollment: str,
+    claimed: Option<RemoteAccount>,
+    ended: bool,
+}
+
+/// What `Status` reports for a saved state.
+priv fn remote_on(status_state: RemoteSaved, reachable: bool) -> RemoteStatus {
+    RemoteStatus { state: "on", reachable, name: status_state.name.clone(), account: status_state.account.clone(), libraries: status_state.libraries.clone() }
+}
+
+/// The off/pending/claimed/removed shell, always reachable.
+priv fn remote_state_report(state: str, reachable: bool) -> RemoteStatus {
+    RemoteStatus { state: state.clone(), reachable, name: "", account: .None, libraries: [] }
+}
+
+/// The account this computer is enrolled with, for signing.
+priv fn remote_seed(state: RemoteSaved) -> [u8; 32] { seed_decode(state.seed) ?? [0u8; 32] }
+
+/// An account's ID, or the empty string while none is claimed.
+priv fn claimed_id(claimed: Option<RemoteAccount>) -> str {
+    match claimed { .Some(account) => account.id.clone(), .None => "" }
+}
+
+/// A fresh unclaimed credential.
+priv fn draw_remote(path: str, origin: str) -> Result<RemoteSaved, str> needs { std.sys.Fs, std.sys.Random } {
+    let drawn = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .Err(FAILURE_STATE_UNWRITABLE) }
+    let seed: [u8; 32] = [0u8; 32]
+    for index in 0..32 { seed[index] = drawn[index] }
+    let created = RemoteSaved { origin: origin.clone(), seed: seed_encode(seed), device_id: "", name: "", account: .None, libraries: [] }
+    save_remote(path, created)?
+    .Ok(created)
+}
+
+/// Asks the service whether this computer is still enrolled, then saves its
+/// answer. A removed computer forgets its credential.
+priv fn refresh_remote(mut pending: RemotePending, mut state: RemoteSaved, origin: str, path: str) -> Result<RemoteStatus, str>
+    needs { http.Client, crypto.Crypto, std.sys.Fs } {
+    let response = device_post(origin, "self", "{}", remote_seed(state))?
+    if !response.is_ok() {
+        let failure = remote_refusal(response.status, response.bytes())
+        if failure == FAILURE_REMOVED || failure == FAILURE_NOT_ENROLLED {
+            forget_remote(path)?
+            pending.enrollment = ""
+            pending.claimed = .None
+            if state.device_id.is_empty() { return .Ok(remote_state_report("off", true)) }
+            return .Ok(remote_state_report("removed", true))
+        }
+        if state.device_id.is_empty() { return .Err(move failure) }
+        return .Ok(remote_on(state, false))
+    }
+    let self_state = try { std.json.decode<DeviceSelf>(std.text.from_utf8_lossy(response.bytes()))? } catch { std.json.Bad { .. } => return .Err(FAILURE_UNREACHABLE) }
+    state.device_id = self_state.device_id.clone()
+    state.name = self_state.name.clone()
+    state.account = self_state.account.clone()
+    save_remote(path, state)?
+    if self_state.libraries != state.libraries { return publish_remote(mut pending, mut state, origin, path) }
+    .Ok(remote_on(state, true))
+}
+
+/// Publishes the approval to the service, replacing its stale copy.
+priv fn publish_remote(mut pending: RemotePending, mut state: RemoteSaved, origin: str, path: str) -> Result<RemoteStatus, str>
+    needs { http.Client, crypto.Crypto, std.sys.Fs } {
+    let request = "{\"libraries\":${std.json.encode(state.libraries)}}"
+    let response = device_post(origin, "libraries", request, remote_seed(state))?
+    if !response.is_ok() {
+        let failure = remote_refusal(response.status, response.bytes())
+        if failure == FAILURE_UNREACHABLE { return .Ok(remote_on(state, false)) }
+        if failure == FAILURE_REMOVED || failure == FAILURE_NOT_ENROLLED {
+            forget_remote(path)?
+            pending.enrollment = ""
+            pending.claimed = .None
+            return .Ok(remote_state_report("removed", true))
+        }
+        return .Err(move failure)
+    }
+    .Ok(remote_on(state, true))
+}
+
+/// Deletes the credential here whatever the service answers. It reports whether
+/// the service knows, because otherwise the account still lists this computer.
+priv fn remove_remote(mut pending: RemotePending, state: Option<RemoteSaved>, origin: str, path: str) -> (bool, str)
+    needs { http.Client, crypto.Crypto, std.sys.Fs } {
+    let told = match state {
+        .None => true,
+        .Some(found) => {
+            let response = device_post(origin, "revoke", "{}", remote_seed(found))
+            match response {
+                .Err(_) => false,
+                .Ok(resp) => if resp.is_ok() { true } else {
+                    let failure = remote_refusal(resp.status, resp.bytes())
+                    failure == FAILURE_REMOVED || failure == FAILURE_NOT_ENROLLED
+                },
+            }
+        },
+    }
+    pending.enrollment = ""
+    pending.claimed = .None
+    let forgotten = forget_remote(path)
+    (told && forgotten.is_ok(), if forgotten.is_ok() { "" } else { FAILURE_STATE_UNWRITABLE })
+}
+
+/// A live relationship with one account service.
+pub shareable service RemoteAccess {
+    fn status() -> Result<RemoteStatus, str>
+    fn enroll(name: str) -> Result<RemoteEnrollment, str>
+    fn poll() -> Result<RemoteStatus, str>
+    fn approve(account_id: str, libraries: Vec<RemoteLibrary>) -> Result<RemoteStatus, str>
+    fn set_libraries(libraries: Vec<RemoteLibrary>) -> Result<RemoteStatus, str>
+    fn cancel() -> Result<(), str>
+    fn remove() -> Result<bool, str>
+}
+
+priv layer LiveRemoteAccess(origin: str, state_dir: str): RemoteAccess
+    needs { http.Client, crypto.Crypto, std.sys.Fs, std.sys.Random } {
+    let path: str = remote_state_path(state_dir, origin)
+    let pending: std.sync.Mutex<RemotePending> = std.sync.Mutex.new(RemotePending { enrollment: "", claimed: .None, ended: false })
+    defer drop_remote_pending(move pending)
+
+    fn status() -> Result<RemoteStatus, str> {
+        std.sync.Mutex.with(pending, { mut p =>
+            let loaded = load_remote(path, origin)?
+            if loaded is .None && p.ended {
+                p.ended = false
+                return .Ok(remote_state_report("removed", true))
+            }
+            let .Some(state) = loaded else { return .Ok(remote_state_report("off", false)) }
+            if !p.enrollment.is_empty() && state.device_id.is_empty() { return .Ok(remote_state_report("off", false)) }
+            refresh_remote(mut p, mut state, origin, path)
+        })
+    }
+
+    fn enroll(name: str) -> Result<RemoteEnrollment, str> {
+        std.sync.Mutex.with(pending, { mut p =>
+            p.ended = false
+            loop (replaced: bool = false) {
+                let loaded = load_remote(path, origin)?
+                let state = match loaded {
+                    .None => draw_remote(path, origin)?,
+                    .Some(found) => move found,
+                }
+                let request = "{\"name\":${std.json.encode(remote_label(name.clone(), "Laptop"))},\"platform\":${std.json.encode(remote_platform())}}"
+                let response = device_post(origin, "enrollments", request, remote_seed(state))?
+                if !response.is_ok() {
+                    let failure = remote_refusal(response.status, response.bytes())
+                    if failure == FAILURE_REMOVED && !replaced {
+                        forget_remote(path)?
+                        continue(true)
+                    }
+                    return .Err(move failure)
+                }
+                let begun = try { std.json.decode<DeviceBegun>(std.text.from_utf8_lossy(response.bytes()))? } catch { std.json.Bad { .. } => return .Err(FAILURE_UNREACHABLE) }
+                p.enrollment = begun.enrollment_id.clone()
+                p.claimed = .None
+                return .Ok(RemoteEnrollment { code: begun.code.clone(), expires_at: begun.expires_at.clone(), browser_url: "$origin/remote/enroll#${std.text.replace(begun.code, " ", "+")}" })
+            }
+        })
+    }
+
+    fn poll() -> Result<RemoteStatus, str> {
+        std.sync.Mutex.with(pending, { mut p =>
+            let .Some(state) = load_remote(path, origin)? else { return .Err(FAILURE_NO_ENROLLMENT) }
+            if p.enrollment.is_empty() { return .Err(FAILURE_NO_ENROLLMENT) }
+            let request = "{\"enrollment_id\":${std.json.encode(p.enrollment)}}"
+            let response = device_post(origin, "enrollments/status", request, remote_seed(state))?
+            if !response.is_ok() { return .Err(remote_refusal(response.status, response.bytes())) }
+            let reply = try { std.json.decode<DevicePoll>(std.text.from_utf8_lossy(response.bytes()))? } catch { std.json.Bad { .. } => return .Err(FAILURE_UNREACHABLE) }
+            if reply.state == "approved" {
+                p.enrollment = ""
+                p.claimed = .None
+                return refresh_remote(mut p, mut state, origin, path)
+            }
+            if reply.state == "claimed" && reply.account is .Some(account) {
+                p.claimed = .Some(account.clone())
+                return .Ok(RemoteStatus { state: "claimed", reachable: true, name: "", account: .Some(move account), libraries: [] })
+            }
+            .Ok(remote_state_report("pending", true))
+        })
+    }
+
+    fn approve(account_id: str, libraries: Vec<RemoteLibrary>) -> Result<RemoteStatus, str> {
+        std.sync.Mutex.with(pending, { mut p =>
+            if libraries.is_empty() { return .Err(FAILURE_NO_LIBRARIES) }
+            let .Some(state) = load_remote(path, origin)? else { return .Err(FAILURE_NO_ENROLLMENT) }
+            if p.enrollment.is_empty() { return .Err(FAILURE_NO_ENROLLMENT) }
+            if claimed_id(p.claimed) != account_id { return .Err(FAILURE_ACCOUNT_CHANGED) }
+            state.account = p.claimed.clone()
+            state.libraries = remote_labelled(libraries)
+            save_remote(path, state)?
+            let request = "{\"enrollment_id\":${std.json.encode(p.enrollment)},\"account_id\":${std.json.encode(account_id)},\"libraries\":${std.json.encode(state.libraries)}}"
+            let response = device_post(origin, "enrollments/approve", request, remote_seed(state))?
+            if !response.is_ok() {
+                let failure = remote_refusal(response.status, response.bytes())
+                if failure == FAILURE_UNREACHABLE { return .Err(move failure) }
+                state.account = .None
+                state.libraries = []
+                let _ = save_remote(path, state)
+                return .Err(move failure)
+            }
+            let reply = try { std.json.decode<DeviceApprove>(std.text.from_utf8_lossy(response.bytes()))? } catch { std.json.Bad { .. } => return .Err(FAILURE_UNREACHABLE) }
+            p.enrollment = ""
+            p.claimed = .None
+            state.device_id = reply.device_id.clone()
+            save_remote(path, state)?
+            refresh_remote(mut p, mut state, origin, path)
+        })
+    }
+
+    fn set_libraries(libraries: Vec<RemoteLibrary>) -> Result<RemoteStatus, str> {
+        std.sync.Mutex.with(pending, { mut p =>
+            let .Some(state) = load_remote(path, origin)? else { return .Err(FAILURE_NOT_ENROLLED) }
+            if state.device_id.is_empty() { return .Err(FAILURE_NOT_ENROLLED) }
+            state.libraries = remote_labelled(libraries)
+            save_remote(path, state)?
+            publish_remote(mut p, mut state, origin, path)
+        })
+    }
+
+    fn cancel() -> Result<(), str> {
+        std.sync.Mutex.with(pending, { mut p =>
+            let .Some(state) = load_remote(path, origin)? else { return .Ok(()) }
+            if p.enrollment.is_empty() || !state.device_id.is_empty() { return .Ok(()) }
+            if !state.libraries.is_empty() {
+                let (told, _) = remove_remote(mut p, .Some(state), origin, path)
+                if !told { return .Err(FAILURE_UNREACHABLE) }
+                return .Ok(())
+            }
+            let request = "{\"enrollment_id\":${std.json.encode(p.enrollment)}}"
+            let _ = device_post(origin, "enrollments/cancel", request, remote_seed(state))
+            forget_remote(path)?
+            p.enrollment = ""
+            p.claimed = .None
+            .Ok(())
+        })
+    }
+
+    fn remove() -> Result<bool, str> {
+        std.sync.Mutex.with(pending, { mut p =>
+            let state = load_remote(path, origin)?
+            let (told, _) = remove_remote(mut p, state, origin, path)
+            .Ok(told)
+        })
+    }
+}
+
+priv fn drop_remote_pending(move pending: std.sync.Mutex<RemotePending>) { let _ = std.sync.Mutex.into_inner(move pending) }

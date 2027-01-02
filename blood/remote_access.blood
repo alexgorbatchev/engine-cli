@@ -18,7 +18,7 @@ priv const MAX_REPLY: u64 = 262_144
 priv const MAX_LABEL: u64 = 80
 
 /// One approval. The service receives it without the library's path.
-@derive(std.Json, Show)
+@derive(std.Json, Show, std.Eq)
 priv struct RemoteLibrary {
     key: str = "",
     name: str = "",
